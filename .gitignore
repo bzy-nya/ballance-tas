@@ -1,0 +1,10 @@
+.DS_Store
+build/
+/target/
+__pycache__/
+*.py[cod]
+.venv/
+
+# Local game assets and generated experiment output
+local/
+runs/

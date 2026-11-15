@@ -1,0 +1,3 @@
+[workspace]
+members = ["ballance-core"]
+resolver = "3"

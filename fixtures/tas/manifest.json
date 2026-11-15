@@ -1,0 +1,573 @@
+{
+  "schema_version": 1,
+  "summary": {
+    "total_records": 35,
+    "total_frames": 1193200,
+    "total_compressed_bytes": 43600
+  },
+  "source": [
+    {
+      "name": "ballance_misc",
+      "url": "https://github.com/misiroqwq/ballance_misc/tree/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files",
+      "note": "公开 TAS 记录和回放环境说明，固定上游提交。"
+    }
+  ],
+  "envs": {
+    "A": {
+      "Player": "0.3.3.0",
+      "BML+": "0.3.4",
+      "TASSupport": "0.3.0"
+    },
+    "B": {
+      "Player": "2.0.0.1",
+      "BML": "0.3.40",
+      "TASSupport": "0.3.40",
+      "FramerateUnlocker": "1.0.1",
+      "Segment": "1.2.7"
+    }
+  },
+  "records": [
+    {
+      "file": "HS01_37c3b04d633b.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/HS01_4736_1.32.258_240_onlyforyou.tas",
+      "sha256": "37c3b04d633b4dfd6a8e70d7896558cef25981b00c7183b65674049a653c87a4",
+      "environment": "A",
+      "level": "Level_01",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS01_4736_1.32.258_240_onlyforyou.tas",
+      "authors": [
+        "onlyforyou"
+      ],
+      "frames": 23462,
+      "input_duration_ms": 97758.32960414886,
+      "frame_rate": 240
+    },
+    {
+      "file": "HS01_6f53e941c213.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/HS01_4738_1.31.317_240_onlyforyou.tas",
+      "sha256": "6f53e941c2139cd0415551257264b88a92dbf684bce8997ef4c799bc4b9af8fd",
+      "environment": "A",
+      "level": "Level_01",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS01_4738_1.31.317_240_onlyforyou.tas",
+      "authors": [
+        "onlyforyou"
+      ],
+      "frames": 23260,
+      "input_duration_ms": 96916.66296958923,
+      "frame_rate": 240
+    },
+    {
+      "file": "HS01_fabfcbf78bb8.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/HS01_4740_1.30.344_264_口语大赛_onlyforyou.tas",
+      "sha256": "fabfcbf78bb8ec9cf67ae9c634aa4e0e9411d273bb76c31c60fbadcc37294e6a",
+      "environment": "A",
+      "level": "Level_01",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS01_4740_1.30.344_264_%E5%8F%A3%E8%AF%AD%E5%A4%A7%E8%B5%9B_onlyforyou.tas",
+      "authors": [
+        "口语大赛",
+        "onlyforyou"
+      ],
+      "frames": 30590,
+      "input_duration_ms": 115871.21101617813,
+      "frame_rate": 264
+    },
+    {
+      "file": "HS02_ded7aefa4c80.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/HS02_5874_2.02.751_240_onlyforyou.tas",
+      "sha256": "ded7aefa4c803f28727c5556a9472a00d3fa5122f028bb2b99374f5fa8b35675",
+      "environment": "A",
+      "level": "Level_02",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS02_5874_2.02.751_240_onlyforyou.tas",
+      "authors": [
+        "onlyforyou"
+      ],
+      "frames": 30850,
+      "input_duration_ms": 128541.66176319122,
+      "frame_rate": 240
+    },
+    {
+      "file": "HS02_97be8c90eee2.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/HS02_5885_1.57.481_264_0x386.tas",
+      "sha256": "97be8c90eee2b76783f2bbe172fa44ec586aef44897f90db30beabd881526271",
+      "environment": "A",
+      "level": "Level_02",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS02_5885_1.57.481_264_0x386.tas",
+      "authors": [
+        "0x386"
+      ],
+      "frames": 41510,
+      "input_duration_ms": 157234.84698534012,
+      "frame_rate": 264
+    },
+    {
+      "file": "HS03_1d44daa7e94e.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/HS03_4906_1.56.934_240_onlyforyou.tas",
+      "sha256": "1d44daa7e94ecd89e3d70f592e99db0ef21a3b5280316660568ec922c9c005b9",
+      "environment": "A",
+      "level": "Level_03",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS03_4906_1.56.934_240_onlyforyou.tas",
+      "authors": [
+        "onlyforyou"
+      ],
+      "frames": 29506,
+      "input_duration_ms": 122941.66197681427,
+      "frame_rate": 240
+    },
+    {
+      "file": "HS04_994dbbab450e.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/HS04_6925_2.27.295_264_0x386.tas",
+      "sha256": "994dbbab450e6e8121889b39fc0ffe74ed1c228cff99ff3413d8c28f23c536c7",
+      "environment": "A",
+      "level": "Level_04",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS04_6925_2.27.295_264_0x386.tas",
+      "authors": [
+        "0x386"
+      ],
+      "frames": 47818,
+      "input_duration_ms": 181128.78615140915,
+      "frame_rate": 264
+    },
+    {
+      "file": "HS05_7128eb53660a.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/HS05_5046_2.26.749_240_onlyforyou.tas",
+      "sha256": "7128eb53660acdf80441de2f88348bddb673b73802b37653c7fa9cebf729aff7",
+      "environment": "A",
+      "level": "Level_05",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS05_5046_2.26.749_240_onlyforyou.tas",
+      "authors": [
+        "onlyforyou"
+      ],
+      "frames": 36210,
+      "input_duration_ms": 150874.9942445755,
+      "frame_rate": 240
+    },
+    {
+      "file": "HS06_b91636fd0040.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/HS06_5156_2.31.949_264_fluoresce.tas",
+      "sha256": "b91636fd0040403f1cb4029456fc97c54ad6e34bebaa91d8a51d1389eec0ab35",
+      "environment": "A",
+      "level": "Level_06",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS06_5156_2.31.949_264_fluoresce.tas",
+      "authors": [
+        "fluoresce"
+      ],
+      "frames": 41498,
+      "input_duration_ms": 157189.39244031906,
+      "frame_rate": 264
+    },
+    {
+      "file": "HS07_15637fa00473.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/HS07_5008_2.35.802_264_onlyforyou.tas",
+      "sha256": "15637fa00473751c7c1714f200e71f80cd6e5398c3f669bd47506f8747a58dd8",
+      "environment": "A",
+      "level": "Level_07",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS07_5008_2.35.802_264_onlyforyou.tas",
+      "authors": [
+        "onlyforyou"
+      ],
+      "frames": 42698,
+      "input_duration_ms": 161734.84694242477,
+      "frame_rate": 264
+    },
+    {
+      "file": "HS08_167cdbf6180b.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/HS08_5721_3.09.448_264_onlyforyou.tas",
+      "sha256": "167cdbf6180ba56d4960ede31bcf63387f196c3cafc5592fbf6a7ff52f8bf891",
+      "environment": "A",
+      "level": "Level_08",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS08_5721_3.09.448_264_onlyforyou.tas",
+      "authors": [
+        "onlyforyou"
+      ],
+      "frames": 52568,
+      "input_duration_ms": 199121.21022224426,
+      "frame_rate": 264
+    },
+    {
+      "file": "HS09_7d4eb9cc0084.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/HS09_6170_2.04.662_240_onlyforyou.tas",
+      "sha256": "7d4eb9cc0084b168ad6660ba5188e9e0c170130c840f9185f11cc5d91f14d273",
+      "environment": "B",
+      "level": "Level_09",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS09_6170_2.04.662_240_onlyforyou.tas",
+      "authors": [
+        "onlyforyou"
+      ],
+      "frames": 31770,
+      "input_duration_ms": 132374.9949502945,
+      "frame_rate": 240,
+      "notes": [
+        "需要 HS09 专用覆盖文件，版本未公布。"
+      ]
+    },
+    {
+      "file": "HS10_965387af7a79.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/HS10_5523_2.48.443_264_onlyforyou.tas",
+      "sha256": "965387af7a79e21a8ca5fb1b756f0e801a02938c0f70b96e76cf95aa652ece47",
+      "environment": "A",
+      "level": "Level_10",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS10_5523_2.48.443_264_onlyforyou.tas",
+      "authors": [
+        "onlyforyou"
+      ],
+      "frames": 46500,
+      "input_duration_ms": 176136.36195659637,
+      "frame_rate": 264
+    },
+    {
+      "file": "HS11_bb8a8b4452b4.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/HS11_6040_2.59.745_264_0x386.tas",
+      "sha256": "bb8a8b4452b4f1ec01d5e4b1f7dc09551a0ef1dda2f0379ccd8ac3e9abc318ad",
+      "environment": "A",
+      "level": "Level_11",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS11_6040_2.59.745_264_0x386.tas",
+      "authors": [
+        "0x386"
+      ],
+      "frames": 57035,
+      "input_duration_ms": 216041.66460633278,
+      "frame_rate": 264
+    },
+    {
+      "file": "HS12_02b04d02b259.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/HS12_9670_4.24.849_240_onlyforyou.tas",
+      "sha256": "02b04d02b259de0c5a8cd19b6fbc69c2da6ddf05504c6115e2dce52e50dc9c82",
+      "environment": "A",
+      "level": "Level_12",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS12_9670_4.24.849_240_onlyforyou.tas",
+      "authors": [
+        "onlyforyou"
+      ],
+      "frames": 65252,
+      "input_duration_ms": 271883.32296180725,
+      "frame_rate": 240
+    },
+    {
+      "file": "HS13_8dc54095e32f.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/HS13_8484_4.17.833_240_onlyforyou.tas",
+      "sha256": "8dc54095e32f8c61f917a91e6015b2b3c5795d978a4cfdb08a67836a0b55cd56",
+      "environment": "Unknown",
+      "level": "Level_13",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS13_8484_4.17.833_240_onlyforyou.tas",
+      "authors": [
+        "onlyforyou"
+      ],
+      "frames": 63280,
+      "input_duration_ms": 263666.65660858154,
+      "frame_rate": 240,
+      "notes": [
+        "原回放环境丢失。"
+      ]
+    },
+    {
+      "file": "SR01_e51759cef1e6.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/SR01_1.14.457_264_onlyforyou.tas",
+      "sha256": "e51759cef1e6ee79c77c489caec0bc8b018b7ccdab96fdf513506e8514b58a07",
+      "environment": "A",
+      "level": "Level_01",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR01_1.14.457_264_onlyforyou.tas",
+      "authors": [
+        "onlyforyou"
+      ],
+      "frames": 20590,
+      "input_duration_ms": 77992.42349863052,
+      "frame_rate": 264
+    },
+    {
+      "file": "SR01_e95c0bdd1044.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/SR01_1.15.797_240_onlyforyou.tas",
+      "sha256": "e95c0bdd10448f69095b96097083ad6ed8dab2dbe95c327690f0ffd878b989bf",
+      "environment": "A",
+      "level": "Level_01",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR01_1.15.797_240_onlyforyou.tas",
+      "authors": [
+        "onlyforyou"
+      ],
+      "frames": 19056,
+      "input_duration_ms": 79399.99697113037,
+      "frame_rate": 240
+    },
+    {
+      "file": "SR01_59dda22bfd52.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/SR01_1.16.726_240_Gamepiaynmo.tas",
+      "sha256": "59dda22bfd5256d7aea5c6cc7b99161b08339626d1e066ebe62fbda6ea306dea",
+      "environment": "A",
+      "level": "Level_01",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR01_1.16.726_240_Gamepiaynmo.tas",
+      "authors": [
+        "Gamepiaynmo"
+      ],
+      "frames": 19600,
+      "input_duration_ms": 81666.66355133057,
+      "frame_rate": 240
+    },
+    {
+      "file": "SR02_a0c50cf0d1b4.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/SR02_1.28.992_264_0x386.tas",
+      "sha256": "a0c50cf0d1b4e2eaebd80defe57432e0d2d2800fc20b318caf0d914066534cd1",
+      "environment": "A",
+      "level": "Level_02",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR02_1.28.992_264_0x386.tas",
+      "authors": [
+        "0x386"
+      ],
+      "frames": 24422,
+      "input_duration_ms": 92507.57487535477,
+      "frame_rate": 264
+    },
+    {
+      "file": "SR02_51b3166b235d.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/SR02_1.33.070_240_Entity303 .tas",
+      "sha256": "51b3166b235dccd872b13a11ca212d0b905ca3e7aab39511124a546ff2065cfc",
+      "environment": "A",
+      "level": "Level_02",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR02_1.33.070_240_Entity303%20.tas",
+      "authors": [
+        "Entity303"
+      ],
+      "frames": 23191,
+      "input_duration_ms": 96629.16298055649,
+      "frame_rate": 240
+    },
+    {
+      "file": "SR03_0eabe9b33a35.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/SR03_1.36.884_264_口语大赛.tas",
+      "sha256": "0eabe9b33a355bf3f309b03062925f81a6e12d089884bb4cfc6c839a4f0abc82",
+      "environment": "A",
+      "level": "Level_03",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR03_1.36.884_264_%E5%8F%A3%E8%AF%AD%E5%A4%A7%E8%B5%9B.tas",
+      "authors": [
+        "口语大赛"
+      ],
+      "frames": 30918,
+      "input_duration_ms": 117113.63524675369,
+      "frame_rate": 264
+    },
+    {
+      "file": "SR03_b5a3100f60ef.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/SR03_1.46.066_240_Entity303.tas",
+      "sha256": "b5a3100f60ef57a07dd575c5fed5258ce24b3a477dafc059388e7f046311e1ef",
+      "environment": "A",
+      "level": "Level_03",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR03_1.46.066_240_Entity303.tas",
+      "authors": [
+        "Entity303"
+      ],
+      "frames": 28238,
+      "input_duration_ms": 117658.32884502411,
+      "frame_rate": 240,
+      "notes": [
+        "来源注明需要第二次回放。"
+      ]
+    },
+    {
+      "file": "SR03_09a63ca1cb8f.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/SR03_1.50.730_264_0x386.tas",
+      "sha256": "09a63ca1cb8fd8b4ca411ae24db9d49483e3c57b546698f5c7c0c3256b4401a6",
+      "environment": "A",
+      "level": "Level_03",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR03_1.50.730_264_0x386.tas",
+      "authors": [
+        "0x386"
+      ],
+      "frames": 30918,
+      "input_duration_ms": 117113.63524675369,
+      "frame_rate": 264
+    },
+    {
+      "file": "SR04_315944aed766.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/SR04_2.04.431_264_fluoresce.tas",
+      "sha256": "315944aed766d86ea33a4fc0c08b54335cf6998be11551a1ae0e9a8738380d67",
+      "environment": "A",
+      "level": "Level_04",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR04_2.04.431_264_fluoresce.tas",
+      "authors": [
+        "fluoresce"
+      ],
+      "frames": 33918,
+      "input_duration_ms": 128477.27150201797,
+      "frame_rate": 264
+    },
+    {
+      "file": "SR05_473e100090ea.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/SR05_2.10.850_264_口语大赛.tas",
+      "sha256": "473e100090eaf757f7a78ce3a8c5a06bf27beac0571d18314d2ec1ab146189a3",
+      "environment": "A",
+      "level": "Level_05",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR05_2.10.850_264_%E5%8F%A3%E8%AF%AD%E5%A4%A7%E8%B5%9B.tas",
+      "authors": [
+        "口语大赛"
+      ],
+      "frames": 43379,
+      "input_duration_ms": 164314.39237236977,
+      "frame_rate": 264
+    },
+    {
+      "file": "SR06_39a90b80d6f0.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/SR06_1.29.838_264_plAer-2_口语大赛.tas",
+      "sha256": "39a90b80d6f022cd08397dfdbb87077109da6d93714ffe86bfb10ddebd74a4bd",
+      "environment": "A",
+      "level": "Level_06",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR06_1.29.838_264_plAer-2_%E5%8F%A3%E8%AF%AD%E5%A4%A7%E8%B5%9B.tas",
+      "authors": [
+        "plAer-2",
+        "口语大赛"
+      ],
+      "frames": 24990,
+      "input_duration_ms": 94659.09000635147,
+      "frame_rate": 264
+    },
+    {
+      "file": "SR06_4fea61c62138.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/SR06_1.36.163_132_口语大赛_fluoresce.tas",
+      "sha256": "4fea61c621383d26903505ac1c4eaae805a8ef84e56236a5927f87be3fadd9d2",
+      "environment": "A",
+      "level": "Level_06",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR06_1.36.163_132_%E5%8F%A3%E8%AF%AD%E5%A4%A7%E8%B5%9B_fluoresce.tas",
+      "authors": [
+        "口语大赛",
+        "fluoresce"
+      ],
+      "frames": 13311,
+      "input_duration_ms": 100840.90812921524,
+      "frame_rate": 132
+    },
+    {
+      "file": "SR06_64bd42d6f6c8.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/SR06_1.36.602_132_fluoresce.tas",
+      "sha256": "64bd42d6f6c809c05331067c28efffd47e0bd1cfc4a0f621b15bdf90113029f3",
+      "environment": "A",
+      "level": "Level_06",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR06_1.36.602_132_fluoresce.tas",
+      "authors": [
+        "fluoresce"
+      ],
+      "frames": 13311,
+      "input_duration_ms": 100840.90812921524,
+      "frame_rate": 132
+    },
+    {
+      "file": "SR07_006bda068bb5.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/SR07_2.05.840_264_0x386_口语大赛.tas",
+      "sha256": "006bda068bb509777ce94fae0c60aad5d31d8d960e54a2a91b954f6c9eb57be7",
+      "environment": "A",
+      "level": "Level_07",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR07_2.05.840_264_0x386_%E5%8F%A3%E8%AF%AD%E5%A4%A7%E8%B5%9B.tas",
+      "authors": [
+        "0x386",
+        "口语大赛"
+      ],
+      "frames": 40918,
+      "input_duration_ms": 154992.4227643013,
+      "frame_rate": 264
+    },
+    {
+      "file": "SR08_7a3505b96eba.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/SR08_1.59.626_264_0x386.tas",
+      "sha256": "7a3505b96eba07d52e2f8311b24c5538c794395feb632acddda5b545b3eea383",
+      "environment": "B",
+      "level": "Level_08",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR08_1.59.626_264_0x386.tas",
+      "authors": [
+        "0x386"
+      ],
+      "frames": 43581,
+      "input_duration_ms": 165079.54388022423,
+      "frame_rate": 264
+    },
+    {
+      "file": "SR09_77c1faa347b5.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/SR09_1.29.321_264_0x386.tas",
+      "sha256": "77c1faa347b5e1ae76441ea5b5df74de5a1db3741648235c95572d9298afa075",
+      "environment": "Unknown",
+      "level": "Level_09",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR09_1.29.321_264_0x386.tas",
+      "authors": [
+        "0x386"
+      ],
+      "frames": 30332,
+      "input_duration_ms": 114893.9382982254,
+      "frame_rate": 264,
+      "notes": [
+        "原回放环境丢失。"
+      ]
+    },
+    {
+      "file": "SR10_911644d21ff8.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/SR10_2.24.432_264_fluoresce.tas",
+      "sha256": "911644d21ff803d2470fb820cf2ea73a803dd49d4b0192987882dcab8f36451b",
+      "environment": "A",
+      "level": "Level_10",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR10_2.24.432_264_fluoresce.tas",
+      "authors": [
+        "fluoresce"
+      ],
+      "frames": 39160,
+      "input_duration_ms": 148333.33191871643,
+      "frame_rate": 264
+    },
+    {
+      "file": "SR11_86cbf3984336.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/SR11_2.00.382_132_fluoresce_0x386.tas",
+      "sha256": "86cbf39843362bea8a802bb9832a3fcfd1440023649c8f94ea70320eed23b880",
+      "environment": "A",
+      "level": "Level_11",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR11_2.00.382_132_fluoresce_0x386.tas",
+      "authors": [
+        "fluoresce",
+        "0x386"
+      ],
+      "frames": 16784,
+      "input_duration_ms": 127151.51393890381,
+      "frame_rate": 132
+    },
+    {
+      "file": "SR12_9354091d7b91.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/SR12_2.12.823_240_Entity303.tas",
+      "sha256": "9354091d7b91b7e238378a889736dfe1d7262531392741ff41cbd50274841af7",
+      "environment": "A",
+      "level": "Level_12",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR12_2.12.823_240_Entity303.tas",
+      "authors": [
+        "Entity303"
+      ],
+      "frames": 32776,
+      "input_duration_ms": 136566.66145706177,
+      "frame_rate": 240
+    }
+  ]
+}
