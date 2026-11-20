@@ -1,0 +1,279 @@
+use super::*;
+use egui::emath::GuiRounding;
+
+pub(super) fn install<R: ReplaySource>(app: &mut App) {
+    app.add_systems(
+        PreUpdate,
+        suppress_unchanged_modifiers
+            .after(bevy_egui::EguiInputSet::WriteEguiEvents)
+            .before(bevy_egui::EguiPreUpdateSet::BeginPass),
+    )
+    .add_systems(EguiPrimaryContextPass, draw::<R>);
+}
+
+fn suppress_unchanged_modifiers(
+    mut contexts: Query<(&mut bevy_egui::EguiInput, &mut bevy_egui::EguiContext)>,
+) {
+    for (mut input, mut context) in &mut contexts {
+        let mut current = context.get_mut().input(|i| i.modifiers);
+        // bevy_egui 0.42 appends ModifiersChanged every frame. egui 0.36
+        // requests another frame for any input event, even an unchanged one.
+        // Keep real transitions (including multiple transitions in one frame).
+        input.events.retain(|event| {
+            if let egui::Event::ModifiersChanged(next) = event {
+                let changed = *next != current;
+                current = *next;
+                changed
+            } else {
+                true
+            }
+        });
+    }
+}
+
+pub(super) fn draw<R: ReplaySource>(
+    trace: Option<Res<super::trace::Trace>>,
+    mut g: NonSendMut<Gui<R>>,
+    mut contexts: EguiContexts,
+    adapter: Option<Res<RenderAdapterInfo>>,
+    mut images: Option<ResMut<Assets<Image>>>,
+    mut frontend: Option<NonSendMut<AppFrontend<R>>>,
+) -> bevy::prelude::Result {
+    let _span = trace.as_deref().and_then(|t| t.span("ui"));
+    if g.target_id.is_none()
+        && let Some(target) = &g.target
+    {
+        g.target_id =
+            Some(contexts.add_image(bevy_egui::EguiTextureHandle::Strong(target.clone())));
+    }
+    let ctx = contexts.ctx_mut()?.clone();
+    ctx.set_visuals(egui::Visuals::dark());
+    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
+    style.visuals.panel_fill = egui::Color32::from_rgb(19, 25, 34);
+    style.visuals.selection.bg_fill = egui::Color32::from_rgb(24, 96, 96);
+    style.spacing.item_spacing = egui::vec2(8., 8.);
+    ctx.set_style_of(egui::Theme::Dark, style);
+    let mut root = egui::Ui::new(
+        ctx.clone(),
+        "workspace".into(),
+        egui::UiBuilder::new()
+            .layer_id(egui::LayerId::background())
+            .max_rect(ctx.viewport_rect()),
+    );
+    if let Some(frontend) = frontend.as_deref_mut() {
+        frontend.0.draw(&mut root, &mut g, adapter.as_deref());
+    }
+    let available = root.available_rect_before_wrap();
+    let ui_scale = ctx.pixels_per_point();
+    let viewport = if g.fit_guest_viewport {
+        let [width, height] = g.guest_size;
+        let scale = (available.width() / width).min(available.height() / height);
+        egui::Rect::from_center_size(
+            available.center(),
+            egui::vec2(width * scale, height * scale),
+        )
+        .round_to_pixels(ui_scale)
+    } else {
+        available
+    };
+    if g.viewport != viewport || g.ui_scale != ui_scale {
+        // The render target and camera consume this layout on the next Update.
+        ctx.request_repaint();
+    }
+    g.set_viewport(viewport, ui_scale);
+    if g.fit_guest_viewport {
+        root.painter()
+            .rect_filled(available, 0., egui::Color32::BLACK);
+    }
+    if let Some(id) = g.target_id {
+        root.painter().image(
+            id,
+            g.viewport,
+            egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)),
+            egui::Color32::WHITE,
+        );
+        if !g.fit_guest_viewport {
+            let painter = root.painter().with_clip_rect(g.viewport);
+            let position = g.viewport.min + egui::vec2(8., 8.);
+            let label = g.frame_rates.label();
+            painter.text(
+                position + egui::vec2(1., 1.),
+                egui::Align2::LEFT_TOP,
+                &label,
+                egui::FontId::monospace(16.),
+                egui::Color32::BLACK,
+            );
+            painter.text(
+                position,
+                egui::Align2::LEFT_TOP,
+                label,
+                egui::FontId::monospace(16.),
+                egui::Color32::WHITE,
+            );
+        }
+    }
+    if viewport.is_positive()
+        && let Some(frontend) = frontend.as_deref_mut()
+    {
+        if let Some(images) = images.as_deref_mut() {
+            let overlays = frontend.0.overlays(&mut g, images);
+            paint_overlays(&root, viewport, g.guest_size, overlays, &mut contexts);
+        }
+        frontend.0.draw_viewport(&mut root, &mut g);
+    }
+    g.keyboard_captured = ctx.egui_wants_keyboard_input();
+    Ok(())
+}
+
+fn paint_overlays(
+    root: &egui::Ui,
+    viewport: egui::Rect,
+    [width, height]: [f32; 2],
+    overlays: Vec<crate::render::overlay::Overlay>,
+    contexts: &mut EguiContexts,
+) {
+    let painter = root.painter().with_clip_rect(viewport);
+    let scale = egui::vec2(viewport.width() / width, viewport.height() / height);
+    let color = |[r, g, b, a]: [f32; 4]| egui::Rgba::from_rgba_unmultiplied(r, g, b, a).into();
+    let screen_point = |x, y| viewport.min + egui::vec2(x * scale.x, y * scale.y);
+    for overlay in overlays {
+        let texture = overlay
+            .image
+            .as_ref()
+            .map(|h| contexts.add_image(bevy_egui::EguiTextureHandle::Weak(h.id())));
+        let [x0, y0, x1, y1] = overlay.bounds;
+        let rect = egui::Rect::from_min_max(screen_point(x0, y0), screen_point(x1, y1));
+        if let Some(texture) = texture {
+            let [u0, v0, u1, v1] = overlay.uv;
+            let uv = egui::Rect::from_min_max(egui::pos2(u0, v0), egui::pos2(u1, v1));
+            painter.image(texture, rect, uv, color(overlay.color));
+        } else if overlay.color[3] > 0. {
+            painter.rect_filled(rect, 0., color(overlay.color));
+        }
+        if let Some(label) = overlay.text {
+            draw_overlay_label(&painter, rect.intersect(viewport), label, scale.y);
+        }
+    }
+}
+
+fn draw_overlay_label(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    label: crate::render::overlay::Label,
+    scale: f32,
+) {
+    if !rect.is_positive() {
+        return;
+    }
+    let [r, g, b, a] = label.color;
+    let color: egui::Color32 = egui::Rgba::from_rgba_unmultiplied(r, g, b, a).into();
+    if let Some((text, position)) = fit_overlay_label(painter, rect, &label, scale, color) {
+        painter.with_clip_rect(rect).galley(position, text, color);
+    }
+}
+
+pub fn fit_overlay_label(
+    painter: &egui::Painter,
+    bounds: egui::Rect,
+    label: &crate::render::overlay::Label,
+    scale: f32,
+    color: egui::Color32,
+) -> Option<(std::sync::Arc<egui::Galley>, egui::Pos2)> {
+    let alignment = |flags: u32| match flags & 3 {
+        1 => egui::Align::Min,
+        2 => egui::Align::Max,
+        _ => egui::Align::Center,
+    };
+    let horizontal = alignment(label.alignment);
+    let vertical = alignment(label.alignment >> 2);
+    let mut size = label.size * scale;
+    let pixels_per_point = painter.ctx().pixels_per_point();
+    // Leave room for egui's pixel snapping at the edges of the authored rect.
+    let bounds = bounds.shrink(0.5 / pixels_per_point);
+    if !bounds.is_positive() {
+        return None;
+    }
+    let wrap_width = if label.wrap {
+        bounds.width()
+    } else {
+        f32::INFINITY
+    };
+    for _ in 0..6 {
+        let mut job = egui::text::LayoutJob::simple(
+            label.text.clone(),
+            egui::FontId::proportional(size),
+            color,
+            wrap_width,
+        );
+        job.halign = horizontal;
+        let text = painter.layout_job(job);
+        let ink = text.mesh_bounds;
+        if !ink.is_finite() || !ink.is_positive() {
+            return None;
+        }
+        // Use actual glyph extents to center short CJK labels. Multiline
+        // boxes also need the logical extent to retain authored blank lines.
+        let used = if text.rows.len() == 1 {
+            ink
+        } else {
+            text.rect.union(ink)
+        };
+        if used.width() <= bounds.width() && used.height() <= bounds.height() {
+            let alignment = egui::vec2(horizontal.to_factor(), vertical.to_factor());
+            let position =
+                bounds.min + (bounds.size() - used.size()) * alignment - used.min.to_vec2();
+            return Some((text, position.round_to_pixels(pixels_per_point)));
+        }
+        let ratio = (bounds.height() / used.height()).min(bounds.width() / used.width());
+        size *= ratio.min(0.98) * 0.97;
+        if size * pixels_per_point < 1. {
+            break;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modifier_filter_preserves_key_transitions_and_other_input() {
+        let plain = egui::Modifiers::default();
+        let shift = egui::Modifiers {
+            shift: true,
+            ..plain
+        };
+        let mut app = App::new();
+        app.add_systems(Update, suppress_unchanged_modifiers);
+        let entity = app
+            .world_mut()
+            .spawn((
+                bevy_egui::EguiContext::default(),
+                bevy_egui::EguiInput(egui::RawInput {
+                    events: vec![
+                        egui::Event::ModifiersChanged(plain),
+                        egui::Event::ModifiersChanged(shift),
+                        egui::Event::ModifiersChanged(shift),
+                        egui::Event::Text("x".into()),
+                        egui::Event::ModifiersChanged(plain),
+                        egui::Event::ModifiersChanged(plain),
+                    ],
+                    ..default()
+                }),
+            ))
+            .id();
+        app.update();
+        assert_eq!(
+            app.world()
+                .get::<bevy_egui::EguiInput>(entity)
+                .unwrap()
+                .events,
+            vec![
+                egui::Event::ModifiersChanged(shift),
+                egui::Event::Text("x".into()),
+                egui::Event::ModifiersChanged(plain),
+            ]
+        );
+    }
+}
