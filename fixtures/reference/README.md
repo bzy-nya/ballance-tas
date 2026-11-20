@@ -28,7 +28,7 @@
 
 ```sh
 cargo run -p ballance-tas --example reference_replay --release --offline -- \
-  assets fixtures/reference/SR04-env-A.reference.tar.gz
+  assets fixtures/reference/SR04_315944aed766-env-A.reference.tar.gz
 ```
 
 完整物理世界比较使用 `ballance-tas compare-world ASSETS REFERENCE.tar.gz`。该工具直接流式解码 `raw/original-world.bin`，比较所有物理对象的成员，以及全部动态物体（包括休眠物体）的 core 字段和休眠状态；`--matrices` 加入物理实体矩阵。默认遇到首差停止；`--keep-going --frames N` 可继续记录每个对象、每个字段的最早差异。
