@@ -1,0 +1,34 @@
+# Ballance Player
+
+Ballance Player 是独立的桌面播放器。它管理游戏循环、菜单、设置和语言资源，通过 `ballance-client` 提供窗口、设备输入、音频和场景渲染。两种构建都使用 Rust 物理后端。macOS 默认使用 Metal，其他平台默认使用 Vulkan。 [Ballance Client](../ballance-client/README.md)
+
+## 启动
+
+在工作区根目录运行以下命令。默认构建执行原版 Virtools 行为图。
+
+```sh
+cargo run -p ballance-player --release --offline
+```
+
+打开菜单后，选择 **开始** 进入选关，默认用方向键控制球。播放器依次查找可执行文件旁、当前工作目录和工作区中的 `assets`。资源加载失败时，可以在窗口里重新选择资产目录。
+
+## 使用原生关卡规则
+
+启用 `ballance-runtime` feature 后，播放器使用编译后的规则与场景包。
+
+```sh
+cargo run -p ballance-player --release --offline --features ballance-runtime
+```
+
+开场、主菜单和选关界面由独立的 `assets/player/Menu.scene.json.gz` 加载。压缩 JSON 保存原版布局和显示数据，菜单清单将原版对象绑定到桌面状态机。菜单纹理、音效和数据库仍从资产目录加载。 [菜单清单](../assets/player/menu.json)
+
+菜单可以在没有关卡包时启动。确认选关后，播放器在后台加载该关的 `runtime/Level_XX.rules.json` 和 `runtime/Level_XX.scene.json.gz`。工作区当前提供 Level_01 的原生关卡包。 [原生关卡资产](../assets/runtime/README.md)
+
+## 重新生成菜单包
+
+可用离线转换工具从原版资产重新生成菜单包。
+
+```sh
+cargo run --offline --release -p ballance-transfer -- assets --menu > assets/player/Menu.scene.json.gz.tmp &&
+  mv assets/player/Menu.scene.json.gz.tmp assets/player/Menu.scene.json.gz
+```

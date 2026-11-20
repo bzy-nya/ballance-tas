@@ -1,0 +1,474 @@
+use crate::{
+    desktop::{Gui, PlayerApp},
+    gameplay::Entry,
+};
+use ballance_core::observation::LevelPhase;
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+
+/// The desktop frontend handles navigation and selection. The shared GUI
+/// presents the authored menu scene and executes its presentation effects.
+pub trait PlayerMenu {
+    fn scene_ready(&mut self);
+    fn click(&mut self, object: &[u8], assets: &Path) -> PlayerMenuClick;
+    fn select_level(&mut self, level: u8, assets: &Path) -> PlayerMenuClick;
+    fn level_started(&mut self);
+    fn load_failed(&mut self) -> bool;
+    fn reopen(&mut self);
+}
+
+#[cfg_attr(not(any(feature = "ballance-runtime", test)), allow(dead_code))]
+pub enum PlayerMenuClick {
+    Forward,
+    Consume,
+    MissingLevel(u8),
+    LoadLevel(u8),
+}
+
+impl PlayerApp {
+    pub(super) fn desktop_menu_click(&mut self, g: &mut Gui, point: [f32; 2]) -> bool {
+        let Some(menu) = &mut self.menu else {
+            return false;
+        };
+        let Some(game) = self.game.as_ref().filter(|game| game.entry == Entry::Menu) else {
+            return false;
+        };
+        let action = {
+            let shared = game.simulation.session().scene();
+            let scene = shared.borrow();
+            let Some(object) = scene
+                .pick_2d(point)
+                .ok()
+                .flatten()
+                .and_then(|id| scene.object(id).ok())
+            else {
+                return false;
+            };
+            menu.click(&object.name, &g.options.assets)
+        };
+        self.apply_desktop_menu_action(g, action)
+    }
+
+    fn apply_desktop_menu_action(&mut self, g: &mut Gui, action: PlayerMenuClick) -> bool {
+        match action {
+            PlayerMenuClick::Forward => return false,
+            PlayerMenuClick::Consume => (),
+            PlayerMenuClick::MissingLevel(level) => {
+                self.unavailable_level = Some((level, Instant::now() + Duration::from_secs(4)));
+            }
+            PlayerMenuClick::LoadLevel(level) => {
+                self.level = level;
+                self.open_level(g);
+            }
+        }
+        true
+    }
+
+    pub(super) fn update_player_menu(&mut self, g: &mut Gui) {
+        let Some(menu) = &mut self.menu else { return };
+        if g.is_loading() {
+            return;
+        }
+        let Some(game) = &mut self.game else {
+            return;
+        };
+        if game.return_to_menu {
+            menu.reopen();
+            self.open_menu(g, true);
+        } else if game.entry == Entry::Menu {
+            if let Some(level) = game.level_selection.take() {
+                let action = menu.select_level(level, &g.options.assets);
+                let missing = matches!(action, PlayerMenuClick::MissingLevel(_));
+                self.apply_desktop_menu_action(g, action);
+                if missing {
+                    self.restore_desktop_picker(g);
+                }
+                return;
+            }
+            if g.error.is_some() && menu.load_failed() {
+                self.restore_desktop_picker(g);
+                return;
+            }
+            if game.simulation.hooks().phase() == Some(LevelPhase::Menu) {
+                menu.scene_ready();
+            }
+        } else if let Some(error) = &game.error {
+            let error = error.to_owned();
+            menu.reopen();
+            self.open_menu(g, true);
+            g.error = Some(error);
+        } else if game.simulation.hooks().phase() == Some(LevelPhase::Playing) {
+            menu.level_started();
+        }
+    }
+
+    fn restore_desktop_picker(&mut self, g: &mut Gui) {
+        let Some(game) = &mut self.game else { return };
+        let sim = &mut game.simulation;
+        let scene = sim.session().scene();
+        let script = scene.borrow().find("Menu", b"Menu_Start", 8);
+        if let Err(error) = script.and_then(|script| sim.set_script_active(script, true, true)) {
+            g.error = Some(error.to_string());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ballance_client::gui::{
+        DeviceInput, Frontend, LoadedAssets, Options, attach_frontend,
+        bevy::{
+            input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll},
+            prelude::*,
+            window::PrimaryWindow,
+        },
+        egui,
+    };
+    use ballance_client::player::{NoReplay, Player};
+    use ballance_core::{Result, resources::ResourcePack, runtime::GameplayRuntime};
+    use std::{
+        cell::{Cell, RefCell},
+        fs,
+        rc::Rc,
+        thread,
+    };
+
+    struct TestFrontend(Rc<RefCell<PlayerApp>>);
+
+    impl Frontend<NoReplay> for TestFrontend {
+        fn start(&mut self, gui: &mut Gui) {
+            self.0.borrow_mut().start(gui);
+        }
+
+        fn assets_loaded(&mut self, gui: &mut Gui, assets: LoadedAssets) -> Result<()> {
+            self.0.borrow_mut().assets_loaded(gui, assets)
+        }
+
+        fn tick(&mut self, gui: &mut Gui, input: DeviceInput<'_>) -> Result<()> {
+            self.0.borrow_mut().tick(gui, input)
+        }
+    }
+
+    struct TestMenu(Rc<Cell<&'static str>>);
+
+    impl PlayerMenu for TestMenu {
+        fn scene_ready(&mut self) {
+            if self.0.get() == "opening" {
+                self.0.set("main");
+            }
+        }
+
+        fn click(&mut self, object: &[u8], assets: &Path) -> PlayerMenuClick {
+            if self.0.get() == "loading" {
+                return PlayerMenuClick::Consume;
+            }
+            match object {
+                b"M_Main_But_1" => {
+                    self.0.set("select");
+                    PlayerMenuClick::Forward
+                }
+                b"M_Start_But_01" if ResourcePack::has_rule_assets(assets, 1) => {
+                    PlayerMenuClick::Forward
+                }
+                b"M_Start_But_01" => PlayerMenuClick::MissingLevel(1),
+                name => panic!("unexpected original menu object {name:?}"),
+            }
+        }
+
+        fn select_level(&mut self, level: u8, assets: &Path) -> PlayerMenuClick {
+            if ResourcePack::has_rule_assets(assets, level) {
+                self.0.set("loading");
+                PlayerMenuClick::LoadLevel(level)
+            } else {
+                PlayerMenuClick::MissingLevel(level)
+            }
+        }
+
+        fn level_started(&mut self) {
+            self.0.set("game");
+        }
+
+        fn load_failed(&mut self) -> bool {
+            self.0.set("failed");
+            true
+        }
+
+        fn reopen(&mut self) {
+            self.0.set("opening");
+        }
+    }
+
+    fn update(app: &mut App) {
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_millis(17));
+        app.update();
+    }
+
+    fn pickable(gui: &Gui, name: &[u8]) -> Option<[f32; 2]> {
+        let game = gui.player.as_ref()?;
+        let shared = game.presentation_scene()?;
+        let scene = shared.borrow();
+        let id = scene.find_global(name, 27)?;
+        let [l, t, r, b] = scene.rect_2d(id).ok()?;
+        let point = [(l + r) * 0.5, (t + b) * 0.5];
+        (scene.pick_2d(point).ok().flatten() == Some(id)).then_some(point)
+    }
+
+    fn until(app: &mut App, stage: &str, ready: impl Fn(&Gui) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            update(app);
+            let gui = app.world().non_send::<Gui>();
+            if let Some(error) = gui
+                .error
+                .as_ref()
+                .or_else(|| gui.player.as_ref().and_then(|p| p.error.as_ref()))
+            {
+                panic!("unexpected startup or level load failure: {error}");
+            }
+            if ready(&gui) {
+                return;
+            }
+            if gui.is_loading() {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let gui = app.world().non_send::<Gui>();
+        let progress = gui.player.as_ref().map(|p| {
+            (
+                p.cursor,
+                p.playing,
+                p.starting,
+                p.observation().map(|o| {
+                    (
+                        o.ball.is_some(),
+                        o.input.as_ref().is_some_and(|i| i.keyboard.is_held(0xc8)),
+                    )
+                }),
+            )
+        });
+        panic!("timed out waiting for {stage}: {progress:?}");
+    }
+
+    fn desktop_app(
+        options: Options,
+        runtime: GameplayRuntime,
+        menu: Option<Box<dyn PlayerMenu>>,
+    ) -> (App, Rc<RefCell<PlayerApp>>) {
+        let mut app = App::new();
+        let frontend = Rc::new(RefCell::new(PlayerApp::new(runtime, menu)));
+        let gui = Gui::empty(options);
+        attach_frontend(&mut app, gui, TestFrontend(frontend.clone()));
+        app.init_resource::<Time>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<AccumulatedMouseMotion>()
+            .init_resource::<AccumulatedMouseScroll>();
+        app.world_mut().spawn((
+            Window {
+                focused: true,
+                resolution: (1440, 900).into(),
+                ..default()
+            },
+            PrimaryWindow,
+        ));
+        (app, frontend)
+    }
+
+    fn point_window(app: &mut App, name: &[u8]) {
+        let world = app.world_mut();
+        let point = {
+            let mut gui = world.non_send_mut::<Gui>();
+            let point = pickable(&gui, name).unwrap();
+            let size = gui.guest_size();
+            gui.set_viewport(
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0], size[1])),
+                1.,
+            );
+            point
+        };
+        world
+            .query_filtered::<&mut Window, With<PrimaryWindow>>()
+            .single_mut(world)
+            .unwrap()
+            .set_cursor_position(Some(Vec2::from_array(point)));
+    }
+
+    fn click_window(app: &mut App, name: &[u8]) {
+        // Authored buttons become pickable while their page is sliding in.
+        for _ in 0..75 {
+            update(app);
+        }
+        point_window(app, name);
+        update(app);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        update(app);
+        {
+            let mut mouse = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mouse.clear();
+            mouse.release(MouseButton::Left);
+        }
+        update(app);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear();
+    }
+
+    fn assert_live_keyboard(app: &mut App) {
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::ArrowUp);
+        until(app, "ball movement with the up arrow held", |g| {
+            g.player
+                .as_ref()
+                .and_then(Player::observation)
+                .is_some_and(|o| {
+                    o.ball
+                        .as_ref()
+                        .is_some_and(|b| b.velocity[0].hypot(b.velocity[2]) > 0.01)
+                        && o.input
+                            .as_ref()
+                            .is_some_and(|input| input.keyboard.is_held(0xc8))
+                })
+        });
+    }
+
+    #[test]
+    fn virtools_desktop_starts_a_level_and_samples_live_input() {
+        let (mut app, frontend) = desktop_app(Options::default(), GameplayRuntime::Virtools, None);
+        until(&mut app, "main menu", |g| {
+            pickable(g, b"M_Main_But_1").is_some()
+        });
+        click_window(&mut app, b"M_Main_But_1");
+        until(&mut app, "level picker", |g| {
+            pickable(g, b"M_Start_But_01").is_some()
+        });
+        click_window(&mut app, b"M_Start_But_01");
+        until(&mut app, "level 1 gameplay", |_| {
+            let frontend = frontend.borrow();
+            frontend.game.as_ref().is_some_and(|game| {
+                game.simulation.hooks().phase() == Some(LevelPhase::Playing)
+                    && game
+                        .simulation
+                        .observation()
+                        .and_then(|o| o.world.as_ref())
+                        .and_then(|world| world.level.as_ref())
+                        .is_some_and(|level| level.name == "Level_01")
+            })
+        });
+        assert_live_keyboard(&mut app);
+    }
+
+    #[test]
+    fn rules_desktop_starts_a_level_and_samples_live_input() {
+        let status = Rc::new(Cell::new("opening"));
+        let (mut app, _) = desktop_app(
+            Options::default(),
+            GameplayRuntime::Rules,
+            Some(Box::new(TestMenu(status.clone()))),
+        );
+        until(&mut app, "Rules main menu", |g| {
+            status.get() == "main" && pickable(g, b"M_Main_But_1").is_some()
+        });
+        click_window(&mut app, b"M_Main_But_1");
+        until(&mut app, "Rules level picker", |g| {
+            pickable(g, b"M_Start_But_01").is_some()
+        });
+        click_window(&mut app, b"M_Start_But_01");
+        until(&mut app, "Rules level gameplay", |_| status.get() == "game");
+        assert_live_keyboard(&mut app);
+    }
+
+    #[test]
+    fn authored_menu_opens_without_any_level_package_and_loads_level_one_only_after_selection() {
+        let workspace = Options::default().assets;
+        let installation = tempfile::tempdir().unwrap();
+        let root = installation.path();
+        fs::create_dir(root.join("player")).unwrap();
+        fs::copy(
+            workspace.join("player/Menu.scene.json.gz"),
+            root.join("player/Menu.scene.json.gz"),
+        )
+        .unwrap();
+        fs::copy(workspace.join("Database.tdb"), root.join("Database.tdb")).unwrap();
+        let status = Rc::new(Cell::new("opening"));
+        let (mut app, frontend) = desktop_app(
+            Options {
+                assets: root.to_path_buf(),
+                ..Default::default()
+            },
+            GameplayRuntime::Rules,
+            Some(Box::new(TestMenu(status.clone()))),
+        );
+        until(&mut app, "Rules main menu", |g| {
+            status.get() == "main" && pickable(g, b"M_Main_But_1").is_some()
+        });
+
+        {
+            let state = frontend.borrow();
+            let game = state.game.as_ref().unwrap();
+            assert!(game.entry == Entry::Menu);
+            assert!(game.pack.resource("Level_01").is_err());
+            assert!(
+                game.simulation
+                    .session()
+                    .scene()
+                    .borrow()
+                    .resources
+                    .contains_key("MenuLevel")
+            );
+        }
+        click_window(&mut app, b"M_Main_But_1");
+        until(&mut app, "Rules level picker", |g| {
+            status.get() == "select" && pickable(g, b"M_Start_But_01").is_some()
+        });
+
+        click_window(&mut app, b"M_Start_But_01");
+        assert_eq!(
+            frontend.borrow().unavailable_level.map(|notice| notice.0),
+            Some(1)
+        );
+        assert!(!app.world().non_send::<Gui>().is_loading());
+        frontend.borrow_mut().unavailable_level = None;
+
+        point_window(&mut app, b"M_Start_But_01");
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Enter);
+        update(&mut app);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .release(KeyCode::Enter);
+        update(&mut app);
+        until(&mut app, "unavailable level notice", |g| {
+            frontend.borrow().unavailable_level.is_some()
+                && pickable(g, b"M_Start_But_01").is_some()
+        });
+
+        fs::create_dir(root.join("runtime")).unwrap();
+        for name in ["Level_01.rules.json", "Level_01.scene.json.gz"] {
+            fs::copy(
+                workspace.join("runtime").join(name),
+                root.join("runtime").join(name),
+            )
+            .unwrap();
+        }
+        assert!(frontend.borrow().game.as_ref().unwrap().entry == Entry::Menu);
+        click_window(&mut app, b"M_Start_But_01");
+
+        until(&mut app, "Rules level gameplay", |_| status.get() == "game");
+        let state = frontend.borrow();
+        let game = state.game.as_ref().unwrap();
+        let scene = game.simulation.session().scene();
+        let scene = scene.borrow();
+        assert!(scene.resources.contains_key("Level_01"));
+        assert!(!scene.resources.contains_key("Intro"));
+        assert!(!scene.resources.contains_key("MenuLevel"));
+    }
+}

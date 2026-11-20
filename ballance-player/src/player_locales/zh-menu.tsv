@@ -1,0 +1,39 @@
+Menu_Main Button Start	开始
+Menu_Main Button Highscore	排行榜
+Menu_Main Button Options	设置
+Menu_Main Button ExitApplication	退出
+Menu_Main Button Credits	制作人员
+Menu_Start Button Back	返回
+Menu_Highscore "Next"	下一项
+Menu_Pause Button Restart	重玩本关
+Menu_Pause Button Exit	退出本关
+Menu_YesNo YES	确定
+Menu_YesNo Restart Level?	要重玩这一关吗？
+Menu_YesNo Exit Level?	要退出这一关吗？
+Menu_YesNo Exit Game?	要退出游戏吗？
+Menu_Dead Home	主菜单
+Menu_End Next Level	下一关
+Menu_HighscoreEntry "Points"	分
+Menu_HighscoreEntry "Enter Highscore"	新纪录！
+Menu_Options Title	设置
+Menu_Options Button Graphics	画面
+Menu_Options Button Controls	按键
+Menu_Options Button Sound	声音
+Menu_Opt_Graphics Resolution	屏幕分辨率
+Menu_Opt_Graphics Synch	垂直同步
+Menu_Opt_Graphics Synch Yes	是
+Menu_Opt_Graphics Synch No	否
+Menu_Opt_Graphics Clouds	显示云层
+Menu_Opt_Keys Forward	向前
+Menu_Opt_Keys Backward	向后
+Menu_Opt_Keys Left	向左
+Menu_Opt_Keys Right	向右
+Menu_Opt_Keys Overview	俯瞰
+Menu_Opt_Keys Rotation	旋转视角
+Menu_Opt_Keys Invert Cam Rot?	反转视角旋转
+Menu_Opt_Sound Volume	音乐音量
+Menu_Score Level Bonus	关卡奖励：
+Menu_Score Time Points	时间分：
+Menu_Score Extra Lives	剩余生命：
+Menu_Score Score	总分：
+Highscore Title (+ SPACE!)	排行榜 · 第 
