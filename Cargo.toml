@@ -1,5 +1,5 @@
 [workspace]
-members = ["ballance-core", "ballance-runtime"]
+members = ["ballance-core", "ballance-runtime", "virtools-runtime"]
 resolver = "3"
 
 # Keep interactive builds responsive while retaining debug information.
@@ -9,6 +9,8 @@ opt-level = 2
 [profile.dev.package.ballance-runtime]
 opt-level = 2
 
+[profile.dev.package.virtools-runtime]
+opt-level = 2
 
 
 
