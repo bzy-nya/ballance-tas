@@ -8,3 +8,6 @@ __pycache__/
 # Local game assets and generated experiment output
 local/
 runs/
+
+# Original-game reference captures are stored locally
+/fixtures/reference/**/*.tar.gz
