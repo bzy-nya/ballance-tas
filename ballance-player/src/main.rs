@@ -20,6 +20,7 @@ fn main() {
         GameplayRuntime::Virtools
     };
     let mut options = Options {
+        profile: std::env::var_os("BALLANCE_PLAYER_FRAME_PROFILE").map(PathBuf::from),
         renderer: if cfg!(target_os = "macos") {
             Renderer::Metal
         } else {

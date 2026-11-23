@@ -1,4 +1,4 @@
-//! CPU-side presentation benchmark; runs without a window, GPU or audio device.
+//! Benchmarks for CPU-side presentation and offscreen GPU rendering.
 use super::*;
 use crate::test_recording::TestRecording as Recording;
 type Gui = super::Gui<Recording>;
@@ -265,19 +265,19 @@ fn profile_presentation() {
             |_| app.world_mut().run_system(ui).unwrap().unwrap(),
         );
         if frame >= 30 {
+            let ui_ms = start.elapsed().as_secs_f64() * 1000.;
+            let total_ms = total.elapsed().as_secs_f64() * 1000.;
             rows.push(serde_json::json!({
                 "frame": frame, "cursor": cursor, "inputs": cursor - previous_cursor,
-                "simulation_ms": simulation_ms, "total_ms": total.elapsed().as_secs_f64() * 1000.,
+                "simulation_ms": simulation_ms, "total_ms": total_ms,
                 "simulation": app.world().non_send::<Gui>().player.as_ref().unwrap().timings,
             }));
+            timings.entry("ui").or_default().push(ui_ms);
+            timings.entry("total").or_default().push(total_ms);
             timings
-                .entry("ui")
+                .entry("presentation")
                 .or_default()
-                .push(start.elapsed().as_secs_f64() * 1000.);
-            timings
-                .entry("total")
-                .or_default()
-                .push(total.elapsed().as_secs_f64() * 1000.);
+                .push(total_ms - simulation_ms);
             transform_updates += changed.iter(app.world()).count();
             mesh_count = meshes.iter(app.world()).count();
         }
@@ -491,7 +491,7 @@ fn profile_lifecycle() {
 #[test]
 #[ignore = "requires a GPU; run with --release --ignored --nocapture"]
 fn profile_gpu_lifecycle() {
-    use bevy::{render::renderer::RenderDevice, window::ExitCondition};
+    use bevy::window::ExitCondition;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
     let (pack, config) = ballance_core::resources::load(&root, b"..").unwrap();
     let mut player = Player::new(pack, config)
@@ -584,11 +584,17 @@ fn profile_gpu_lifecycle() {
             clear_color: ClearColorConfig::None,
             ..default()
         },
-        RenderTarget::Image(image.into()),
+        RenderTarget::Image(image.clone().into()),
         ViewCamera,
         bevy::core_pipeline::tonemapping::Tonemapping::None,
         Transform::from_xyz(60., 80., 110.).looking_at(Vec3::ZERO, Vec3::Y),
     ));
+    let wait_for_gpu = |app: &App| {
+        app.world()
+            .resource::<RenderDevice>()
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+    };
     let mut rows = Vec::new();
     for display in 0..360 {
         let start = Instant::now();
@@ -606,17 +612,85 @@ fn profile_gpu_lifecycle() {
         let start = Instant::now();
         app.update();
         let cpu_render_ms = start.elapsed().as_secs_f64() * 1000.;
-        app.world()
-            .resource::<RenderDevice>()
-            .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: None,
-            })
-            .unwrap();
+        wait_for_gpu(&app);
         let gpu_completed_ms = start.elapsed().as_secs_f64() * 1000.;
         rows.push(serde_json::json!({"display":display,"cursor":cursor,"simulation_ms":simulation_ms,"cpu_render_ms":cpu_render_ms,"gpu_completed_ms":gpu_completed_ms}));
     }
+    // Hold the last simulation state fixed and draw every frame. Allow several
+    // GPU submissions in flight so this measures throughput, not fence latency.
+    const BATCH_SIZE: usize = 8;
+    const BATCHES: usize = 30;
+    let start = Instant::now();
+    for _ in 0..BATCHES {
+        for _ in 0..BATCH_SIZE {
+            app.update();
+        }
+        wait_for_gpu(&app);
+    }
+    let draws = BATCH_SIZE * BATCHES;
+    let seconds = start.elapsed().as_secs_f64();
+    let throughput = serde_json::json!({
+        "frames": draws,
+        "max_queued_frames": BATCH_SIZE,
+        "frames_per_second": draws as f64 / seconds,
+        "mean_ms": seconds * 1000. / draws as f64,
+    });
+    // A wall-time budget can leave the timed replay a few inputs behind.
+    let mut gui = app.world_mut().non_send_mut::<Gui>();
+    let player = gui.player.as_mut().unwrap();
+    if player.cursor != 1320 {
+        player.seek(1320).unwrap();
+        while player.starting || player.seek_target.is_some() {
+            player.update(1000. / 60., &Default::default(), Duration::from_secs(1));
+            assert!(player.error.is_none(), "{:?}", player.error);
+        }
+    }
+    assert_eq!(player.cursor, 1320);
+    drop(gui);
+    let capture = |app: &mut App| {
+        let (send, receive) = mpsc::sync_channel(1);
+        app.world_mut()
+            .spawn(Screenshot::image(image.clone()))
+            .observe(
+                move |screenshot: On<bevy::render::view::screenshot::ScreenshotCaptured>| {
+                    send.send(screenshot.image.data.clone().unwrap()).unwrap();
+                },
+            );
+        for _ in 0..16 {
+            app.update();
+            wait_for_gpu(app);
+            if let Ok(pixels) = receive.try_recv() {
+                return pixels;
+            }
+        }
+        panic!("offscreen screenshot did not complete");
+    };
+    // Check the actual color output. A misbuilt instance buffer still
+    // submits meshes and draws particles, even when most geometry disappears.
+    let pixels = capture(&mut app);
+    assert_eq!(pixels.len(), 1280 * 960 * 4);
+    let rgb = |x: usize, y: usize| {
+        let offset = (y * 1280 + x) * 4;
+        <[u8; 3]>::try_from(&pixels[offset..offset + 3]).unwrap()
+    };
+    let [red, green, blue] = rgb(100, 900);
+    assert!(
+        red > 200 && red.saturating_sub(green) > 40 && green.saturating_sub(blue) > 25,
+        "missing HS01 sky at input 1320: {red}, {green}, {blue}"
+    );
+    let [red, green, blue] = rgb(640, 375);
+    assert!(
+        red > 120
+            && (5..=30).contains(&red.saturating_sub(green))
+            && (6..=40).contains(&green.saturating_sub(blue)),
+        "missing HS01 track at input 1320: {red}, {green}, {blue}"
+    );
     let out = root.join("../local/reports/gpu-lifecycle.json");
-    std::fs::write(&out,serde_json::to_vec(&serde_json::json!({"scope":"1280x960 offscreen game view; CPU render preparation and wait for submitted GPU work; excludes window, UI, audio and vsync","rows":rows})).unwrap()).unwrap();
+    let report = serde_json::json!({
+        "scope": "1280x960 offscreen game view; render preparation and submitted GPU work; excludes window, UI, audio and vsync",
+        "rows": rows,
+        "throughput": throughput,
+    });
+    std::fs::write(&out, serde_json::to_vec(&report).unwrap()).unwrap();
     println!("GPU_LIFECYCLE {}", out.display());
 }

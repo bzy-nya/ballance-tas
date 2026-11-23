@@ -377,6 +377,7 @@ fn finish<R: ReplaySource>(
         "hitch": hitch, "hitch_threshold_ms": threshold, "interval_ms": interval_ms,
         "render_hitch": render_hitch, "playback_lag_ms": lag_ms,
         "focused": windows.single().ok().map(|w| w.focused),
+        "frame_limit": g.frame_limit, "sync_to_screen": g.sync_to_screen,
         "movie": g.movie_path,
     });
     if let Some(p) = &g.player {

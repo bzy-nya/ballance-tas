@@ -438,7 +438,16 @@ fn hovered_button(scene: &virtools_runtime::context::SceneContext) -> Option<u32
 }
 
 pub(crate) fn run(options: Options, runtime: GameplayRuntime, menu: Option<Box<dyn PlayerMenu>>) {
-    ballance_client::gui::run_app(options, WINDOW, PlayerApp::new(runtime, menu));
+    let mut frontend = PlayerApp::new(runtime, menu);
+    if options.profile.is_some()
+        && let Some(limit) = std::env::var("BALLANCE_PLAYER_PROFILE_LIMIT")
+            .ok()
+            .and_then(|limit| limit.parse().ok())
+            .filter(|limit| player_settings::FRAME_LIMITS.contains(limit))
+    {
+        frontend.preferences.frame_limit = limit;
+    }
+    ballance_client::gui::run_app(options, WINDOW, frontend);
 }
 
 #[cfg(test)]

@@ -179,22 +179,26 @@ mod tests {
     fn sleep_overshoot_does_not_accumulate_at_the_player_frame_limits() {
         let oversleep = Duration::from_micros(900);
         let work = Duration::from_millis(2);
-        for limit in [60, 90, 120] {
+        for limit in [60, 90, 120, 144, 165, 240] {
             let mut pacer = FramePacer::default();
             let start = Instant::now();
             let mut now = start;
             let mut actual = start;
-            for _ in 0..=limit * 3 {
+            let mut first_paced_frame = start;
+            for frame in 0..=limit * 3 + 1 {
                 let deadline = pacer.deadline(limit, now);
                 actual = if deadline > now {
                     deadline + oversleep
                 } else {
                     now
                 };
+                if frame == 1 {
+                    first_paced_frame = actual;
+                }
                 pacer.advance(limit, deadline, actual);
                 now = actual + work;
             }
-            let measured = f64::from(limit * 3) / (actual - start).as_secs_f64();
+            let measured = f64::from(limit * 3) / (actual - first_paced_frame).as_secs_f64();
             assert!((measured - f64::from(limit)).abs() < 0.05, "{measured} FPS");
         }
     }

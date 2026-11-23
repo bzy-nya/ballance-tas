@@ -19,7 +19,7 @@ use virtools_runtime::{
     parameters::ParameterContext,
 };
 
-const FRAME_LIMITS: [u32; 8] = [0, 30, 60, 90, 120, 144, 165, 240];
+pub(super) const FRAME_LIMITS: [u32; 8] = [0, 30, 60, 90, 120, 144, 165, 240];
 const GRAPHICS_BACK: &[u8] = b"M_Opt_Gra_Back";
 const OPTIONS_TITLE: &[u8] = b"M_Options_Title";
 const OPTIONS_BACK: &[u8] = b"M_Options_But_Back";

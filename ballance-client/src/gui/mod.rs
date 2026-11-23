@@ -139,6 +139,9 @@ fn create_app<R: ReplaySource>(
     gui.fit_guest_viewport = window.fit_guest_viewport;
     let mut app = App::new();
     attach_frontend(&mut app, gui, frontend);
+    // Keep Bevy's default renderer configuration. The CPU mesh instance
+    // builder misrenders CK meshes on Metal, and the default render executor
+    // lets pipelining dispatch surface creation to the main thread.
     app.insert_resource(WinitSettings::desktop_app())
         .insert_resource(ClearColor(Color::srgb(0.025, 0.043, 0.065)))
         .add_plugins(
@@ -2144,7 +2147,9 @@ mod tests {
         }
     }
 
-    fn check_live_scene_submits_ball_reward_sprites(runtime: ballance_core::runtime::GameplayRuntime) {
+    fn check_live_scene_submits_ball_reward_sprites(
+        runtime: ballance_core::runtime::GameplayRuntime,
+    ) {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
         let (pack, config) =
             ballance_core::resources::load_for_runtime(&root, b"..", 1, runtime).unwrap();

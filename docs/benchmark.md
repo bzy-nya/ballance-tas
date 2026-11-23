@@ -252,30 +252,73 @@ cargo run --release --offline -p ballance-tas --features runtime-profile \
 
 ## GUI 与渲染
 
+### Player 窗口帧率
+
+2026-11-23 在 Apple M4 Pro 上测量 Metal 窗口约 80 FPS 的现象。下表是接入垂直同步开关后的 Virtools 主菜单历史对照。两次都选取聚焦窗口的稳定片段，3D 视口为 2,400 × 1,800 像素，垂直同步和软件帧率上限均关闭。耗时是主线程和渲染线程的墙钟计时。
+
+| 测量项 | 相机改动前 | 复用 3D 画面的实验版本 |
+| --- | ---: | ---: |
+| 窗口循环吞吐（帧/秒） | 82.7 | 80.5 |
+| 渲染提交中位数（ms） | 0.98 | 0.72 |
+| 主线程帧耗时中位数（ms） | 1.10 | 0.98 |
+| 获取交换链图像中位数（ms） | 6.21 | 6.72 |
+
+复用 3D 画面的实验缩短了提交耗时，整窗口吞吐仍受交换链等待限制。采样在 `CAMetalLayer::nextDrawable` 中看到等待，Metal 日志确认关闭垂直同步后启用了 `Immediate`。240 FPS 上限下的一段聚焦主菜单实测约 81 FPS。相机改动前约 364 FPS 的录档取自进入主菜单前的启动画面。缺少接入垂直同步开关前同一主菜单的采样，无法用这些数据定位当初跌幅的触发改动。
+
+另一轮使用 `ballance-runtime` 的双缓冲实验在聚焦主菜单测得 214.9 FPS，获取交换链图像的中位数为 0.72 ms。独立 Metal 探针里开启垂直同步后，双缓冲一轮后半段约为 60 FPS，三缓冲一轮约为 120 FPS。当前恢复原相机渲染路径和默认缓冲数量。恢复后的主菜单吞吐与 240 FPS 上限尚未重测。
+
+```sh
+BALLANCE_PLAYER_FRAME_PROFILE=/tmp/ballance-player-unlimited.jsonl \
+BALLANCE_PLAYER_PROFILE_LIMIT=0 \
+  cargo run --release --offline -p ballance-player
+
+BALLANCE_PLAYER_FRAME_PROFILE=/tmp/ballance-player-240.jsonl \
+BALLANCE_PLAYER_PROFILE_LIMIT=240 \
+  cargo run --release --offline -p ballance-player
+```
+
 ### 画面准备的 CPU 耗时
 
-用 `profile_presentation` 从 HS01 输入 900 开始回放，以 60 Hz 驱动更新，丢弃前 30 帧后统计 300 次显示更新。测试含模拟和渲染提交前的 CPU 准备，无窗口和音频设备。
+在 Apple M4 Pro 上用 `profile_presentation` 从 HS01 输入 900 开始回放，以 60 Hz 驱动更新，丢弃前 30 帧后统计 300 次显示更新。测试含模拟和渲染提交前的 CPU 准备，无窗口和音频设备。下表是恢复原渲染路径后的数据。
 
 | 组件 | P50（ms） | P95（ms） |
 | --- | ---: | ---: |
-| 回放模拟 | 0.405 | 0.505 |
-| 场景与网格同步 | 0.379 | 0.406 |
-| Sprite | 0.027 | 0.029 |
-| 粒子 | 0.011 | 0.014 |
-| 天空 | 0.003 | 0.004 |
-| 灯光 | 0.002 | 0.002 |
-| 相机 | 0.001 | 0.001 |
-| 音频状态同步 | 0.001 | 0.002 |
-| UI | 0.004 | 0.005 |
-| 总计 | 0.835 | 0.944 |
+| 回放模拟 | 0.447 | 0.923 |
+| 场景与网格同步 | 0.422 | 0.539 |
+| Sprite | 0.030 | 0.040 |
+| 粒子 | 0.013 | 0.023 |
+| 天空 | 0.004 | 0.015 |
+| 灯光 | 0.002 | 0.006 |
+| 相机 | 0.001 | 0.005 |
+| 音频状态同步 | 0.001 | 0.004 |
+| UI | 0.005 | 0.022 |
+| 绘图准备合计 | 0.480 | 0.641 |
+| 含模拟总计 | 0.936 | 1.521 |
 
-稳定段的 CPU 时间主要花在模拟和场景同步。`profile_startup` 单独测得 HS01 重建约 4.38 ms，起播期间单次更新最长 26.91 ms，起播后的前 30 个输入中最长一次为 34.08 ms。
+`profile_startup` 的一轮历史测量中，HS01 重建约 4.38 ms，起播期间单次更新最长 26.91 ms，起播后的前 30 个输入中最长一次为 34.08 ms。
 
 ```sh
 cargo test --release --offline -p ballance-client --features gui --lib \
   gui::benchmark::profile_presentation -- --ignored --nocapture
+
 cargo test --release --offline -p ballance-client --features gui --lib \
   gui::benchmark::profile_startup -- --ignored --nocapture
+```
+
+### 离屏 GPU 绘制
+
+在同一台 Apple M4 Pro 上以 Metal 绘制 1,280 × 960 的 HS01 视口。此前的 Metal CPU 网格实例构建实验导致跑道和天空大面积缺失。离屏对照只切换实例构建方式就复现了问题。现已恢复 Bevy 默认的 GPU 网格实例构建和原相机输出。测试在 HS01 输入 1,320 读取像素，检查天空和跑道是否真正绘出。
+
+| 测量项 | 恢复后 P50（ms） |
+| --- | ---: |
+| 场景同步到提交 | 2.85 |
+| 场景同步到 GPU 完成 | 4.26 |
+
+单帧数据取稳定段的 180 次绘制。固定在最后一个采样输入的画面，实际绘制 240 帧，每 8 帧等待一次 GPU 完成，测得约 332 帧/秒。测试不含窗口呈现、界面合成和垂直同步。
+
+```sh
+cargo test --release --offline -p ballance-client --features gui --lib \
+  gui::benchmark::profile_gpu_lifecycle -- --ignored --nocapture
 ```
 
 ### 实际窗口采集
