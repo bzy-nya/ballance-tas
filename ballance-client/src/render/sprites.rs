@@ -4,107 +4,67 @@ use super::{
     RenderAssets, fixed,
     scene::{self, SceneView},
 };
-use ballance_core::{Error, Result};
 use bevy::prelude::*;
 use bevy::{
     asset::RenderAssetUsages, image::ImageAddressMode, mesh::Indices,
     render::render_resource::PrimitiveTopology,
 };
 use std::collections::{HashMap, HashSet};
-use virtools_runtime::assets::nmo::Object;
+use virtools_runtime::assets::appearance::Sprite3d;
 use virtools_runtime::context::SceneContext;
 
-#[derive(Clone, Debug, PartialEq)]
-struct Sprite {
-    mode: u32,
-    half_size: Vec2,
-    offset: Vec2,
-    uv: [f32; 4],
-    material: u32,
+fn sprite_mesh(sprite: &Sprite3d) -> Mesh {
+    let half_size = Vec2::from_array(sprite.half_size);
+    let lo = (Vec2::from_array(sprite.offset) - Vec2::ONE) * half_size;
+    let hi = lo + 2. * half_size;
+    let [left, top, right, bottom] = sprite.uv;
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_POSITION,
+        vec![
+            [lo.x, lo.y, 0.],
+            [lo.x, hi.y, 0.],
+            [hi.x, hi.y, 0.],
+            [hi.x, lo.y, 0.],
+        ],
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0., 0., 1.]; 4]);
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_UV_0,
+        vec![[left, bottom], [left, top], [right, top], [right, bottom]],
+    );
+    mesh.insert_indices(Indices::U32(vec![0, 2, 1, 0, 3, 2]));
+    mesh
 }
-impl Sprite {
-    fn decode(object: &Object) -> Result<Option<Self>> {
-        if object.class_id != 37 {
-            return Ok(None);
-        }
-        let Some(data) = object
-            .chunk
-            .as_ref()
-            .map(|c| c.section(0x400000))
-            .transpose()?
-            .flatten()
-        else {
-            return Ok(None);
-        };
-        let (words, rest) = data.as_chunks::<4>();
-        if words.len() != 10 || !rest.is_empty() {
-            return Err(Error("invalid Sprite3D data".into()));
-        }
-        let word = |i: usize| u32::from_le_bytes(words[i]);
-        let scalar = |i| f32::from_bits(word(i));
-        if (1..9).any(|i| !scalar(i).is_finite()) || word(0) > 3 {
-            return Err(Error("invalid Sprite3D geometry".into()));
-        }
-        Ok(Some(Self {
-            mode: word(0),
-            half_size: Vec2::new(scalar(1), scalar(2)),
-            offset: Vec2::new(scalar(3), scalar(4)),
-            uv: [scalar(5), scalar(6), scalar(7), scalar(8)],
-            material: word(9),
-        }))
+fn sprite_transform(sprite: &Sprite3d, matrix: [[f32; 4]; 4], camera: &Transform) -> Transform {
+    let authored = scene::transform(matrix);
+    if sprite.mode == 3 {
+        return authored;
     }
-    fn mesh(&self) -> Mesh {
-        let lo = (self.offset - Vec2::ONE) * self.half_size;
-        let hi = lo + 2. * self.half_size;
-        let [left, top, right, bottom] = self.uv;
-        let mut mesh = Mesh::new(
-            PrimitiveTopology::TriangleList,
-            RenderAssetUsages::default(),
-        );
-        mesh.insert_attribute(
-            Mesh::ATTRIBUTE_POSITION,
-            vec![
-                [lo.x, lo.y, 0.],
-                [lo.x, hi.y, 0.],
-                [hi.x, hi.y, 0.],
-                [hi.x, lo.y, 0.],
-            ],
-        );
-        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0., 0., 1.]; 4]);
-        mesh.insert_attribute(
-            Mesh::ATTRIBUTE_UV_0,
-            vec![[left, bottom], [left, top], [right, top], [right, bottom]],
-        );
-        mesh.insert_indices(Indices::U32(vec![0, 2, 1, 0, 3, 2]));
-        mesh
-    }
-    fn transform(&self, matrix: [[f32; 4]; 4], camera: &Transform) -> Transform {
-        let authored = scene::transform(matrix);
-        if self.mode == 3 {
-            return authored;
+    let rotation = match sprite.mode {
+        1 => {
+            let up = Vec3::new(0., camera.up().y, camera.up().z)
+                .try_normalize()
+                .unwrap_or(Vec3::Y);
+            Quat::from_mat3(&Mat3::from_cols(Vec3::X, up, Vec3::X.cross(up)))
         }
-        let rotation = match self.mode {
-            1 => {
-                let up = Vec3::new(0., camera.up().y, camera.up().z)
-                    .try_normalize()
-                    .unwrap_or(Vec3::Y);
-                Quat::from_mat3(&Mat3::from_cols(Vec3::X, up, Vec3::X.cross(up)))
-            }
-            2 => {
-                let right = camera
-                    .forward()
-                    .cross(Vec3::Y)
-                    .try_normalize()
-                    .unwrap_or(Vec3::X);
-                Quat::from_mat3(&Mat3::from_cols(right, Vec3::Y, right.cross(Vec3::Y)))
-            }
-            _ => camera.rotation,
-        };
-        Transform {
-            translation: authored.translation,
-            rotation,
-            scale: Vec3::ONE,
+        2 => {
+            let right = camera
+                .forward()
+                .cross(Vec3::Y)
+                .try_normalize()
+                .unwrap_or(Vec3::X);
+            Quat::from_mat3(&Mat3::from_cols(right, Vec3::Y, right.cross(Vec3::Y)))
         }
+        _ => camera.rotation,
+    };
+    Transform {
+        translation: authored.translation,
+        rotation,
+        scale: Vec3::ONE,
     }
 }
 #[derive(Component)]
@@ -112,7 +72,7 @@ pub struct GameSprite;
 struct Instance {
     entity: Entity,
     material: Handle<fixed::FixedMaterial>,
-    sprite: Sprite,
+    sprite: Sprite3d,
 }
 #[derive(Default)]
 pub struct SpriteView {
@@ -159,18 +119,17 @@ impl SpriteView {
             let Some(source) = scene.resources.get(&object.resource) else {
                 continue;
             };
-            let sprite =
-                match Sprite::decode(&source.source.document.objects[object.local as usize]) {
-                    Ok(Some(s)) => s,
-                    Ok(None) => continue,
-                    Err(error) => {
-                        view.warn(error.to_string());
-                        continue;
-                    }
-                };
-            let Some(material_object) = scene
-                .resolve(&object.resource, sprite.material)
-                .ok()
+            let sprite = match source.source.sprite_3d(object.local) {
+                Ok(Some(sprite)) => sprite,
+                Ok(None) => continue,
+                Err(error) => {
+                    view.warn(error.to_string());
+                    continue;
+                }
+            };
+            let Some(material_object) = sprite
+                .material
+                .and_then(|slot| scene.resolve(&object.resource, slot).ok())
                 .and_then(|id| scene.object(id).ok())
             else {
                 continue;
@@ -214,7 +173,7 @@ impl SpriteView {
                     }
                 }
                 commands.entity(instance.entity).insert((
-                    sprite.transform(matrix, camera),
+                    sprite_transform(&sprite, matrix, camera),
                     if object.hidden {
                         Visibility::Hidden
                     } else {
@@ -226,9 +185,9 @@ impl SpriteView {
                 let entity = commands
                     .spawn((
                         GameSprite,
-                        Mesh3d(meshes.add(sprite.mesh())),
+                        Mesh3d(meshes.add(sprite_mesh(&sprite))),
                         MeshMaterial3d(handle.clone()),
-                        sprite.transform(matrix, camera),
+                        sprite_transform(&sprite, matrix, camera),
                         if object.hidden {
                             Visibility::Hidden
                         } else {
@@ -265,38 +224,89 @@ mod tests {
     use ballance_core::resources::ResourcePack;
     use std::path::Path;
     #[test]
-    fn reward_sprites_decode_authored_dimensions_and_materials() {
+    fn pack_only_reward_cores_reach_the_renderer() {
+        use bevy::ecs::world::CommandQueue;
+        use std::fs;
+
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
-        let pack = ResourcePack::load(&root).unwrap();
+        let original = ResourcePack::load(&root).unwrap();
+        let installation = tempfile::tempdir().unwrap();
+        let runtime = installation.path().join("runtime");
+        fs::create_dir(&runtime).unwrap();
+        for file in fs::read_dir(root.join("runtime")).unwrap() {
+            let file = file.unwrap();
+            if file.path().extension().is_some_and(|ext| ext == "pack") {
+                fs::copy(file.path(), runtime.join(file.file_name())).unwrap();
+            }
+        }
+        let native = ResourcePack::load_rule_assets(installation.path(), 1).unwrap();
+        let mut scene = SceneContext::default();
+        let mut ids = Vec::new();
+        let mut cores = Vec::new();
         for (resource, count) in [("P_Extra_Life", 1), ("P_Extra_Point", 7)] {
-            let source = pack.resource(resource).unwrap();
+            let source = original.resource(resource).unwrap();
+            let compiled = native.resource(resource).unwrap();
             let sprites = source
                 .document
                 .objects
                 .iter()
-                .filter_map(|o| Sprite::decode(o).unwrap())
+                .enumerate()
+                .filter_map(|(id, object)| Some((id as u32, Sprite3d::decode(object).unwrap()?)))
                 .collect::<Vec<_>>();
             assert_eq!(sprites.len(), count);
-            assert!(sprites.iter().all(
-                |s| s.mode == 0 && source.document.objects[s.material as usize].class_id == 30
-            ));
+            scene.load(resource, compiled.clone(), None).unwrap();
+            for (slot, sprite) in sprites {
+                assert_eq!(compiled.sprite_3d(slot).unwrap(), Some(sprite));
+                assert_eq!(sprite.mode, 0);
+                let id = scene.resolve(resource, slot).unwrap();
+                if sprite.half_size == [0.5; 2] {
+                    cores.push(id);
+                    scene.object_mut(id).unwrap().hidden = false;
+                }
+                ids.push(id);
+            }
+        }
+        assert_eq!(cores.len(), 2);
+
+        let mut world = World::new();
+        let mut queue = CommandQueue::default();
+        let mut view = SceneView::new(&root).unwrap();
+        let mut sprites = SpriteView::default();
+        let (mut meshes, mut materials, mut images) = Default::default();
+        sprites.render(
+            &mut view,
+            &scene,
+            &ids,
+            &Transform::IDENTITY,
+            &mut Commands::new(&mut queue, &world),
+            RenderAssets {
+                meshes: &mut meshes,
+                materials: &mut materials,
+                images: &mut images,
+            },
+        );
+        queue.apply(&mut world);
+        assert_eq!(sprites.instances.len(), ids.len());
+        for core in cores {
+            let draw = &sprites.instances[&core];
+            assert!(world.get::<GameSprite>(draw.entity).is_some());
             assert_eq!(
-                sprites
-                    .iter()
-                    .filter(|s| s.half_size == Vec2::splat(0.5))
-                    .count(),
-                1
+                world.get::<Visibility>(draw.entity),
+                Some(&Visibility::Visible)
             );
+            let mesh = &world.get::<Mesh3d>(draw.entity).unwrap().0;
+            assert_eq!(meshes.get(mesh).unwrap().count_vertices(), 4);
+            assert!(materials.get(&draw.material).unwrap().texture.is_some());
         }
     }
     #[test]
     fn billboard_uses_the_current_camera_without_inheriting_parent_scale() {
-        let sprite = Sprite {
+        let sprite = Sprite3d {
             mode: 0,
-            half_size: Vec2::ONE,
-            offset: Vec2::ZERO,
+            half_size: [1.; 2],
+            offset: [0.; 2],
             uv: [0., 0., 1., 1.],
-            material: 0,
+            material: Some(0),
         };
         let matrix = [
             [20., 0., 0., 0.],
@@ -305,10 +315,10 @@ mod tests {
             [10., 20., 30., 1.],
         ];
         let camera = Transform::from_xyz(20., 10., 5.).looking_at(Vec3::ZERO, Vec3::Y);
-        let draw = sprite.transform(matrix, &camera);
+        let draw = sprite_transform(&sprite, matrix, &camera);
         assert_eq!(draw.translation, Vec3::new(10., 20., -30.));
         assert_eq!(draw.rotation, camera.rotation);
         assert_eq!(draw.scale, Vec3::ONE);
-        assert_eq!(sprite.mesh().count_vertices(), 4);
+        assert_eq!(sprite_mesh(&sprite).count_vertices(), 4);
     }
 }

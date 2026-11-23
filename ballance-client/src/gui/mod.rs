@@ -1228,31 +1228,16 @@ fn authored_view<R: ReplaySource>(
     let camera = scene.camera(id).ok().flatten();
     // CKRenderedScene::PrepareCameras runs LookAt for CKTargetCamera before
     // drawing. Its saved orientation is not the final view after an orbit.
-    if object.class == 35 {
-        if let Some(target) = scene
-            .resources
-            .get(&object.resource)
-            .and_then(|r| {
-                let data = r
-                    .source
-                    .document
-                    .objects
-                    .get(object.local as usize)?
-                    .chunk
-                    .as_ref()?
-                    .section(0x10000000)
-                    .ok()??;
-                let local = u32::from_le_bytes(data.try_into().ok()?);
-                r.mapping.get(local as usize).copied()
-            })
-            .and_then(|id| scene.object(id).ok())
-            .and_then(|o| o.matrix)
-        {
-            view = target_view(
-                view,
-                scene::position([target[3][0], target[3][1], target[3][2]]),
-            );
-        }
+    if let Some(target) = scene
+        .camera_target(id)
+        .ok()
+        .flatten()
+        .and_then(|id| scene.matrix(id).ok())
+    {
+        view = target_view(
+            view,
+            scene::position([target[3][0], target[3][1], target[3][2]]),
+        );
     }
     Some((view, camera))
 }
@@ -2022,9 +2007,17 @@ mod tests {
     }
     #[test]
     fn recorded_game_camera_rotates_four_quarters_without_inverting() {
+        use ballance_core::runtime::GameplayRuntime;
+        for runtime in [GameplayRuntime::Virtools, GameplayRuntime::Rules] {
+            check_recorded_game_camera(runtime);
+        }
+    }
+
+    fn check_recorded_game_camera(runtime: ballance_core::runtime::GameplayRuntime) {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
-        let (pack, config) = ballance_core::environment::load(&root, b"..").unwrap();
-        let mut p = Player::new(pack, config);
+        let (pack, config) =
+            ballance_core::environment::load_for_runtime(&root, b"..", 1, runtime).unwrap();
+        let mut p = Player::new(pack, config).with_gameplay_runtime(runtime);
         p.movie = Some(
             Recording::decode(
                 &std::fs::read(root.join("../fixtures/tas/HS01_37c3b04d633b.tas")).unwrap(),
@@ -2043,7 +2036,24 @@ mod tests {
         g.live_view = true;
         let horizontal =
             |view: Transform| Vec2::new(view.forward().x, view.forward().z).normalize();
-        let initial = horizontal(authored_view(&g).unwrap().0);
+        let start = authored_view(&g).unwrap().0;
+        let ball = g
+            .player
+            .as_ref()
+            .unwrap()
+            .observation()
+            .unwrap()
+            .ball
+            .as_ref()
+            .unwrap();
+        assert!(
+            start
+                .forward()
+                .dot((scene::position(ball.position) - start.translation).normalize())
+                > 0.995,
+            "{runtime:?} camera must keep the ball in view after the recorded turn",
+        );
+        let initial = horizontal(start);
         for quarter in 1..=4 {
             for frame in 0..120 {
                 let mut input = InputState::default();
@@ -2093,9 +2103,18 @@ mod tests {
 
     #[test]
     fn live_scene_submits_ball_reward_sprites_and_particle_modes() {
+        use ballance_core::runtime::GameplayRuntime;
+        for runtime in [GameplayRuntime::Virtools, GameplayRuntime::Rules] {
+            check_live_scene_submits_ball_reward_sprites(runtime);
+        }
+    }
+
+    fn check_live_scene_submits_ball_reward_sprites(runtime: ballance_core::runtime::GameplayRuntime) {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
-        let (pack, config) = ballance_core::environment::load(&root, b"..").unwrap();
+        let (pack, config) =
+            ballance_core::environment::load_for_runtime(&root, b"..", 1, runtime).unwrap();
         let mut player = Player::new(pack, config)
+            .with_gameplay_runtime(runtime)
             .with_replay_skip_opening()
             .unwrap();
         player.movie = Some(
