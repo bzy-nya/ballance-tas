@@ -13,7 +13,10 @@ pub(super) fn replay(
     gameplay: GameplayRuntime,
     extra_rewards: ExtraRewardMode,
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    use ballance_core::{Simulation, observation::LevelPhase};
+    use ballance_core::{
+        Simulation,
+        observation::{LevelPhase, ObservationMode},
+    };
     use ballance_tas::{
         compat::{BmlCompatibility, advance_to_tas_start, sr_timer::SrTimerVersion},
         tas::{KeyBindings, KeyboardSemantics, Recording},
@@ -58,7 +61,7 @@ pub(super) fn replay(
     {
         elapsed += f64::from(input.delta.millis());
         simulation
-            .step(&input)
+            .step_with_observation(&input, ObservationMode::Gameplay)
             .map_err(|e| format!("movie frame {frame}: {e}; last ball {last:?}"))?;
         let observation = simulation.observation().unwrap();
         frames = frame + 1;

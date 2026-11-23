@@ -16,6 +16,15 @@ pub type Vec3 = [f32; 3];
 /// or convert coordinates before validation; consumers handle conversion.
 pub type Matrix4 = [f32; 16];
 
+/// Controls how much data the simulation collects after advancing a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObservationMode {
+    Full,
+    /// Collect ball and level state plus ordered events. Omit the input copy
+    /// and leave the array of observed dynamic bodies empty.
+    Gameplay,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SamplePhase {
     /// After input sampling, before graph and physics processing.
@@ -74,7 +83,7 @@ pub struct CameraState {
 pub struct WorldState {
     /// Absent until the authored game data arrays are available.
     pub level: Option<LevelState>,
-    /// Sorted by stable entity ID. Must include all observed dynamic bodies.
+    /// Dynamic bodies sorted by stable entity ID. Empty in gameplay-only samples.
     pub bodies: Vec<BodyState>,
     pub camera: Option<CameraState>,
 }
@@ -95,7 +104,7 @@ pub struct Observation {
     pub ball: Option<BallState>,
     /// Absent for imported ball-only validation dumps.
     pub world: Option<WorldState>,
-    /// Absent if the reference format did not capture actual sampled inputs.
+    /// Absent in gameplay-only samples and reference dumps without input.
     pub input: Option<InputState>,
     pub events: Vec<GameEvent>,
 }

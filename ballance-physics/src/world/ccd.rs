@@ -1089,11 +1089,11 @@ pub(super) fn feature_event(
     let local;
     let roots = if let Some(tracked) = tracked.filter(|_| cache_roots) {
         tracked.collision_roots.get_or_init(|| {
-            feature_roots(world, surface, triangle, Some(tracked), Some(local_geometry(tracked))).into_boxed_slice()
+            Box::from(feature_roots(world, surface, triangle, Some(tracked), Some(local_geometry(tracked))).as_slice())
         }).as_ref()
     } else {
         local = feature_roots(world, surface, triangle, tracked, None);
-        &local
+        local.as_slice()
     };
     roots.iter().filter_map(|root| {
         let elapsed = root.time - world.clock.time_seconds;
@@ -1101,10 +1101,27 @@ pub(super) fn feature_event(
     }).reduce(f64::min)
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct CollisionRoot {
     time: f64,
     retry: bool,
+}
+
+#[derive(Default)]
+struct CollisionRoots {
+    roots: [CollisionRoot; 6],
+    len: usize,
+}
+
+impl CollisionRoots {
+    fn push(&mut self, root: CollisionRoot) {
+        self.roots[self.len] = root;
+        self.len += 1;
+    }
+
+    fn as_slice(&self) -> &[CollisionRoot] {
+        &self.roots[..self.len]
+    }
 }
 
 fn feature_roots(
@@ -1113,7 +1130,7 @@ fn feature_roots(
     triangle: &Triangle,
     tracked: Option<&Tracked>,
     geometry: Option<&StaticTriangleGeometry>,
-) -> Vec<CollisionRoot> {
+) -> CollisionRoots {
     let sphere = surface.sphere;
     let anchor = &surface.anchor;
     let end = world.clock.last_psi_seconds + world.psi;
@@ -1121,14 +1138,15 @@ fn feature_roots(
     // A squared f32 speed fits in f64 even at the smallest nonzero
     // magnitude. The old guard only used the norm to check for zero.
     if anchor.velocity == [0.; 3] || duration <= 0. {
-        return Vec::new();
+        return CollisionRoots::default();
     }
     let &LocalMotion { position: p, velocity: local_velocity } = surface.local_motion();
     let matrix = surface.basis();
     let position = |time| anchor.position_at(time);
     let velocity = anchor.velocity.map(f64::from);
     let radius = sphere.radius() + super::COLLISION_DISTANCE;
-    let mut roots = Vec::new();
+    // A triangle can contribute at most one root per edge and per vertex.
+    let mut roots = CollisionRoots::default();
     for edge in 0..3 {
         let a = triangle.vertices[edge];
         let b = triangle.vertices[(edge + 1) % 3];
@@ -1198,22 +1216,23 @@ fn feature_roots(
                 let point = add_world(surface.origin, transform(matrix, a));
                 let unit = || normalized(edge_direction, 3);
                 let direction = transform(matrix, geometry.map_or_else(unit, |g| *g.directions[code].get_or_init(unit)));
-                let initial = cross_double(super::math::sub(point, position(start)), direction);
-                let plane = normalized(initial, 4);
+                let start_position = position(start);
+                let cross_at_start = cross_double(super::math::sub(point, start_position), direction);
+                let plane = normalized(cross_at_start, 4);
                 let plane_offset = 0.5 * radius;
-                let sample = |time| {
-                    let h = cross_double(super::math::sub(point, position(time)), direction);
+                let distance = |h| {
                     let distance = store_double(square_root(squared(h)));
                     distance.min(store_double(add(dot(h, plane), load(plane_offset))))
                 };
-                let local = inverse(matrix, super::math::sub(position(start), surface.origin));
+                let sample = |time| distance(cross_double(super::math::sub(point, position(time)), direction));
+                let local = inverse(matrix, super::math::sub(start_position, surface.origin));
                 let offset = super::math::sub(local, a);
                 // BK's projected-speed bound comes from its two cross
                 // products, not an analytically projected segment distance.
                 // Keeping the directed edge and the double stores matters
                 // when two ledges share the same geometric segment.
                 let (_, normal) = edge_projection(edge_direction, offset, matrix, 0., geometry.map(|g| &g.inverse_squares[code]));
-                let initial = sample(start);
+                let initial = distance(cross_at_start);
                 let time = if active.is_some() && initial <= radius {
                     // calc_next_event_BK calls the same collision bracket
                     // as BP with the edge-specific surface at 0x1002d281.
@@ -1257,9 +1276,11 @@ fn feature_roots(
                     position(time),
                 ))))
             };
-            let normal = normalized(super::math::sub(position(start), point), 4)
+            let start_position = position(start);
+            let difference = super::math::sub(start_position, point);
+            let normal = normalized(difference, 4)
                 .map(|v| f64::from(v as f32));
-            let initial = sample(start);
+            let initial = store_double(square_root(squared(difference)));
             let inside = active.is_some() && initial <= radius;
             let time = if inside {
                 // calc_next_event_BP (0x1002c409) uses the collision bracket
@@ -1275,7 +1296,7 @@ fn feature_roots(
                     radius,
                     f64::from(0.001_f32) + sphere.radius() * 0.5,
                     speed,
-                    sample(start),
+                    point_pair_value(start_position, point, direction),
                     &sample,
                 )
             } else {

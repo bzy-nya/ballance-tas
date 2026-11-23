@@ -39,6 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | 接口 | 调用契约 |
 | --- | --- |
 | `step(&input)` | 执行一帧，成功后 `next_frame()` 加一。 |
+| `step_with_observation(&input, ObservationMode::Gameplay)` | 执行同样的帧推进，采集球状态、关卡状态和事件，省去输入副本和刚体列表。 |
 | `step_batch(inputs, sink)` | 接受 `InputFrame` 或其引用的迭代器，逐帧执行同一个 `step`，每帧成功后调用一次 `sink`。 |
 | `observation()` | 借用最近成功完成的观测。首帧完成前或实例失效后返回 `None`。 |
 

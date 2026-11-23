@@ -426,6 +426,7 @@ pub struct PhysicsWorld {
     collider_bounds: OnceLock<Vec<(u32, Aabb)>>,
     movable_ids: Vec<u32>,
     fixed_states_valid: bool,
+    fixed_query_stamps_dirty: bool,
     proximities: BTreeMap<(u32, u32, u32), proximity::Tracked>,
     sphere_queries: BTreeMap<(u32,u32),proximity::Queries>,
     sphere_compounds: std::sync::Mutex<BTreeMap<(u32, u32), polyhedron::SphereCompound>>,
@@ -544,6 +545,7 @@ impl PhysicsWorld {
             collider_bounds: OnceLock::new(),
             movable_ids: Vec::new(),
             fixed_states_valid: true,
+            fixed_query_stamps_dirty: false,
             proximities: BTreeMap::new(),
             sphere_queries: BTreeMap::new(),
             sphere_compounds: std::sync::Mutex::new(BTreeMap::new()),
@@ -571,9 +573,13 @@ impl PhysicsWorld {
     pub fn bodies(&self) -> impl Iterator<Item = &Body> {
         self.bodies.values()
     }
+    /// Iterate all movable bodies in stable ID order, including sleeping bodies.
+    pub fn movable_bodies(&self) -> impl Iterator<Item = &Body> {
+        self.movable_ids.iter().map(|id| &self.bodies[id])
+    }
     /// Iterate movable bodies whose poses are ready to publish to a scene.
     pub fn awake_bodies(&self) -> impl Iterator<Item = &Body> {
-        self.movable_ids.iter().map(|id| &self.bodies[id]).filter(|b| !b.sleeping)
+        self.movable_bodies().filter(|b| !b.sleeping)
     }
     pub fn body(&self, id: u32) -> Result<&Body> {
         self.bodies
@@ -679,6 +685,7 @@ impl PhysicsWorld {
         self.collider_bounds.take();
         if fixed {
             self.fixed_states_valid = false;
+            self.fixed_query_stamps_dirty |= collision_enabled;
         } else {
             self.movable_ids.insert(self.movable_ids.partition_point(|&body| body < id), id);
         }
@@ -816,6 +823,7 @@ impl PhysicsWorld {
         b.reset_mass_center_motion();
         b.query_stamp = None;
         if b.fixed && b.collision_enabled {
+            self.fixed_query_stamps_dirty = true;
             b.fixed_contact_bounds = Some(b.bounds());
         }
         self.collider_bounds.take();
@@ -1570,6 +1578,8 @@ impl PhysicsWorld {
             self.queued_leaf_event = None;
         }
         let mut rescues = Vec::new();
+        let mut aa = Vec::new();
+        let mut bb = Vec::new();
         // The overlap delegators own the eligible object pairs. Their keys
         // iterate in the same body-ID order as the previous nested scan.
         for (aid, bid) in self.broadphase.active_pairs() {
@@ -1588,8 +1598,8 @@ impl PhysicsWorld {
                 continue;
             }
             if matches!(a.shape, Shape::Compound(_)) || matches!(b.shape, Shape::Compound(_)) {
-                let mut aa = Vec::new();
-                let mut bb = Vec::new();
+                aa.clear();
+                bb.clear();
                 a.shape.leaves(&mut aa);
                 b.shape.leaves(&mut bb);
                 let sphere_and_compound = match (&a.shape, &b.shape) {
@@ -1839,6 +1849,31 @@ impl PhysicsWorld {
         #[cfg(feature = "physics-profile")]
         let _span = profiling::span(profiling::Component::ContactDetection);
         let mut contacts = std::mem::take(&mut self.contact_rows);
+        let mut pairs = Vec::new();
+        if let Some(trigger) = scheduled {
+            // Only an existing pair or the trigger itself can contribute
+            // rows at impact. Reuse the island's contact adjacency to avoid
+            // scanning unrelated contacts and restore the original ID order.
+            let mut add_pair = |a: u32, b: u32| {
+                pairs.push((&self.bodies[&a.min(b)], &self.bodies[&a.max(b)]));
+            };
+            if let Some(ids) = affected {
+                for &id in ids {
+                    for &other in self.contact_partners(id) {
+                        add_pair(id, other);
+                    }
+                }
+            } else {
+                for key in self.contacts.keys() {
+                    add_pair(key.a, key.b);
+                }
+            }
+            if affected.is_none_or(|ids| ids.contains(&trigger.a) || ids.contains(&trigger.b)) {
+                add_pair(trigger.a, trigger.b);
+            }
+            pairs.sort_unstable_by_key(|(a, b)| (a.id, b.id));
+            pairs.dedup_by_key(|(a, b)| (a.id, b.id));
+        }
         let mut bounds_for = |body: &Body| {
             if let Some(bounds) = body.fixed_contact_bounds {
                 return bounds;
@@ -1850,32 +1885,14 @@ impl PhysicsWorld {
             }
             cached.1
         };
-        let mut pairs = Vec::new();
-        if let Some(trigger) = scheduled {
-            // Only the trigger pair can create a new impact row. Enumerate
-            // previously managed pairs once, including every feature on the
-            // trigger pair so revival can grow a second contact there.
-            let mut previous = None;
-            for key in self.contacts.keys().chain(std::iter::once(&trigger)) {
-                let pair = (key.a, key.b);
-                if previous == Some(pair) {
-                    continue;
-                }
-                previous = Some(pair);
-                if affected.is_some_and(|set| !set.contains(&key.a) && !set.contains(&key.b)) {
-                    continue;
-                }
-                let (a, b) = (&self.bodies[&key.a], &self.bodies[&key.b]);
-                if !a.collision_enabled || !b.collision_enabled
-                    || ((a.fixed || a.sleeping) && (b.fixed || b.sleeping))
-                    || (!a.group.is_empty() && a.group == b.group)
-                    || !bounds_for(a).expanded(0.045).overlaps(bounds_for(b)) {
-                    continue;
-                }
-                pairs.push((a, b));
-            }
-            pairs.sort_unstable_by_key(|(a,b)| (a.id,b.id));
-            pairs.dedup_by_key(|pair| (pair.0.id, pair.1.id));
+        if scheduled.is_some() {
+            pairs.retain(|(a, b)| {
+                a.collision_enabled
+                    && b.collision_enabled
+                    && (!(a.fixed || a.sleeping) || !(b.fixed || b.sleeping))
+                    && (a.group.is_empty() || a.group != b.group)
+                    && bounds_for(a).expanded(0.045).overlaps(bounds_for(b))
+            });
         } else {
             let fixed = self.collider_bounds.get_or_init(|| self.bodies.values()
                 .filter_map(|body| body.fixed_contact_bounds.map(|bounds| (body.id, bounds))).collect());
@@ -2626,8 +2643,21 @@ impl PhysicsWorld {
             }
         }
         if impact {
-            let mut geometry = vec![None; contacts.len()];
-            let mut predictions = vec![None; contacts.len()];
+            struct ImpactRow {
+                persistent: bool,
+                geometry: Option<friction::ImpactGeometry>,
+                prediction: Option<(f32, f32)>,
+            }
+            // The persistent contact map is unchanged until all propagated
+            // impulses have been processed.
+            let mut rows: Vec<_> = contacts
+                .iter()
+                .map(|contact| ImpactRow {
+                    persistent: self.contacts.contains_key(&contact.key),
+                    geometry: None,
+                    prediction: None,
+                })
+                .collect();
             let mut unchanged=BTreeSet::new();
             let mut pushes=BTreeMap::<ContactKey,u32>::new();
             // Pair contacts are appended by creation and visited backwards.
@@ -2646,8 +2676,9 @@ impl PhysicsWorld {
                 let mut distance = 0.01_f32;
                 for &index in &impact_order {
                     let contact = &mut contacts[index];
+                    let row = &mut rows[index];
                     if unchanged.contains(&contact.key)
-                        || (!self.contacts.contains_key(&contact.key) && !resolved.contains(&contact.key))
+                        || (!row.persistent && !resolved.contains(&contact.key))
                         || ![contact.key.a, contact.key.b].iter().any(|id| impacted.contains(id))
                     {
                         continue;
@@ -2656,17 +2687,17 @@ impl PhysicsWorld {
                     let b = &self.bodies[&contact.key.b];
                     // The original row keeps its anchors and normal moment arms
                     // even if an adjacent core is synchronized during the impact.
-                    if geometry[index].is_none() {
+                    if row.geometry.is_none() {
                         if scheduled != Some(contact.key) {
                             let _ = friction::prepare(a, b, contact, self.clock.time_seconds);
                         }
-                        geometry[index] = friction::impact_geometry(a, b, contact);
+                        row.geometry = friction::impact_geometry(a, b, contact);
                     }
-                    let Some(geometry) = geometry[index] else { continue; };
-                    if predictions[index].is_none() {
-                        predictions[index] = friction::impact_prediction(a, b, contact, geometry, self.psi);
+                    let Some(geometry) = row.geometry else { continue; };
+                    if row.prediction.is_none() {
+                        row.prediction = friction::impact_prediction(a, b, contact, geometry, self.psi);
                     }
-                    if let Some((predicted, addon)) = predictions[index] {
+                    if let Some((predicted, addon)) = row.prediction {
                         if predicted < distance {
                             distance = predicted;
                             worst = Some((index, geometry.anchors, addon));
@@ -2697,9 +2728,9 @@ impl PhysicsWorld {
                     // invalidates the predictions already in the system.
                     let invalidated = response.pushed.map(|id| id.filter(|&id| !impacted.insert(id)));
                     if invalidated != [None; 2] {
-                        for (row, prediction) in contacts.iter().zip(&mut predictions) {
-                            if invalidated.contains(&Some(row.key.a)) || invalidated.contains(&Some(row.key.b)) {
-                                *prediction = None;
+                        for (contact, row) in contacts.iter().zip(&mut rows) {
+                            if invalidated.contains(&Some(contact.key.a)) || invalidated.contains(&Some(contact.key.b)) {
+                                row.prediction = None;
                             }
                         }
                     }
@@ -4106,6 +4137,25 @@ mod cache_tests {
         world.advance(DeltaTime::from_millis(100.).unwrap()).unwrap();
         assert!(world.clock.psi_steps > step);
         assert!(!world.body(2).unwrap().sleeping);
+    }
+
+    #[test]
+    fn moving_a_fixed_mass_center_refreshes_its_query_stamp() {
+        let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+        let mut body = cube(1, 1.);
+        body.fixed = true;
+        world.insert(body).unwrap();
+        world.refresh_proximities(world.psi);
+        let revision = world.body(1).unwrap().query_revision;
+        assert!(world.body(1).unwrap().query_stamp.is_some());
+
+        world.refresh_proximities(world.psi);
+        assert_eq!(world.body(1).unwrap().query_revision, revision);
+
+        world.override_mass_center(1, [0.25, 0., 0.]).unwrap();
+        world.refresh_proximities(world.psi);
+        assert!(world.body(1).unwrap().query_stamp.is_some());
+        assert_eq!(world.body(1).unwrap().query_revision, revision + 1);
     }
 
     #[test]

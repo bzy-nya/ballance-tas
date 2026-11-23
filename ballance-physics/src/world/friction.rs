@@ -1675,6 +1675,7 @@ pub(super) struct PressureScratch {
     matrix: Vec<Vec<f64>>,
     desired: Vec<f64>,
     rows_by_core: Vec<(u32, usize, usize)>,
+    core_row_ranges: Vec<[std::ops::Range<usize>; 2]>,
     cores: Vec<PressureCore>,
     active: Vec<usize>,
     warm: super::lcp::WarmPressureScratch,
@@ -1758,13 +1759,24 @@ pub(super) fn solve_normal_system(
     // receives the same two contributions in column-side order.
     let rows_by_core = &mut scratch.rows_by_core;
     rows_by_core.clear();
-    for (row, (_, _, _, ids)) in infos.iter().enumerate() {
+    for (row, (_, cores, _, ids)) in infos.iter().enumerate() {
         for (side, &id) in ids.iter().enumerate() {
-            rows_by_core.push((id, row, side));
+            if !cores[side].fixed {
+                rows_by_core.push((id, row, side));
+            }
         }
     }
     rows_by_core.sort_unstable();
-    for (column, (normal, cores, _,ids)) in infos.iter().enumerate() {
+    scratch.core_row_ranges.resize_with(n, || [0..0, 0..0]);
+    let mut start = 0;
+    for group in rows_by_core.chunk_by(|a, b| a.0 == b.0) {
+        let end = start + group.len();
+        for &(_, row, side) in group {
+            scratch.core_row_ranges[row][side] = start..end;
+        }
+        start = end;
+    }
+    for (column, (normal, cores, _, _)) in infos.iter().enumerate() {
         for side in 0..2 {
             let core = &cores[side];
             if core.fixed {
@@ -1773,10 +1785,7 @@ pub(super) fn solve_normal_system(
             let rotation =
                 std::array::from_fn(|axis| core.normal_cross[axis] * core.inverse_inertia[axis]);
             let translation = normal.map(|v| v * core.inverse_mass);
-            let id = ids[side];
-            let start = rows_by_core.partition_point(|entry| entry.0 < id);
-            let end = start + rows_by_core[start..].partition_point(|entry| entry.0 == id);
-            for &(_, row, row_side) in &rows_by_core[start..end] {
+            for &(_, row, row_side) in &rows_by_core[scratch.core_row_ranges[column][side].clone()] {
                 let (row_normal, row_cores, _, _) = &infos[row];
                 let row_core=&row_cores[row_side];
                 let sign=if side==row_side {load(1.)}else {load(-1.)};

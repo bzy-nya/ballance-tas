@@ -1,5 +1,5 @@
 //! Replay through the pure Rust simulation, preserving every recorded frame duration.
-use ballance_core::Simulation;
+use ballance_core::{Simulation, observation::ObservationMode};
 use ballance_tas::{
     compat::{BmlCompatibility, PlayMinionMode, sr_timer::SrTimerVersion},
     tas::{KeyBindings, KeyboardSemantics, Recording},
@@ -95,6 +95,11 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let mut simulation = Simulation::with_hooks(assets, config, hooks)?;
     let construction_ms = constructing.elapsed().as_secs_f64() * 1000.0;
     let tracing = args[3] != "-";
+    let observation_mode = if tracing {
+        ObservationMode::Full
+    } else {
+        ObservationMode::Gameplay
+    };
     let physics_trace = std::env::var_os("BALLANCE_PHYSICS_TRACE").is_some();
     let player_trace = std::env::var("BALLANCE_PHYSICS_TRACE").as_deref() == Ok("player");
     let contact_trace = std::env::var("BALLANCE_PHYSICS_TRACE").as_deref() != Ok("cores");
@@ -123,7 +128,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         if startup_frames >= 100_000 {
             return Err("TAS startup limit".into());
         }
-        let observation = simulation.step(&startup)?;
+        let observation = simulation.step_with_observation(&startup, observation_mode)?;
         if !observation.events.is_empty() {
             writeln!(
                 trace,
@@ -151,7 +156,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         .enumerate()
     {
         simulation
-            .step(&input)
+            .step_with_observation(&input, observation_mode)
             .map_err(|e| format!("movie frame {frame}: {e}"))?;
         let observation = simulation.observation().unwrap();
         if observation.ball.is_some() && first_ball.is_none() {

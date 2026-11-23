@@ -6,7 +6,7 @@ use crate::{
     error::physics_error,
     input::InputFrame,
     level::host::LevelHost,
-    observation::{Observation, ObservationCache},
+    observation::{Observation, ObservationCache, ObservationMode},
     physics::world::{
         BodyDefinition, ConstraintId, JointDefinition, PhysicsDriver, PhysicsWorld, Spring,
         WorldConfig,
@@ -470,6 +470,16 @@ impl<H: SimulationHooks> Simulation<H> {
     /// fresh simulation rather than continuing a partially advanced world.
     /// Clone the borrowed result explicitly to retain it across further steps.
     pub fn step(&mut self, input: &InputFrame) -> Result<&Observation> {
+        self.step_with_observation(input, ObservationMode::Full)
+    }
+
+    /// Advance one frame with the same execution order as `step`, collecting
+    /// only the requested observations before invoking the observation hook.
+    pub fn step_with_observation(
+        &mut self,
+        input: &InputFrame,
+        mode: ObservationMode,
+    ) -> Result<&Observation> {
         self.check_valid()?;
         input.state.validate()?;
         self.valid = false;
@@ -491,7 +501,7 @@ impl<H: SimulationHooks> Simulation<H> {
         }
         self.playing |= start_entry;
         self.observation
-            .refresh(&self.session, &self.physics.world, frame, input)?;
+            .refresh(&self.session, &self.physics.world, frame, input, mode)?;
         self.hooks.observe(self.observation.get_mut())?;
         self.valid = true;
         Ok(self.observation.get().unwrap())

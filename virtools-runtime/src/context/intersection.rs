@@ -70,14 +70,17 @@ impl SceneContext {
         // replacing those rows with perpendicular face normals shifts their
         // entry and exit boundaries.
         let offset = std::array::from_fn(|i| b.center[i] - a.center[i]);
-        let in_a = a.axes.map(|axis| f64::from(dot(axis, offset) as f32));
-        let rotation: [[f32; 3]; 3] = a
-            .axes
-            .map(|axis| b.axes.map(|other| dot(axis, other) as f32));
-        let abs_rotation = rotation.map(|row| row.map(|v| f64::from(v.abs())));
         let extent_a = a.half_extents.map(f64::from);
         let extent_b = b.half_extents.map(f64::from);
-        for i in 0..3 {
+        let mut in_a = [0.; 3];
+        let mut rotation = [[0.; 3]; 3];
+        let mut abs_rotation = [[0.; 3]; 3];
+        for (i, axis) in a.axes.into_iter().enumerate() {
+            // A separating row can reject the pair before projecting the
+            // remaining axes, which is common for per-frame group scans.
+            in_a[i] = f64::from(dot(axis, offset) as f32);
+            rotation[i] = b.axes.map(|other| dot(axis, other) as f32);
+            abs_rotation[i] = rotation[i].map(|v| f64::from(v.abs()));
             let ra = extent_a[i];
             let rb = (0..3)
                 .map(|j| extent_b[j] * abs_rotation[i][j])

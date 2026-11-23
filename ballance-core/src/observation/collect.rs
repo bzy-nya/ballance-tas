@@ -1,10 +1,13 @@
 //! Reusable frame-end observations with lifecycle-bound data-array queries.
 use std::{collections::BTreeMap, fmt::Write};
 
-use super::{BallState, BodyState, LevelState, Observation, SamplePhase, WorldState};
+use super::{BallState, BodyState, LevelState, Observation, ObservationMode, SamplePhase, WorldState};
 use crate::{Error, Result, input::InputFrame, physics::world::PhysicsWorld};
 use virtools_runtime::{
-    assets::{parameter::Value, table::Column},
+    assets::{
+        parameter::Value,
+        table::{Column, Table},
+    },
     context::SceneContext,
     parameters::ParameterContext,
     session::Session,
@@ -17,21 +20,28 @@ struct TableBinding {
     columns: BTreeMap<&'static [u8], usize>,
 }
 impl TableBinding {
-    fn read(
-        &mut self,
-        scene: &SceneContext,
-        name: &'static [u8],
-        parameters: &ParameterContext,
-    ) -> Result<Value> {
-        let table = self
-            .id
-            .and_then(|id| scene.tables.get(&id))
+    fn table<'a>(&mut self, scene: &'a SceneContext) -> Result<Option<&'a Table>> {
+        let Some(id) = self.id else {
+            return Ok(None);
+        };
+        let table = scene
+            .tables
+            .get(&id)
             .ok_or_else(|| Error("live data array was not decoded".into()))?;
         // Public table edits can change column names/order without resizing.
         if self.schema != table.columns {
             self.schema.clone_from(&table.columns);
             self.columns.clear();
         }
+        Ok(Some(table))
+    }
+
+    fn read(
+        &mut self,
+        table: &Table,
+        name: &'static [u8],
+        parameters: &ParameterContext,
+    ) -> Result<Value> {
         let column = if let Some(&column) = self.columns.get(name) {
             column
         } else {
@@ -109,20 +119,19 @@ impl ObservationCache {
         physics: &PhysicsWorld,
         frame: u64,
         input: &InputFrame,
+        mode: ObservationMode,
     ) -> Result<()> {
         let shared = session.scene();
         let scene = shared.borrow();
         self.bind(&scene)?;
-        // Also detect direct removal from the public table map.
-        for binding in [&self.current, &self.energy, &self.ingame] {
-            if binding.id.is_some_and(|id| !scene.tables.contains_key(&id)) {
-                return Err(Error("live data array was not decoded".into()));
-            }
-        }
+        // Validate and bind each schema once, even if multiple fields use it.
+        let current = self.current.table(&scene)?;
+        let energy = self.energy.table(&scene)?;
+        let ingame = self.ingame.table(&scene)?;
         let parameters = session.parameters();
-        let ball_entity = if self.current.id.is_some() {
+        let ball_entity = if let Some(table) = current {
             self.current
-                .read(&scene, b"ActiveBall", &parameters)?
+                .read(table, b"ActiveBall", &parameters)?
                 .object_id()?
         } else {
             None
@@ -135,16 +144,16 @@ impl ObservationCache {
                 angular_velocity: Some(body.angular_velocity),
             });
         let level_values =
-            if self.current.id.is_some() && self.energy.id.is_some() && self.ingame.id.is_some() {
+            if let (Some(current), Some(energy), Some(ingame)) = (current, energy, ingame) {
                 Some((
                     self.current
-                        .read(&scene, b"Level ID", &parameters)?
+                        .read(current, b"Level ID", &parameters)?
                         .as_int()?,
                     self.ingame
-                        .read(&scene, b"Activate Sector", &parameters)?
+                        .read(ingame, b"Activate Sector", &parameters)?
                         .as_int()?,
-                    self.energy.read(&scene, b"Points", &parameters)?.as_int()?,
-                    self.energy.read(&scene, b"Lifes", &parameters)?.as_int()?,
+                    self.energy.read(energy, b"Points", &parameters)?.as_int()?,
+                    self.energy.read(energy, b"Lifes", &parameters)?.as_int()?,
                 ))
             } else {
                 None
@@ -170,10 +179,14 @@ impl ObservationCache {
         observation.delta = input.delta;
         observation.ball = ball;
         observation.events.clear();
-        let sampled = observation.input.get_or_insert_default();
-        sampled.keyboard.clone_from(&input.state.keyboard);
-        sampled.mouse.clone_from(&input.state.mouse);
-        sampled.joysticks.clone_from(&input.state.joysticks);
+        if mode == ObservationMode::Full {
+            let sampled = observation.input.get_or_insert_default();
+            sampled.keyboard.clone_from(&input.state.keyboard);
+            sampled.mouse.clone_from(&input.state.mouse);
+            sampled.joysticks.clone_from(&input.state.joysticks);
+        } else {
+            observation.input = None;
+        }
         let world = observation.world.get_or_insert_with(|| WorldState {
             level: None,
             bodies: Vec::new(),
@@ -209,10 +222,14 @@ impl ObservationCache {
         } else {
             world.level = None;
         }
+        if mode == ObservationMode::Gameplay {
+            world.bodies.clear();
+            return Ok(());
+        }
         // Reuse body slots in stable ID order. Sleeping alone is not a dirty
         // flag: scripts and parent transforms can still move those bodies.
         let mut count = 0;
-        for body in physics.bodies().filter(|body| !body.fixed) {
+        for body in physics.movable_bodies() {
             let matrix = scene.matrix(body.id)?;
             let state = BodyState {
                 id: body.id,
@@ -287,6 +304,7 @@ mod tests {
                 delta: crate::physics::DeltaTime::from_millis(0.).map_err(physics_error)?,
                 state: Default::default(),
             },
+            ObservationMode::Full,
         )
     }
     #[test]
@@ -579,9 +597,23 @@ mod lifecycle_tests {
             state: Default::default(),
         };
         let mut cache = ObservationCache::default();
-        cache.refresh(&session, &physics, 0, &input).unwrap();
+        cache
+            .refresh(&session, &physics, 0, &input, ObservationMode::Full)
+            .unwrap();
         assert!(cache.get().unwrap().ball.is_some());
+        let full = cache.get().unwrap().clone();
         let storage = cache.get().unwrap().world.as_ref().unwrap().bodies.as_ptr();
+        cache
+            .refresh(&session, &physics, 0, &input, ObservationMode::Gameplay)
+            .unwrap();
+        let mut gameplay = full.clone();
+        gameplay.input = None;
+        gameplay.world.as_mut().unwrap().bodies.clear();
+        assert_eq!(cache.get(), Some(&gameplay));
+        cache
+            .refresh(&session, &physics, 0, &input, ObservationMode::Full)
+            .unwrap();
+        assert_eq!(cache.get(), Some(&full));
         let mut matrix = shared.borrow().matrix(ids[1]).unwrap();
         matrix[3][0] = 12.;
         shared
@@ -589,7 +621,9 @@ mod lifecycle_tests {
             .set_matrix(ids[1], matrix, false)
             .unwrap();
         physics.remove(ids[0]).unwrap();
-        cache.refresh(&session, &physics, 1, &input).unwrap();
+        cache
+            .refresh(&session, &physics, 1, &input, ObservationMode::Full)
+            .unwrap();
         let observation = cache.get().unwrap();
         let bodies = &observation.world.as_ref().unwrap().bodies;
         assert!(observation.ball.is_none());
@@ -598,7 +632,9 @@ mod lifecycle_tests {
         assert_eq!(bodies[0].id, ids[1]);
         assert_eq!(bodies[0].world_matrix[12], 12.);
         physics.remove(ids[1]).unwrap();
-        cache.refresh(&session, &physics, 2, &input).unwrap();
+        cache
+            .refresh(&session, &physics, 2, &input, ObservationMode::Full)
+            .unwrap();
         assert!(
             cache
                 .get()

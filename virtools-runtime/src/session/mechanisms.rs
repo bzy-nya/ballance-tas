@@ -24,6 +24,7 @@ enum Invocation {
         executor: usize,
         slot: u32,
         actor: u32,
+        starts_owner: bool,
     },
     RetireIfQuiet(u32),
 }
@@ -52,6 +53,7 @@ impl Session {
         }
         for &owner in &self.scheduled_objects {
             let start = frame.invocations.len();
+            let mut has_unconditional_advance = false;
             for &actor in &scene.object(owner)?.scripts {
                 if !self.schedule.active.contains(&actor) {
                     continue;
@@ -68,8 +70,10 @@ impl Session {
                         executor,
                         slot: effect.local,
                         actor,
+                        starts_owner: frame.invocations.len() == start,
                     });
                 } else {
+                    has_unconditional_advance = true;
                     frame.invocations.push(Invocation::Advance {
                         instance: effect.resource.clone(),
                         executor,
@@ -80,8 +84,8 @@ impl Session {
             }
             if start == frame.invocations.len() {
                 frame.invocations.push(Invocation::Retire(owner));
-            } else if !repeated.is_empty() {
-                // Bound the activity observation to this owner.
+            } else if !has_unconditional_advance {
+                // Only owners with all conditional invocations can be quiet.
                 frame.invocations.push(Invocation::RetireIfQuiet(owner));
             }
         }
@@ -107,7 +111,6 @@ impl Session {
                         slot,
                         actor,
                     } => {
-                        ran = true;
                         frame.valid &=
                             self.advance_bound(*actor, instance, *executor, *slot, input, host)?;
                     }
@@ -116,7 +119,11 @@ impl Session {
                         executor,
                         slot,
                         actor,
+                        starts_owner,
                     } => {
+                        if *starts_owner {
+                            ran = false;
+                        }
                         if self.schedule.active.contains(actor) {
                             ran = true;
                             frame.valid &= self
@@ -125,13 +132,11 @@ impl Session {
                     }
                     Invocation::Retire(owner) => {
                         self.schedule.change_owner(&self.scene.borrow(), *owner, -1)?;
-                        ran = false;
                     }
                     Invocation::RetireIfQuiet(owner) => {
                         if !ran {
                             self.schedule.change_owner(&self.scene.borrow(), *owner, -1)?;
                         }
-                        ran = false;
                     }
                 }
             }

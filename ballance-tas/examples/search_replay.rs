@@ -8,7 +8,9 @@
 mod level01_finish;
 use level01_finish::Level01Finish;
 
-use ballance_core::{Simulation, runtime::GameplayRuntime, simulation::ExtraRewardMode};
+use ballance_core::{
+    Simulation, observation::ObservationMode, runtime::GameplayRuntime, simulation::ExtraRewardMode,
+};
 use ballance_tas::{
     compat::{BmlCompatibility, player_hotfix, sr_timer::SrTimerVersion},
     environment, replay,
@@ -58,7 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if sim.hooks().ready() {
                 break;
             }
-            sim.step(&input)?;
+            sim.step_with_observation(&input, ObservationMode::Gameplay)?;
         }
         if !sim.hooks().ready() {
             return Err("Level_01 startup timed out".into());
@@ -71,7 +73,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .take(request.limit.unwrap_or(usize::MAX))
             .enumerate()
         {
-            let observation = sim.step(&input)?;
+            let observation = sim.step_with_observation(&input, ObservationMode::Gameplay)?;
             if observation
                 .events
                 .iter()

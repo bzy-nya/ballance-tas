@@ -613,20 +613,25 @@ impl<R: Host> SessionRunner<'_, R> {
             }
             let exact = c.local_with(11, Value::boolean)?;
             let speed = scalar(c, 4)?;
-            let mut extra = self
-                .scene
-                .borrow_mut()
-                .extras
-                .remove(&id)
-                .expect("active reward");
-            let dt = extra.native.as_mut().expect("native reward").tick_clock(
-                c.input.delta_millis(),
-                exact,
-                || c.input_with(13, Value::as_int),
-            )?;
-            self.orbit_reward(&mut extra, target, matrix, speed * dt, position_only)?;
-            self.scene.borrow_mut().extras.insert(id, extra);
-            self.resources.mechanism_stats.reward_frames += 1;
+            let mut scene = self.scene.borrow_mut();
+            // Orbit updates write entity transforms without dispatching other
+            // rewards. Borrow the controller separately while updating them.
+            let mut controllers = std::mem::take(&mut scene.extras);
+            let result = (|| {
+                let extra = controllers.get_mut(&id).expect("active reward");
+                let dt = extra.native.as_mut().expect("native reward").tick_clock(
+                    c.input.delta_millis(),
+                    exact,
+                    || c.input_with(13, Value::as_int),
+                )?;
+                extra.update_orbit(&mut scene, target, matrix, speed * dt, position_only)?;
+                Ok::<_, Error>(extra.balls.len())
+            })();
+            scene.extras = controllers;
+            let satellite_count = result?;
+            let stats = &mut self.resources.mechanism_stats;
+            stats.reward_position_updates += if position_only { satellite_count as u64 } else { 0 };
+            stats.reward_frames += 1;
         }
         let stats = &mut self.resources.mechanism_stats;
         if let Some((slot, next)) = next_delay {

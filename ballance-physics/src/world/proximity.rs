@@ -292,13 +292,26 @@ impl PhysicsWorld {
     pub(super) fn refresh_proximities(&mut self, _dt: f64) {
         #[cfg(feature = "physics-profile")]
         let _span = super::profiling::span(super::profiling::Component::RefreshProximities);
-        for body in self.bodies.values_mut().filter(|b| b.collision_enabled &&
-            (!(b.fixed || b.sleeping) || !b.query_quiet || b.query_stamp.is_none())) {
+        let refresh_stamp = |body: &mut super::Body| {
+            if !body.collision_enabled
+                || ((body.fixed || body.sleeping) && body.query_quiet && body.query_stamp.is_some())
+            {
+                return;
+            }
             body.query_quiet = body.fixed || body.sleeping;
             let stamp = super::polyhedron::CoreStamp::read(body);
             if body.query_stamp.as_ref() != Some(&stamp) {
                 body.query_stamp = Some(stamp);
                 body.query_revision += 1;
+            }
+        };
+        // Fixed collision cores keep their stamps between registration and
+        // changes to their mass center. Visit all bodies only after those edits.
+        if std::mem::take(&mut self.fixed_query_stamps_dirty) {
+            self.bodies.values_mut().for_each(refresh_stamp);
+        } else {
+            for id in &self.movable_ids {
+                refresh_stamp(self.bodies.get_mut(id).unwrap());
             }
         }
         self.broadphase.prepare(
