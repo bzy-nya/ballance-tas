@@ -1,0 +1,143 @@
+{
+  "version": 1,
+  "level": 1,
+  "frame": {
+    "entry": "base",
+    "scene": "Level_01",
+    "phases": [
+      "initialize_resources",
+      "sample_devices_and_media",
+      "apply_transitions",
+      "run_mechanisms",
+      "deliver_messages",
+      "advance_physics",
+      "apply_host_commands",
+      "remove_destroyed"
+    ]
+  },
+  "initial": "boot",
+  "transitions": [
+    {
+      "event": "OnPostStartMenu",
+      "to": "menu",
+      "actions": [
+        {
+          "action": "load_selected_level",
+          "frames": 2,
+          "actions": [
+            "select_level",
+            "request_level_load",
+            "play_menu_load_sound",
+            "hide_black_screen",
+            "exit_main_menu"
+          ]
+        }
+      ]
+    },
+    {
+      "event": "OnPreLoadLevel",
+      "to": "loading",
+      "actions": [
+        {
+          "action": "reset_replay_clock",
+          "frames": 1
+        },
+        {
+          "action": "reach_input_anchor"
+        }
+      ]
+    },
+    {
+      "event": "OnStartLevel",
+      "to": "starting",
+      "actions": [
+        {
+          "action": "counter",
+          "event": "start_level"
+        }
+      ]
+    },
+    {
+      "event": "OnCounterActive",
+      "from": [
+        "starting"
+      ],
+      "to": "playing",
+      "actions": [
+        {
+          "action": "counter",
+          "event": "enable"
+        }
+      ]
+    },
+    {
+      "event": "OnCounterActive",
+      "actions": [
+        {
+          "action": "counter",
+          "event": "enable"
+        }
+      ]
+    },
+    {
+      "event": "OnCounterInactive",
+      "actions": [
+        {
+          "action": "counter",
+          "event": "disable"
+        }
+      ]
+    },
+    {
+      "event": "OnPauseLevel",
+      "to": "paused",
+      "actions": [
+        {
+          "action": "counter",
+          "event": "pause"
+        }
+      ]
+    },
+    {
+      "event": "OnUnpauseLevel",
+      "to": "playing",
+      "actions": [
+        {
+          "action": "counter",
+          "event": "resume"
+        }
+      ]
+    },
+    {
+      "event": "OnPreCheckpointReached",
+      "actions": [
+        {
+          "action": "begin_checkpoint"
+        }
+      ]
+    },
+    {
+      "event": "OnPostCheckpointReached",
+      "actions": [
+        {
+          "action": "commit_checkpoint"
+        }
+      ]
+    },
+    {
+      "event": "OnDead",
+      "to": "dead",
+      "actions": []
+    },
+    {
+      "event": "OnGameOver",
+      "to": "dead",
+      "actions": []
+    },
+    {
+      "event": "OnLevelFinish",
+      "to": "finished",
+      "actions": []
+    }
+  ]
+}
