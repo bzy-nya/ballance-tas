@@ -1,0 +1,9 @@
+[package]
+name = "ballance-runtime"
+version = "0.1.0"
+edition = "2024"
+description = "Data-driven Ballance level behavior and scene coordination"
+publish = false
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
