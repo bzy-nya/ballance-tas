@@ -1,5 +1,5 @@
 [workspace]
-members = ["ballance-core", "ballance-runtime", "ballance-client", "virtools-runtime", "ballance-player"]
+members = ["ballance-core", "ballance-runtime", "ballance-client", "virtools-runtime", "ballance-tas", "ballance-player"]
 resolver = "3"
 
 # Keep interactive builds responsive while retaining debug information.

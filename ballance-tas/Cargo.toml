@@ -1,0 +1,33 @@
+[package]
+name = "ballance-tas"
+version = "0.1.0"
+edition = "2024"
+description = "TAS formats, playback tools and explicit Ballance plugin compatibility"
+publish = false
+default-run = "ballance-tas"
+
+[features]
+default = []
+gui = ["dep:ballance-client", "ballance-client/gui", "dep:rfd", "dep:tempfile"]
+physics-profile = ["ballance-core/physics-profile"]
+runtime-profile = ["virtools-runtime/runtime-profile"]
+
+[[bin]]
+name = "ballance-tas-gui"
+path = "src/bin/ballance-tas-gui.rs"
+required-features = ["gui"]
+
+[dependencies]
+ballance-client = { path = "../ballance-client", optional = true }
+ballance-core = { path = "../ballance-core" }
+virtools-runtime = { path = "../virtools-runtime" }
+flate2 = "1.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+sha2 = "0.10"
+rfd = { version = "0.16", optional = true }
+tempfile = { version = "3", optional = true }
+
+[dev-dependencies]
+rayon = "1.12.0"
+tempfile = "3"

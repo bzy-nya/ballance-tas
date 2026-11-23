@@ -1,0 +1,1883 @@
+{
+  "schema": "ballance-physics-rt-map-v1",
+  "binary": {
+    "name": "physics_RT.dll",
+    "sha256": "e72e4afcfa5c33a7d3d27776137f8c997b3c52d89d8a8a4745f1ca21e45893ec",
+    "machine": "i386",
+    "pointer_bytes": 4,
+    "byte_order": "little",
+    "image_base": "0x10000000",
+    "file_bytes": 512000
+  },
+  "confidence": {
+    "exported": "Name comes from the binary export table.",
+    "observed": "Routine entered by an existing instruction-level diagnostic; this does not prove full signature or all-path equivalence.",
+    "inferred": "Working semantic label based on source analysis/call sites; independent instruction-level validation remains required.",
+    "observed_layout": "Offsets used by existing original-process captures and numeric decoders; captured bytes do not establish sizeof.",
+    "binary_layout": "Field width/offset checked against pinned retail instructions; semantic labels may also use external source correlation."
+  },
+  "functions": [
+    {
+      "address": "0x1000d680",
+      "name": "core_classify_movement",
+      "confidence": "inferred",
+      "evidence": [
+        {
+          "path": "ballance-core/src/backend/world/sleep.rs",
+          "locator": "0x1000d680",
+          "recorded_source_sha256": "415973ceda2ec890779e9b7e6fb9da153394a03b1cf92eee5ef116f4445c2a86",
+          "excerpt": "// 0x1000d680 tests the preceding position anchor before its PSI commit."
+        }
+      ],
+      "description": "Short/long movement references and movement classification.",
+      "name_origin": "analyst_label_not_original_symbol",
+      "signature_status": "unrecovered",
+      "pseudocode": {
+        "kind": "analyst_dataflow_summary_not_decompiler_output",
+        "confidence": "working_summary",
+        "steps": [
+          "Input: core movement references, PSI time, preceding position anchor and last/next orientation anchors.",
+          "If the short reference has not moved: classify CALM only after the short timeout; otherwise SLOW.",
+          "If short movement exceeds its limits: refresh short position/orientation/time.",
+          "Then test the long reference with its own orientation anchor and displacement limits.",
+          "If long movement stays within bounds: classify CALM only after the long timeout; otherwise MOVING.",
+          "Otherwise refresh the long reference and classify MOVING.",
+          "Reference choice, f32 stores, comparison order and boundary rounding require assembly-level preservation."
+        ]
+      },
+      "entry_bytes_hex": "558bec83e4f883ec08d98108020000dc"
+    },
+    {
+      "address": "0x100120f0",
+      "name": "simulation_unit_can_sleep",
+      "confidence": "inferred",
+      "evidence": [
+        {
+          "path": "local/reports/ivp-diagnosis/physics-rt-disasm.txt",
+          "locator": "100120f0:",
+          "recorded_source_sha256": "6bf07130b6789fbef1a52a41ab28a558974735bb928a1ca7d134b13ba5786edd",
+          "excerpt": "100120f0: 83 ec 08                     \tsub\tesp, 0x8"
+        }
+      ],
+      "description": "Unit-wide movement classification and sleep decision.",
+      "name_origin": "analyst_label_not_original_symbol",
+      "signature_status": "unrecovered",
+      "pseudocode": {
+        "kind": "analyst_dataflow_summary_not_decompiler_output",
+        "confidence": "working_summary",
+        "steps": [
+          "Inspect the movement classification of every movable core in the simulation unit.",
+          "The unit is eligible for deactivation only when all member classifications permit sleep.",
+          "Preserve unit membership and traversal order; an individual velocity threshold is insufficient.",
+          "Deactivation also updates velocities, pending changes and motion anchors; a single boolean is not the full transition."
+        ]
+      },
+      "analysis_provenance": [
+        {
+          "path": "docs/consistency.md",
+          "locator": "0x100120f0"
+        }
+      ],
+      "entry_bytes_hex": "83ec085355568b742418578bd98b8620"
+    },
+    {
+      "address": "0x10013610",
+      "name": "environment_should_check_movement",
+      "confidence": "inferred",
+      "evidence": [
+        {
+          "path": "local/reports/ivp-diagnosis/physics-rt-disasm.txt",
+          "locator": "10013610:",
+          "recorded_source_sha256": "6bf07130b6789fbef1a52a41ab28a558974735bb928a1ca7d134b13ba5786edd",
+          "excerpt": "10013610: 56                           \tpush\tesi"
+        }
+      ],
+      "description": "Decrement Environment +0x140; when zero, reset to 15 - ftol(-5 * ivp_rand()) and return true. This is not the simulation-unit dispatcher.",
+      "name_origin": "analyst_label_not_original_symbol",
+      "signature_status": "unrecovered",
+      "analysis_provenance": [
+        {
+          "path": "docs/consistency.md",
+          "locator": "0x10013610"
+        }
+      ],
+      "entry_bytes_hex": "568bf166ff8e400100006683be400100",
+      "previous_analyst_labels": [
+        "simulation_manager_psi_dispatch"
+      ]
+    },
+    {
+      "address": "0x100121b0",
+      "name": "simulation_unit_psi",
+      "confidence": "inferred",
+      "evidence": [
+        {
+          "path": "ballance-core/src/backend/world/motion.rs",
+          "locator": "0x100121b0",
+          "recorded_source_sha256": "667eb4d2e9dd1f60c64a49dbf334138e88e4ef3dccc381076a0cb2420b3f5cf0",
+          "excerpt": "// controllers run (0x1000cbd0 in 0x100121b0)."
+        }
+      ],
+      "description": "PSI integration/controller sequence.",
+      "name_origin": "analyst_label_not_original_symbol",
+      "signature_status": "unrecovered",
+      "entry_bytes_hex": "558bec83e4f883ec1c53568b7508578b"
+    },
+    {
+      "address": "0x1000cbd0",
+      "name": "core_commit_async_velocity",
+      "confidence": "inferred",
+      "evidence": [
+        {
+          "path": "ballance-core/src/backend/world/motion.rs",
+          "locator": "0x1000cbd0",
+          "recorded_source_sha256": "667eb4d2e9dd1f60c64a49dbf334138e88e4ef3dccc381076a0cb2420b3f5cf0",
+          "excerpt": "// controllers run (0x1000cbd0 in 0x100121b0)."
+        }
+      ],
+      "description": "Commit pending linear and angular velocity changes before damping.",
+      "name_origin": "analyst_label_not_original_symbol",
+      "signature_status": "unrecovered",
+      "entry_bytes_hex": "83ec08d94178d88198000000d9417cd8"
+    },
+    {
+      "address": "0x10009d70",
+      "name": "real_object_sample_pose_at_time",
+      "confidence": "observed",
+      "evidence": [
+        {
+          "path": "local/tools/reference/original-game/debug-retail-ccd-poses.py",
+          "locator": "0x10009d70",
+          "recorded_source_sha256": "81d99da59f2536a68f0660d65ac3f6d77ac2fe09be235abb19701a2de78977a2",
+          "excerpt": "try:c.run(0x10009d70)"
+        }
+      ],
+      "description": "Original object pose sampling at a requested time; output matrix buffer.",
+      "name_origin": "analyst_label_not_original_symbol",
+      "signature_status": "unrecovered",
+      "entry_bytes_hex": "558bec83e4f883ec34dd4508538bd956"
+    },
+    {
+      "address": "0x1000dd50",
+      "name": "point_fast_normalize",
+      "confidence": "observed",
+      "evidence": [
+        {
+          "path": "local/tools/reference/original-game/debug-retail-ccd-samples.py",
+          "locator": "0x1000dd50",
+          "recorded_source_sha256": "0f81ae2d6ae254289ddd7991dcfb62240e56802310dea9e2db60864aa3845ddf",
+          "excerpt": "c.r['ecx']=at+0x20;c.r['esp']=0x70010000;c.fp=[];c.trace=[];c.push(0);c.run(0x1000dd50)"
+        }
+      ],
+      "description": "Generic in-place binary64 3-vector normalization; reject squared length below 1e-19, approximate inverse square root and scale three components. Not a quaternion-specific helper.",
+      "name_origin": "analyst_label_not_original_symbol",
+      "signature_status": "unrecovered",
+      "entry_bytes_hex": "dd4110dd4108dd01d9c0d8c9d9c2d8cb",
+      "previous_analyst_labels": [
+        "quaternion_collision_axis"
+      ]
+    },
+    {
+      "address": "0x10019790",
+      "name": "mindist_pierce",
+      "confidence": "observed",
+      "evidence": [
+        {
+          "path": "local/tools/reference/original-game/debug-retail-complete-query-history.py",
+          "locator": "0x10019790",
+          "recorded_source_sha256": "1763da4870c11f1b7a8889568074bee55fd34cfb650cfc9b11ef05052c3da16a",
+          "excerpt": "c=ar.CPU(m,'local/reports/ivp-diagnosis/physics-rt-disasm.txt');c.r['ecx']=solver;c.r['esp']=0x70010000;c.push(0);c.run(0x10019790)"
+        }
+      ],
+      "description": "Closest-feature solver piercing pass on IVP_Mindist_Minimize_Solver; not the top-level world event dispatcher.",
+      "name_origin": "analyst_label_not_original_symbol",
+      "signature_status": "unrecovered",
+      "entry_bytes_hex": "8b11568b4214c1e80883e0038d34c500",
+      "previous_analyst_labels": [
+        "mindist_dispatch"
+      ]
+    },
+    {
+      "address": "0x1001ae40",
+      "name": "contact_normal_response",
+      "confidence": "observed",
+      "evidence": [
+        {
+          "path": "local/tools/reference/original-game/debug-retail-friction.py",
+          "locator": "0x1001ae40",
+          "recorded_source_sha256": "62b256d58c96355d7f5bdf951c8533fd0e76b6d7265291bc911bac10c2a655c9",
+          "excerpt": "cpu.run(0x1001ae40)"
+        }
+      ],
+      "description": "Single-contact normal correction path.",
+      "name_origin": "analyst_label_not_original_symbol",
+      "signature_status": "unrecovered",
+      "entry_bytes_hex": "558bec83e4f883ec1cdd058834061053"
+    },
+    {
+      "address": "0x1001b080",
+      "name": "contact_tangent_response",
+      "confidence": "observed",
+      "evidence": [
+        {
+          "path": "local/tools/reference/original-game/debug-retail-box-tangent.py",
+          "locator": "0x1001b080",
+          "recorded_source_sha256": "b667aae64878c41b5c57698f5b2e42fcc21d929e3570b81d1894919ca6231d8e",
+          "excerpt": "c=ar.CPU(m,'local/reports/ivp-diagnosis/physics-rt-disasm.txt');c.r['ecx']=cp;c.r['esp']=0x70010000;c.push(event);c.push(0);c.run(0x1001b080,{0x1001b835})"
+        }
+      ],
+      "description": "Contact tangent solve and pending velocity updates; existing probes stop at interior checkpoints.",
+      "name_origin": "analyst_label_not_original_symbol",
+      "signature_status": "unrecovered",
+      "pseudocode": {
+        "kind": "analyst_dataflow_summary_not_decompiler_output",
+        "confidence": "working_summary",
+        "steps": [
+          "Read the current contact point, normal, tangent basis, accumulated spans and normal pressure.",
+          "Obtain each participating core velocity, angular velocity, transform and inverse mass/inertia.",
+          "Compute the contact-space relative motion and the two-axis tangent response.",
+          "Apply the original friction limits and update accumulated tangent spans.",
+          "Write the resulting linear/angular velocity changes back in the original side and arithmetic order.",
+          "Existing diagnostics expose an interior checkpoint for the two tangent impulses; they do not establish every branch or a complete signature."
+        ]
+      },
+      "entry_bytes_hex": "558bec83e4f881ec5c03000053568b45"
+    },
+    {
+      "address": "0x1001ee70",
+      "name": "point_face_contact_geometry",
+      "confidence": "observed",
+      "evidence": [
+        {
+          "path": "local/tools/reference/original-game/diagnose-sphere-feature-event.py",
+          "locator": "0x1001ee70",
+          "recorded_source_sha256": "f9db7dab99e1afaf49d5aaf79981417b198817b43a1b27a493ab3fff2e929b06",
+          "excerpt": "c.run(0x1001ee70 if a.face else 0x1001f160)"
+        }
+      ],
+      "description": "Point/face friction coordinates and contact difference; used in ball-face contact reconstruction.",
+      "name_origin": "analyst_label_not_original_symbol",
+      "signature_status": "unrecovered",
+      "entry_bytes_hex": "558bec83e4f881ec8c0000008b450853",
+      "previous_analyst_labels": [
+        "sphere_face_contact_geometry"
+      ]
+    },
+    {
+      "address": "0x1001f160",
+      "name": "point_edge_contact_geometry",
+      "confidence": "observed",
+      "evidence": [
+        {
+          "path": "local/tools/reference/original-game/diagnose-sphere-edge-event.py",
+          "locator": "0x1001f160",
+          "recorded_source_sha256": "99eff7a4d48eabd475ce7496e4d4d913053ed1b0878fac39c173e8adcb53aa3e",
+          "excerpt": "c.run(0x1001f160)"
+        }
+      ],
+      "description": "Point/edge friction coordinates and contact difference; used in ball-edge contact reconstruction.",
+      "name_origin": "analyst_label_not_original_symbol",
+      "signature_status": "unrecovered",
+      "entry_bytes_hex": "558bec83e4f881ec8400000053568b75",
+      "previous_analyst_labels": [
+        "sphere_edge_contact_geometry"
+      ]
+    },
+    {
+      "address": "0x1001f3b0",
+      "name": "edge_edge_contact_geometry",
+      "confidence": "observed",
+      "evidence": [
+        {
+          "path": "local/tools/reference/original-game/debug-retail-kk-contact.py",
+          "locator": "0x1001f3b0",
+          "recorded_source_sha256": "aabfea1151fa46c5679c0fd200c6ccd132ae8b47edc7a41e8ec3430c09835fdb",
+          "excerpt": "try:c.run(0x1001f3b0)"
+        }
+      ],
+      "description": "Edge/edge friction coordinates and contact difference; not a general polygon/polygon top-level entry.",
+      "name_origin": "analyst_label_not_original_symbol",
+      "signature_status": "unrecovered",
+      "entry_bytes_hex": "558bec83e4f881ec9c010000538b5d10",
+      "previous_analyst_labels": [
+        "polyhedron_contact_geometry"
+      ]
+    },
+    {
+      "address": "0x1001f860",
+      "name": "contact_refresh_geometry",
+      "confidence": "observed",
+      "evidence": [
+        {
+          "path": "local/tools/reference/original-game/debug-retail-box-geometry.py",
+          "locator": "0x1001f860",
+          "recorded_source_sha256": "75df467016fbca3b42dd7803efc1bfd273bf98c34e2230607d60fc77b7fe25d2",
+          "excerpt": "try:c.run(0x1001f860)"
+        }
+      ],
+      "description": "Refresh contact point, normal and tangent geometry from captured native objects.",
+      "name_origin": "analyst_label_not_original_symbol",
+      "signature_status": "unrecovered",
+      "entry_bytes_hex": "558bec83e4f881ecb800000053555657"
+    },
+    {
+      "address": "0x10022ed0",
+      "name": "impact_response_solve",
+      "confidence": "observed",
+      "evidence": [
+        {
+          "path": "local/tools/reference/original-game/debug-retail-box-impact.py",
+          "locator": "0x10022ed0",
+          "recorded_source_sha256": "3cfe3627e147c86e728b074baf41dd21d8f23e7b8370bd95a699de8e1c6cef20",
+          "excerpt": "cpu.run(0x10022ed0,{0x100232c4})"
+        }
+      ],
+      "description": "Impact-system impulse iteration, restitution and rescue response.",
+      "name_origin": "analyst_label_not_original_symbol",
+      "signature_status": "unrecovered",
+      "pseudocode": {
+        "kind": "analyst_dataflow_summary_not_decompiler_output",
+        "confidence": "working_summary",
+        "steps": [
+          "Build the two-core impact response from contact geometry, relative speed and inverse mass/inertia.",
+          "For a sufficiently small approach speed, take the rescue-response path.",
+          "Otherwise calculate the impulse increment and iterate pushes while approach speed remains positive, up to the native iteration limit.",
+          "Use the restitution/conservation result and remaining speed for the give-back correction when the limit was not reached.",
+          "Preserve native iteration count, side order, rescue parameters and each floating-point store boundary.",
+          "Commit into cores through the separate impact_commit_velocities entry; an impulse-system temporary is not the published core velocity."
+        ]
+      },
+      "entry_bytes_hex": "558bec83e4f883ec24db451053568bf1"
+    },
+    {
+      "address": "0x10023680",
+      "name": "impact_commit_velocities",
+      "confidence": "observed",
+      "evidence": [
+        {
+          "path": "local/tools/reference/original-game/debug-retail-impact-commit.py",
+          "locator": "0x10023680",
+          "recorded_source_sha256": "28045247569e0c0d44d4c764cbd5ed39e92c16375be97daa7c80b0dbf66098c8",
+          "excerpt": "c.run(0x10023680,{0})"
+        }
+      ],
+      "description": "Select impact confirmation versus one-sided delay; updates impact counters and calls confirm_impact/delay_of_impact. Not an unconditional two-core velocity copy.",
+      "name_origin": "analyst_label_not_original_symbol",
+      "signature_status": "unrecovered",
+      "entry_bytes_hex": "83ec50ba0100000053568bf1578b8600"
+    },
+    {
+      "address": "0x1002b370",
+      "name": "sphere_face_feature_event",
+      "confidence": "observed",
+      "evidence": [
+        {
+          "path": "local/tools/reference/original-game/diagnose-sphere-feature-event.py",
+          "locator": "0x1002b370",
+          "recorded_source_sha256": "f9db7dab99e1afaf49d5aaf79981417b198817b43a1b27a493ab3fff2e929b06",
+          "excerpt": "try:c.run(0x1002b370 if a.face else 0x1002d000)"
+        }
+      ],
+      "description": "Sphere/face continuous feature-event prediction.",
+      "name_origin": "analyst_label_not_original_symbol",
+      "signature_status": "unrecovered",
+      "entry_bytes_hex": "558bec83e4f8b870160000e830570300"
+    },
+    {
+      "address": "0x1002d000",
+      "name": "sphere_edge_feature_event",
+      "confidence": "observed",
+      "evidence": [
+        {
+          "path": "local/tools/reference/original-game/diagnose-sphere-edge-event.py",
+          "locator": "0x1002d000",
+          "recorded_source_sha256": "99eff7a4d48eabd475ce7496e4d4d913053ed1b0878fac39c173e8adcb53aa3e",
+          "excerpt": "try:c.run(0x1002d000)"
+        }
+      ],
+      "description": "Sphere/edge continuous feature-event prediction.",
+      "name_origin": "analyst_label_not_original_symbol",
+      "signature_status": "unrecovered",
+      "entry_bytes_hex": "558bec83e4f8b81c170000e8a03a0300"
+    },
+    {
+      "address": "0x1002b530",
+      "name": "polyhedron_event_separation",
+      "confidence": "observed",
+      "evidence": [
+        {
+          "path": "local/tools/reference/original-game/debug-retail-ccd-samples.py",
+          "locator": "0x1002b530",
+          "recorded_source_sha256": "0f81ae2d6ae254289ddd7991dcfb62240e56802310dea9e2db60864aa3845ddf",
+          "excerpt": "c.run(0x1002b530);native=float(c.fp[0]);count+=1"
+        }
+      ],
+      "description": "Polygon/polygon separation helper used in event prediction.",
+      "name_origin": "analyst_label_not_original_symbol",
+      "signature_status": "unrecovered",
+      "entry_bytes_hex": "81eca8000000568bf18d84248c000000"
+    },
+    {
+      "address": "0x1002b690",
+      "name": "polyhedron_feature_event",
+      "confidence": "observed",
+      "evidence": [
+        {
+          "path": "local/tools/reference/original-game/debug-retail-convex-event.py",
+          "locator": "0x1002b690",
+          "recorded_source_sha256": "218d1ca88944c0b3993c0903667cf287df8da86a715c8bdd0fbbf8459cdcd7dc",
+          "excerpt": "try:c.run(0x1002b690)"
+        }
+      ],
+      "description": "Polygon/polygon continuous event prediction.",
+      "name_origin": "analyst_label_not_original_symbol",
+      "signature_status": "unrecovered",
+      "entry_bytes_hex": "558bec83e4f8b8f0170000e810540300"
+    },
+    {
+      "address": "0x10032350",
+      "name": "closest_point_point",
+      "confidence": "observed",
+      "evidence": [
+        {
+          "path": "local/tools/reference/original-game/debug-retail-complete-query-history.py",
+          "locator": "0x10032350",
+          "recorded_source_sha256": "1763da4870c11f1b7a8889568074bee55fd34cfb650cfc9b11ef05052c3da16a",
+          "excerpt": "entry={(0,0):0x10032350,(0,1):0x10032da0,(0,2):0x10030c60,(1,1):0x10031440}[tuple(kinds)]"
+        }
+      ],
+      "description": "Closest-feature dispatch for feature kinds (0,0).",
+      "name_origin": "analyst_label_not_original_symbol",
+      "signature_status": "unrecovered",
+      "pseudocode": {
+        "kind": "analyst_dataflow_summary_not_decompiler_output",
+        "confidence": "working_summary",
+        "steps": [
+          "Load two stored closest features from their compact ledges and cached object poses.",
+          "Evaluate the point/point feature region and its neighboring Voronoi regions.",
+          "Update the retained feature pair when a neighboring edge or face is closer.",
+          "Continue through native feature-dispatch transitions until the query terminates; retain its history for the next event."
+        ]
+      },
+      "entry_bytes_hex": "558bec83e4f881ecfc00000053568bf1"
+    },
+    {
+      "address": "0x10032da0",
+      "name": "closest_point_edge",
+      "confidence": "observed",
+      "evidence": [
+        {
+          "path": "local/tools/reference/original-game/debug-retail-complete-query-history.py",
+          "locator": "0x10032da0",
+          "recorded_source_sha256": "1763da4870c11f1b7a8889568074bee55fd34cfb650cfc9b11ef05052c3da16a",
+          "excerpt": "entry={(0,0):0x10032350,(0,1):0x10032da0,(0,2):0x10030c60,(1,1):0x10031440}[tuple(kinds)]"
+        }
+      ],
+      "description": "Closest-feature dispatch for feature kinds (0,1).",
+      "name_origin": "analyst_label_not_original_symbol",
+      "signature_status": "unrecovered",
+      "entry_bytes_hex": "83ec288d44240853558b6c243c568b74"
+    },
+    {
+      "address": "0x10030c60",
+      "name": "closest_point_face",
+      "confidence": "observed",
+      "evidence": [
+        {
+          "path": "local/tools/reference/original-game/debug-retail-complete-query-history.py",
+          "locator": "0x10030c60",
+          "recorded_source_sha256": "1763da4870c11f1b7a8889568074bee55fd34cfb650cfc9b11ef05052c3da16a",
+          "excerpt": "entry={(0,0):0x10032350,(0,1):0x10032da0,(0,2):0x10030c60,(1,1):0x10031440}[tuple(kinds)]"
+        }
+      ],
+      "description": "Closest-feature dispatch for feature kinds (0,2).",
+      "name_origin": "analyst_label_not_original_symbol",
+      "signature_status": "unrecovered",
+      "entry_bytes_hex": "558bec83e4f883ec448b55085356578b"
+    },
+    {
+      "address": "0x10031440",
+      "name": "closest_edge_edge",
+      "confidence": "observed",
+      "evidence": [
+        {
+          "path": "local/tools/reference/original-game/debug-retail-complete-query-history.py",
+          "locator": "0x10031440",
+          "recorded_source_sha256": "1763da4870c11f1b7a8889568074bee55fd34cfb650cfc9b11ef05052c3da16a",
+          "excerpt": "entry={(0,0):0x10032350,(0,1):0x10032da0,(0,2):0x10030c60,(1,1):0x10031440}[tuple(kinds)]"
+        }
+      ],
+      "description": "Closest-feature dispatch for feature kinds (1,1).",
+      "name_origin": "analyst_label_not_original_symbol",
+      "signature_status": "unrecovered",
+      "entry_bytes_hex": "81ec2c010000538b9c2434010000558b"
+    },
+    {
+      "address": "0x10033e50",
+      "name": "normal_system_solve",
+      "confidence": "observed",
+      "evidence": [
+        {
+          "path": "local/tools/reference/original-game/debug-retail-normal-three.py",
+          "locator": "0x10033e50",
+          "recorded_source_sha256": "f48f7e96eaceb688b47367f4283ab3de342777d7c88d01de87c2ef8365c15756",
+          "excerpt": "c.hook=hook;c.run(0x10033e50)"
+        }
+      ],
+      "description": "Small normal constraint system solver; captures output, matrix and RHS.",
+      "name_origin": "analyst_label_not_original_symbol",
+      "signature_status": "unrecovered",
+      "entry_bytes_hex": "568bf1e8280100008bcee8d10100005e"
+    },
+    {
+      "address": "0x1003b8e0",
+      "name": "compact_surface_centroid",
+      "confidence": "inferred",
+      "evidence": [
+        {
+          "path": "ballance-core/src/backend/world/mass.rs",
+          "locator": "0x1003b8e0",
+          "recorded_source_sha256": "e532c63213483d953435564a512d39e65ccec610399414f1fab1cede904148c8",
+          "excerpt": "/// 0x1003b8e0 (centroid) and 0x1003b550/0x1003bb20 (axis projections)."
+        }
+      ],
+      "description": "Accumulate mass-center integrals for one compact triangle; the whole-surface driver is separate.",
+      "name_origin": "analyst_label_not_original_symbol",
+      "signature_status": "unrecovered",
+      "entry_bytes_hex": "558bec83e4f883ec348b450c5356578d"
+    },
+    {
+      "address": "0x1003b550",
+      "name": "compact_surface_axis_projection_a",
+      "confidence": "inferred",
+      "evidence": [
+        {
+          "path": "ballance-core/src/backend/world/mass.rs",
+          "locator": "0x1003b550",
+          "recorded_source_sha256": "e532c63213483d953435564a512d39e65ccec610399414f1fab1cede904148c8",
+          "excerpt": "/// 0x1003b8e0 (centroid) and 0x1003b550/0x1003bb20 (axis projections)."
+        }
+      ],
+      "description": "Axis projection used by original surface inertia construction.",
+      "name_origin": "analyst_label_not_original_symbol",
+      "signature_status": "unrecovered",
+      "entry_bytes_hex": "558bec83e4f881ecbc0000008b450c89"
+    },
+    {
+      "address": "0x1003bb20",
+      "name": "compact_surface_axis_projection_b",
+      "confidence": "inferred",
+      "evidence": [
+        {
+          "path": "ballance-core/src/backend/world/mass.rs",
+          "locator": "0x1003bb20",
+          "recorded_source_sha256": "e532c63213483d953435564a512d39e65ccec610399414f1fab1cede904148c8",
+          "excerpt": "/// 0x1003b8e0 (centroid) and 0x1003b550/0x1003bb20 (axis projections)."
+        }
+      ],
+      "description": "Axis projection used by original surface inertia construction.",
+      "name_origin": "analyst_label_not_original_symbol",
+      "signature_status": "unrecovered",
+      "entry_bytes_hex": "83ec208b4424348d4c240050e8dff9ff"
+    }
+  ],
+  "structures": [
+    {
+      "name": "RetailCore",
+      "captured_bytes": 768,
+      "sizeof_verified": false,
+      "confidence": "observed_layout",
+      "fields": [
+        {
+          "name": "flags",
+          "offset": 0,
+          "type": "u32",
+          "count": 1,
+          "masks": {
+            "physical_unmoveable": 12
+          }
+        },
+        {
+          "name": "upper_limit_radius",
+          "offset": 4,
+          "type": "f32",
+          "count": 1,
+          "confidence": "binary_layout",
+          "evidence": "0x1000d716/0x1000d719 scale quaternion movement estimate by radius twice; nearby typed layout names +4 upper_limit_radius."
+        },
+        {
+          "name": "environment_ptr",
+          "offset": 12,
+          "type": "ptr32",
+          "count": 1
+        },
+        {
+          "name": "inertia",
+          "offset": 20,
+          "type": "f32",
+          "count": 3
+        },
+        {
+          "name": "mass",
+          "offset": 32,
+          "type": "f32",
+          "count": 1
+        },
+        {
+          "name": "angular_damping",
+          "offset": 36,
+          "type": "f32",
+          "count": 3,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "inverse_inertia",
+          "offset": 52,
+          "type": "f32",
+          "count": 3
+        },
+        {
+          "name": "inverse_mass",
+          "offset": 64,
+          "type": "f32",
+          "count": 1
+        },
+        {
+          "name": "linear_damping",
+          "offset": 68,
+          "type": "f32",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "movement_state",
+          "offset": 96,
+          "type": "u8",
+          "count": 1,
+          "values": {
+            "moving": 1,
+            "slow": 2,
+            "calm": 3,
+            "not_simulated": 8,
+            "static_phantom": 9,
+            "static": 16
+          }
+        },
+        {
+          "name": "last_psi_time",
+          "offset": 104,
+          "type": "f64",
+          "count": 1
+        },
+        {
+          "name": "inverse_interpolation_duration",
+          "offset": 112,
+          "type": "f32",
+          "count": 1
+        },
+        {
+          "name": "angular_velocity_change_core",
+          "offset": 116,
+          "type": "f32",
+          "count": 3
+        },
+        {
+          "name": "velocity_change",
+          "offset": 132,
+          "type": "f32",
+          "count": 3
+        },
+        {
+          "name": "angular_velocity_core",
+          "offset": 148,
+          "type": "f32",
+          "count": 3
+        },
+        {
+          "name": "velocity",
+          "offset": 164,
+          "type": "f32",
+          "count": 3
+        },
+        {
+          "name": "last_psi_position",
+          "offset": 184,
+          "type": "f64",
+          "count": 3
+        },
+        {
+          "name": "interpolation_velocity",
+          "offset": 216,
+          "type": "f32",
+          "count": 3
+        },
+        {
+          "name": "last_psi_orientation",
+          "offset": 232,
+          "type": "f64",
+          "count": 4
+        },
+        {
+          "name": "next_psi_orientation",
+          "offset": 264,
+          "type": "f64",
+          "count": 4
+        },
+        {
+          "name": "last_psi_matrix",
+          "offset": 296,
+          "type": "f64",
+          "count": 9,
+          "shape": [
+            3,
+            3
+          ],
+          "row_stride": 32
+        },
+        {
+          "name": "last_psi_matrix_position",
+          "offset": 392,
+          "type": "f64",
+          "count": 3,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "controller_vector",
+          "offset": 456,
+          "type": "u8",
+          "count": 8,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "merged_core_ptr",
+          "offset": 464,
+          "type": "ptr32",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "simulation_unit_ptr",
+          "offset": 468,
+          "type": "ptr32",
+          "count": 1
+        },
+        {
+          "name": "movement_reference_times",
+          "offset": 472,
+          "type": "f64",
+          "count": 2
+        },
+        {
+          "name": "short_calm_quaternion",
+          "offset": 488,
+          "type": "f32",
+          "count": 4,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "long_calm_quaternion",
+          "offset": 504,
+          "type": "f32",
+          "count": 4,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "short_calm_position",
+          "offset": 520,
+          "type": "f32",
+          "count": 3,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "long_calm_position",
+          "offset": 536,
+          "type": "f32",
+          "count": 3,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "union_find_father_ptr",
+          "offset": 552,
+          "type": "ptr32",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "old_sync_info_ptr",
+          "offset": 556,
+          "type": "ptr32",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "last_mindist_event_code",
+          "offset": 560,
+          "type": "i32",
+          "count": 1,
+          "confidence": "binary_layout"
+        }
+      ],
+      "evidence": [
+        "local/tools/reference/original-game/decode-cores.py",
+        "local/tools/reference/original-game/capture-world.h",
+        "local/tools/reference/original-game/movement-clock.py"
+      ],
+      "retail_allocation_bytes": 568,
+      "allocation_evidence": "Real_Object constructor: 0x1000975c PUSH 0x238, allocator call and Core construction."
+    },
+    {
+      "name": "RetailRealObject",
+      "captured_bytes": 192,
+      "sizeof_verified": false,
+      "confidence": "observed_layout",
+      "fields": [
+        {
+          "name": "object_type",
+          "offset": 4,
+          "type": "u32",
+          "count": 1,
+          "values": {
+            "polyhedron": 2,
+            "ball": 3
+          }
+        },
+        {
+          "name": "environment_ptr",
+          "offset": 24,
+          "type": "ptr32",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "friction_synapse_head_ptr",
+          "offset": 40,
+          "type": "ptr32",
+          "count": 1
+        },
+        {
+          "name": "object_to_core_quaternion_ptr",
+          "offset": 44,
+          "type": "ptr32",
+          "count": 1
+        },
+        {
+          "name": "cache_object_ptr",
+          "offset": 64,
+          "type": "ptr32",
+          "count": 1
+        },
+        {
+          "name": "material_ptr",
+          "offset": 152,
+          "type": "ptr32",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "physical_core_ptr",
+          "offset": 164,
+          "type": "ptr32",
+          "count": 1
+        },
+        {
+          "name": "friction_core_ptr",
+          "offset": 168,
+          "type": "ptr32",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "client_data_ptr",
+          "offset": 176,
+          "type": "ptr32",
+          "count": 1,
+          "confidence": "binary_layout"
+        }
+      ],
+      "evidence": [
+        "local/tools/reference/original-game/capture-world.h"
+      ]
+    },
+    {
+      "name": "RetailContactPoint",
+      "captured_bytes": 144,
+      "sizeof_verified": false,
+      "confidence": "observed_layout",
+      "fields": [
+        {
+          "name": "next_in_friction_ptr",
+          "offset": 0,
+          "type": "ptr32",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "previous_in_friction_ptr",
+          "offset": 4,
+          "type": "ptr32",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "synapse0",
+          "offset": 8,
+          "type": "u8",
+          "count": 20
+        },
+        {
+          "name": "synapse1",
+          "offset": 28,
+          "type": "u8",
+          "count": 20
+        },
+        {
+          "name": "inverse_worst_mass",
+          "offset": 48,
+          "type": "f32",
+          "count": 1
+        },
+        {
+          "name": "two_friction_values",
+          "offset": 52,
+          "type": "u8",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "friction_spans",
+          "offset": 56,
+          "type": "f32",
+          "count": 2
+        },
+        {
+          "name": "tmp_info_ptr",
+          "offset": 64,
+          "type": "ptr32",
+          "count": 1
+        },
+        {
+          "name": "friction",
+          "offset": 68,
+          "type": "f32",
+          "count": 1
+        },
+        {
+          "name": "integrated_destroyed_energy",
+          "offset": 72,
+          "type": "f32",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "inverse_triangle_determinant",
+          "offset": 76,
+          "type": "f32",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "old_dynamic_friction_energy",
+          "offset": 80,
+          "type": "f32",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "normal_pressure",
+          "offset": 84,
+          "type": "f32",
+          "count": 1
+        },
+        {
+          "name": "separation",
+          "offset": 88,
+          "type": "f32",
+          "count": 1
+        },
+        {
+          "name": "keeper_ramp",
+          "offset": 92,
+          "type": "i16",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "break_status",
+          "offset": 94,
+          "type": "u8",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "negative_pull_since",
+          "offset": 96,
+          "type": "i32",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "last_recalc_time",
+          "offset": 104,
+          "type": "f64",
+          "count": 1
+        },
+        {
+          "name": "friction_system_ptr",
+          "offset": 112,
+          "type": "ptr32",
+          "count": 1,
+          "confidence": "binary_layout"
+        }
+      ],
+      "evidence": [
+        "local/tools/reference/original-game/world-frame.py",
+        "local/tools/reference/original-game/capture-world.h",
+        "local/reports/ivp-diagnosis/physics-rt-disasm.txt: 0x1000b364 and contact factory 0x10020030"
+      ],
+      "retail_allocation_bytes": 120,
+      "notes": "The capture reads 0x90 bytes, but the retail contact factory allocates 0x78. Bytes at +0x78 and later are outside this allocation. The former last_point_world/outward_normal_world labels were invalid; +0x70 is a friction-system pointer."
+    },
+    {
+      "name": "RetailFrictionSynapse",
+      "captured_bytes": 20,
+      "sizeof_verified": false,
+      "confidence": "observed_layout",
+      "fields": [
+        {
+          "name": "next_ptr",
+          "offset": 0,
+          "type": "ptr32",
+          "count": 1
+        },
+        {
+          "name": "object_ptr",
+          "offset": 8,
+          "type": "ptr32",
+          "count": 1
+        },
+        {
+          "name": "contact_relative_offset",
+          "offset": 12,
+          "type": "i16",
+          "count": 1
+        },
+        {
+          "name": "compact_edge_ptr",
+          "offset": 16,
+          "type": "ptr32",
+          "count": 1
+        }
+      ],
+      "evidence": [
+        "local/tools/reference/original-game/capture-world.h"
+      ],
+      "notes": "Contact pointer is synapse address plus signed i16 at +12; a ball does not have a compact edge."
+    },
+    {
+      "name": "RetailTmpContactInfo",
+      "captured_bytes": 352,
+      "sizeof_verified": false,
+      "confidence": "observed_layout",
+      "fields": [
+        {
+          "name": "normal",
+          "offset": 0,
+          "type": "f32",
+          "count": 3
+        },
+        {
+          "name": "objects",
+          "offset": 16,
+          "type": "ptr32",
+          "count": 2,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "point_world",
+          "offset": 32,
+          "type": "f64",
+          "count": 3
+        },
+        {
+          "name": "materials",
+          "offset": 80,
+          "type": "ptr32",
+          "count": 2,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "index_in_friction_system",
+          "offset": 88,
+          "type": "i16",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "impacts_in_system",
+          "offset": 90,
+          "type": "i16",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "virtual_mass",
+          "offset": 112,
+          "type": "f32",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "inverse_virtual_mass",
+          "offset": 116,
+          "type": "f32",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "contact_cores",
+          "offset": 120,
+          "type": "ptr32",
+          "count": 2,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "tangent0",
+          "offset": 128,
+          "type": "f32",
+          "count": 3
+        },
+        {
+          "name": "tangent1",
+          "offset": 144,
+          "type": "f32",
+          "count": 3
+        },
+        {
+          "name": "point_core0",
+          "offset": 160,
+          "type": "f32",
+          "count": 3
+        },
+        {
+          "name": "point_core1",
+          "offset": 176,
+          "type": "f32",
+          "count": 3
+        },
+        {
+          "name": "cross0",
+          "offset": 192,
+          "type": "f32",
+          "count": 3
+        },
+        {
+          "name": "cross1",
+          "offset": 208,
+          "type": "f32",
+          "count": 3
+        }
+      ],
+      "evidence": [
+        "local/tools/reference/original-game/world-frame.py",
+        "local/tools/reference/original-game/debug-retail-box-tangent.py"
+      ],
+      "retail_allocation_bytes": 224,
+      "notes": "Allocated from Environment +0xb4 simulation-unit transaction memory by 0x1001f860. Lifetime ends with that unit memory transaction; capture extent 0x160 is not the object size."
+    },
+    {
+      "name": "RetailCacheObject",
+      "captured_bytes": 208,
+      "sizeof_verified": false,
+      "confidence": "observed_layout",
+      "fields": [
+        {
+          "name": "object_pose_matrix",
+          "offset": 48,
+          "type": "f64",
+          "count": 9,
+          "shape": [
+            3,
+            3
+          ],
+          "row_stride": 32
+        },
+        {
+          "name": "object_pose_position",
+          "offset": 144,
+          "type": "f64",
+          "count": 3
+        }
+      ],
+      "confidence_note": "Observed buffer use; field names describe the view, not recovered original symbols.",
+      "evidence": [
+        "local/tools/reference/original-game/debug-retail-box-tangent.py",
+        "local/tools/reference/original-game/debug-retail-complete-query-history.py"
+      ]
+    },
+    {
+      "name": "RetailPhysicsHashEntry",
+      "captured_bytes": 60,
+      "sizeof_verified": false,
+      "confidence": "observed_layout",
+      "fields": [
+        {
+          "name": "ck_object_id",
+          "offset": 0,
+          "type": "u32",
+          "count": 1
+        },
+        {
+          "name": "native_object_ptr",
+          "offset": 12,
+          "type": "ptr32",
+          "count": 1
+        },
+        {
+          "name": "next_entry_ptr",
+          "offset": 56,
+          "type": "ptr32",
+          "count": 1
+        }
+      ],
+      "evidence": [
+        "local/tools/reference/original-game/capture-world.h"
+      ]
+    },
+    {
+      "name": "RetailCompactLedge",
+      "captured_bytes": 16,
+      "sizeof_verified": false,
+      "confidence": "observed_layout",
+      "fields": [
+        {
+          "name": "points_relative_offset",
+          "offset": 0,
+          "type": "i32",
+          "count": 1
+        },
+        {
+          "name": "triangle_count",
+          "offset": 12,
+          "type": "i16",
+          "count": 1
+        }
+      ],
+      "evidence": [
+        "local/tools/reference/original-game/capture-world.h"
+      ]
+    },
+    {
+      "name": "RetailCompactTriangle",
+      "captured_bytes": 16,
+      "sizeof_verified": false,
+      "confidence": "observed_layout",
+      "fields": [
+        {
+          "name": "triangle_word",
+          "offset": 0,
+          "type": "u32",
+          "count": 1,
+          "masks": {
+            "index": 4095
+          }
+        },
+        {
+          "name": "edge_words",
+          "offset": 4,
+          "type": "u32",
+          "count": 3
+        }
+      ],
+      "evidence": [
+        "local/tools/reference/original-game/capture-world.h",
+        "local/tools/reference/original-game/debug-retail-complete-query-history.py"
+      ],
+      "notes": "Each edge word contains vertex u16 and packed relative opposite-edge information; detailed bit semantics require per-field verification."
+    },
+    {
+      "name": "WorldRecordHeader",
+      "captured_bytes": 24,
+      "sizeof_verified": false,
+      "confidence": "observed_layout",
+      "fields": [
+        {
+          "name": "process_sequence",
+          "offset": 0,
+          "type": "u32",
+          "count": 1
+        },
+        {
+          "name": "display_frame",
+          "offset": 4,
+          "type": "u32",
+          "count": 1
+        },
+        {
+          "name": "kind",
+          "offset": 8,
+          "type": "u32",
+          "count": 1
+        },
+        {
+          "name": "object_id",
+          "offset": 12,
+          "type": "u32",
+          "count": 1
+        },
+        {
+          "name": "key",
+          "offset": 16,
+          "type": "u32",
+          "count": 1
+        },
+        {
+          "name": "payload_bytes",
+          "offset": 20,
+          "type": "u32",
+          "count": 1
+        }
+      ],
+      "evidence": [
+        "local/tools/reference/original-game/capture-world.h"
+      ],
+      "notes": "Observer protocol, not a structure inside Physics_RT."
+    },
+    {
+      "name": "PhysicsMembershipRecord",
+      "captured_bytes": 12,
+      "sizeof_verified": false,
+      "confidence": "observed_layout",
+      "fields": [
+        {
+          "name": "hash_entry_ptr",
+          "offset": 0,
+          "type": "ptr32",
+          "count": 1
+        },
+        {
+          "name": "native_object_ptr",
+          "offset": 4,
+          "type": "ptr32",
+          "count": 1
+        },
+        {
+          "name": "bucket",
+          "offset": 8,
+          "type": "u32",
+          "count": 1
+        }
+      ],
+      "evidence": [
+        "local/tools/reference/original-game/capture-world.h"
+      ],
+      "notes": "Observer protocol; one record per physical member, every frame."
+    },
+    {
+      "name": "RetailTasPlaybackHeader",
+      "captured_bytes": 68,
+      "sizeof_verified": false,
+      "confidence": "observed_layout",
+      "fields": [
+        {
+          "name": "cursor",
+          "offset": 52,
+          "type": "u32",
+          "count": 1
+        },
+        {
+          "name": "input_begin_ptr",
+          "offset": 56,
+          "type": "ptr32",
+          "count": 1
+        },
+        {
+          "name": "input_end_ptr",
+          "offset": 60,
+          "type": "ptr32",
+          "count": 1
+        }
+      ],
+      "evidence": [
+        "local/tools/reference/original-game/capture-world.h"
+      ],
+      "notes": "TASSupport dependency view, not a structure inside Physics_RT."
+    },
+    {
+      "name": "RetailTimeManagerView",
+      "captured_bytes": 60,
+      "sizeof_verified": false,
+      "confidence": "observed_layout",
+      "fields": [
+        {
+          "name": "delta_ms",
+          "offset": 56,
+          "type": "f32",
+          "count": 1
+        }
+      ],
+      "evidence": [
+        "local/tools/reference/original-game/capture-reference.py"
+      ],
+      "notes": "CKTimeManager dependency view; captured extent is a minimum view, not object size."
+    },
+    {
+      "name": "RetailPhysicsManager",
+      "captured_bytes": 11488,
+      "sizeof_verified": false,
+      "confidence": "observed_layout",
+      "fields": [
+        {
+          "name": "environment_ptr",
+          "offset": 192,
+          "type": "ptr32",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "smoothed_host_dt_ms",
+          "offset": 200,
+          "type": "f32",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "scaled_simulation_dt",
+          "offset": 204,
+          "type": "f32",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "time_scale",
+          "offset": 208,
+          "type": "f32",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "body_buckets_begin_ptr",
+          "offset": 11480,
+          "type": "ptr32",
+          "count": 1
+        },
+        {
+          "name": "body_buckets_end_ptr",
+          "offset": 11484,
+          "type": "ptr32",
+          "count": 1
+        }
+      ],
+      "evidence": [
+        "local/tools/reference/original-game/capture-world.h"
+      ],
+      "notes": "The bucket array is an x86 pointer range; each bucket links RetailPhysicsHashEntry views."
+    },
+    {
+      "name": "RetailEnvironment",
+      "captured_bytes": 768,
+      "sizeof_verified": false,
+      "confidence": "observed_layout",
+      "fields": [
+        {
+          "name": "time_manager_ptr",
+          "offset": 4,
+          "type": "ptr32",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "sim_units_manager_ptr",
+          "offset": 8,
+          "type": "ptr32",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "cluster_manager_ptr",
+          "offset": 12,
+          "type": "ptr32",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "mindist_manager_ptr",
+          "offset": 16,
+          "type": "ptr32",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "performance_counter_ptr",
+          "offset": 40,
+          "type": "ptr32",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "freeze_check_dtime",
+          "offset": 152,
+          "type": "f32",
+          "count": 1,
+          "confidence": "binary_layout",
+          "evidence": "0x1000d737 loads the short calm timeout from Environment+0x98."
+        },
+        {
+          "name": "simulation_unit_memory_ptr",
+          "offset": 180,
+          "type": "ptr32",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "psi_seconds",
+          "offset": 192,
+          "type": "f64",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "inverse_psi_seconds",
+          "offset": 200,
+          "type": "f64",
+          "count": 1,
+          "confidence": "binary_layout",
+          "evidence": "local/tools/reference/original-game/debug-retail-rescue-inputs.py"
+        },
+        {
+          "name": "current_query_time",
+          "offset": 288,
+          "type": "f64",
+          "count": 1,
+          "confidence": "binary_layout",
+          "evidence": "local/tools/reference/original-game/debug-retail-convex-event.py"
+        },
+        {
+          "name": "next_psi_time",
+          "offset": 296,
+          "type": "f64",
+          "count": 1,
+          "confidence": "binary_layout",
+          "evidence": "local/tools/reference/original-game/debug-retail-convex-event.py"
+        },
+        {
+          "name": "last_psi_time",
+          "offset": 304,
+          "type": "f64",
+          "count": 1,
+          "confidence": "binary_layout",
+          "evidence": "0x1002f2de/0x1002f2e7 copies Environment current time before PSI queue rebase."
+        },
+        {
+          "name": "current_time_code",
+          "offset": 312,
+          "type": "i32",
+          "count": 1,
+          "confidence": "binary_layout"
+        },
+        {
+          "name": "movement_check_counter",
+          "offset": 320,
+          "type": "i16",
+          "count": 1,
+          "confidence": "observed_layout",
+          "evidence": "local/tools/reference/original-game/movement-clock.py"
+        },
+        {
+          "name": "state",
+          "offset": 324,
+          "type": "i32",
+          "count": 1,
+          "confidence": "binary_layout"
+        }
+      ],
+      "evidence": [
+        "local/tools/reference/original-game/capture-world.h",
+        "local/tools/reference/original-game/movement-clock.py"
+      ],
+      "notes": "PSI seconds at +0xc0 and reciprocal at +0xc8 are written by 0x10013240; current time +0x120 feeds simulate_dtime and movement references."
+    },
+    {
+      "name": "RetailUVector",
+      "captured_bytes": 8,
+      "sizeof_verified": false,
+      "view_kind": "minimum_analysis_view_not_capture",
+      "confidence": "binary_layout",
+      "fields": [
+        {
+          "name": "capacity",
+          "offset": 0,
+          "type": "u16",
+          "count": 1
+        },
+        {
+          "name": "length",
+          "offset": 2,
+          "type": "u16",
+          "count": 1
+        },
+        {
+          "name": "elements_ptr",
+          "offset": 4,
+          "type": "ptr32",
+          "count": 1
+        }
+      ],
+      "evidence": [
+        "local/reports/ivp-diagnosis/physics-rt-disasm.txt",
+        "local/research/physics-rt/physics-rt-symbols.json"
+      ],
+      "notes": "16-bit length/capacity and pointer storage. Inline backing storage, when present, belongs to the containing type."
+    },
+    {
+      "name": "RetailSimulationUnit",
+      "captured_bytes": 36,
+      "sizeof_verified": false,
+      "view_kind": "minimum_analysis_view_not_capture",
+      "confidence": "binary_layout",
+      "fields": [
+        {
+          "name": "movement_and_unit_flags",
+          "offset": 0,
+          "type": "u32",
+          "count": 1
+        },
+        {
+          "name": "previous_unit_ptr",
+          "offset": 4,
+          "type": "ptr32",
+          "count": 1
+        },
+        {
+          "name": "next_unit_ptr",
+          "offset": 8,
+          "type": "ptr32",
+          "count": 1
+        },
+        {
+          "name": "core_capacity",
+          "offset": 12,
+          "type": "u16",
+          "count": 1
+        },
+        {
+          "name": "core_count",
+          "offset": 14,
+          "type": "u16",
+          "count": 1
+        },
+        {
+          "name": "cores_ptr",
+          "offset": 16,
+          "type": "ptr32",
+          "count": 1
+        },
+        {
+          "name": "inline_cores",
+          "offset": 20,
+          "type": "ptr32",
+          "count": 2
+        },
+        {
+          "name": "controller_capacity",
+          "offset": 28,
+          "type": "u16",
+          "count": 1
+        },
+        {
+          "name": "controller_count",
+          "offset": 30,
+          "type": "u16",
+          "count": 1
+        },
+        {
+          "name": "controller_entries_ptr",
+          "offset": 32,
+          "type": "ptr32",
+          "count": 1
+        }
+      ],
+      "evidence": [
+        "local/reports/ivp-diagnosis/physics-rt-disasm.txt",
+        "local/research/physics-rt/physics-rt-symbols.json"
+      ],
+      "notes": "Simulation island with ordered cores and ordered controller-to-core lists; vectors are not STL vector layouts."
+    },
+    {
+      "name": "RetailFrictionSystem",
+      "captured_bytes": 80,
+      "sizeof_verified": false,
+      "view_kind": "minimum_analysis_view_not_capture",
+      "confidence": "binary_layout",
+      "fields": [
+        {
+          "name": "controller_vtable_ptr",
+          "offset": 0,
+          "type": "ptr32",
+          "count": 1
+        },
+        {
+          "name": "first_contact_ptr",
+          "offset": 32,
+          "type": "ptr32",
+          "count": 1
+        },
+        {
+          "name": "core_vector",
+          "offset": 36,
+          "type": "u8",
+          "count": 8
+        },
+        {
+          "name": "movable_core_vector",
+          "offset": 44,
+          "type": "u8",
+          "count": 8
+        },
+        {
+          "name": "core_pair_vector",
+          "offset": 52,
+          "type": "u8",
+          "count": 8
+        },
+        {
+          "name": "contact_count",
+          "offset": 62,
+          "type": "i16",
+          "count": 1
+        },
+        {
+          "name": "destroyed_energy_sum",
+          "offset": 72,
+          "type": "f64",
+          "count": 1
+        }
+      ],
+      "evidence": [
+        "local/reports/ivp-diagnosis/physics-rt-disasm.txt",
+        "local/research/physics-rt/physics-rt-symbols.json"
+      ],
+      "notes": "Persistent friction graph; unlike the per-unit temporary contact geometry."
+    },
+    {
+      "name": "RetailEventSim",
+      "captured_bytes": 24,
+      "sizeof_verified": false,
+      "view_kind": "minimum_analysis_view_not_capture",
+      "confidence": "binary_layout",
+      "fields": [
+        {
+          "name": "psi_seconds",
+          "offset": 0,
+          "type": "f64",
+          "count": 1
+        },
+        {
+          "name": "inverse_psi_seconds",
+          "offset": 8,
+          "type": "f64",
+          "count": 1
+        },
+        {
+          "name": "environment_ptr",
+          "offset": 16,
+          "type": "ptr32",
+          "count": 1
+        },
+        {
+          "name": "simulation_unit_ptr",
+          "offset": 20,
+          "type": "ptr32",
+          "count": 1
+        }
+      ],
+      "evidence": [
+        "local/reports/ivp-diagnosis/physics-rt-disasm.txt",
+        "local/research/physics-rt/physics-rt-symbols.json"
+      ],
+      "notes": "Manager builds one event payload; per-unit simulation sets its simulation_unit pointer."
+    },
+    {
+      "name": "RetailTimeManager",
+      "captured_bytes": 32,
+      "sizeof_verified": false,
+      "view_kind": "minimum_analysis_view_not_capture",
+      "confidence": "binary_layout",
+      "fields": [
+        {
+          "name": "event_manager_ptr",
+          "offset": 4,
+          "type": "ptr32",
+          "count": 1
+        },
+        {
+          "name": "event_queue_ptr",
+          "offset": 8,
+          "type": "ptr32",
+          "count": 1
+        },
+        {
+          "name": "psi_event_ptr",
+          "offset": 12,
+          "type": "ptr32",
+          "count": 1
+        },
+        {
+          "name": "last_time",
+          "offset": 16,
+          "type": "f64",
+          "count": 1
+        },
+        {
+          "name": "base_time",
+          "offset": 24,
+          "type": "f64",
+          "count": 1
+        }
+      ],
+      "evidence": [
+        "local/reports/ivp-diagnosis/physics-rt-disasm.txt",
+        "local/research/physics-rt/physics-rt-symbols.json"
+      ],
+      "notes": "Time event dispatch; its virtual event manager selects standard/variable-time processing."
+    },
+    {
+      "name": "RetailSimUnitsManager",
+      "captured_bytes": 432,
+      "sizeof_verified": false,
+      "view_kind": "minimum_analysis_view_not_capture",
+      "confidence": "binary_layout",
+      "fields": [
+        {
+          "name": "environment_ptr",
+          "offset": 0,
+          "type": "ptr32",
+          "count": 1
+        },
+        {
+          "name": "active_unit_slots",
+          "offset": 24,
+          "type": "ptr32",
+          "count": 100
+        },
+        {
+          "name": "still_slot_ptr",
+          "offset": 424,
+          "type": "ptr32",
+          "count": 1
+        }
+      ],
+      "evidence": [
+        "local/reports/ivp-diagnosis/physics-rt-disasm.txt: 0x100124c8 and 0x10011ef0",
+        "local/research/physics-rt/physics-rt-symbols.json"
+      ],
+      "notes": "The retained PSI traversal starts at slot 0 (+0x18); the inactive slot is separate. The remaining slots are storage, not proof they are all advanced in this build."
+    }
+  ],
+  "limitations": [
+    "Only curated semantic labels are named; unknown function candidates remain explicitly unnamed.",
+    "Compiler boundaries, original class names and complete C++ signatures are not recovered.",
+    "SDK sources assist interpretation; the pinned original DLL and captured results are the authority.",
+    "C views describe captured offsets, not a replacement SDK or ABI for another binary.",
+    "External symbol/type claims and reviewed instruction evidence are maintained separately in physics-rt-symbols.json and physics-rt-semantics.json."
+  ]
+}
