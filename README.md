@@ -1,4 +1,4 @@
-# Ballance TAS 优化工作区
+# Ballance TAS 优化的 Workspace
 
 用于研究原版 Ballance 的 TAS 工具、验证回放可重复性，以及逐步开展输入序列和路线优化。
 
@@ -9,12 +9,12 @@
 ## Rust workspace
 
 - `ballance-core/`：共享资源加载和模拟内核，提供 `Simulation::new`、`step` 与等价的 `step_batch`；每次消费一个原始 dt 的输入帧。
+- `ballance-physics/`：独立的刚体世界与求解器，提供碰撞、约束、物理时钟和外部 `PhysicsDriver` 接口。Core 将关卡操作转换为物理调用。 [物理模拟](docs/physics.md)
 - `ballance-runtime/`：编译关卡流程、图调度与规则。Level_01 的运行清单和程序在 [assets/runtime](assets/runtime/README.md)，Core 提供场景与物理宿主。
 - `ballance-client/`：播放器和 TAS Studio 共用的桌面客户端。由 `gui` feature 启用 Bevy 渲染、桌面窗口、设备输入、音频和场景快照交接。
 - [`ballance-player/`](ballance-player/README.md)：独立游戏播放器，管理游戏循环、菜单、设置和语言资源。编译时可选择原始 Virtools 行为图或 `ballance-runtime`。
-- `ballance-tas/`：TAS 回放驱动、时钟、录制编解码及轨迹对照工具。启用 `gui` 时通过 `ballance-client` 提供回放和编辑界面。
+- [`ballance-tas/`](ballance-tas/README.md)：TAS 回放驱动、时钟、录制编解码及轨迹对照工具。启用 `gui` 时通过 `ballance-client` 提供回放和编辑界面。
 - [`virtools-runtime/`](virtools-runtime/README.md)：通用 NMO/CMO 解析、对象上下文和行为图执行。core 单向依赖它，输入和额外节点通过宿主接口接入；没有 TAS、GUI 或物理求解器依赖。目前仍是执行子集。
-- GUI 使用 Bevy 和 egui，支持 Vulkan、Apple Silicon 原生 Metal；渲染、文件选择与实时设备采集留在应用层。
 
 ## 使用
 
@@ -63,43 +63,67 @@ cargo run -p ballance-tas --release --offline --bin ballance-tas -- \
 
 ## 原生 GUI
 
+| Crate | 职责 |
+| --- | --- |
+| `ballance-client` | 共享桌面库，负责窗口、场景渲染、设备输入、音频和快照交接。Player 默认启用客户端的 `gui`，TAS Studio 通过 TAS 的 `gui` feature 启用它。 [客户端文档](ballance-client/README.md) |
+| `ballance-player` | 自由游玩的桌面入口，管理游戏循环、主菜单、选关、设置和语言。 [播放器文档](ballance-player/README.md) |
+| `ballance-tas` | 管理录制、回放时钟和逐帧执行。启用 `gui` 后可从 `ballance-tas-gui` 打开 TAS Studio，回放、观察和编辑录制。 [Studio 使用指南](ballance-tas/README.md) |
+
+Player 把实时设备输入交给 Core。TAS Studio 在工作线程按录制推进 Core，客户端读取场景快照并接收有序事件。默认 TAS 命令行仅启用无界面功能，依赖树中没有 `ballance-client` 或图形库。
+
+### 启动 Player
+
+从仓库根目录运行。Player 会查找 `assets`，打开主菜单后即可选关。
+
 ```bash
-# Vulkan
-cargo run -p ballance-tas --release --features gui --bin ballance-tas-gui
-# Apple Silicon 直接使用 Metal
-cargo run -p ballance-tas --release --features gui --bin ballance-tas-gui -- --renderer metal
-# 打开指定录制与关卡
-cargo run -p ballance-tas --release --features gui --bin ballance-tas-gui -- --renderer metal --tas fixtures/tas/SR01_e51759cef1e6.tas --level 1
-# 播放指定 TAS
-cargo run -p ballance-tas --release --features gui --bin ballance-tas-gui -- --renderer metal --tas fixtures/tas/HS01_37c3b04d633b.tas --play
-# 用原生关卡规则播放 Level_01（当前仓库提供这一关的原生资产）
-cargo run -p ballance-tas --release --features gui --bin ballance-tas-gui -- --renderer metal --ballance-runtime --tas fixtures/tas/SR01_e51759cef1e6.tas --play
+# 默认使用原版 Virtools 行为图
+cargo run -p ballance-player --release
+
+# 使用 ballance-runtime 的关卡规则和场景包
+cargo run -p ballance-player --release --features ballance-runtime
 ```
 
-界面提供 13 关原始资源预览、录制库、播放/暂停、逐帧推进、倍速和帧跳转，并显示输入、球状态及关卡事件。材质使用原始环境色、漫反射、高光与自发光的顶点光照，天空使用各关资源指定的五面纹理和独立投影。回退通过新建模拟并重新执行输入实现。库中的关卡信息来自清单；外部 `.tas` 没有内嵌关卡，需要自行选择。
+两种模式共用 Core 的 Rust 物理。仓库目前提供 Level_01 的原生规则包，其余关卡可用默认的 Virtools 模式游玩。 [原生关卡资产](assets/runtime/README.md)
 
-TAS Studio 在独立线程运行 Core 的脚本和物理。关卡加载回调触发后，按录制的时长和按键状态逐帧执行。GUI 从工作线程接收最新场景快照，并按顺序读取检查点、暂停等一过性事件。模拟步较慢时，界面和自由相机继续使用最后一份快照。重播或回退会复用本次打开录制后采集的启动时长。
+### 启动 TAS Studio
 
-F5 播放，F6 暂停，F7 单步。回放可使用游戏相机，也可以在场景内左键拖动平移、右键拖动旋转、滚轮缩放。Home 取消跟随并回到关卡起点。观察面板显示球的位置、速度、角速度和运行事件。底部虚拟键盘显示回放输入，重建跳转时音频静音。
+```bash
+# 打开 Studio，默认使用 Vulkan
+cargo run -p ballance-tas --release --features gui --bin ballance-tas-gui
 
-用 **New TAS** 新建录制，或打开已有文件后进入 **Edit TAS**。在 **Input** 输入编号或拖动时间轴即可跳帧，编号 0 表示第一帧执行前，编号 1 表示第一帧执行后。编辑时点击虚拟按键或按实体键可切换该输入帧的按键，也可修改帧时长、插入空白帧、复制或删除帧。应用已执行帧的修改会重新回放到当前帧并更新 **Observation**。时间轴用黄色标出已回放的检查点，用紫色标出游戏内暂停区间。**Save** 保存到当前文件，**Save as…** 另存为标准 `.tas` 文件。新录制默认以一帧 60 Hz 空白输入开始。`.tas` 格式不包含关卡，打开编辑后的文件时可在界面里选择对应关卡。
+# 在 macOS 上使用 Metal
+cargo run -p ballance-tas --release --features gui --bin ballance-tas-gui -- --renderer metal
+```
 
-自由游玩使用独立的 `ballance-player`。
+可以在窗口中选取录制，也可以用 `--tas FILE` 打开文件并加 `--play` 立即播放。已收录的文件按内容匹配关卡，外部文件可在界面中选关或通过 `--level N` 指定初始关卡（1～13）。用 `--assets DIR` 可指定资源目录。Studio 默认执行 Virtools 行为图，用程序参数 `--ballance-runtime` 可切换到原生关卡规则。
 
-默认 CLI 的依赖图中没有 `ballance-client`、窗口或 GPU 库。GUI 的加载与运行错误显示在观察面板。原版运行时的实现及一致性边界仍以[一致性说明](docs/consistency.md)为准。
+```bash
+# 在 macOS 上用 Metal 和原生规则回放 Level_01
+cargo run -p ballance-tas --release --features gui --bin ballance-tas-gui -- \
+  --renderer metal --ballance-runtime --tas fixtures/tas/SR01_e51759cef1e6.tas --play
+```
 
-macOS 使用 Vulkan 时需安装 Vulkan Loader 与 MoltenVK；Homebrew 安装位置可这样传给程序：
+快捷键、跳帧和逐帧编辑见 [TAS Studio 使用指南](ballance-tas/README.md)。
+
+### 渲染框架和图形后端
+
+客户端使用 Bevy 管理窗口和 3D 渲染，以 egui 绘制界面并合成游戏视口。两款应用共用这条渲染路径。场景先绘制到离屏纹理，尺寸随视口的物理像素调整，Player 同时保持游戏画面的宽高比。客户端用自定义 WGSL 材质还原原版的顶点光照和纹理混合，天空单独绘制。
+
+| 应用 | 图形后端 |
+| --- | --- |
+| Player | macOS 使用 Metal，其他平台使用 Vulkan。 |
+| TAS Studio | 默认使用 Vulkan，可用 `--renderer vulkan` 显式指定，在 macOS 上可用 `--renderer metal`。 |
+
+Bevy 通过 wgpu 使用选定的图形后端。日常在 macOS 上可直接使用 Metal，需要走 Vulkan 时可通过 Vulkan Loader 和 MoltenVK 运行。图形后端选项和关卡运行时选项可独立使用。 [MoltenVK](https://github.com/KhronosGroup/MoltenVK) · [Vulkan Loader 配置](https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderDriverInterface.md)
+
+在 macOS 上使用 Homebrew 配置 Vulkan。 [Vulkan Loader 软件包](https://formulae.brew.sh/formula/vulkan-loader) · [MoltenVK 安装路径](https://github.com/Homebrew/homebrew-core/blob/HEAD/Formula/m/molten-vk.rb)
 
 ```bash
 brew install vulkan-loader molten-vk
-DYLD_LIBRARY_PATH="$(brew --prefix)/lib" \
-VK_DRIVER_FILES="$(brew --prefix)/etc/vulkan/icd.d/MoltenVK_icd.json" \
-cargo run -p ballance-tas --release --features gui --bin ballance-tas-gui
+DYLD_LIBRARY_PATH="$(brew --prefix vulkan-loader)/lib" \
+VK_DRIVER_FILES="$(brew --prefix molten-vk)/etc/vulkan/icd.d/MoltenVK_icd.json" \
+cargo run -p ballance-tas --release --features gui --bin ballance-tas-gui -- --renderer vulkan
 ```
-
-`--screenshot FILE.png --exit-after-screenshot` 可保存渲染验证截图后自动退出；搭配 `--tas FILE --screenshot-frame 900` 可重建并暂停到指定输入帧后截图。
-
-排查回放掉帧时，可在启动参数中加上 `--play --profile replay.jsonl`，并用 `--tas` 指定录制。程序从模拟启动后记录 90 秒的逐帧 CPU 墙钟耗时，包括模拟、场景同步、音频、渲染准备及提交等待。
 
 ## 文档
 
@@ -111,8 +135,6 @@ cargo run -p ballance-tas --release --features gui --bin ballance-tas-gui
 - [公开 TAS 输入集与来源](fixtures/tas/README.md)
 - [真实状态参考采集要求](fixtures/reference/README.md)
 - [模型、关卡资源与解码验证](fixtures/assets/README.md)
-
-- Git 仓库默认分支为 `main`；当前后端扩展尚未提交。
 
 ## Acknowledgements
 
