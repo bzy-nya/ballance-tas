@@ -1,7 +1,7 @@
 //! Contract checks for graph scheduling, not full original-game parity.
 use ballance_core::Result;
 use ballance_core::input::{InputFrame, InputState};
-use ballance_core::utility::DeltaTime;
+use ballance_core::physics::DeltaTime;
 use virtools_runtime::assets::{
     behavior::{Behavior, Link, Port},
     nmo::Object,

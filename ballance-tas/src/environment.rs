@@ -1,9 +1,9 @@
-//! Preserve the TAS environment entry point while Core prepares the resources.
+//! Reference environment and headless replay configuration.
 use ballance_core::{Result, SimulationConfig, resources::ResourcePack, runtime::GameplayRuntime};
 use std::path::Path;
 use virtools_runtime::system::{DisplayDriver, DisplayMode};
 
-pub use ballance_core::environment::{load, load_for_runtime};
+pub use ballance_core::resources::{load, load_for_runtime};
 
 /// Restore the startup inputs of the original Env_A Player.
 pub fn apply_reference_environment(

@@ -1,14 +1,11 @@
 //! Deterministic solver workloads independent of the behavior runtime.
 //! Run in release mode. Timers include advance and dynamic pose extraction;
 //! per-frame state hashing is deliberately outside them.
-use ballance_core::{
-    backend::{
-        BodyParameters, ForceController,
-        world::{
-            BodyDefinition, Material, PhysicsWorld, Shape, WorldConfig, collision::CollisionMesh,
-        },
+use ballance_core::physics::{
+    BodyParameters, DeltaTime, ForceController,
+    world::{
+        BodyDefinition, Material, PhysicsWorld, Shape, WorldConfig, collision::CollisionMesh,
     },
-    utility::DeltaTime,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -117,14 +114,14 @@ fn main() {
         let target = if kind == "sphere" { 2 } else { 3 };
         for _ in 0..count {
             world.wake(target).unwrap();
-            let old = world.clock.psi_steps;
+            let old = world.progress().psi_steps;
             let start = Instant::now();
             world.advance(dt).unwrap();
             for b in world.bodies().filter(|b| !b.fixed) {
                 std::hint::black_box(b.matrix());
             }
             elapsed += start.elapsed();
-            psi += world.clock.psi_steps - old;
+            psi += world.progress().psi_steps - old;
             active += world.bodies().filter(|b| !b.fixed && !b.sleeping).count();
             contacts += world.contacts().count();
             for b in world.bodies() {

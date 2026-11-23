@@ -128,7 +128,7 @@ impl PlayerApp {
                     },
                 )
             } else {
-                ballance_core::environment::load_for_runtime(&root, b"..", level, runtime)?
+                ballance_core::resources::load_for_runtime(&root, b"..", level, runtime)?
             };
             if let Some(mut guest) = guest {
                 // Preserve live guest settings and database values while

@@ -1,8 +1,8 @@
 //! Main Session path, real installed resources and device inputs. These tests
 //! prove flow coverage, independently of original-game trajectory parity.
 use ballance_core::{
-    Simulation, SimulationConfig, input::InputFrame, observation::LevelPhase,
-    resources::ResourcePack, utility::DeltaTime,
+    Simulation, SimulationConfig, input::InputFrame, observation::LevelPhase, physics::DeltaTime,
+    resources::ResourcePack,
 };
 use ballance_tas::compat::{BmlCompatibility, sr_timer::SrTimerVersion};
 use std::{path::Path, sync::OnceLock};

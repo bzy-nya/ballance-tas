@@ -1,4 +1,4 @@
-use ballance_core::backend::level::definition::LevelData;
+use ballance_core::level::definition::LevelData;
 use ballance_core::simulation::ExtraRewardMode;
 use ballance_core::{resources::ResourcePack, runtime::GameplayRuntime, tas_support::PlayMinionMode};
 use std::io::Write;
@@ -81,7 +81,7 @@ pub(super) fn replay(
                 writeln!(
                     w,
                     "{frame},{game_frame},{elapsed},{},{},true,{},{},{},{},{},{}",
-                    simulation.physics_world().clock.time_seconds,
+                    simulation.physics_world().progress().time_seconds,
                     movie.frames()[frame].keys.0,
                     ball.position[0],
                     ball.position[1],
@@ -94,7 +94,7 @@ pub(super) fn replay(
                 writeln!(
                     w,
                     "{frame},{game_frame},{elapsed},{},{},false,,,,,,",
-                    simulation.physics_world().clock.time_seconds,
+                    simulation.physics_world().progress().time_seconds,
                     movie.frames()[frame].keys.0
                 )?;
             }
@@ -114,7 +114,7 @@ pub(super) fn replay(
     println!(
         "{}",
         serde_json::to_string_pretty(
-            &serde_json::json!({"success":success,"startup_frames":startup_frames,"sr_timer":simulation.hooks().timer_state(),"level":level,"tas":tas,"frames":frames,"input_ms":elapsed,"physics_s":simulation.physics_world().clock.time_seconds,"status":format!("{status:?}"),"ball":last,"load_ms":load_ms,"reset_ms":reset_ms,"host_ms":start.elapsed().as_secs_f64()*1000.0,"gameplay_runtime":gameplay,"gameplay_runtime_stats":simulation.gameplay_runtime_stats(),"play_minion_mode":play_minion,"rewritten_play_minion_nodes":simulation.hooks().rewritten_play_minion_nodes(),"suppress_sound_instances":play_minion == PlayMinionMode::Intercept,"suppressed_sound_calls":simulation.hooks().suppressed_sound_calls(),"implementation":"functional contact world; original trajectory parity not validated"})
+            &serde_json::json!({"success":success,"startup_frames":startup_frames,"sr_timer":simulation.hooks().timer_state(),"level":level,"tas":tas,"frames":frames,"input_ms":elapsed,"physics_s":simulation.physics_world().progress().time_seconds,"status":format!("{status:?}"),"ball":last,"load_ms":load_ms,"reset_ms":reset_ms,"host_ms":start.elapsed().as_secs_f64()*1000.0,"gameplay_runtime":gameplay,"gameplay_runtime_stats":simulation.gameplay_runtime_stats(),"play_minion_mode":play_minion,"rewritten_play_minion_nodes":simulation.hooks().rewritten_play_minion_nodes(),"suppress_sound_instances":play_minion == PlayMinionMode::Intercept,"suppressed_sound_calls":simulation.hooks().suppressed_sound_calls(),"implementation":"functional contact world; original trajectory parity not validated"})
         )?
     );
     Ok(success)

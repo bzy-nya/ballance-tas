@@ -473,15 +473,26 @@ dependencies = [
 name = "ballance-core"
 version = "0.1.0"
 dependencies = [
+ "ballance-physics",
  "ballance-runtime",
  "flate2",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
+ "virtools-runtime",
+]
+
+[[package]]
+name = "ballance-physics"
+version = "0.1.0"
+dependencies = [
  "libm",
  "rayon",
  "rustc_apfloat",
  "serde",
  "serde_json",
  "sha2",
- "virtools-runtime",
 ]
 
 [[package]]

@@ -1,4 +1,4 @@
-use ballance_core::backend::level::definition::LevelData;
+use ballance_core::level::definition::LevelData;
 use ballance_core::resources::ResourcePack;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};

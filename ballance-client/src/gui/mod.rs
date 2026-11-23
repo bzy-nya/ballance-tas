@@ -577,7 +577,7 @@ impl<R: ReplaySource> Gui<R> {
             .resource("Levelinit")
             .and_then(|init| {
                 p.pack.resource("Balls").and_then(|balls| {
-                    ballance_core::backend::level::definition::LevelData::read(
+                    ballance_core::level::definition::LevelData::read(
                         &level,
                         &init,
                         &balls,
@@ -1292,9 +1292,11 @@ mod tests {
     fn replay_at_16x_keeps_rendering_and_handling_input_while_physics_is_blocked() {
         use ballance_core::{
             Simulation,
-            backend::world::{DriverOutput, PhysicsDriver, WorldCommand},
+            physics::{
+                DeltaTime,
+                world::{DriverOutput, PhysicsDriver, WorldCommand},
+            },
             tas_support::{BmlCompatibility, sr_timer::SrTimerVersion},
-            utility::DeltaTime,
         };
         use std::sync::Mutex;
 
@@ -1307,7 +1309,11 @@ mod tests {
             fn name(&self) -> &str {
                 "stalled test solver"
             }
-            fn advance(&mut self, _: &[WorldCommand], _: f32) -> Result<DriverOutput> {
+            fn advance(
+                &mut self,
+                _: &[WorldCommand],
+                _: f32,
+            ) -> ballance_core::physics::Result<DriverOutput> {
                 self.steps += 1;
                 if self.steps == 40 {
                     self.entered.send(()).unwrap();
@@ -2016,7 +2022,7 @@ mod tests {
     fn check_recorded_game_camera(runtime: ballance_core::runtime::GameplayRuntime) {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
         let (pack, config) =
-            ballance_core::environment::load_for_runtime(&root, b"..", 1, runtime).unwrap();
+            ballance_core::resources::load_for_runtime(&root, b"..", 1, runtime).unwrap();
         let mut p = Player::new(pack, config).with_gameplay_runtime(runtime);
         p.movie = Some(
             Recording::decode(
@@ -2112,7 +2118,7 @@ mod tests {
     fn check_live_scene_submits_ball_reward_sprites(runtime: ballance_core::runtime::GameplayRuntime) {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
         let (pack, config) =
-            ballance_core::environment::load_for_runtime(&root, b"..", 1, runtime).unwrap();
+            ballance_core::resources::load_for_runtime(&root, b"..", 1, runtime).unwrap();
         let mut player = Player::new(pack, config)
             .with_gameplay_runtime(runtime)
             .with_replay_skip_opening()

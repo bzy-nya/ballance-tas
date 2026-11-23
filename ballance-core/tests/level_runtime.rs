@@ -32,12 +32,11 @@ fn main_path_loads_only_the_requested_entry_resource_without_selecting_a_level()
 #[test]
 fn explicit_lifecycle_separates_level_instancing_from_body_and_mechanism_activation() {
     use ballance_core::{
-        backend::{
-            BodyParameters,
+        input::InputFrame,
+        physics::{
+            BodyParameters, DeltaTime,
             world::{BallJoint, BodyDefinition, JointDefinition, JointKind, Material, Shape},
         },
-        input::InputFrame,
-        utility::DeltaTime,
     };
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
@@ -127,7 +126,7 @@ fn explicit_lifecycle_separates_level_instancing_from_body_and_mechanism_activat
 #[test]
 fn explicit_activation_reaches_the_core_hook_before_builtin_dispatch() {
     use ballance_core::{
-        Error, Result, input::InputFrame, simulation::SimulationHooks, utility::DeltaTime,
+        Error, Result, input::InputFrame, physics::DeltaTime, simulation::SimulationHooks,
     };
     use virtools_runtime::{
         behavior::{BlockContext, BlockResult},

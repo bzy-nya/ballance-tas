@@ -3,7 +3,7 @@ use crate::player::ReplaySource;
 use ballance_core::{
     Error, Result,
     input::{InputFrame, InputState},
-    utility::DeltaTime,
+    physics::DeltaTime,
 };
 use std::io::Read;
 
@@ -45,7 +45,7 @@ impl TestRecording {
                 .map(|bytes| {
                     let delta = f32::from_le_bytes(bytes[..4].try_into().unwrap());
                     Ok((
-                        DeltaTime::from_millis(delta)?,
+                        DeltaTime::from_millis(delta).map_err(|error| Error(error.0))?,
                         u32::from_le_bytes(bytes[4..].try_into().unwrap()),
                     ))
                 })

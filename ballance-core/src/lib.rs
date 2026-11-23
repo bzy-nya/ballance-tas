@@ -13,15 +13,15 @@
 //! let report = simulation.step_batch(inputs, |_| ControlFlow::Continue(()))?;
 //! # Ok(()) }
 //! ```
-pub mod backend;
-pub mod environment;
+mod error;
 pub mod input;
+pub mod level;
 pub mod observation;
 pub mod resources;
 pub mod runtime;
 pub mod simulation;
 pub mod tas_support;
-pub mod utility;
 
+pub use ballance_physics as physics;
+pub use error::{Error, Result};
 pub use simulation::{Simulation, SimulationConfig};
-pub use virtools_runtime::{Error, Result};

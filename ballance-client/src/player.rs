@@ -5,7 +5,7 @@ use ballance_core::runtime::GameplayRuntime;
 use ballance_core::{Simulation, input::InputState, tas_support::BmlCompatibility};
 use ballance_core::{SimulationConfig, observation::Observation, resources::ResourcePack};
 #[cfg(test)]
-use ballance_core::{input::InputFrame, utility::DeltaTime};
+use ballance_core::{input::InputFrame, physics::DeltaTime};
 #[cfg(any(feature = "gui", test))]
 use std::time::Duration;
 #[cfg(test)]

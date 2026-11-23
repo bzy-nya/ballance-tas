@@ -7,10 +7,10 @@ use ballance_tas::{
 use std::{io::Write, path::Path};
 
 fn contact_triangle(
-    world: &ballance_core::backend::world::PhysicsWorld,
-    c: &ballance_core::backend::world::Contact,
+    world: &ballance_core::physics::world::PhysicsWorld,
+    c: &ballance_core::physics::world::Contact,
 ) -> serde_json::Value {
-    use ballance_core::backend::world::Shape;
+    use ballance_core::physics::world::Shape;
     fn find(shape: &Shape, feature: u64) -> Option<[[f64; 3]; 3]> {
         match shape {
             Shape::TriangleMesh(mesh) | Shape::Convex(mesh) => {
@@ -216,7 +216,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
             writeln!(
                 trace,
                 "{}",
-                serde_json::json!({"movie_frame":frame,"physics_s":simulation.physics_world().clock.time_seconds,"observation":observation})
+                serde_json::json!({"movie_frame":frame,"physics_s":simulation.physics_world().progress().time_seconds,"observation":observation})
             )?;
         }
         last = observation.ball.clone();

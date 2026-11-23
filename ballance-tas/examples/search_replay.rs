@@ -105,7 +105,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let impacts: Vec<_> = world.collisions().iter().filter_map(|e| {
                     Some(json!([other(e.a, e.b)?, e.time_seconds, e.point, e.normal, e.relative_velocity]))
                 }).collect();
-                contact_trace.push(json!({"input":index, "psi":world.clock.psi_steps,
+                contact_trace.push(json!({"input":index, "psi":world.progress().psi_steps,
                     "ball":ball, "resources":resources, "contacts":contacts, "impacts":impacts}));
             }
             if finished {

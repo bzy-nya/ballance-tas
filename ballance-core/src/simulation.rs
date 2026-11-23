@@ -3,15 +3,14 @@ use std::{borrow::Borrow, ops::ControlFlow};
 
 use crate::{
     Error, Result,
-    backend::{
-        level::{host::LevelHost, observation::ObservationCache},
-        world::{
-            BodyDefinition, ConstraintId, JointDefinition, PhysicsDriver, PhysicsWorld, Spring,
-            WorldConfig,
-        },
-    },
+    error::physics_error,
     input::InputFrame,
-    observation::Observation,
+    level::host::LevelHost,
+    observation::{Observation, ObservationCache},
+    physics::world::{
+        BodyDefinition, ConstraintId, JointDefinition, PhysicsDriver, PhysicsWorld, Spring,
+        WorldConfig,
+    },
     resources::ResourcePack,
     runtime::{GameplayRuntimeStats, RuntimeIdentity},
 };
@@ -187,7 +186,7 @@ impl Simulation {
 }
 impl<H: SimulationHooks> Simulation<H> {
     pub fn with_hooks(resources: ResourcePack, config: SimulationConfig, hooks: H) -> Result<Self> {
-        let world = PhysicsWorld::new(config.physics.clone())?;
+        let world = PhysicsWorld::new(config.physics.clone()).map_err(physics_error)?;
         Self::with_world(
             resources,
             config,
@@ -205,7 +204,7 @@ impl<H: SimulationHooks> Simulation<H> {
         driver: Box<dyn PhysicsDriver>,
     ) -> Result<Self> {
         let name = driver.name().to_owned();
-        let world = PhysicsWorld::with_driver(config.physics.clone(), driver)?;
+        let world = PhysicsWorld::with_driver(config.physics.clone(), driver).map_err(physics_error)?;
         Self::with_world(resources, config, hooks, world, &name)
     }
     fn with_world(
@@ -216,7 +215,7 @@ impl<H: SimulationHooks> Simulation<H> {
         solver_name: &str,
     ) -> Result<Self> {
         hooks.prepare_resources(&mut resources)?;
-        world.inertia_cache = resources.inertia_cache.clone();
+        world.set_inertia_cache(resources.inertia_cache.clone());
         let rules = hooks.level_rules();
         let native_asset_hash = resources.rule_assets_sha256().map(str::to_owned);
         if rules.is_some() != native_asset_hash.is_some() {
@@ -439,11 +438,11 @@ impl<H: SimulationHooks> Simulation<H> {
     }
     pub fn add_constraint(&mut self, definition: JointDefinition) -> Result<ConstraintId> {
         self.check_valid()?;
-        self.physics.world.add_constraint(definition)
+        self.physics.world.add_constraint(definition).map_err(physics_error)
     }
     pub fn add_spring(&mut self, spring: Spring) -> Result<ConstraintId> {
         self.check_valid()?;
-        self.physics.world.add_spring(spring)
+        self.physics.world.add_spring(spring).map_err(physics_error)
     }
     pub fn remove_constraint(&mut self, id: ConstraintId) -> Result<()> {
         self.check_valid()?;

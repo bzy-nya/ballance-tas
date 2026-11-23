@@ -10,12 +10,13 @@ pub mod sr_timer;
 
 use crate::{
     Error, Result, Simulation,
+    error::physics_error,
     input::InputFrame,
     observation::{GameEvent, LevelPhase, Observation},
+    physics::DeltaTime,
     resources::ResourcePack,
     runtime::GameplayRuntime,
     simulation::{FrameContext, SimulationHooks},
-    utility::DeltaTime,
 };
 use ballance_runtime::level::{FramePlan, Phase};
 use ballance_runtime::rules::{Action, CounterEvent, LoadAction, Machine, State};
@@ -460,7 +461,7 @@ impl SimulationHooks for BmlCompatibility {
                 .take()
                 .map_or(std::time::Duration::ZERO, |start| start.elapsed());
         }
-        let delta = DeltaTime::from_millis(frame.input.delta_millis())?;
+        let delta = DeltaTime::from_millis(frame.input.delta_millis()).map_err(physics_error)?;
         self.plugin_process(frame)?;
         self.timer.on_hud_process(delta);
         Ok(())

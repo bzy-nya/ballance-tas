@@ -1,6 +1,6 @@
 //! Caller-side policy tests using synthetic resources, not game trajectories.
 use ballance_core::{
-    Simulation, SimulationConfig, input::InputFrame, resources::ResourcePack, utility::DeltaTime,
+    Simulation, SimulationConfig, input::InputFrame, physics::DeltaTime, resources::ResourcePack,
 };
 use ballance_tas::{
     compat::{BmlCompatibility, advance_to_tas_start, sr_timer::SrTimerVersion},

@@ -3,8 +3,8 @@ use ballance_core::{
     Result, Simulation,
     input::InputFrame,
     observation::Observation,
+    physics::DeltaTime,
     simulation::{FrameContext, SimulationHooks},
-    utility::DeltaTime,
 };
 use ballance_tas::compat::{BmlCompatibility, sr_timer::SrTimerVersion};
 use virtools_runtime::{

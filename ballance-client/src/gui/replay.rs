@@ -436,13 +436,13 @@ fn run_fixture<R: ReplaySource>(mut player: Player<R>, channel: Channel<R>) {
 mod tests {
     use super::*;
     use crate::test_recording::TestRecording;
-    use ballance_core::{input::InputFrame, utility::DeltaTime};
+    use ballance_core::{input::InputFrame, physics::DeltaTime};
     use std::time::{Duration, Instant};
 
     #[test]
     fn coalesced_level_snapshots_preserve_checkpoint_and_pause_events() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
-        let (pack, config) = ballance_core::environment::load(&root, b"..").unwrap();
+        let (pack, config) = ballance_core::resources::load(&root, b"..").unwrap();
         let mut movie = TestRecording::decode(include_bytes!(
             "../../../fixtures/tas/HS01_37c3b04d633b.tas"
         ))

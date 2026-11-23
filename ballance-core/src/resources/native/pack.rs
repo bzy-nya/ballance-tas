@@ -4,7 +4,7 @@ use super::{
     SceneEntry, SurfaceCache, SurfaceImage, assembly_for, bind_entries, geometry,
     variants::Variant,
 };
-use crate::{Error, Result, tas_support::events::EventImage};
+use crate::{Error, Result, error::physics_error, tas_support::events::EventImage};
 use flate2::{Compression, bufread::GzDecoder, write::GzEncoder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -407,7 +407,7 @@ pub(super) fn load(root: &Path, path: &Path, level: u8) -> Result<ResourcePack> 
         root: Some(root.to_owned()),
         native_sha256: Some(format!("{:x}", Sha256::digest(&bytes))),
         native_preparations: 0,
-        inertia_cache: Arc::new(InertiaCache::from_image(directory.inertia)?),
+        inertia_cache: Arc::new(InertiaCache::from_image(directory.inertia).map_err(physics_error)?),
         surface_cache: SurfaceCache::load(surfaces)?,
         _shared_catalog: Some(common),
     })

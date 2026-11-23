@@ -1,14 +1,13 @@
 //! Engine-frame contracts on fixed synthetic resource data, not game parity.
 use ballance_core::{
     Error, Result, Simulation, SimulationConfig,
-    backend::{
-        BodyParameters,
+    input::InputFrame,
+    physics::{
+        BodyParameters, DeltaTime,
         world::{BodyDefinition, Material, Shape},
     },
-    input::InputFrame,
     resources::ResourcePack,
     simulation::{FrameContext, SimulationHooks},
-    utility::DeltaTime,
 };
 use std::{cell::Cell, ops::ControlFlow, sync::Arc};
 use virtools_runtime::{assets::parameter::Value, host::RuntimeContext};
@@ -67,7 +66,7 @@ impl SimulationHooks for Probe {
                 frozen: false,
                 collision_enabled: true,
                 group: String::new(),
-            })?;
+            }).map_err(|error| ballance_core::Error(error.0))?;
             self.body = Some(id);
             let parameter = scene.create(3, b"variable".to_vec(), "test", true)?;
             frame.parameters.insert(parameter, Value::integer(0))?;
@@ -142,7 +141,7 @@ fn batch_matches_individual_steps_with_variable_and_zero_dt() {
         })
         .unwrap();
     assert_eq!(actual, expected);
-    assert_eq!(batch.physics_world().clock, single.physics_world().clock);
+    assert_eq!(batch.physics_world().progress(), single.physics_world().progress());
     assert_eq!(report.processed_frames, inputs.len() as u64);
     assert_eq!(
         report.simulation_ms,
@@ -192,7 +191,7 @@ fn shared_resources_have_independent_variables_objects_physics_and_clocks() {
     ));
     a.step(&input(16.0)).unwrap();
     assert_eq!(b.next_frame(), 0);
-    assert_eq!(b.physics_world().clock.time_seconds, 0.0);
+    assert_eq!(b.physics_world().progress().time_seconds, 0.0);
     assert!(
         b.session()
             .scene()
@@ -214,7 +213,7 @@ fn shared_resources_have_independent_variables_objects_physics_and_clocks() {
             .unwrap(),
         1
     );
-    assert_ne!(a.physics_world().clock, b.physics_world().clock);
+    assert_ne!(a.physics_world().progress(), b.physics_world().progress());
     assert_eq!(source.document.objects.len(), 4);
 }
 #[test]

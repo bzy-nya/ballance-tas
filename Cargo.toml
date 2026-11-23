@@ -1,9 +1,12 @@
 [workspace]
-members = ["ballance-core", "ballance-runtime", "ballance-client", "virtools-runtime", "ballance-tas", "ballance-player", "tools/transfer"]
+members = ["ballance-core", "ballance-physics", "ballance-runtime", "ballance-client", "virtools-runtime", "ballance-tas", "ballance-player", "tools/transfer"]
 resolver = "3"
 
 # Keep interactive builds responsive while retaining debug information.
 [profile.dev.package.ballance-core]
+opt-level = 2
+
+[profile.dev.package.ballance-physics]
 opt-level = 2
 
 [profile.dev.package.ballance-runtime]
@@ -22,5 +25,8 @@ opt-level = 2
 opt-level = 2
 
 # Optimize collision queries and solver kernels together in release builds.
+[profile.release.package.ballance-physics]
+codegen-units = 1
+
 [profile.release.package.ballance-core]
 codegen-units = 1

@@ -1,12 +1,11 @@
 //! Synthetic validation tests; these are not game parity evidence.
 
 use crate::validation::*;
-use ballance_core::backend::ObservationDetail;
 use ballance_core::input::InputState;
 use ballance_core::observation::*;
+use ballance_core::physics::DeltaTime;
 use ballance_core::runtime::*;
-use ballance_core::utility::DeltaTime;
-use ballance_tas::{compat::TimerState, tas::KeyBindings};
+use ballance_tas::{compat::TimerState, replay::ObservationDetail, tas::KeyBindings};
 use std::collections::BTreeMap;
 
 fn dt(value: f32) -> DeltaTime {

@@ -2,18 +2,20 @@
 
 `ballance_core::Simulation` 是游戏模拟的入口。一次 `step` 消费一份 `InputFrame`，执行一帧脚本与物理，返回帧末的 `Observation`。窗口、TAS 文件编解码、播放限速和轨迹输出由调用端处理。
 
+`level` 保存关卡定义，以及把场景脚本命令转换为物理操作的宿主。`observation` 定义并采集帧末状态。`resources::native` 负责原生资源包，其中包括预构建碰撞表面缓存及其编解码。单步物理解算由 `ballance-physics` 提供。
+
 ## 最小示例
 
 以下程序从仓库根目录加载 `assets`，提交一帧空输入，并打印该帧的编号和采样阶段。
 
 ```rust
 use ballance_core::{
-    Simulation, environment, input::InputFrame, utility::DeltaTime,
+    Simulation, input::InputFrame, physics::DeltaTime, resources,
 };
 use std::path::Path;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (resources, config) = environment::load(Path::new("assets"), b"..")?;
+    let (resources, config) = resources::load(Path::new("assets"), b"..")?;
     let mut simulation = Simulation::new(resources, config)?;
     let input = InputFrame {
         delta: DeltaTime::from_hz(120.0)?,
@@ -30,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## 输入、步进和错误处理
 
-`InputFrame` 包含时长 `delta` 和设备状态 `state`。设备状态可包含键盘扫描码、鼠标和摇杆。录制中的按键位字段由 TAS 调用端转换成设备状态，游戏脚本读取这些状态并决定动作。
+`InputFrame` 包含时长 `delta` 和设备状态 `state`。Core 定义并校验键盘扫描码、鼠标和摇杆的帧状态。交互模式由 `ballance-client` 采集键鼠并换算扫描码和视口坐标。TAS 回放则从录制中还原输入状态，因此命令行回放也能使用同一套帧输入。
 
 `DeltaTime` 保存输入的 `f32` 毫秒值，允许零，拒绝负数、NaN 和无穷。TAS 回放逐帧传入录制的时长。交互调用端若要应用游戏的限幅与缩放，可以先用 `scene.timing.delta_from_elapsed(...)` 转换宿主时间，再构造输入。`step` 直接使用提交的时长，内部的物理 PSI 数由物理管理器决定。
 
@@ -82,7 +84,7 @@ Core 的实时观测会提供 `input` 和 `world`。导入只采集玩家球的�
 
 ## 加载资源并选择运行时
 
-- `environment::load(root, guest_directory)` 同时准备场景资源和游戏可见文件，并返回填好虚拟系统的 `SimulationConfig`。仓库里的游戏资源以 `b".."` 作为游戏内的资产路径。
+- `resources::load(root, guest_directory)` 同时准备场景资源和游戏可见文件，并返回填好虚拟系统的 `SimulationConfig`。仓库里的游戏资源以 `b".."` 作为游戏内的资产路径。
 - `ResourcePack::load(root)` 从目录读取 NMO/CMO。自带资源字节的调用端可用 `ResourcePack::decode`，传入相对路径和原始字节。场景命名冲突或路径无效会报错。
 - `SimulationConfig` 可指定入口、物理环境和虚拟系统，也可按调用场景设置显示脚本、粒子和音效。其他游戏可见文件可挂载到 `config.system.files`。游戏写入作用于实例的内存副本。
 
@@ -98,7 +100,7 @@ Core 的实时观测会提供 `input` 和 `world`。导入只采集玩家球的�
 
 ```rust
 use ballance_core::{
-    Result, Simulation, environment, input::InputFrame, resources::player_hotfix,
+    Result, Simulation, input::InputFrame, resources::{self, player_hotfix},
     runtime::GameplayRuntime,
     tas_support::{BmlCompatibility, advance_to_tas_start, sr_timer::SrTimerVersion},
 };
@@ -110,7 +112,7 @@ fn start_tas(
     startup_inputs: impl IntoIterator<Item = InputFrame>,
 ) -> Result<Simulation<BmlCompatibility>> {
     let (mut resources, config) =
-        environment::load_for_runtime(Path::new("assets"), b"..", level, runtime)?;
+        resources::load_for_runtime(Path::new("assets"), b"..", level, runtime)?;
     player_hotfix::skip_opening(&mut resources)?;
     let hooks = BmlCompatibility::with_tas_startup(SrTimerVersion::BmlPlus034, level)?
         .with_gameplay_runtime(runtime)?;
@@ -140,9 +142,9 @@ fn start_tas(
 | `commands`、`observe` | 返回消息或端口命令，并补充帧末观测。 |
 | `override_block` | 在节点默认分派前按 GUID、版本、资源实例或局部节点 ID 匹配。返回 `None` 继续分派，返回 `Some(BlockResult)` 时由替代实现负责参数、输出端口和调度。 |
 
-`Simulation::with_physics_driver` 接收显式的 `Box<dyn PhysicsDriver>`，用于在同一脚本流程中比较外部求解器。驱动错误会传递给调用端。 [物理模拟](physics.md)
+Core 通过 `ballance-physics` 推进物理。调用端可通过 `Simulation::physics_world()` 查询刚体、接触和碰撞事件，用 `progress()` 读取物理时钟。`ballance_core::physics` 重导出物理 crate。 [物理模拟](physics.md)
 
-需要接入另一套完整执行后端时，可以实现 `backend::Backend` 的 `identity`、`reset` 和 `step`。调用端通过 `StepRequest` 提交帧号和输入，可用 `Capture` 指定采样阶段与观测粒度。 [后端接口](../ballance-core/src/backend/mod.rs)
+`Simulation::with_physics_driver` 接收显式的 `Box<dyn PhysicsDriver>`，用于在同一脚本流程中比较外部求解器。驱动实现返回 `ballance_physics::Result<DriverOutput>`，Core 将驱动错误转换为模拟错误并传给调用端。
 
 ### PlayMinion 兼容选项
 

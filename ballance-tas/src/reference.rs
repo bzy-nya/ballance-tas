@@ -1,6 +1,6 @@
 //! Process-isolated external physics diagnostics. Protocol data crosses this
 //! boundary; no third-party behavior interpreter is involved.
-use ballance_core::{Error, Result, backend::world::*};
+use ballance_core::{Error, Result, physics::{self, world::*}};
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, BufWriter, Write},
@@ -160,25 +160,25 @@ fn command(c: &WorldCommand) -> Value {
         WorldCommand::ResetClock => json!(["reset_clock"]),
     }
 }
-fn decode<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T> {
-    serde_json::from_value(v.clone()).map_err(|e| Error(format!("invalid IVP state: {e}")))
+fn decode<T: serde::de::DeserializeOwned>(v: &Value) -> physics::Result<T> {
+    serde_json::from_value(v.clone()).map_err(|e| physics::Error(format!("invalid IVP state: {e}")))
 }
 impl PhysicsDriver for PhysicsProcess {
     fn name(&self) -> &str {
         &self.name
     }
-    fn advance(&mut self, commands: &[WorldCommand], dt: f32) -> Result<DriverOutput> {
+    fn advance(&mut self, commands: &[WorldCommand], dt: f32) -> physics::Result<DriverOutput> {
         let start = std::time::Instant::now();
         serde_json::to_writer(
             &mut self.input,
             &json!({"commands":commands.iter().map(command).collect::<Vec<_>>(),"dt":dt}),
         )
-        .map_err(|e| Error(format!("encode IVP commands: {e}")))?;
+        .map_err(|e| physics::Error(format!("encode IVP commands: {e}")))?;
         self.input
             .write_all(b"\n")
             .and_then(|_| self.input.flush())
-            .map_err(|e| Error(format!("write IVP commands: {e}")))?;
-        let response = self.receive()?;
+            .map_err(|e| physics::Error(format!("write IVP commands: {e}")))?;
+        let response = self.receive().map_err(|error| physics::Error(error.0))?;
         let mut output = DriverOutput {
             time_seconds: decode(&response["time"])?,
             last_psi_seconds: decode(&response["last_psi"])?,
@@ -187,7 +187,7 @@ impl PhysicsDriver for PhysicsProcess {
         };
         for row in response["bodies"]
             .as_array()
-            .ok_or_else(|| Error("missing IVP bodies".into()))?
+            .ok_or_else(|| physics::Error("missing IVP bodies".into()))?
         {
             output.bodies.push(DriverBody {
                 id: decode(&row[0])?,
@@ -202,7 +202,7 @@ impl PhysicsDriver for PhysicsProcess {
         }
         for row in response["collisions"]
             .as_array()
-            .ok_or_else(|| Error("missing IVP collisions".into()))?
+            .ok_or_else(|| physics::Error("missing IVP collisions".into()))?
         {
             output.collisions.push(CollisionEvent {
                 a: decode(&row[0])?,
@@ -215,11 +215,11 @@ impl PhysicsDriver for PhysicsProcess {
         }
         for row in response["contacts"]
             .as_array()
-            .ok_or_else(|| Error("missing IVP contacts".into()))?
+            .ok_or_else(|| physics::Error("missing IVP contacts".into()))?
         {
             output.contacts.push(Contact::from_driver(
                 ContactKey {
-                    region: ballance_core::backend::world::ContactRegion::Face,
+                    region: ContactRegion::Face,
                     a: decode(&row[0])?,
                     b: decode(&row[1])?,
                     feature: decode(&row[2])?,

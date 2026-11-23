@@ -210,7 +210,7 @@ mod tests {
     fn level_timer_uses_the_game_font_atlas_in_both_runtimes() {
         use ballance_core::tas_support::{BmlCompatibility, sr_timer::SrTimerVersion};
         use ballance_core::{
-            Simulation, input::InputFrame, observation::LevelPhase, utility::DeltaTime,
+            Simulation, input::InputFrame, observation::LevelPhase, physics::DeltaTime,
         };
 
         let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
@@ -220,7 +220,7 @@ mod tests {
         };
         for runtime in [GameplayRuntime::Virtools, GameplayRuntime::Rules] {
             let (pack, config) =
-                ballance_core::environment::load_for_runtime(&assets, b"..", 1, runtime).unwrap();
+                ballance_core::resources::load_for_runtime(&assets, b"..", 1, runtime).unwrap();
             let hooks =
                 BmlCompatibility::with_desktop_level_entry(SrTimerVersion::BmlPlusA6300084, 1)
                     .unwrap()

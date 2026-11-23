@@ -428,7 +428,8 @@ impl BmlCompatibility {
         }
         if self.clock_reset_at.is_some_and(|tick| self.tick >= tick) {
             self.clock_reset_at = None;
-            physics.reset_simulation_clock(DeltaTime::from_millis(input.delta_millis())?);
+            let delta = DeltaTime::from_millis(input.delta_millis()).map_err(physics_error)?;
+            physics.reset_simulation_clock(delta);
         }
         self.tick = self
             .tick

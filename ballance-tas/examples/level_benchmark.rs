@@ -1,6 +1,6 @@
 //! Run from the workspace root with --release. Arguments: LEVEL TAS FRAMES RUNS.
 //! FRAMES=0 replays until checkpoint, death, or the end of the tape.
-use ballance_core::{Simulation, input::InputFrame, observation::LevelPhase, utility::DeltaTime};
+use ballance_core::{Simulation, input::InputFrame, observation::LevelPhase, physics::DeltaTime};
 use ballance_tas::{
     compat::{BmlCompatibility, advance_to_tas_start, sr_timer::SrTimerVersion},
     tas::{KeyBindings, KeyboardSemantics, Recording},

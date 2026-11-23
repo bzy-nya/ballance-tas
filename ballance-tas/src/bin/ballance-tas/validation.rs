@@ -4,13 +4,12 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use ballance_core::backend::ObservationDetail;
 use ballance_core::input::InputState;
 use ballance_core::observation::{BallState, GameEvent, Observation, SamplePhase};
+use ballance_core::physics::DeltaTime;
 use ballance_core::runtime::RuntimeIdentity;
-use ballance_core::utility::DeltaTime;
 use ballance_core::{Error, Result};
-use ballance_tas::{compat::TimerState, tas::KeyBindings};
+use ballance_tas::{compat::TimerState, replay::ObservationDetail, tas::KeyBindings};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputCoverage {
@@ -413,7 +412,7 @@ pub fn import_ballance_dump(text: &str, metadata: TraceMetadata) -> Result<Trace
                     .parse()
                     .map_err(|e| Error(format!("invalid frame: {e}")))?,
                 phase: SamplePhase::PostInput,
-                delta: DeltaTime::from_millis(parse(fields[1])?)?,
+                delta: DeltaTime::from_millis(parse(fields[1])?).map_err(|error| Error(error.0))?,
                 ball: Some(BallState {
                     position: vector(fields[3])?,
                     velocity: vector(fields[4])?,

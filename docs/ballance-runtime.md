@@ -14,7 +14,7 @@
 
 无界面的命令行回放调用 `environment::load_for_headless_runtime`，以所选关卡号读取 `runtime/Level_XX.pack` 及其指定的共享资源包，同时挂载音效、纹理、文本和数据库等客体文件。无界面的原生回放选用 `ParticleMode::Skip`。粒子节点消费输入后直接结束，省去发射器、输出信号和随机数调用。Core 调用方可以选择 `ParticleMode::Headless` 来保留发射、寿命和 RNG。同一入口将 `SimulationConfig.hud_render_bindings` 设为 `false`，让 Core 跳过 `Ui2TextV1/V2` 的 HUD 文本渲染登记，节点继续处理启停信号并沿用原有的端口输出和帧调度。同一入口停用 `Music_Manager`，跳过 `Sound_Manager` 的脚本执行，并关闭 `Sound` 资源内的可选音效处理。原生场景中的 WAV 节点由模拟事件执行。无 GUI 配置关闭这些事件的音频输出，继续推进流程所用的时序。无 GUI 的原生回放还停用天空更新、球影和额外生命道具的显示动画。额外生命的实体、范围检测、拾取和计分仍由 `P_Extra_Life_MF Script` 推进。GUI 默认启用 HUD、场景显示脚本和完整音效。兼容层选定场景变体后读取 `runtime/Level_XX.rules.json`，把事件绑定校验到对应场景。Core 根据帧计划注册资源并实例化入口 `base`。注册建立可按名称加载的目录，后续的场景加载动作从这个目录创建实例。原生回放可以使用只含原生场景包和所需媒体的资产目录。 [资源入口](../ballance-tas/src/environment.rs) · [原生场景加载器](../ballance-core/src/resources/native.rs) · [规则加载器](../ballance-core/src/resources/runtime_format.rs)
 
-一次资源实例化会映射资源局部槽位到场景内实时 ID。例如同一个资源实例化两次时，两套机关拥有各自的端口、参数和延迟计数。场景资产的已绑定执行表可共享。刚体和约束在 `Physicalize`、关节等效果执行时由 Core 后端注册。后续的物理步进消费当时已经进入世界的对象。 [场景实例化](../virtools-runtime/src/context.rs) · [物理宿主](../ballance-core/src/backend/level/host.rs)
+一次资源实例化会映射资源局部槽位到场景内实时 ID。例如同一个资源实例化两次时，两套机关拥有各自的端口、参数和延迟计数。场景资产的已绑定执行表可共享。刚体和约束在 `Physicalize`、关节等效果执行时由 Core 后端注册。后续的物理步进消费当时已经进入世界的对象。 [场景实例化](../virtools-runtime/src/context.rs) · [物理宿主](../ballance-core/src/level/host.rs)
 
 ## 一帧如何执行
 
@@ -104,9 +104,9 @@ v2 关卡由 `Level_XX.rules.json`、`Level_XX.pack` 和关卡指定的共享包
 | 碰撞表面 | 顶点和包围盒保留 `f64` 位模式。保存三角形、特征编号和树节点的原有顺序。 |
 | 共享行为拓扑 | 同一套行为、端口和连线用于生成执行表与宿主绑定。兼容选项只存基线之上的变更，保留同优先级的原有决胜顺序。 |
 
-导入器通过 Core 初始化关卡，按网格及局部缩放的摘要保存碰撞表面，并按碰撞形状摘要保存与质量无关的惯量因子。`Physicalize` 在触发帧读取实时变换并插入刚体。Core 根据实际质量计算最终惯量，并即时构建离线表中缺失的形状。 [几何编码](../ballance-core/src/resources/native/geometry.rs) · [碰撞表面缓存](../ballance-core/src/backend/level/surfaces.rs)
+导入器通过 Core 初始化关卡，按网格及局部缩放的摘要保存碰撞表面，并按碰撞形状摘要保存与质量无关的惯量因子。`Physicalize` 在触发帧读取实时变换并插入刚体。Core 根据实际质量计算最终惯量，并即时构建离线表中缺失的形状。 [几何编码](../ballance-core/src/resources/native/geometry.rs) · [碰撞表面缓存](../ballance-core/src/resources/native/surfaces.rs)
 
-关卡差异同时体现在流程规则和摆放数据中。当前场景包包含 40 个资源。名为 `Level_01` 的资源主要保存地图实体与分组，如检查点和扇区。该资源的机关执行表为空，关卡运行使用 `base`、`Gameplay`、`Balls` 等共享资源中的机关。查看或调整关卡差异时，可以沿着地图实体和分组、共享机关参数、生命周期规则依次定位。 [地图摆放与分组](../ballance-core/src/backend/level/definition.rs) · [转换工具](../tools/transfer/src/main.rs)
+关卡差异同时体现在流程规则和摆放数据中。当前场景包包含 40 个资源。名为 `Level_01` 的资源主要保存地图实体与分组，如检查点和扇区。该资源的机关执行表为空，关卡运行使用 `base`、`Gameplay`、`Balls` 等共享资源中的机关。查看或调整关卡差异时，可以沿着地图实体和分组、共享机关参数、生命周期规则依次定位。 [地图摆放与分组](../ballance-core/src/level/definition.rs) · [转换工具](../tools/transfer/src/main.rs)
 
 ### Level_01 场景组装
 

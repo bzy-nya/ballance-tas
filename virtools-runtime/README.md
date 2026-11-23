@@ -16,7 +16,7 @@
 - `query`：按图层级、名称、GUID、参数来源与端口关系解析并校验句柄。
 - `FrameInput` / `host::Host`：宿主提供帧时长、键盘状态、额外节点和管理器回调；`BlockRunner` 用于单图执行。Ballance 的 `InputFrame` 直接实现该输入接口。
 
-Ballance 的关卡数据解释和物理节点宿主位于 `ballance-core`；TAS 编解码、播放调度与 BML/SR 兼容位于 `ballance-tas`。调用方直接引用 `virtools_runtime::{assets, behavior, context, session}`；core 中不保留旧模块导出。关卡数据解释位于 `ballance_core::backend::level::definition`。
+Ballance 的关卡数据解释和物理节点宿主位于 `ballance-core`；TAS 编解码、播放调度与 BML/SR 兼容位于 `ballance-tas`。调用方直接引用 `virtools_runtime::{assets, behavior, context, session}`；core 中不保留旧模块导出。关卡数据解释位于 `ballance_core::level::definition`。
 
 目标是执行原始 Ballance 资源的完整生命周期，当前尚未达到。`ballance_core::Simulation` 使用 `session::Session` 执行原始生命周期。图驱动资源加载、加载/重置回调和共享参数已接入；动态对象复制、完整初值恢复、完整节点注册和全部物理管理器回调仍需完成。未知节点与未注册的运算明确报错。
 

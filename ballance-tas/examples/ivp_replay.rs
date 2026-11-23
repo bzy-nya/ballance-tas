@@ -96,7 +96,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
             writeln!(
                 trace,
                 "{}",
-                serde_json::json!({"movie_frame":frame,"physics_s":simulation.physics_world().clock.time_seconds,"observation":observation})
+                serde_json::json!({"movie_frame":frame,"physics_s":simulation.physics_world().progress().time_seconds,"observation":observation})
             )?;
         }
         last = observation.ball.clone();

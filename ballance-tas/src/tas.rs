@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 
 use ballance_core::input::{InputFrame, InputState};
-use ballance_core::utility::DeltaTime;
+use ballance_core::physics::DeltaTime;
 use ballance_core::{Error, Result};
 
 pub const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;

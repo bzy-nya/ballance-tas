@@ -10,7 +10,7 @@ use std::{collections::BTreeMap, time::Instant};
 #[ignore = "run with --release --ignored --nocapture to profile spawn stalls"]
 fn profile_startup() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
-    let (pack, config) = ballance_core::environment::load(&root, b"..").unwrap();
+    let (pack, config) = ballance_core::resources::load(&root, b"..").unwrap();
     let mut player = Player::new(pack, config)
         .with_replay_skip_opening()
         .unwrap();
@@ -58,7 +58,7 @@ fn profile_presentation() {
     let movie = std::env::var_os("BALLANCE_GUI_BENCH_TAS")
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("../fixtures/tas/HS01_37c3b04d633b.tas"));
-    let (pack, config) = ballance_core::environment::load(&root, b"..").unwrap();
+    let (pack, config) = ballance_core::resources::load(&root, b"..").unwrap();
     let mut p = Player::new(pack, config)
         .with_replay_skip_opening()
         .unwrap();
@@ -323,7 +323,7 @@ fn profile_presentation() {
 #[ignore = "run with --release --ignored --nocapture to profile lifecycle stalls"]
 fn profile_lifecycle() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
-    let (pack, config) = ballance_core::environment::load(&root, b"..").unwrap();
+    let (pack, config) = ballance_core::resources::load(&root, b"..").unwrap();
     let mut player = Player::new(pack, config)
         .with_replay_skip_opening()
         .unwrap();
@@ -493,7 +493,7 @@ fn profile_lifecycle() {
 fn profile_gpu_lifecycle() {
     use bevy::{render::renderer::RenderDevice, window::ExitCondition};
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
-    let (pack, config) = ballance_core::environment::load(&root, b"..").unwrap();
+    let (pack, config) = ballance_core::resources::load(&root, b"..").unwrap();
     let mut player = Player::new(pack, config)
         .with_replay_skip_opening()
         .unwrap();

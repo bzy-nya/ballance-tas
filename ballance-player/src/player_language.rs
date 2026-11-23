@@ -300,10 +300,10 @@ pub(crate) fn preference_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ballance_core::environment;
+    use ballance_core::resources;
     use ballance_core::tas_support::{BmlCompatibility, sr_timer::SrTimerVersion};
     use ballance_core::{
-        Simulation, input::InputFrame, runtime::GameplayRuntime, utility::DeltaTime,
+        Simulation, input::InputFrame, physics::DeltaTime, runtime::GameplayRuntime,
     };
 
     fn menu_label(session: &Session, name: &[u8]) -> String {
@@ -324,7 +324,7 @@ mod tests {
         let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
         for runtime in [GameplayRuntime::Virtools, GameplayRuntime::Rules] {
             let (mut pack, config) =
-                environment::load_for_runtime(&assets, b"..", 1, runtime).unwrap();
+                resources::load_for_runtime(&assets, b"..", 1, runtime).unwrap();
             prepare_locales(&mut pack).unwrap();
             for language in Language::ALL {
                 let mut config = config.clone();
@@ -396,7 +396,7 @@ mod tests {
         let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
         for runtime in [GameplayRuntime::Virtools, GameplayRuntime::Rules] {
             let (mut pack, mut config) =
-                environment::load_for_runtime(&assets, b"..", 1, runtime).unwrap();
+                resources::load_for_runtime(&assets, b"..", 1, runtime).unwrap();
             prepare_locales(&mut pack).unwrap();
             Language::default().apply_at_startup(&mut config);
             let mut simulation = Simulation::with_hooks(

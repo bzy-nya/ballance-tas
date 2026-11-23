@@ -334,7 +334,7 @@ mod tests {
     #[test]
     fn loading_a_level_does_not_play_the_silent_music_preloads() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
-        let (pack, config) = ballance_core::environment::load(&root, b"..").unwrap();
+        let (pack, config) = ballance_core::resources::load(&root, b"..").unwrap();
         for mode in [crate::player::Mode::Game, crate::player::Mode::Replay] {
             let mut p = Player::new(pack.clone(), config.clone());
             p.mode = mode;

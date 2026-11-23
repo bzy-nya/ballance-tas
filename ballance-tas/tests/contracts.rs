@@ -1,10 +1,9 @@
 //! Synthetic interface tests. Never use these fixtures as game parity evidence.
 
-use ballance_core::backend::*;
 use ballance_core::input::*;
 use ballance_core::observation::*;
+use ballance_core::physics::DeltaTime;
 use ballance_core::runtime::*;
-use ballance_core::utility::DeltaTime;
 use ballance_core::{Error, Result};
 use ballance_tas::compat::sr_timer::*;
 use ballance_tas::replay::*;

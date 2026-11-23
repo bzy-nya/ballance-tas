@@ -294,7 +294,7 @@ fn run() -> Result<Value, Box<dyn std::error::Error>> {
             let scene = simulation.session().scene();
             let scene = scene.borrow();
             first = Some(
-                json!({"input_index":index,"physics_s":world.clock.time_seconds,"differences":differences,"ball_id":id,
+                json!({"input_index":index,"physics_s":world.progress().time_seconds,"differences":differences,"ball_id":id,
                 "dynamic_cores":world.bodies().filter(|b|!b.fixed).map(|b|json!({"id":b.id,"name":scene.object(b.id).ok().map(|o|String::from_utf8_lossy(&o.name).into_owned()),"state":b.integration_state()})).collect::<Vec<_>>(),
                 "contacts":world.contacts().map(|c|format!("{c:?}")).collect::<Vec<_>>() }),
             );

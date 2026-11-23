@@ -2,6 +2,7 @@
 use ballance_core::{
     Error, Result, Simulation, SimulationConfig,
     input::InputFrame,
+    physics::DeltaTime,
     resources::{
         ResourcePack,
         native::{
@@ -16,7 +17,6 @@ use ballance_core::{
         prepare_ball_explosions, prepare_play_minion,
         sr_timer::SrTimerVersion,
     },
-    utility::DeltaTime,
 };
 use ballance_runtime::{
     assembly::Assembly,
@@ -280,7 +280,7 @@ fn capture_startup(
             .record_assembly("Levelinit", &init, entry);
     }
     let input = InputFrame {
-        delta: DeltaTime::from_millis(1000.0 / 60.0)?,
+        delta: DeltaTime::from_millis(1000.0 / 60.0).map_err(|error| Error(error.0))?,
         state: Default::default(),
     };
     for _ in 0..4_096 {

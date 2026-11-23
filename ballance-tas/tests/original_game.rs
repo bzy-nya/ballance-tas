@@ -561,8 +561,8 @@ fn rust_sr01_matches_the_complete_original_replay() {
             inputs,
             |simulation| {
                 let world = simulation.physics_world();
-                digest.update(world.clock.time_seconds.to_bits().to_le_bytes());
-                digest.update(world.clock.psi_steps.to_le_bytes());
+                digest.update(world.progress().time_seconds.to_bits().to_le_bytes());
+                digest.update(world.progress().psi_steps.to_le_bytes());
                 let scene = simulation.session().scene();
                 let scene = scene.borrow();
                 if score_hud_node.is_none()

@@ -120,7 +120,7 @@ pub fn sample(keys: &ButtonInput<KeyCode>) -> KeyboardState {
 mod tests {
     use super::*;
     use crate::test_recording::TestRecording;
-    use ballance_core::utility::DeltaTime;
+    use ballance_core::physics::DeltaTime;
     #[test]
     fn shift_right_arrow_matches_the_recorded_gameplay_channels() {
         let mut keys = ButtonInput::default();

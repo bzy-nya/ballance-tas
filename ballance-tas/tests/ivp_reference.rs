@@ -1,8 +1,5 @@
 //! Opt-in checks for the locally built, process-isolated native IVP driver.
-use ballance_core::{
-    backend::{BodyParameters, world::*},
-    utility::DeltaTime,
-};
+use ballance_core::physics::{BodyParameters, DeltaTime, world::*};
 use ballance_tas::reference::PhysicsProcess;
 use std::{path::Path, sync::Arc};
 mod support;

@@ -4,10 +4,10 @@ use ballance_client::gui::replay::{AudioCapture, UpdateTimings};
 use ballance_core::{
     Result, Simulation, SimulationConfig,
     input::{InputFrame, InputState},
+    physics::DeltaTime,
     resources::ResourcePack,
     runtime::GameplayRuntime,
     tas_support::{BmlCompatibility, sr_timer::SrTimerVersion},
-    utility::DeltaTime,
 };
 use std::time::{Duration, Instant};
 
@@ -205,7 +205,7 @@ mod tests {
     fn level_timer_appears_after_the_start_callback() {
         use ballance_core::observation::LevelPhase;
         let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
-        let (pack, config) = ballance_core::environment::load(&assets, b"..").unwrap();
+        let (pack, config) = ballance_core::resources::load(&assets, b"..").unwrap();
         let mut game = Gameplay::new(
             pack.clone(),
             config.clone(),

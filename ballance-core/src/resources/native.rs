@@ -1,8 +1,8 @@
+use self::surfaces::SurfaceCache;
+pub use self::surfaces::SurfaceImage;
 use super::{Error, Resource, ResourcePack, Result};
-use crate::backend::level::surfaces::SurfaceCache;
-pub use crate::backend::level::surfaces::SurfaceImage;
-use crate::backend::world::InertiaCache;
-pub use crate::backend::world::InertiaImage;
+pub use crate::physics::world::InertiaImage;
+use crate::{error::physics_error, physics::world::InertiaCache};
 use crate::tas_support::events::EventImage;
 use ballance_runtime::assembly::Assembly;
 use flate2::bufread::GzDecoder;
@@ -22,6 +22,7 @@ use virtools_runtime::assets::{
 };
 pub(crate) mod geometry;
 mod pack;
+pub(crate) mod surfaces;
 mod variants;
 pub use pack::write_bundle;
 
@@ -286,7 +287,7 @@ impl ResourcePack {
             root: Some(root.to_owned()),
             native_sha256: Some(format!("{:x}", digest.finalize())),
             native_preparations: 0,
-            inertia_cache: Arc::new(InertiaCache::from_image(archive.inertia)?),
+            inertia_cache: Arc::new(InertiaCache::from_image(archive.inertia).map_err(physics_error)?),
             surface_cache: SurfaceCache::load(archive.surfaces)?,
             _shared_catalog: None,
         })

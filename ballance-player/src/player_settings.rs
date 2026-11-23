@@ -597,7 +597,7 @@ pub(super) fn timer_label(millis: f64) -> String {
 mod tests {
     use super::*;
     use ballance_core::tas_support::{BmlCompatibility, sr_timer::SrTimerVersion};
-    use ballance_core::{Simulation, input::InputFrame, utility::DeltaTime};
+    use ballance_core::{Simulation, input::InputFrame, physics::DeltaTime};
 
     fn click(simulation: &mut Simulation<BmlCompatibility>, input: &mut InputFrame, name: &[u8]) {
         let point = {
@@ -621,7 +621,7 @@ mod tests {
     #[test]
     fn controls_fit_the_authored_options_and_graphics_pages() {
         let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
-        let (pack, config) = ballance_core::environment::load(&assets, b"..").unwrap();
+        let (pack, config) = ballance_core::resources::load(&assets, b"..").unwrap();
         let mut simulation = Simulation::with_hooks(
             pack,
             config,

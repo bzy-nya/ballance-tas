@@ -2,14 +2,14 @@
 //! prove flow coverage, independently of original-game trajectory parity.
 use ballance_core::tas_support::{BmlCompatibility, sr_timer::SrTimerVersion};
 use ballance_core::{
-    Simulation, SimulationConfig, input::InputFrame, observation::LevelPhase,
-    resources::ResourcePack, utility::DeltaTime,
+    Simulation, SimulationConfig, input::InputFrame, observation::LevelPhase, physics::DeltaTime,
+    resources::ResourcePack,
 };
 use std::{path::Path, sync::OnceLock};
 fn environment() -> (ResourcePack, SimulationConfig) {
     static ENV: OnceLock<(ResourcePack, SimulationConfig)> = OnceLock::new();
     ENV.get_or_init(|| {
-        ballance_core::environment::load(
+        ballance_core::resources::load(
             &Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets"),
             b"..",
         )

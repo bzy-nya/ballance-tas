@@ -5,10 +5,10 @@ use ballance_core::{
     Error, Result, Simulation, SimulationConfig,
     input::{InputFrame, InputState},
     observation::Observation,
+    physics::DeltaTime,
     resources::{ResourcePack, player_hotfix},
     runtime::GameplayRuntime,
     tas_support::{BmlCompatibility, sr_timer::SrTimerVersion, startup_input},
-    utility::DeltaTime,
 };
 use std::time::{Duration, Instant};
 

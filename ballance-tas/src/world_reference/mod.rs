@@ -148,8 +148,8 @@ fn compare_pack_with_addresses(
         compared_bodies += reference.bodies.len();
         peak_bodies = peak_bodies.max(reference.bodies.len());
         if let Some(mut difference) = compare::compare(&reference, &actual)? {
-            difference["actual_physics_s"] = json!(sim.physics_world().clock.time_seconds);
-            difference["actual_psi_steps"] = json!(sim.physics_world().clock.psi_steps);
+            difference["actual_physics_s"] = json!(sim.physics_world().progress().time_seconds);
+            difference["actual_psi_steps"] = json!(sim.physics_world().progress().psi_steps);
             difference["input_delta_ms"] = json!(input.delta.millis());
             for body in difference["bodies"].as_array().unwrap() {
                 for (field, values) in body["fields"].as_object().unwrap() {

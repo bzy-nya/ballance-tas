@@ -4,9 +4,9 @@ use ballance_client::render::{overlay, scene::SceneView};
 use ballance_core::{
     Simulation, SimulationConfig,
     input::InputFrame,
+    physics::DeltaTime,
     resources::ResourcePack,
     tas_support::{BmlCompatibility, sr_timer::SrTimerVersion},
-    utility::DeltaTime,
 };
 use bevy::prelude::{Assets, Handle, Image};
 use virtools_runtime::assets::appearance::{Camera, Material, Texture};

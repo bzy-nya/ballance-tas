@@ -4,14 +4,14 @@
 //! Resource load and startup,
 //! scripts, observation capture and trace hashing are outside the phase timer.
 #[cfg(feature = "physics-profile")]
-use ballance_core::backend::world::profiling;
+use ballance_core::physics::world::profiling;
 use ballance_core::{
     Result, Simulation,
     input::InputFrame,
     observation::Observation,
+    physics::DeltaTime,
     resources::ResourcePack,
     simulation::{FrameContext, SimulationHooks},
-    utility::DeltaTime,
 };
 use ballance_tas::{
     compat::{BmlCompatibility, sr_timer::SrTimerVersion},
@@ -56,7 +56,7 @@ impl SimulationHooks for Hooks {
     fn before_physics(&mut self, f: FrameContext<'_>) -> Result<()> {
         let mut t = self.timing.borrow_mut();
         if t.enabled {
-            t.start = Some((Instant::now(), f.physics.clock.psi_steps));
+            t.start = Some((Instant::now(), f.physics.progress().psi_steps));
         }
         Ok(())
     }
@@ -66,7 +66,7 @@ impl SimulationHooks for Hooks {
             .borrow_mut()
             .start
             .take()
-            .map(|(start, steps)| (start.elapsed(), f.physics.clock.psi_steps - steps));
+            .map(|(start, steps)| (start.elapsed(), f.physics.progress().psi_steps - steps));
         if let Some((elapsed, steps)) = elapsed {
             let bodies = f.physics.bodies().count();
             let active = f
@@ -198,7 +198,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             simulation.step(input)?;
         }
         let body_shapes=simulation.physics_world().bodies().map(|b| {
-            use ballance_core::backend::world::Shape;
+            use ballance_core::physics::world::Shape;
             let kind=match &b.shape {Shape::Sphere(_)=>"sphere",Shape::TriangleMesh(_)=>"mesh",Shape::Convex(_)=>"convex",Shape::Compound(_)=>"compound"};
             let triangles=match &b.shape {Shape::TriangleMesh(m)|Shape::Convex(m)=>m.triangle_count(),_=>0};
             (b.id,serde_json::json!({"kind":kind,"triangles":triangles,"fixed":b.fixed,"sleeping":b.sleeping,"position":b.position,"name":simulation.session().scene().borrow().object(b.id).map(|o|o.name.clone()).unwrap_or_default(),"vertices":match &b.shape {Shape::TriangleMesh(m)|Shape::Convex(m)=>m.vertices.len(),_=>0}}))

@@ -357,7 +357,7 @@ mod tests {
         // Unknown recordings keep the chosen level; their filenames carry no
         // trusted metadata and must not be treated as a level declaration.
         let movie = Recording::new(vec![crate::tas::TasFrame {
-            delta: ballance_core::utility::DeltaTime::from_hz(120.).unwrap(),
+            delta: ballance_core::physics::DeltaTime::from_hz(120.).unwrap(),
             keys: Default::default(),
         }])
         .unwrap();

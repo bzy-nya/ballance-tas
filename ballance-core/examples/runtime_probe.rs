@@ -1,6 +1,6 @@
 //! Trace the authored startup path; no hand-selected subgraph entry points.
 use ballance_core::resources::ResourcePack;
-use ballance_core::{input::InputFrame, utility::DeltaTime};
+use ballance_core::{input::InputFrame, physics::DeltaTime};
 use std::path::Path;
 use virtools_runtime::{
     behavior::{BlockContext, BlockResult, FlowPoint},

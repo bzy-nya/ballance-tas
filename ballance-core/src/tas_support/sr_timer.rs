@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::utility::DeltaTime;
+use crate::physics::DeltaTime;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SrTimerVersion {
