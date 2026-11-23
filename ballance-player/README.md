@@ -22,7 +22,7 @@ cargo run -p ballance-player --release --offline --features ballance-runtime
 
 开场、主菜单和选关界面由独立的 `assets/player/Menu.scene.json.gz` 加载。压缩 JSON 保存原版布局和显示数据，菜单清单将原版对象绑定到桌面状态机。菜单纹理、音效和数据库仍从资产目录加载。 [菜单清单](../assets/player/menu.json)
 
-菜单可以在没有关卡包时启动。确认选关后，播放器在后台加载该关的 `runtime/Level_XX.rules.json` 和 `runtime/Level_XX.scene.json.gz`。工作区当前提供 Level_01 的原生关卡包。 [原生关卡资产](../assets/runtime/README.md)
+菜单可以在没有关卡包时启动。确认选关后，播放器在后台加载 `runtime/Level_XX.rules.json`、`runtime/Level_XX.pack` 和关卡指定的共享资源包。工作区提供 Level_01 的原生关卡包。 [原生关卡资产](../assets/runtime/README.md)
 
 ## 重新生成菜单包
 

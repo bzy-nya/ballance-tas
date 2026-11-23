@@ -452,12 +452,14 @@ mod tests {
         });
 
         fs::create_dir(root.join("runtime")).unwrap();
-        for name in ["Level_01.rules.json", "Level_01.scene.json.gz"] {
-            fs::copy(
-                workspace.join("runtime").join(name),
-                root.join("runtime").join(name),
-            )
-            .unwrap();
+        for entry in fs::read_dir(workspace.join("runtime")).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "pack")
+                || entry.file_name() == "Level_01.rules.json"
+            {
+                fs::copy(&path, root.join("runtime").join(entry.file_name())).unwrap();
+            }
         }
         assert!(frontend.borrow().game.as_ref().unwrap().entry == Entry::Menu);
         click_window(&mut app, b"M_Start_But_01");
