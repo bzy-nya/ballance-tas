@@ -1,0 +1,992 @@
+//! Software x87 arithmetic using canonical extended-precision encodings.
+use rustc_apfloat::ieee::{Double, Single, X87DoubleExtended};
+use rustc_apfloat::{Float, FloatConvert, Round, StatusAnd};
+use std::{
+    cmp::Ordering,
+    fmt,
+    ops::{Add, Div, Mul, Neg, Sub},
+};
+
+const WIDE_SIGN: u128 = 1 << 79;
+const WIDE_BIAS: i32 = 16383;
+const DOUBLE_BIAS_OFFSET: i32 = WIDE_BIAS - 1023;
+const SINGLE_BIAS_OFFSET: i32 = WIDE_BIAS - 127;
+
+/// Canonical x87 80-bit encoding. Keep significands and exponents in the
+/// instruction format between operations so arithmetic does not decode and
+/// re-encode the library's generic float representation after each step.
+#[derive(Clone, Copy)]
+pub(in crate::backend) struct Extended(u128);
+
+impl Extended {
+    pub(super) const ZERO: Self = Self(0);
+    pub(super) const NAN: Self = Self(0x7fff_c000_0000_0000_0000);
+
+    pub(super) const fn from_bits(bits: u128) -> Self {
+        Self(bits)
+    }
+
+    pub(super) const fn to_bits(self) -> u128 {
+        self.0
+    }
+
+    pub(in crate::backend) fn from_apfloat(value: X87DoubleExtended) -> Self {
+        Self(value.to_bits())
+    }
+
+    pub(in crate::backend) fn to_apfloat(self) -> X87DoubleExtended {
+        X87DoubleExtended::from_bits(self.0)
+    }
+
+    #[inline]
+    pub(in crate::backend) fn is_zero(self) -> bool {
+        self.0 & !WIDE_SIGN == 0
+    }
+
+    #[inline]
+    pub(in crate::backend) fn is_negative(self) -> bool {
+        self.0 & WIDE_SIGN != 0
+    }
+
+    #[inline]
+    pub(in crate::backend) fn is_infinite(self) -> bool {
+        self.0 & !WIDE_SIGN == 0x7fff_8000_0000_0000_0000
+    }
+
+    #[inline]
+    pub(in crate::backend) fn is_finite(self) -> bool {
+        (self.0 >> 64) & 0x7fff != 0x7fff
+    }
+
+    #[inline]
+    pub(in crate::backend) fn is_nan(self) -> bool {
+        self.0 & !WIDE_SIGN > 0x7fff_8000_0000_0000_0000
+    }
+
+    #[inline]
+    pub(in crate::backend) fn abs(self) -> Self {
+        Self(self.0 & !WIDE_SIGN)
+    }
+
+    #[inline]
+    pub(in crate::backend) fn min(self, other: Self) -> Self {
+        if self.is_nan() || other < self {
+            other
+        } else {
+            self
+        }
+    }
+
+    #[inline]
+    pub(in crate::backend) fn max(self, other: Self) -> Self {
+        if self.is_nan() || other > self {
+            other
+        } else {
+            self
+        }
+    }
+
+    pub(in crate::backend) fn to_i128_r(
+        self,
+        width: usize,
+        round: Round,
+        loses_info: &mut bool,
+    ) -> StatusAnd<i128> {
+        self.to_apfloat().to_i128_r(width, round, loses_info)
+    }
+
+    #[inline]
+    pub(in crate::backend) fn trunc_to_i32(self) -> i32 {
+        // Chopping a positive PC64 value in the i32 range reads only its
+        // integer bits. The signed exponent word also routes negatives,
+        // overflow, and nonfinite values through the existing conversion.
+        let exponent = (self.0 >> 64) as i32 - WIDE_BIAS;
+        match exponent {
+            ..=-1 => 0,
+            0..=30 => ((self.0 as u64) >> (63 - exponent)) as i32,
+            _ => self.to_i128_r(32, Round::TowardZero, &mut false).value as i32,
+        }
+    }
+}
+
+impl fmt::Debug for Extended {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.to_apfloat(), f)
+    }
+}
+
+impl fmt::Display for Extended {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.to_apfloat(), f)
+    }
+}
+
+impl PartialEq for Extended {
+    #[inline]
+    fn eq(&self, rhs: &Self) -> bool {
+        !self.is_nan() && (self.0 == rhs.0 || self.is_zero() && rhs.is_zero())
+    }
+}
+
+impl PartialOrd for Extended {
+    #[inline]
+    fn partial_cmp(&self, rhs: &Self) -> Option<Ordering> {
+        if self.is_nan() || rhs.is_nan() {
+            return None;
+        }
+        if self.is_zero() && rhs.is_zero() {
+            return Some(Ordering::Equal);
+        }
+        // Negatives compare in reverse order. Flip their bits and put all
+        // nonnegative encodings above them in the comparison key.
+        let key = |value: Self| {
+            if value.is_negative() {
+                !value.0 & (WIDE_SIGN - 1)
+            } else {
+                value.0 | WIDE_SIGN
+            }
+        };
+        Some(key(*self).cmp(&key(*rhs)))
+    }
+}
+
+impl Neg for Extended {
+    type Output = Self;
+
+    #[inline]
+    fn neg(self) -> Self {
+        Self(self.0 ^ WIDE_SIGN)
+    }
+}
+
+impl Add for Extended {
+    type Output = Self;
+
+    #[inline]
+    fn add(self, rhs: Self) -> Self {
+        add(self, rhs)
+    }
+}
+
+impl Sub for Extended {
+    type Output = Self;
+
+    #[inline]
+    fn sub(self, rhs: Self) -> Self {
+        sub(self, rhs)
+    }
+}
+
+impl Mul for Extended {
+    type Output = Self;
+
+    #[inline]
+    fn mul(self, rhs: Self) -> Self {
+        mul(self, rhs)
+    }
+}
+
+impl Div for Extended {
+    type Output = Self;
+
+    #[inline]
+    fn div(self, rhs: Self) -> Self {
+        let lhs_exponent = ((self.0 >> 64) as i32) & 0x7fff;
+        let rhs_exponent = ((rhs.0 >> 64) as i32) & 0x7fff;
+        let lhs_significand = self.0 as u64;
+        let rhs_significand = rhs.0 as u64;
+        let shift = u32::from(lhs_significand < rhs_significand);
+        let exponent = lhs_exponent - rhs_exponent + WIDE_BIAS - shift as i32;
+        if !(1..0x7fff).contains(&lhs_exponent)
+            || !(1..0x7fff).contains(&rhs_exponent)
+            || !(1..0x7ffe).contains(&exponent)
+        {
+            return divide_fallback(self, rhs);
+        }
+
+        let sign = (self.0 ^ rhs.0) & WIDE_SIGN;
+        if rhs_significand == 1 << 63 {
+            return pack_wide(sign, exponent, u128::from(lhs_significand));
+        }
+
+        // FDIVR (e.g. the LU row reciprocal at 0x100357b7) leaves its
+        // correctly rounded PC64 result in the x87 register. Normalize
+        // the quotient and use the exact remainder for nearest-even.
+        let numerator = u128::from(lhs_significand) << (63 + shift);
+        let (quotient, remainder) = divide_significands(numerator, rhs_significand);
+        let divisor = u128::from(rhs_significand);
+        let twice_remainder = u128::from(remainder) << 1;
+        let round_up = twice_remainder > divisor || twice_remainder == divisor && quotient & 1 != 0;
+        pack_wide(sign, exponent, u128::from(quotient) + u128::from(round_up))
+    }
+}
+
+const DIVISION_DIGIT_BASE: u64 = 1 << 32;
+
+#[inline]
+fn quotient_digit(upper: u64, lower: u64, divisor_high: u64, divisor_low: u64) -> u64 {
+    let mut digit = upper / divisor_high;
+    let mut remainder = upper - digit * divisor_high;
+    // Normalization puts divisor_high in the upper half of a digit, so the
+    // estimate is at most two too large. Compare the omitted lower limbs
+    // to recover the exact digit before moving down to the next one.
+    while digit >= DIVISION_DIGIT_BASE || digit * divisor_low > ((remainder << 32) | lower) {
+        digit -= 1;
+        remainder += divisor_high;
+        if remainder >= DIVISION_DIGIT_BASE {
+            break;
+        }
+    }
+    digit
+}
+
+#[inline(never)]
+fn divide_significands(numerator: u128, divisor: u64) -> (u64, u64) {
+    let high = (numerator >> 64) as u64;
+    let low = numerator as u64;
+    let middle = low >> 32;
+    let bottom = low & (DIVISION_DIGIT_BASE - 1);
+    let divisor_high = divisor >> 32;
+    let divisor_low = divisor & (DIVISION_DIGIT_BASE - 1);
+    let first = quotient_digit(high, middle, divisor_high, divisor_low);
+    // Each corrected remainder is below the divisor and fits in 64 bits.
+    // Low-word subtraction produces it from the wider intermediate.
+    let remainder = ((high << 32) | middle).wrapping_sub(first.wrapping_mul(divisor));
+    let second = quotient_digit(remainder, bottom, divisor_high, divisor_low);
+    let remainder = ((remainder << 32) | bottom).wrapping_sub(second.wrapping_mul(divisor));
+    ((first << 32) | second, remainder)
+}
+
+#[cold]
+fn divide_fallback(a: Extended, b: Extended) -> Extended {
+    Extended::from_apfloat((a.to_apfloat() / b.to_apfloat()).value)
+}
+
+/// PC64 FMUL with a single exact product of the two 64-bit significands.
+/// Applies the same nearest-even rounding as the x87 register result.
+#[inline]
+pub(in crate::backend) fn mul(a: Extended, b: Extended) -> Extended {
+    let left = a.to_bits();
+    let right = b.to_bits();
+    let sign = (left ^ right) & WIDE_SIGN;
+    let left_exponent = ((left >> 64) as i32) & 0x7fff;
+    let right_exponent = ((right >> 64) as i32) & 0x7fff;
+    if left_exponent == 0x7fff || right_exponent == 0x7fff {
+        return multiply_fallback(a, b);
+    }
+    if left as u64 == 0 || right as u64 == 0 {
+        return Extended::from_bits(sign);
+    }
+
+    let mut exponent = left_exponent + right_exponent - WIDE_BIAS;
+    // Keep denormal inputs and results near the exponent limits on the
+    // library path. The high limb can add at most two exponent steps.
+    if left_exponent == 0 || right_exponent == 0 || !(1..0x7ffe).contains(&exponent) {
+        return multiply_fallback(a, b);
+    }
+    let product = u128::from(left as u64) * u128::from(right as u64);
+    let high = (product >> 64) as u64;
+    let low = product as u64;
+    // A normal 64-by-64 product has either 127 or 128 significant bits.
+    // Align its leading bit and keep the discarded limb for nearest-even.
+    let (significand, discarded) = if high >> 63 == 0 {
+        ((high << 1) | (low >> 63), low << 1)
+    } else {
+        exponent += 1;
+        (high, low)
+    };
+    let half = 1 << 63;
+    let round_up = discarded > half || (discarded == half && significand & 1 != 0);
+    let (significand, carry) = significand.overflowing_add(u64::from(round_up));
+    exponent += i32::from(carry);
+    Extended::from_bits(sign | ((exponent as u128) << 64) | u128::from(significand | half))
+}
+
+#[cold]
+fn multiply_fallback(a: Extended, b: Extended) -> Extended {
+    Extended::from_apfloat((a.to_apfloat() * b.to_apfloat()).value)
+}
+
+#[inline]
+pub(in crate::backend) fn mul_single(a: f32, b: f32) -> Extended {
+    // FMUL with two binary32 operands (0x1001f347–0x1001f353) has at
+    // most 48 significant bits. Even the smallest nonzero product,
+    // 2^-298, is a normal binary64 value.
+    let bits = (f64::from(a) * f64::from(b)).to_bits();
+    let exponent = (bits >> 52) & 0x7ff;
+    if exponent == 0x7ff {
+        return mul_single_nonfinite(a, b);
+    }
+    let normal = u64::from(exponent != 0);
+    let significand = (bits << 11) | (normal << 63);
+    let sign = (bits >> 63) << 15;
+    let exponent = (exponent + DOUBLE_BIAS_OFFSET as u64) * normal;
+    Extended::from_bits((u128::from(sign | exponent) << 64) | u128::from(significand))
+}
+
+#[cold]
+fn mul_single_nonfinite(a: f32, b: f32) -> Extended {
+    mul(load_single(a), load_single(b))
+}
+
+#[inline]
+pub(in crate::backend) fn inverse_sqrt_correction(product: Extended) -> Extended {
+    // isqrt (0x1000db39, 0x1000dbe0) evaluates 1 + (0.5 - product).
+    // For positive products in [0.25, 1) the subtraction is exact by
+    // Sterbenz's lemma, so only the final result needs rounding.
+    let bits = product.to_bits();
+    let significand = bits as u64;
+    let exponent = (bits >> 64) as i32;
+    const INTEGER_BIT: u64 = 1 << 63;
+    if exponent == WIDE_BIAS - 1 {
+        // In units of 2^-64, 1.5 - product is 3*2^63 - significand.
+        // Exactly 1.0 wraps to zero and requires the next exponent.
+        let result = INTEGER_BIT.wrapping_sub(significand);
+        let exponent = WIDE_BIAS - i32::from(result != 0);
+        return Extended::from_bits((exponent as u128) << 64 | u128::from(result | INTEGER_BIT));
+    }
+    if exponent == WIDE_BIAS - 2 {
+        // In units of 2^-63 the product is significand / 4. The minuend
+        // is even, so nearest-even rounding commutes with this subtraction.
+        let result = (3_u64 << 62) - round_significand(u128::from(significand), 2) as u64;
+        return Extended::from_bits((WIDE_BIAS as u128) << 64 | u128::from(result));
+    }
+    inverse_sqrt_correction_fallback(product)
+}
+
+#[cold]
+fn inverse_sqrt_correction_fallback(product: Extended) -> Extended {
+    add(load(1.), sub(load(0.5), product))
+}
+
+#[inline]
+pub(in crate::backend) fn add(a: Extended, b: Extended) -> Extended {
+    add_wide_bits(a.to_bits(), b.to_bits(), false)
+}
+
+#[inline]
+pub(in crate::backend) fn sub(a: Extended, b: Extended) -> Extended {
+    add_wide_bits(a.to_bits(), b.to_bits() ^ WIDE_SIGN, true)
+}
+
+#[inline]
+pub(in crate::backend) fn sub_double(a: f64, b: f64) -> Extended {
+    subtract_doubles(a, b, false)
+}
+
+#[inline]
+pub(in crate::backend) fn sub_double_spilled(a: f64, b: f64) -> Extended {
+    subtract_doubles(a, b, true)
+}
+
+#[inline]
+fn subtract_doubles(a: f64, b: f64, spill: bool) -> Extended {
+    let a_bits = a.to_bits();
+    let b_bits = b.to_bits();
+    let a_magnitude = a_bits & (u64::MAX >> 1);
+    let b_magnitude = b_bits & (u64::MAX >> 1);
+    let high = a_magnitude.max(b_magnitude);
+    let low = a_magnitude.min(b_magnitude);
+    let gap = high - low;
+    // Within a factor of two, same-sign finite operands subtract exactly
+    // in binary64, including a subnormal result. In the two lowest
+    // binades all magnitudes have the same subnormal spacing.
+    // For a spilled result, an exponent gap of ten or less gives at
+    // most 53 + 10 + 1 bits including a carry. The PC64 operation is
+    // exact and the binary64 instruction applies the sole rounding.
+    if high < f64::INFINITY.to_bits()
+        && (low == 0
+            || if spill {
+                gap <= 10 << 52
+            } else {
+                (a_bits ^ b_bits) >> 63 == 0 && gap <= 1 << 52
+            })
+    {
+        return load(a - b);
+    }
+    if !spill && gap <= 10 << 52 && low >= 1 << 52 && high < f64::INFINITY.to_bits() {
+        let sign_a = a_bits >> 63;
+        let sign_b = (b_bits >> 63) ^ 1;
+        let sign = if a_magnitude >= b_magnitude { sign_a } else { sign_b };
+        return exact_double_difference(high, low, sign, sign_a == sign_b);
+    }
+    let difference = sub(load(a), load(b));
+    if spill { spill_double(difference) } else { difference }
+}
+
+#[inline(never)]
+fn exact_double_difference(high: u64, low: u64, sign: u64, add_magnitudes: bool) -> Extended {
+    const HIDDEN: u64 = 1 << 52;
+    let low_exponent = (low >> 52) as i32;
+    let shift = (high >> 52) as i32 - low_exponent;
+    let upper = ((high & (HIDDEN - 1)) | HIDDEN) << shift;
+    let lower = (low & (HIDDEN - 1)) | HIDDEN;
+    // 53 bits plus at most ten alignment bits and one carry. The
+    // original FSUB has an exact PC64 result in this range.
+    let magnitude = if add_magnitudes { upper + lower } else { upper - lower };
+    let leading = magnitude.leading_zeros();
+    let exponent = low_exponent + DOUBLE_BIAS_OFFSET + 11 - leading as i32;
+    Extended::from_bits(
+        (u128::from(sign) << 79) | ((exponent as u128) << 64) | u128::from(magnitude << leading),
+    )
+}
+
+#[cold]
+fn sum_fallback(left: u128, signed_right: u128, subtract: bool) -> Extended {
+    let a = Extended::from_bits(left).to_apfloat();
+    // Restore the original NaN sign before the library subtraction.
+    let right = if subtract {
+        signed_right ^ WIDE_SIGN
+    } else {
+        signed_right
+    };
+    let b = Extended::from_bits(right).to_apfloat();
+    Extended::from_apfloat(if subtract {
+        (a - b).value
+    } else {
+        (a + b).value
+    })
+}
+
+#[inline(never)]
+fn add_wide_bits(left: u128, signed_right: u128, subtract: bool) -> Extended {
+    let left_head = (left >> 64) as u64;
+    let right_head = (signed_right >> 64) as u64;
+    let exponent_delta = (left_head as i32 & 0x7fff) - (right_head as i32 & 0x7fff);
+    let gap = exponent_delta.unsigned_abs();
+    // The exponent difference supplies both the alignment shift and the
+    // larger operand. The smaller operand's exponent is zero at gap == exponent.
+    let (head, high_sig, low_sig) = if exponent_delta >= 0 {
+        (left_head, left as u64, signed_right as u64)
+    } else {
+        (right_head, signed_right as u64, left as u64)
+    };
+    let mut exponent = head as i32 & 0x7fff;
+    if gap == exponent as u32 {
+        if low_sig == 0 && exponent != 0x7fff {
+            let bits = if exponent == 0 && high_sig == 0 {
+                left & signed_right
+            } else {
+                ((head as u128) << 64) | u128::from(high_sig)
+            };
+            return Extended::from_bits(bits);
+        }
+        return sum_fallback(left, signed_right, subtract);
+    }
+    // Extreme exponents use the library for overflow and denormal rounding.
+    if !(65..0x7ffe).contains(&exponent) {
+        return sum_fallback(left, signed_right, subtract);
+    }
+    if gap > 65 {
+        return Extended::from_bits(((head as u128) << 64) | u128::from(high_sig));
+    }
+
+    let sign = ((head as u128) << 64) & WIDE_SIGN;
+    let same_sign = (left_head ^ right_head) & 0x8000 == 0;
+    if gap == 0 {
+        if same_sign {
+            // Normal significands always carry at equal exponents. The
+            // lost low bit is an exact halfway case.
+            let sum = high_sig.wrapping_add(low_sig);
+            let kept = (sum >> 1) | (1 << 63);
+            let rounded = u128::from(kept) + u128::from(sum & kept & 1);
+            return pack_wide(sign, exponent + 1, rounded);
+        }
+        let difference = high_sig.abs_diff(low_sig);
+        if difference == 0 {
+            return Extended::ZERO;
+        }
+        let shift = difference.leading_zeros();
+        return pack_wide(
+            if high_sig < low_sig { sign ^ WIDE_SIGN } else { sign },
+            exponent - shift as i32,
+            u128::from(difference << shift),
+        );
+    }
+    if gap < 64 {
+        // Split the aligned operand at the 64-bit significand. Keep its
+        // fractional part left-aligned so its high bit is one half ULP.
+        let aligned = low_sig >> gap;
+        let fraction = low_sig << (64 - gap);
+        let half = 1 << 63;
+        if same_sign {
+            let (sum, carry) = high_sig.overflowing_add(aligned);
+            let (kept, round_up) = if carry {
+                exponent += 1;
+                let kept = (sum >> 1) | half;
+                (kept, sum & 1 != 0 && (fraction != 0 || kept & 1 != 0))
+            } else {
+                (sum, fraction > half || (fraction == half && sum & 1 != 0))
+            };
+            return pack_wide(sign, exponent, u128::from(kept) + u128::from(round_up));
+        }
+        let difference = high_sig - aligned;
+        if difference > half || (difference == half && fraction == 0) {
+            let round_down = fraction > half || (fraction == half && difference & 1 != 0);
+            return pack_wide(
+                sign,
+                exponent,
+                u128::from(difference - u64::from(round_down)),
+            );
+        }
+        if gap == 1 {
+            // After cancellation, scaling by two recovers the entire low
+            // operand. The exact difference fits in one significand.
+            let exact = (high_sig << 1).wrapping_sub(low_sig);
+            let shift = exact.leading_zeros();
+            return pack_wide(
+                sign,
+                exponent - 1 - shift as i32,
+                u128::from(exact << shift),
+            );
+        }
+        // A gap of at least two can cancel only one bit. Round after
+        // renormalizing, when the fractional remainder counts twice.
+        let kept = (u128::from(difference) << 1) - u128::from(fraction >> 63);
+        let remainder = fraction << 1;
+        let round_down = remainder > half || (remainder == half && kept & 1 != 0);
+        return pack_wide(sign, exponent - 1, kept - u128::from(round_down));
+    }
+
+    let half = 1 << 63;
+    if !same_sign && high_sig == half {
+        // Just below a power of two, the adjacent values are half an
+        // ULP apart. At a tie, choose the one with an even significand.
+        let steps = if gap == 64 {
+            1 + u128::from(low_sig >= (half | (half >> 1)))
+        } else {
+            u128::from(low_sig > half)
+        };
+        return pack_wide(sign, exponent - 1, (1_u128 << 64) - steps);
+    }
+    let round = gap == 64 && (low_sig > half || (low_sig == half && high_sig & 1 != 0));
+    let rounded = if same_sign {
+        u128::from(high_sig) + u128::from(round)
+    } else {
+        u128::from(high_sig) - u128::from(round)
+    };
+    pack_wide(sign, exponent, rounded)
+}
+
+#[inline]
+fn pack_wide(sign: u128, mut exponent: i32, rounded: u128) -> Extended {
+    exponent += (rounded >> 64) as i32;
+    let significand = (rounded as u64) | (1 << 63);
+    Extended::from_bits(sign | ((exponent as u128) << 64) | u128::from(significand))
+}
+
+#[inline]
+fn round_significand(bits: u128, shift: u32) -> u128 {
+    let kept = bits >> shift;
+    let half = 1_u128 << (shift - 1);
+    let remainder = bits & ((half << 1) - 1);
+    kept + u128::from(remainder > half || (remainder == half && kept & 1 != 0))
+}
+
+#[inline]
+pub(in crate::backend) fn load(value: f64) -> Extended {
+    let bits = value.to_bits();
+    let exponent = (bits >> 52) & 0x7ff;
+    let sign = u128::from(bits >> 63) << 79;
+    if (1..0x7ff).contains(&exponent) {
+        // FLD m64 widens a binary64 significand and rebiases its exponent.
+        let significand = (bits << 11) | (1 << 63);
+        return Extended::from_bits(
+            sign | (u128::from(exponent + DOUBLE_BIAS_OFFSET as u64) << 64)
+                | u128::from(significand),
+        );
+    }
+    if bits << 1 == 0 {
+        return Extended::from_bits(sign);
+    }
+    load_double_fallback(bits)
+}
+
+#[cold]
+fn load_double_fallback(bits: u64) -> Extended {
+    Extended::from_apfloat(
+        Double::from_bits(u128::from(bits))
+            .convert(&mut false)
+            .value,
+    )
+}
+
+#[inline]
+pub(in crate::backend) fn load_single(value: f32) -> Extended {
+    let bits = value.to_bits();
+    let exponent = (bits >> 23) & 0xff;
+    let sign = u128::from(bits >> 31) << 79;
+    if (1..0xff).contains(&exponent) {
+        // FLD m32 widens the 24-bit significand directly (0x10009de3).
+        let significand = (u64::from(bits) << 40) | (1 << 63);
+        return Extended::from_bits(
+            sign | (u128::from(exponent + SINGLE_BIAS_OFFSET as u32) << 64)
+                | u128::from(significand),
+        );
+    }
+    if bits << 1 == 0 {
+        return Extended::from_bits(sign);
+    }
+    load(f64::from(value))
+}
+
+#[inline]
+pub(in crate::backend) fn store_double(value: Extended) -> f64 {
+    let bits = value.to_bits();
+    let exponent = ((bits >> 64) as i32 & 0x7fff) - DOUBLE_BIAS_OFFSET;
+    let sign = ((bits >> 79) as u64) << 63;
+    if (1..0x7ff).contains(&exponent) {
+        // The integer bit adds the final exponent step. A significand
+        // carry adds one more, including rounding to infinity.
+        let significand = round_significand(u128::from(bits as u64), 11) as u64;
+        return f64::from_bits(sign | ((((exponent - 1) as u64) << 52) + significand));
+    }
+    if bits as u64 == 0 && exponent == -DOUBLE_BIAS_OFFSET {
+        return f64::from_bits(sign);
+    }
+    store_double_fallback(value)
+}
+
+#[cold]
+fn store_double_fallback(value: Extended) -> f64 {
+    let result: Double = value.to_apfloat().convert(&mut false).value;
+    f64::from_bits(result.to_bits() as u64)
+}
+
+#[inline]
+pub(in crate::backend) fn spill_double(value: Extended) -> Extended {
+    let bits = value.to_bits();
+    let exponent = ((bits >> 64) as i32) & 0x7fff;
+    if (DOUBLE_BIAS_OFFSET + 1..DOUBLE_BIAS_OFFSET + 0x7fe).contains(&exponent) {
+        return spill_normal::<11>(bits);
+    }
+    if value.is_zero() {
+        return value;
+    }
+    spill_double_fallback(value)
+}
+
+#[cold]
+fn spill_double_fallback(value: Extended) -> Extended {
+    load(store_double(value))
+}
+
+#[inline]
+fn spill_normal<const DROP: u32>(bits: u128) -> Extended {
+    // A normal FST/FLD pair rounds the significand and retains the
+    // extended exponent encoding. Add the nearest-even bias before
+    // clearing the discarded bits. A carry renormalizes the integer bit.
+    let significand = bits as u64;
+    let bias = ((1 << (DROP - 1)) - 1) + ((significand >> DROP) & 1);
+    let (rounded, carry) = significand.overflowing_add(bias);
+    let sign_exponent = (bits >> 64) as u64 + u64::from(carry);
+    let significand = (rounded & !((1 << DROP) - 1)) | (1 << 63);
+    Extended::from_bits((u128::from(sign_exponent) << 64) | u128::from(significand))
+}
+
+#[inline]
+pub(in crate::backend) fn spill_single(value: Extended) -> Extended {
+    let bits = value.to_bits();
+    let exponent = ((bits >> 64) as i32) & 0x7fff;
+    if (SINGLE_BIAS_OFFSET + 1..SINGLE_BIAS_OFFSET + 0xfe).contains(&exponent) {
+        return spill_normal::<40>(bits);
+    }
+    if value.is_zero() {
+        return value;
+    }
+    spill_single_fallback(value)
+}
+
+#[cold]
+fn spill_single_fallback(value: Extended) -> Extended {
+    load_single(store_single(value))
+}
+
+#[inline]
+pub(in crate::backend) fn store_single(value: Extended) -> f32 {
+    let bits = value.to_bits();
+    let exponent = ((bits >> 64) as i32 & 0x7fff) - SINGLE_BIAS_OFFSET;
+    let sign = ((bits >> 79) as u32) << 31;
+    if (1..0xff).contains(&exponent) {
+        let significand = round_significand(u128::from(bits as u64), 40) as u32;
+        return f32::from_bits(sign | ((((exponent - 1) as u32) << 23) + significand));
+    }
+    if bits as u64 == 0 && exponent == -SINGLE_BIAS_OFFSET {
+        return f32::from_bits(sign);
+    }
+    store_single_fallback(value)
+}
+
+#[cold]
+fn store_single_fallback(value: Extended) -> f32 {
+    let result: Single = value.to_apfloat().convert(&mut false).value;
+    f32::from_bits(result.to_bits() as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inverse_sqrt_correction_keeps_native_rounding() {
+        let check = |product| {
+            assert_eq!(
+                inverse_sqrt_correction(product).to_bits(),
+                inverse_sqrt_correction_fallback(product).to_bits(),
+            );
+        };
+        for exponent in WIDE_BIAS - 3..=WIDE_BIAS {
+            let mut word = 0x63fe_7646_8ccb_0253_u64;
+            for fraction in (0..8).chain((u64::MAX >> 1) - 7..=u64::MAX >> 1) {
+                check(Extended::from_bits((exponent as u128) << 64 | u128::from((1 << 63) | fraction)));
+            }
+            for _ in 0..10_000 {
+                word ^= word << 13;
+                word ^= word >> 7;
+                word ^= word << 17;
+                check(Extended::from_bits((exponent as u128) << 64 | u128::from((1 << 63) | word)));
+            }
+        }
+        for product in [-Extended::ZERO, Extended::NAN, load(-0.5), load(f64::INFINITY)] {
+            check(product);
+        }
+    }
+
+    #[test]
+    fn single_spill_keeps_the_widened_store_bits() {
+        let check = |value: Extended| {
+            assert_eq!(spill_single(value).to_bits(), load_single(store_single(value)).to_bits());
+        };
+        for value in [Extended::ZERO, -Extended::ZERO, Extended::NAN, -Extended::NAN] {
+            check(value);
+        }
+        for exponent in [1, 16255, 16256, 16257, 16383, 16509, 16510, 16511, 0x7ffe, 0x7fff] {
+            for significand in [
+                1 << 63,
+                (1 << 63) | ((1 << 39) - 1),
+                (1 << 63) | (1 << 39),
+                (1 << 63) | (3 << 39),
+                u64::MAX - ((1 << 39) - 1),
+                u64::MAX,
+            ] {
+                for sign in [0, WIDE_SIGN] {
+                    check(Extended::from_bits(sign | (exponent << 64) | u128::from(significand)));
+                }
+            }
+        }
+        let mut word = 0x5fa9_b135_2c40_e683_u64;
+        for i in 0..50_000 {
+            word ^= word << 13;
+            word ^= word >> 7;
+            word ^= word << 17;
+            let exponent = 16250 + i % 270;
+            let sign = if i % 2 == 0 { 0 } else { WIDE_SIGN };
+            check(Extended::from_bits(sign | (exponent << 64) | u128::from(word | (1 << 63))));
+        }
+    }
+
+    #[test]
+    fn double_spill_keeps_the_widened_store_bits() {
+        let check = |value: Extended| {
+            assert_eq!(spill_double(value).to_bits(), load(store_double(value)).to_bits());
+        };
+        check(Extended::ZERO);
+        check(-Extended::ZERO);
+        check(Extended::NAN);
+        for exponent in [1, 15360, 15361, 16383, 17405, 17406, 17407, 0x7ffe, 0x7fff] {
+            for significand in [1 << 63, (1 << 63) | 0x400, (1 << 63) | 0xc00, u64::MAX - 0x3ff, u64::MAX] {
+                for sign in [0, WIDE_SIGN] {
+                    check(Extended::from_bits(sign | (exponent << 64) | u128::from(significand)));
+                }
+            }
+        }
+        let mut random = 0xe9c4_8843_3d1a_a5ef_u64;
+        for index in 0..50_000 {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            let exponent = 15360 + index % 2049;
+            let sign = if index % 2 == 0 { 0 } else { WIDE_SIGN };
+            check(Extended::from_bits(sign | (exponent << 64) | u128::from(random | (1 << 63))));
+        }
+    }
+
+    #[test]
+    fn wide_stores_and_load_match_apfloat_bits() {
+        let mut state = 0xd898_cc28_572c_e852_u64;
+        let mut word = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..100_000 {
+            let raw = word();
+            let expected: X87DoubleExtended =
+                Double::from_bits(u128::from(raw)).convert(&mut false).value;
+            assert_eq!(load(f64::from_bits(raw)).to_bits(), expected.to_bits());
+            let single = f32::from_bits(raw as u32);
+            assert_eq!(
+                load_single(single).to_bits(),
+                load(f64::from(single)).to_bits()
+            );
+
+            let encoding = u128::from(word() as u16) << 64 | u128::from(word() | (1 << 63));
+            let value = X87DoubleExtended::from_bits(encoding);
+            let double: Double = value.convert(&mut false).value;
+            let single: Single = value.convert(&mut false).value;
+            assert_eq!(
+                store_double(Extended::from_apfloat(value)).to_bits(),
+                double.to_bits() as u64
+            );
+            assert_eq!(
+                store_single(Extended::from_apfloat(value)).to_bits(),
+                single.to_bits() as u32
+            );
+        }
+        for raw in [
+            0x0000_0000,
+            0x8000_0000,
+            0x0000_0001,
+            0x007f_ffff,
+            0x0080_0000,
+            0x7f7f_ffff,
+            0xff80_0000,
+            0x7f80_0000,
+            0x7f80_0001,
+            0xffc0_0001,
+        ] {
+            let single = f32::from_bits(raw);
+            assert_eq!(
+                load_single(single).to_bits(),
+                load(f64::from(single)).to_bits()
+            );
+        }
+        for exponent in [15360, 15361, 16383, 16256, 16257, 16510, 17406] {
+            for offset in [(1 << 10) - 1, 1 << 10, 1 << 39, u64::MAX >> 1] {
+                let value =
+                    X87DoubleExtended::from_bits((exponent << 64) | u128::from((1 << 63) | offset));
+                let double: Double = value.convert(&mut false).value;
+                let single: Single = value.convert(&mut false).value;
+                assert_eq!(
+                    store_double(Extended::from_apfloat(value)).to_bits(),
+                    double.to_bits() as u64
+                );
+                assert_eq!(
+                    store_single(Extended::from_apfloat(value)).to_bits(),
+                    single.to_bits() as u32
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exact_double_subtraction_preserves_the_extended_result() {
+        let values = [
+            0., -0., 1., -1., 2.0_f64.powi(-54), 2.,
+            2.0_f64.powi(-10), -2.0_f64.powi(-10), -2.0_f64.powi(-11),
+            f64::from_bits(2.0_f64.powi(-10).to_bits() - 1),
+            f64::from_bits(1), f64::MIN_POSITIVE, f64::from_bits(f64::MIN_POSITIVE.to_bits() + 3),
+            f64::MAX, -f64::MAX, f64::INFINITY, f64::NEG_INFINITY, f64::NAN,
+        ];
+        for a in values {
+            for b in values {
+                assert_eq!(sub_double(a, b).to_bits(), sub(load(a), load(b)).to_bits());
+                assert_eq!(
+                    sub_double_spilled(a, b).to_bits(),
+                    spill_double(sub(load(a), load(b))).to_bits(),
+                );
+            }
+        }
+        for exponent in [1_u64, 513, 1023, 2034] {
+            for gap in 0..=12 {
+                for fraction in [0, 1, (1 << 51) - 1, 1 << 51, (1 << 52) - 1] {
+                    let a = f64::from_bits(((exponent + gap) << 52) | fraction);
+                    let b = f64::from_bits((exponent << 52) | ((1 << 52) - 1 - fraction));
+                    for (a, b) in [(a, b), (b, a), (a, -b), (-a, b), (-a, -b)] {
+                        assert_eq!(sub_double(a, b).to_bits(), sub(load(a), load(b)).to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_binary_operations_match_apfloat_bits() {
+        let bits =
+            |exponent: u128, fraction: u64| (exponent << 64) | (1 << 63) | u128::from(fraction);
+        let boundaries = [
+            0,
+            1 << 79,
+            1,
+            bits(1, 0),
+            bits(1, 0x7fff_ffff_ffff_ffff),
+            bits(16382, 0x7fff_ffff_ffff_ffff),
+            bits(16383, 0),
+            bits(16383, 1),
+            bits(16383, 3),
+            bits(16383, 1 << 62),
+            bits(16383, 0x7fff_ffff_ffff_ffff),
+            bits(16384, 1),
+            bits(0x7ffe, 0x7fff_ffff_ffff_ffff),
+            bits(0x7fff, 0),
+            bits(0x7fff, 1),
+            bits(0x7fff, 1 << 62) | (1 << 79),
+        ];
+        let check = |a, b| {
+            let a = X87DoubleExtended::from_bits(a);
+            let b = X87DoubleExtended::from_bits(b);
+            assert_eq!(
+                mul(Extended::from_apfloat(a), Extended::from_apfloat(b)).to_bits(),
+                (a * b).value.to_bits(),
+                "{a:?} × {b:?}"
+            );
+            assert_eq!(
+                add(Extended::from_apfloat(a), Extended::from_apfloat(b)).to_bits(),
+                (a + b).value.to_bits(),
+                "{a:?} + {b:?}"
+            );
+            assert_eq!(
+                sub(Extended::from_apfloat(a), Extended::from_apfloat(b)).to_bits(),
+                (a - b).value.to_bits(),
+                "{a:?} − {b:?}"
+            );
+            let (packed_a, packed_b) = (Extended::from_apfloat(a), Extended::from_apfloat(b));
+            assert_eq!(packed_a.partial_cmp(&packed_b), a.partial_cmp(&b));
+            assert_eq!(packed_a == packed_b, a == b);
+            assert_eq!(packed_a.min(packed_b).to_bits(), a.min(b).to_bits());
+            assert_eq!(packed_a.max(packed_b).to_bits(), a.max(b).to_bits());
+            assert_eq!((packed_a / packed_b).to_bits(), (a / b).value.to_bits());
+        };
+        for a in boundaries {
+            for b in boundaries {
+                check(a, b);
+            }
+        }
+        let mut state = 0x63fe_7646_8ccb_0253_u64;
+        let mut word = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..100_000 {
+            let a = bits(u128::from(word() as u16), word() >> 1);
+            let b = bits(u128::from(word() as u16), word() >> 1);
+            check(a, b);
+        }
+        for gap in 0..=68 {
+            for fraction in [0, 1, (1 << 62) - 1, 1 << 62, (1 << 63) - 1] {
+                for first in [0, 1, (1 << 63) - 1] {
+                    check(bits(16383, first), bits(16383 - gap, fraction));
+                }
+            }
+            for _ in 0..2_000 {
+                let a = bits(16383, word() >> 1);
+                let b = bits(16383 - gap, word() >> 1);
+                check(a, b);
+                check(a, b ^ WIDE_SIGN);
+            }
+        }
+    }
+}

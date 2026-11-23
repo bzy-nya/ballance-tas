@@ -1,0 +1,323 @@
+//! Engine-frame contracts on fixed synthetic resource data, not game parity.
+use ballance_core::{
+    Error, Result, Simulation, SimulationConfig,
+    backend::{
+        BodyParameters,
+        world::{BodyDefinition, Material, Shape},
+    },
+    input::InputFrame,
+    resources::ResourcePack,
+    simulation::{FrameContext, SimulationHooks},
+    utility::DeltaTime,
+};
+use std::{cell::Cell, ops::ControlFlow, sync::Arc};
+use virtools_runtime::{assets::parameter::Value, host::RuntimeContext};
+
+fn resources() -> ResourcePack {
+    ResourcePack::decode([(
+        "test.nmo".into(),
+        include_bytes!("../../fixtures/assets/two-nodes.nmo").to_vec(),
+    )])
+    .unwrap()
+}
+fn config() -> SimulationConfig {
+    SimulationConfig {
+        entry_resource: "test".into(),
+        ..Default::default()
+    }
+}
+fn input(ms: f32) -> InputFrame {
+    InputFrame {
+        delta: DeltaTime::from_millis(ms).unwrap(),
+        state: Default::default(),
+    }
+}
+#[derive(Default)]
+struct Probe {
+    parameter: Option<u32>,
+    body: Option<u32>,
+    loads: u64,
+    before: u64,
+    before_physics: u64,
+    after: u64,
+    fail_at: Option<u64>,
+}
+impl SimulationHooks for Probe {
+    fn loaded(&mut self, _: &RuntimeContext<'_>) -> Result<()> {
+        self.loads += 1;
+        Ok(())
+    }
+    fn before_scripts(&mut self, frame: FrameContext<'_>) -> Result<()> {
+        self.before += 1;
+        if self.body.is_none() {
+            let mut scene = frame.scene.borrow_mut();
+            let id = scene.create(41, b"probe".to_vec(), "test", true)?;
+            frame.physics.insert(BodyDefinition {
+                id,
+                body: BodyParameters {
+                    velocity: [1.0, 0.0, 0.0],
+                    ..Default::default()
+                },
+                shape: Shape::Sphere(0.5),
+                material: Material {
+                    friction: 0.0,
+                    elasticity: 0.0,
+                },
+                fixed: false,
+                frozen: false,
+                collision_enabled: true,
+                group: String::new(),
+            })?;
+            self.body = Some(id);
+            let parameter = scene.create(3, b"variable".to_vec(), "test", true)?;
+            frame.parameters.insert(parameter, Value::integer(0))?;
+            self.parameter = Some(parameter);
+        }
+        let parameter = self.parameter.unwrap();
+        let value = frame.parameters.read(parameter)?.as_int()?;
+        frame
+            .parameters
+            .write(parameter, Value::integer(value + 1))?;
+        Ok(())
+    }
+    fn before_physics(&mut self, _: FrameContext<'_>) -> Result<()> {
+        assert_eq!(self.before, self.after + 1);
+        self.before_physics += 1;
+        Ok(())
+    }
+    fn after_physics(&mut self, _: FrameContext<'_>) -> Result<()> {
+        assert_eq!(self.before_physics, self.after + 1);
+        if self.fail_at == Some(self.after) {
+            return Err(Error("injected manager failure".into()));
+        }
+        self.after += 1;
+        Ok(())
+    }
+}
+fn simulation() -> Simulation<Probe> {
+    Simulation::with_hooks(resources(), config(), Probe::default()).unwrap()
+}
+#[test]
+fn first_step_consumes_one_input_and_runs_each_manager_once() {
+    let mut simulation = simulation();
+    assert_eq!(simulation.next_frame(), 0);
+    let input = input(3.787879);
+    let observed = simulation.step(&input).unwrap();
+    assert_eq!(observed.frame, 0);
+    assert_eq!(
+        observed.delta.millis().to_bits(),
+        input.delta.millis().to_bits()
+    );
+    assert_eq!(observed.input, Some(input.state));
+    assert!(observed.world.as_ref().unwrap().level.is_none());
+    assert!(observed.events.is_empty());
+    assert_eq!(simulation.next_frame(), 1);
+    assert_eq!(
+        (
+            simulation.hooks().loads,
+            simulation.hooks().before,
+            simulation.hooks().before_physics,
+            simulation.hooks().after
+        ),
+        (1, 1, 1, 1)
+    );
+}
+#[test]
+fn batch_matches_individual_steps_with_variable_and_zero_dt() {
+    let inputs: Vec<_> = [0.0, 3.787879, 1.0, 16.666668, 0.0, 27.3]
+        .into_iter()
+        .map(input)
+        .collect();
+    let mut single = simulation();
+    let expected: Vec<_> = inputs
+        .iter()
+        .map(|i| single.step(i).unwrap().clone())
+        .collect();
+    let mut batch = simulation();
+    let mut actual = Vec::new();
+    let report = batch
+        .step_batch(&inputs, |o| {
+            actual.push(o.clone());
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(batch.physics_world().clock, single.physics_world().clock);
+    assert_eq!(report.processed_frames, inputs.len() as u64);
+    assert_eq!(
+        report.simulation_ms,
+        inputs
+            .iter()
+            .map(|i| f64::from(i.delta.millis()))
+            .sum::<f64>()
+    );
+    assert!(!report.interrupted);
+    for (observation, input) in actual.iter().zip(&inputs) {
+        assert_eq!(
+            observation.delta.millis().to_bits(),
+            input.delta.millis().to_bits()
+        );
+    }
+}
+#[test]
+fn early_stop_does_not_fetch_the_next_input_and_resumes_at_the_next_frame() {
+    let reads = Cell::new(0);
+    let inputs = (0..100).map(|_| {
+        reads.set(reads.get() + 1);
+        input(4.0)
+    });
+    let mut simulation = simulation();
+    let report = simulation
+        .step_batch(inputs, |_| ControlFlow::Break(()))
+        .unwrap();
+    assert_eq!(reads.get(), 1);
+    assert_eq!(report.processed_frames, 1);
+    assert!(report.interrupted);
+    assert_eq!(simulation.step(&input(7.0)).unwrap().frame, 1);
+    let empty = simulation
+        .step_batch(std::iter::empty::<InputFrame>(), |_| unreachable!())
+        .unwrap();
+    assert_eq!(empty.processed_frames, 0);
+    assert_eq!(simulation.next_frame(), 2);
+}
+#[test]
+fn shared_resources_have_independent_variables_objects_physics_and_clocks() {
+    let pack = resources();
+    let source = pack.resource("test").unwrap();
+    let mut a = Simulation::with_hooks(pack.clone(), config(), Probe::default()).unwrap();
+    let mut b = Simulation::with_hooks(pack, config(), Probe::default()).unwrap();
+    assert!(Arc::ptr_eq(
+        &source,
+        &a.session().scene().borrow().resources["test"].source
+    ));
+    a.step(&input(16.0)).unwrap();
+    assert_eq!(b.next_frame(), 0);
+    assert_eq!(b.physics_world().clock.time_seconds, 0.0);
+    assert!(
+        b.session()
+            .scene()
+            .borrow()
+            .objects()
+            .all(|o| o.name != b"probe")
+    );
+    b.step(&input(4.0)).unwrap();
+    let p = a.hooks().parameter.unwrap();
+    a.session()
+        .parameters()
+        .write(p, Value::integer(99))
+        .unwrap();
+    assert_eq!(
+        b.session()
+            .parameter(b.hooks().parameter.unwrap())
+            .unwrap()
+            .as_int()
+            .unwrap(),
+        1
+    );
+    assert_ne!(a.physics_world().clock, b.physics_world().clock);
+    assert_eq!(source.document.objects.len(), 4);
+}
+#[test]
+fn batch_failure_reports_completed_prefix_and_execution_failure_invalidates_instance() {
+    let mut simulation = Simulation::with_hooks(
+        resources(),
+        config(),
+        Probe {
+            fail_at: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let error = simulation
+        .step_batch([input(4.0), input(7.0), input(9.0)], |_| {
+            ControlFlow::Continue(())
+        })
+        .unwrap_err();
+    assert_eq!(error.completed.processed_frames, 1);
+    assert_eq!(error.completed.simulation_ms, 4.0);
+    assert_eq!(error.failed_frame, 1);
+    assert!(error.source.0.contains("injected manager failure"));
+    assert!(
+        simulation
+            .step(&input(4.0))
+            .unwrap_err()
+            .0
+            .contains("invalid")
+    );
+}
+
+#[test]
+fn caller_workers_share_resource_definitions_and_create_independent_instances() {
+    let pack = resources();
+    let workers: Vec<_> = (0..2)
+        .map(|_| {
+            let resources = pack.clone();
+            std::thread::spawn(move || {
+                let mut simulation =
+                    Simulation::with_hooks(resources, config(), Probe::default()).unwrap();
+                (0..4)
+                    .map(|_| simulation.step(&input(4.0)).unwrap().clone())
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    let results: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+    assert_eq!(results[0], results[1]);
+}
+
+#[test]
+fn borrowed_observation_reuses_body_storage_and_owned_history_stays_independent() {
+    let mut simulation = simulation();
+    assert!(simulation.observation().is_none());
+    let first = simulation.step(&input(4.)).unwrap();
+    let body_storage = first.world.as_ref().unwrap().bodies.as_ptr();
+    let saved = first.clone();
+    let second = simulation.step(&input(7.)).unwrap();
+    assert_eq!(second.world.as_ref().unwrap().bodies.as_ptr(), body_storage);
+    assert_eq!(saved.frame, 0);
+    assert_eq!(second.frame, 1);
+    assert_eq!(simulation.observation().unwrap().frame, 1);
+    assert_ne!(simulation.observation(), Some(&saved));
+    let mut bad = input(4.);
+    bad.state.mouse.wheel = f32::NAN;
+    assert!(simulation.step(&bad).is_err());
+    assert_eq!(
+        simulation.observation().unwrap().frame,
+        1,
+        "invalid input must not discard the last completed frame"
+    );
+}
+
+#[test]
+fn hook_events_are_per_frame_and_failed_steps_publish_no_partial_observation() {
+    struct Events;
+    impl SimulationHooks for Events {
+        fn observe(&mut self, o: &mut ballance_core::observation::Observation) -> Result<()> {
+            o.events.push(ballance_core::observation::GameEvent {
+                name: "event".into(),
+                data: o.frame.to_string(),
+            });
+            if o.frame == 2 {
+                return Err(Error("failed observation hook".into()));
+            }
+            Ok(())
+        }
+    }
+    let mut simulation = Simulation::with_hooks(resources(), config(), Events).unwrap();
+    let first = simulation.step(&input(0.)).unwrap();
+    let events_storage = first.events.as_ptr();
+    assert_eq!(first.events.len(), 1);
+    let second = simulation.step(&input(0.)).unwrap();
+    assert_eq!(second.events.len(), 1);
+    assert_eq!(second.events[0].data, "1");
+    assert_eq!(second.events.as_ptr(), events_storage);
+    assert!(simulation.step(&input(0.)).is_err());
+    assert!(simulation.observation().is_none());
+    assert!(
+        simulation
+            .step(&input(0.))
+            .unwrap_err()
+            .0
+            .contains("invalid")
+    );
+}

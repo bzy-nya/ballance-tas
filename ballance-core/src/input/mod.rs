@@ -1,9 +1,5 @@
-//! Shared input frames and adapters from input sources.
-//!
-//! [`InputFrame`] is the engine-facing value for a single tick. Construct it
-//! directly for interactive input or optimization, or use [`tas::Recording::inputs`]
-//! to adapt a legacy recording. [`crate::replay::Session`] consumes these same
-//! frames regardless of their source.
+//! Sampled device state consumed by one engine frame. File decoding, device
+//! capture and recording-specific key conversion belong to the caller.
 
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +7,6 @@ use crate::utility::DeltaTime;
 use crate::{Error, Result};
 
 mod device;
-pub mod tas;
 
 pub use device::{ButtonState, JoystickState, KeyboardState, MouseState};
 
@@ -55,5 +50,33 @@ impl InputState {
             }
         }
         Ok(())
+    }
+}
+
+impl virtools_runtime::FrameInput for InputFrame {
+    fn delta_millis(&self) -> f32 {
+        self.delta.millis()
+    }
+    fn key_held(&self, scan_code: u8) -> bool {
+        self.state.keyboard.is_held(scan_code)
+    }
+    fn held_keys(&self) -> [u64; 4] {
+        self.state.keyboard.held
+    }
+    fn mouse_button(&self, button: usize) -> bool {
+        button < 32 && self.state.mouse.buttons & (1 << button) != 0
+    }
+    fn mouse_absolute(&self) -> Option<[f32; 2]> {
+        self.state.mouse.absolute_position
+    }
+    fn mouse_relative(&self) -> [f32; 3] {
+        [
+            self.state.mouse.relative_motion[0],
+            self.state.mouse.relative_motion[1],
+            self.state.mouse.wheel,
+        ]
+    }
+    fn validate(&self) -> Result<()> {
+        self.state.validate()
     }
 }

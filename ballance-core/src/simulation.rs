@@ -1,0 +1,631 @@
+//! One explicit engine frame per call; no playback, pacing or plugin policy.
+use std::{borrow::Borrow, ops::ControlFlow};
+
+use crate::{
+    Error, Result,
+    backend::{
+        level::{host::LevelHost, observation::ObservationCache},
+        world::{
+            BodyDefinition, ConstraintId, JointDefinition, PhysicsDriver, PhysicsWorld, Spring,
+            WorldConfig,
+        },
+    },
+    input::InputFrame,
+    observation::Observation,
+    resources::ResourcePack,
+    runtime::{GameplayRuntimeStats, RuntimeIdentity},
+};
+pub use ballance_runtime::level::FramePlan;
+use virtools_runtime::{
+    FrameInput,
+    behavior::{BlockContext, BlockResult, FlowPoint},
+    host::{Command, Host, Lifecycle, RuntimeContext},
+    parameters::ParameterContext,
+    session::{Session, SharedScene},
+    system::VirtualSystem,
+};
+
+pub use virtools_runtime::particles::ParticleMode;
+pub use virtools_runtime::session::ExtraRewardMode;
+
+#[derive(Debug, Clone)]
+pub struct SimulationConfig {
+    /// Resource whose saved scene descriptors choose the initial scripts.
+    /// Selecting a game level is a separate caller/script operation.
+    pub entry_resource: String,
+    /// Load and start the authored entry scene automatically. Disable this
+    /// for a caller that explicitly instances resources and activates scripts.
+    pub auto_start: bool,
+    pub physics: WorldConfig,
+    pub particles: ParticleMode,
+    /// Register 2D HUD text for rendering, independently of behavior scheduling.
+    pub hud_render_bindings: bool,
+    /// Run attached scripts that update only scene presentation.
+    pub visual_scripts: bool,
+    /// Run the Sound resource's background music controller.
+    pub music_manager: bool,
+    /// Schedule the Sound resource's collision, rolling and cue effects.
+    pub sound_manager: bool,
+    /// Expose native wave cues to audio output. Script timing always runs.
+    pub wave_audio: bool,
+    /// Compute collision and rolling sound effects in the Sound resource.
+    pub sound_effects: bool,
+    pub extra_rewards: ExtraRewardMode,
+    pub system: VirtualSystem,
+}
+impl Default for SimulationConfig {
+    fn default() -> Self {
+        Self {
+            entry_resource: "base".into(),
+            auto_start: true,
+            physics: WorldConfig::default(),
+            particles: ParticleMode::default(),
+            hud_render_bindings: true,
+            visual_scripts: true,
+            music_manager: true,
+            sound_manager: true,
+            wave_audio: true,
+            sound_effects: true,
+            extra_rewards: ExtraRewardMode::default(),
+            system: VirtualSystem::default(),
+        }
+    }
+}
+
+/// Explicit integration points for caller-selected engine extensions. These
+/// callbacks never advance the session themselves. Plugin timers and recorded
+/// playback compatibility can use these phases without entering core policy.
+pub trait SimulationHooks {
+    /// Use the authored rule frame plan and record its source digest.
+    fn level_rules(&self) -> Option<(&FramePlan, &str)> {
+        None
+    }
+    /// Apply caller-selected resource edits before registration and fingerprinting.
+    fn prepare_resources(&mut self, _resources: &mut ResourcePack) -> Result<()> {
+        Ok(())
+    }
+    fn loaded(&mut self, _runtime: &RuntimeContext<'_>) -> Result<()> {
+        Ok(())
+    }
+    /// Observe the completed resource load, before its first script execution.
+    fn after_load(&mut self, _runtime: &RuntimeContext<'_>) -> Result<()> {
+        Ok(())
+    }
+    /// Observe individual signals beyond the events declared in the native asset.
+    fn trace_unbound_flow(&self) -> bool {
+        true
+    }
+    fn flow(&mut self, _point: FlowPoint, _runtime: &RuntimeContext<'_>) -> Result<()> {
+        Ok(())
+    }
+    /// Match a primitive by its prototype, version, and resource instance.
+    /// Returning None leaves dispatch unchanged. A replacement owns the
+    /// primitive's parameter, port, and scheduling effects for this execution.
+    fn override_block(
+        &mut self,
+        _context: &mut BlockContext<'_>,
+        _runtime: &RuntimeContext<'_>,
+    ) -> Result<Option<BlockResult>> {
+        Ok(None)
+    }
+    fn before_scripts(&mut self, _frame: FrameContext<'_>) -> Result<()> {
+        Ok(())
+    }
+    /// After scripts/messages and immediately before the physics manager.
+    fn before_physics(&mut self, _frame: FrameContext<'_>) -> Result<()> {
+        Ok(())
+    }
+    fn after_physics(&mut self, _frame: FrameContext<'_>) -> Result<()> {
+        Ok(())
+    }
+    fn commands(&mut self) -> Vec<Command> {
+        Vec::new()
+    }
+    /// Decorate the current frame-end observation, without advancing the engine.
+    fn observe(&mut self, _observation: &mut Observation) -> Result<()> {
+        Ok(())
+    }
+}
+impl SimulationHooks for () {
+    fn trace_unbound_flow(&self) -> bool {
+        false
+    }
+}
+
+pub struct FrameContext<'a> {
+    pub input: &'a dyn FrameInput,
+    pub scene: &'a SharedScene,
+    pub parameters: &'a ParameterContext,
+    pub physics: &'a mut PhysicsWorld,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BatchReport {
+    pub processed_frames: u64,
+    /// Sum of the original input durations; independent of host elapsed time.
+    pub simulation_ms: f64,
+    pub interrupted: bool,
+}
+#[derive(Debug)]
+pub struct BatchError {
+    pub completed: BatchReport,
+    /// Absolute input frame index in this simulation, starting at zero.
+    pub failed_frame: u64,
+    pub source: Error,
+}
+impl std::fmt::Display for BatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "frame {} after {} completed frames: {}",
+            self.failed_frame, self.completed.processed_frames, self.source
+        )
+    }
+}
+impl std::error::Error for BatchError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+pub struct Simulation<H = ()> {
+    identity: RuntimeIdentity,
+    session: Session,
+    physics: LevelHost,
+    hooks: H,
+    rule_frame: Option<FramePlan>,
+    sound_effects: bool,
+    auto_start: bool,
+    playing: bool,
+    valid: bool,
+    observation: ObservationCache,
+}
+impl Simulation {
+    pub fn new(resources: ResourcePack, config: SimulationConfig) -> Result<Self> {
+        Self::with_hooks(resources, config, ())
+    }
+}
+impl<H: SimulationHooks> Simulation<H> {
+    pub fn with_hooks(resources: ResourcePack, config: SimulationConfig, hooks: H) -> Result<Self> {
+        let world = PhysicsWorld::new(config.physics.clone())?;
+        Self::with_world(
+            resources,
+            config,
+            hooks,
+            world,
+            "Rust functional contact world; IVP trajectory parity pending",
+        )
+    }
+    /// Use an explicit external physics solver with the same resource/script
+    /// lifecycle. Intended for controlled comparisons, with no solver fallback.
+    pub fn with_physics_driver(
+        resources: ResourcePack,
+        config: SimulationConfig,
+        hooks: H,
+        driver: Box<dyn PhysicsDriver>,
+    ) -> Result<Self> {
+        let name = driver.name().to_owned();
+        let world = PhysicsWorld::with_driver(config.physics.clone(), driver)?;
+        Self::with_world(resources, config, hooks, world, &name)
+    }
+    fn with_world(
+        mut resources: ResourcePack,
+        config: SimulationConfig,
+        mut hooks: H,
+        mut world: PhysicsWorld,
+        solver_name: &str,
+    ) -> Result<Self> {
+        hooks.prepare_resources(&mut resources)?;
+        world.inertia_cache = resources.inertia_cache.clone();
+        let rules = hooks.level_rules();
+        let native_asset_hash = resources.rule_assets_sha256().map(str::to_owned);
+        if rules.is_some() != native_asset_hash.is_some() {
+            return Err(Error(
+                "rule execution requires a native scene archive".into(),
+            ));
+        }
+        let rule_frame = if let Some((plan, _)) = rules {
+            Some(resources.prepare_rule_frame(plan)?)
+        } else {
+            None
+        };
+        let entry = rule_frame
+            .as_ref()
+            .map_or(config.entry_resource.as_str(), |plan| plan.entry.as_str());
+        let mut identity = resources.identity("authored-scene-lifecycle", solver_name);
+        identity
+            .settings
+            .insert("entry_resource".into(), entry.to_owned());
+        if let Some((_, hash)) = rules {
+            identity
+                .settings
+                .insert("control_flow".into(), "rules".into());
+            identity
+                .settings
+                .insert("scheduler".into(), "state_machines".into());
+            identity
+                .settings
+                .insert("level_rules_sha256".into(), hash.into());
+        }
+        if let Some(hash) = native_asset_hash {
+            identity.settings.insert("native_scene_sha256".into(), hash);
+        }
+        if !config.auto_start {
+            identity
+                .settings
+                .insert("scene_start".into(), "explicit".into());
+        }
+        identity
+            .settings
+            .insert("virtual_guest".into(), format!("{:?}", config.system));
+        identity
+            .settings
+            .insert("physics".into(), format!("{:?}", config.physics));
+        for (name, hash) in config.system.files.fingerprints() {
+            identity.settings.insert(
+                format!("guest_file:{}", String::from_utf8_lossy(name)),
+                hash.to_owned(),
+            );
+        }
+        let mut session = if rules.is_some() {
+            Session::mechanisms()
+        } else {
+            Session::default()
+        };
+        match config.particles {
+            ParticleMode::Full => {}
+            ParticleMode::Headless => {
+                identity
+                    .settings
+                    .insert("particles".into(), "headless".into());
+            }
+            ParticleMode::Skip => {
+                identity.settings.insert("particles".into(), "skip".into());
+            }
+        }
+        session.set_particle_mode(config.particles)?;
+        if !config.hud_render_bindings {
+            identity
+                .settings
+                .insert("hud_render_bindings".into(), "skip".into());
+        }
+        session.set_hud_render_bindings(config.hud_render_bindings)?;
+        session.set_wave_audio(config.wave_audio)?;
+        if !config.wave_audio {
+            identity.settings.insert("wave_audio".into(), "skip".into());
+        }
+        if config.extra_rewards == ExtraRewardMode::Instant {
+            identity
+                .settings
+                .insert("extra_rewards".into(), "instant".into());
+        }
+        session.set_extra_reward_mode(config.extra_rewards)?;
+        for resource in resources.entries() {
+            session.register(&resource.namespace, resource.scene.clone())?;
+        }
+        if !config.visual_scripts {
+            for (resource, script) in [
+                ("Gameplay", b"Gameplay_Sky".as_slice()),
+                ("Balls", b"Ball_Shadow".as_slice()),
+                ("P_Extra_Life", b"P_Extra_Life Anim Script".as_slice()),
+            ] {
+                if session.has_registered_resource(resource) {
+                    session.suppress_script(resource, script)?;
+                }
+            }
+            identity
+                .settings
+                .insert("visual_scripts".into(), "skip".into());
+        }
+        if session.has_registered_resource("Sound") {
+            if !config.music_manager && session.suppress_script("Sound", b"Music_Manager")? {
+                identity.settings.insert("music_manager".into(), "skip".into());
+            }
+            if !config.sound_manager && session.suppress_script_body("Sound", b"Sound_Manager")? {
+                identity.settings.insert("sound_manager".into(), "skip".into());
+            }
+        }
+        if !config.sound_effects {
+            identity
+                .settings
+                .insert("sound_effects".into(), "skip".into());
+        }
+        session.scene().borrow_mut().system = config.system;
+        if config.auto_start {
+            if resources.resource(entry)?.lifecycle.level.is_some() {
+                session.scene().borrow_mut().initialize_player_renderer()?;
+            }
+            session.load_registered(entry)?;
+        }
+        let mut physics = LevelHost::with_world(world);
+        physics.surface_cache = resources.surface_cache.clone();
+        Ok(Self {
+            identity,
+            session,
+            physics,
+            hooks,
+            rule_frame,
+            sound_effects: config.sound_effects,
+            auto_start: config.auto_start,
+            playing: false,
+            valid: true,
+            observation: ObservationCache::default(),
+        })
+    }
+    pub fn identity(&self) -> &RuntimeIdentity {
+        &self.identity
+    }
+    pub fn next_frame(&self) -> u64 {
+        self.session.frame()
+    }
+    pub fn gameplay_runtime_stats(&self) -> Option<&GameplayRuntimeStats> {
+        self.session.gameplay_runtime_stats()
+    }
+    /// Provide the live native sphere allocations for the upcoming physics
+    /// step, keyed by scene name. This also covers bodies created by scripts.
+    pub fn set_sphere_entity_addresses(&mut self, addresses: std::collections::BTreeMap<Vec<u8>, u32>) {
+        self.physics.sphere_addresses = addresses;
+    }
+    pub fn physics_world(&self) -> &PhysicsWorld {
+        &self.physics.world
+    }
+    /// Advanced runtime access for inspecting authored variables and objects.
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+    pub fn hooks(&self) -> &H {
+        &self.hooks
+    }
+    /// Instance a registered scene resource without advancing time or creating
+    /// rigid bodies. Its load callbacks run on the next step. In explicit
+    /// mode its attached scripts run only after an activation request.
+    pub fn instantiate_resource(
+        &mut self,
+        source: &str,
+        instance: &str,
+        placement: Option<[[f32; 4]; 4]>,
+    ) -> Result<()> {
+        self.check_valid()?;
+        if instance.trim().is_empty()
+            || self
+                .session
+                .scene()
+                .as_ref()
+                .borrow()
+                .resources
+                .contains_key(instance)
+        {
+            return Err(Error(format!(
+                "empty or duplicate scene instance {instance:?}"
+            )));
+        }
+        if !self.session.has_registered_resource(source) {
+            return Err(Error(format!("resource {source} is not registered")));
+        }
+        if let Err(error) = self
+            .session
+            .instantiate_registered(source, instance, placement)
+        {
+            self.valid = false;
+            return Err(error);
+        }
+        Ok(())
+    }
+    /// Resolve an authored object in a particular scene instance to its live ID.
+    pub fn instance_entity(&self, instance: &str, local: u32) -> Result<u32> {
+        self.check_valid()?;
+        self.session
+            .scene()
+            .as_ref()
+            .borrow()
+            .resolve(instance, local)
+    }
+    /// Request an attached script to start or stop at the next script phase.
+    pub fn set_script_active(&mut self, script: u32, active: bool, reset: bool) -> Result<()> {
+        self.check_valid()?;
+        self.session.activate(script, active, reset, active)
+    }
+    /// Register a body for an existing scene entity before the next physics
+    /// advance. The caller supplies its shape, pose, and material.
+    pub fn activate_body(&mut self, definition: BodyDefinition) -> Result<()> {
+        self.check_valid()?;
+        self.physics
+            .activate_body(&self.session.scene().as_ref().borrow(), definition)
+    }
+    /// Remove a body and its physics registrations, retaining the scene entity.
+    pub fn deactivate_body(&mut self, entity: u32) -> Result<()> {
+        self.check_valid()?;
+        self.physics.remove_body(entity)
+    }
+    pub fn add_constraint(&mut self, definition: JointDefinition) -> Result<ConstraintId> {
+        self.check_valid()?;
+        self.physics.world.add_constraint(definition)
+    }
+    pub fn add_spring(&mut self, spring: Spring) -> Result<ConstraintId> {
+        self.check_valid()?;
+        self.physics.world.add_spring(spring)
+    }
+    pub fn remove_constraint(&mut self, id: ConstraintId) -> Result<()> {
+        self.check_valid()?;
+        self.physics.world.remove_constraint(id);
+        Ok(())
+    }
+    fn check_valid(&self) -> Result<()> {
+        if self.valid {
+            Ok(())
+        } else {
+            Err(Error(
+                "simulation is invalid after an execution failure".into(),
+            ))
+        }
+    }
+    /// Last completed frame, borrowed from reusable simulation-owned storage.
+    /// None before the first successful step or after an execution failure.
+    pub fn observation(&self) -> Option<&Observation> {
+        self.valid.then(|| self.observation.get()).flatten()
+    }
+
+    /// Executes exactly one CK process frame with this input's unmodified dt.
+    /// First-call lifecycle initialization performs no additional process ticks.
+    /// A failure after execution starts invalidates this instance; construct a
+    /// fresh simulation rather than continuing a partially advanced world.
+    /// Clone the borrowed result explicitly to retain it across further steps.
+    pub fn step(&mut self, input: &InputFrame) -> Result<&Observation> {
+        self.check_valid()?;
+        input.state.validate()?;
+        self.valid = false;
+        let mut host = CombinedHost {
+            physics: &mut self.physics,
+            hooks: &mut self.hooks,
+            sound_effects: self.sound_effects,
+        };
+        let frame = self.session.frame();
+        let start_entry = self.auto_start && !self.playing;
+        if let Some(level) = &self.rule_frame {
+            self.session
+                .step_mechanisms(level, start_entry, input, &mut host)?;
+        } else {
+            if start_entry {
+                self.session.play(input, &mut host)?;
+            }
+            self.session.step(input, &mut host)?;
+        }
+        self.playing |= start_entry;
+        self.observation
+            .refresh(&self.session, &self.physics.world, frame, input)?;
+        self.hooks.observe(self.observation.get_mut())?;
+        self.valid = true;
+        Ok(self.observation.get().unwrap())
+    }
+    /// Exactly repeated `step` calls, followed by the sink for every completed
+    /// frame. Break stops before obtaining another input. No observations are
+    /// retained by the batch driver, and no real-time waits are performed.
+    pub fn step_batch<I, F>(
+        &mut self,
+        inputs: I,
+        mut sink: F,
+    ) -> std::result::Result<BatchReport, BatchError>
+    where
+        I: IntoIterator,
+        I::Item: Borrow<InputFrame>,
+        F: FnMut(&Observation) -> ControlFlow<()>,
+    {
+        let mut report = BatchReport::default();
+        for input in inputs {
+            let input = input.borrow();
+            let failed_frame = self.next_frame();
+            let observation = self.step(input).map_err(|source| BatchError {
+                completed: report.clone(),
+                failed_frame,
+                source,
+            })?;
+            report.processed_frames += 1;
+            report.simulation_ms += f64::from(input.delta.millis());
+            if sink(observation).is_break() {
+                report.interrupted = true;
+                break;
+            }
+        }
+        Ok(report)
+    }
+}
+
+struct CombinedHost<'a, H> {
+    physics: &'a mut LevelHost,
+    hooks: &'a mut H,
+    sound_effects: bool,
+}
+impl<H: SimulationHooks> Host for CombinedHost<'_, H> {
+    fn execute(&mut self, c: &mut BlockContext<'_>, r: &RuntimeContext<'_>) -> Result<BlockResult> {
+        self.physics.execute(c, r)
+    }
+    fn override_block(
+        &mut self,
+        c: &mut BlockContext<'_>,
+        r: &RuntimeContext<'_>,
+    ) -> Result<Option<BlockResult>> {
+        let replacement = self.hooks.override_block(c, r)?;
+        if replacement.is_some() || self.sound_effects || r.resource != "Sound" {
+            return Ok(replacement);
+        }
+        use ballance_runtime::effect::Effect;
+        match c.effect() {
+            // These listeners feed only sound effects. Consuming their
+            // controls without arming them also removes their idle polls.
+            Some(Effect::PhysicsCollDetection | Effect::PhysicsContinuousContact) => {
+                c.consume_input(0)?;
+                c.consume_input(1)?;
+            }
+            // The roll controller starts its message watchers through a
+            // separate output, so the speed-to-volume loop can stay idle.
+            Some(Effect::SpeedOMeter) => c.consume_input(0)?,
+            Some(Effect::PlaySoundInstance) => {
+                c.consume_input(0)?;
+                c.activate_output(0)?;
+            }
+            _ => return Ok(None),
+        }
+        Ok(Some(BlockResult::Done))
+    }
+    fn loaded(&mut self, r: &RuntimeContext<'_>) -> Result<()> {
+        self.hooks.loaded(r)
+    }
+    fn after_load(&mut self, r: &RuntimeContext<'_>) -> Result<()> {
+        self.hooks.after_load(r)
+    }
+    fn trace_unbound_flow(&self) -> bool {
+        self.hooks.trace_unbound_flow()
+    }
+    fn flow(&mut self, point: FlowPoint, r: &RuntimeContext<'_>) -> Result<()> {
+        self.hooks.flow(point, r)
+    }
+    fn commands(&mut self) -> Vec<Command> {
+        let mut commands = self.physics.commands();
+        commands.extend(self.hooks.commands());
+        commands
+    }
+    fn lifecycle(
+        &mut self,
+        e: Lifecycle,
+        c: &mut BlockContext<'_>,
+        r: &RuntimeContext<'_>,
+    ) -> Result<()> {
+        self.physics.lifecycle(e, c, r)
+    }
+    fn preprocess(
+        &mut self,
+        input: &dyn FrameInput,
+        scene: &SharedScene,
+        parameters: &ParameterContext,
+    ) -> Result<()> {
+        self.hooks.before_scripts(FrameContext {
+            input,
+            scene,
+            parameters,
+            physics: &mut self.physics.world,
+        })
+    }
+    fn postprocess(
+        &mut self,
+        input: &dyn FrameInput,
+        scene: &SharedScene,
+        parameters: &ParameterContext,
+    ) -> Result<()> {
+        self.hooks.before_physics(FrameContext {
+            input,
+            scene,
+            parameters,
+            physics: &mut self.physics.world,
+        })?;
+        self.physics.postprocess(input, scene, parameters)?;
+        self.hooks.after_physics(FrameContext {
+            input,
+            scene,
+            parameters,
+            physics: &mut self.physics.world,
+        })
+    }
+    fn destroyed(&mut self, ids: &[u32], scene: &SharedScene, p: &ParameterContext) -> Result<()> {
+        self.physics.destroyed(ids, scene, p)
+    }
+}

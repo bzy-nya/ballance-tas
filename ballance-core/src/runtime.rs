@@ -3,6 +3,16 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub use virtools_runtime::host::GameplayRuntimeStats;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GameplayRuntime {
+    #[default]
+    Virtools,
+    Rules,
+}
+
 /// Declared identity of one player, engine module, or plugin binary.
 /// Trace validation checks the fields; callers obtain the actual file hash.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

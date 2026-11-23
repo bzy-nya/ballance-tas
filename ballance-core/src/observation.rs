@@ -1,5 +1,5 @@
-//! Per-frame observations and their component data. These are owned values,
-//! independent of the engine and renderer, not complete restorable snapshots.
+//! Simulation reuses this observation storage and lends it to consumers.
+//! Clone explicitly to retain past frames. These are not restorable snapshots.
 //! Entity IDs belong to the loaded scene and must survive observation order.
 
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,7 @@ pub type Matrix4 = [f32; 16];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SamplePhase {
-    /// BallanceTAS ValidationService's post-input-manager callback.
+    /// After input sampling, before graph and physics processing.
     PostInput,
     /// After the entire CKContext Process call, including physics postprocess.
     PostLogic,
@@ -51,22 +51,13 @@ pub enum LevelPhase {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LevelState {
     pub name: String,
-    pub phase: LevelPhase,
+    /// None when no selected game extension exposes a phase callback.
+    pub phase: Option<LevelPhase>,
     pub sector: i32,
     pub score: i32,
     pub lives: i32,
     pub ball_entity: Option<EntityId>,
     pub ball_kind: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TimerState {
-    pub sr_api_ms: f32,
-    pub sr_accumulated_ms: f64,
-    pub sr_running: bool,
-    /// Optional reference/virtual external-clock reading, NOT host benchmark
-    /// duration. A wall-clock timer cannot be inferred from input frame sums.
-    pub external_elapsed_ms: Option<f64>,
 }
 
 /// Observed game camera values for behavior and trace comparison.
@@ -78,8 +69,8 @@ pub struct CameraState {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorldState {
-    pub level: LevelState,
-    pub timers: TimerState,
+    /// Absent until the authored game data arrays are available.
+    pub level: Option<LevelState>,
     /// Sorted by stable entity ID. Must include all observed dynamic bodies.
     pub bodies: Vec<BodyState>,
     pub camera: Option<CameraState>,

@@ -12,8 +12,14 @@ opt-level = 2
 [profile.dev.package.virtools-runtime]
 opt-level = 2
 
+[profile.dev.package.rustc_apfloat]
+opt-level = 2
 
+[profile.dev.package.sha2]
+opt-level = 2
 
+[profile.dev.package.miniz_oxide]
+opt-level = 2
 
 # Optimize collision queries and solver kernels together in release builds.
 [profile.release.package.ballance-core]
