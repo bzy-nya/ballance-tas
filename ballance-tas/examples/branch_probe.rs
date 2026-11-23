@@ -8,8 +8,12 @@
 //! relative_to_body to measure the ball's displacement from a body's origin.
 //! Set sample_gates to an ordered list of {axis, sign, value} to capture the
 //! ball state and resources the first time it meets each threshold in order.
+//! Set trace_from to the first seed input to sample on every step. A witness
+//! records the current physics phase, player contacts and any requested bodies.
 //! Send {"advance":N} to cache a longer seed prefix. Optional direction
 //! ranges on that command commit a selected branch to the cached trajectory.
+//! A {prefix, ranges, siblings} command restores a search node once in a
+//! temporary child, then forks every sibling from that exact engine state.
 //! The worker emits one response per entry in submission order.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[path = "support/level01_finish.rs"]
@@ -19,7 +23,8 @@ mod level01_finish;
 mod worker {
     use super::level01_finish::Level01Finish;
     use ballance_core::{
-        Simulation, input::InputFrame, runtime::GameplayRuntime, simulation::ExtraRewardMode,
+        Simulation, input::InputFrame, observation::ObservationMode, runtime::GameplayRuntime,
+        simulation::ExtraRewardMode,
     };
     use ballance_tas::{
         compat::{BmlCompatibility, player_hotfix, sr_timer::SrTimerVersion},
@@ -81,14 +86,25 @@ mod worker {
         #[serde(default)]
         stop_at_checkpoint: bool,
         gate_after_checkpoint: Option<Gate>,
+        stop_at_gate: Option<Gate>,
         #[serde(default)]
         sample_gates: Vec<Gate>,
+        trace_from: Option<usize>,
+        #[serde(default)]
+        witness: bool,
+        #[serde(default)]
+        witness_bodies: Vec<u32>,
     }
 
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Command {
         Batch(Vec<Candidate>),
+        Siblings {
+            prefix: usize,
+            ranges: Vec<[usize; 3]>,
+            siblings: Vec<Candidate>,
+        },
         Advance {
             advance: usize,
             #[serde(default)]
@@ -132,7 +148,9 @@ mod worker {
             for (frame, bits) in self.recording.frames()[self.start..end].iter().zip(keys) {
                 let input = &mut self.controls[usize::from(bits)];
                 input.delta = frame.delta;
-                let obs = self.sim.step(input)?;
+                let obs = self
+                    .sim
+                    .step_with_observation(input, ObservationMode::Gameplay)?;
                 if obs
                     .events
                     .iter()
@@ -169,8 +187,20 @@ mod worker {
             let mut checkpoint_resources = None;
             let mut gate_frame = None;
             let mut samples = Vec::new();
-            if candidate.sample_gates.iter().any(|g| g.axis > 2 || !matches!(g.sign, -1 | 1)) {
+            let mut trace = Vec::new();
+            if candidate
+                .sample_gates
+                .iter()
+                .any(|g| g.axis > 2 || !matches!(g.sign, -1 | 1))
+            {
                 return Err("invalid sample gate".into());
+            }
+            if candidate
+                .stop_at_gate
+                .as_ref()
+                .is_some_and(|g| g.axis > 2 || !matches!(g.sign, -1 | 1))
+            {
+                return Err("invalid stop gate".into());
             }
             if let Some(gate) = &candidate.gate_after_checkpoint
                 && (gate.axis > 2 || !matches!(gate.sign, -1 | 1) || !candidate.stop_at_checkpoint)
@@ -194,13 +224,33 @@ mod worker {
                 // and all four injected non-directional keys survive the edit.
                 let input = &mut self.controls[usize::from(bits)];
                 input.delta = frame.delta;
-                let obs = self.sim.step(input)?;
+                let obs = self
+                    .sim
+                    .step_with_observation(input, ObservationMode::Gameplay)?;
                 steps += 1;
+                if candidate.trace_from.is_some_and(|first| index >= first) {
+                    let level = obs
+                        .world
+                        .as_ref()
+                        .and_then(|w| w.level.as_ref())
+                        .ok_or("missing level in trace")?;
+                    trace.push(json!([
+                        index,
+                        obs.ball,
+                        level.sector,
+                        level.score,
+                        level.lives,
+                        level.ball_kind
+                    ]));
+                }
                 while let Some(gate) = candidate.sample_gates.get(samples.len())
                     && let Some(ball) = &obs.ball
                     && (ball.position[gate.axis] - gate.value) * f32::from(gate.sign) >= 0.0
                 {
-                    let resources = obs.world.as_ref().and_then(|w| w.level.as_ref())
+                    let resources = obs
+                        .world
+                        .as_ref()
+                        .and_then(|w| w.level.as_ref())
                         .map(|level| [level.score, level.lives]);
                     samples.push(json!([self.start + steps - 1, ball, resources]));
                 }
@@ -235,6 +285,14 @@ mod worker {
                 {
                     break;
                 }
+                if let Some(gate) = &candidate.stop_at_gate
+                    && obs.ball.as_ref().is_some_and(|ball| {
+                        (ball.position[gate.axis] - gate.value) * f32::from(gate.sign) >= 0.0
+                    })
+                {
+                    gate_frame = Some(self.start + steps - 1);
+                    break;
+                }
             }
             let obs = self.sim.observation().ok_or("missing observation")?;
             let level = obs
@@ -249,12 +307,45 @@ mod worker {
                 result["ball"] = json!(obs.ball);
                 result["sector"] = json!(level.sector);
             }
+            if candidate.trace_from.is_some() {
+                result["trace"] = json!(trace);
+            }
+            if candidate.witness {
+                let world = self.sim.physics_world();
+                let player = level.ball_entity;
+                let contacts: Vec<_> = world
+                    .contacts()
+                    .filter(|c| Some(c.key.a) == player || Some(c.key.b) == player)
+                    .map(|c| json!([c.key.a, c.key.b, c.point, c.normal, c.normal_impulse]))
+                    .collect();
+                let bodies: Vec<_> = candidate
+                    .witness_bodies
+                    .iter()
+                    .map(|&id| {
+                        json!([
+                            id,
+                            world.body(id).ok().map(|b| json!([
+                                b.origin(),
+                                b.orientation,
+                                b.velocity,
+                                b.angular_velocity,
+                                b.sleeping
+                            ]))
+                        ])
+                    })
+                    .collect();
+                result["witness"] = json!({"psi":world.progress().psi_steps, "kind":level.ball_kind,
+                    "phase":level.phase, "contacts":contacts, "bodies":bodies});
+            }
             if !candidate.sample_gates.is_empty() {
                 result["samples"] = json!(samples);
             }
             if candidate.stop_at_checkpoint {
                 result["checkpoint"] = json!(checkpoint);
                 result["checkpoint_resources"] = json!(checkpoint_resources);
+                result["gate"] = json!(gate_frame);
+            }
+            if candidate.stop_at_gate.is_some() {
                 result["gate"] = json!(gate_frame);
             }
             if let Some(id) = candidate.relative_to_body {
@@ -270,6 +361,18 @@ mod worker {
         }
 
         fn branch(&mut self, candidate: Candidate) -> Result<()> {
+            Self::fork_run(|| {
+                let result = self
+                    .evaluate(candidate)
+                    .unwrap_or_else(|e| json!({"error":e.to_string()}));
+                let mut output = io::stdout().lock();
+                writeln!(output, "{result}")?;
+                output.flush()?;
+                Ok(())
+            })
+        }
+
+        fn fork_run(operation: impl FnOnce() -> Result<()>) -> Result<()> {
             // This dedicated process has no background threads or pending
             // output. The child mutates its COW snapshot and exits without
             // dropping the parent's runtime or re-entering its stdin loop.
@@ -279,14 +382,14 @@ mod worker {
                 return Err(io::Error::last_os_error().into());
             }
             if pid == 0 {
-                let result = self
-                    .evaluate(candidate)
-                    .unwrap_or_else(|e| json!({"error":e.to_string()}));
-                let mut output = io::stdout().lock();
-                let ok = writeln!(output, "{result}")
-                    .and_then(|_| output.flush())
-                    .is_ok();
-                unsafe { _exit(if ok { 0 } else { 1 }) }
+                let code = match operation() {
+                    Ok(()) => 0,
+                    Err(error) => {
+                        eprintln!("{error}");
+                        1
+                    }
+                };
+                unsafe { _exit(code) }
             }
             let mut status = 0;
             loop {
@@ -338,7 +441,7 @@ mod worker {
             if sim.hooks().ready() {
                 break;
             }
-            sim.step(&input)?;
+            sim.step_with_observation(&input, ObservationMode::Gameplay)?;
         }
         if !sim.hooks().ready() {
             return Err("startup timed out".into());
@@ -373,6 +476,19 @@ mod worker {
                     for candidate in batch {
                         prefix.branch(candidate)?;
                     }
+                }
+                Command::Siblings {
+                    prefix: end,
+                    ranges,
+                    siblings,
+                } => {
+                    Prefix::fork_run(|| {
+                        prefix.advance(end, &ranges)?;
+                        for sibling in siblings {
+                            prefix.branch(sibling)?;
+                        }
+                        Ok(())
+                    })?;
                 }
                 Command::Advance { advance, ranges } => {
                     prefix.advance(advance, &ranges)?;
