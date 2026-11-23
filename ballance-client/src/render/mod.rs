@@ -1,6 +1,7 @@
 //! Bevy rendering of Ballance scene resources and fixed-function materials.
 
 pub mod fixed;
+pub(crate) mod game_pass;
 mod movie;
 pub mod scene;
 

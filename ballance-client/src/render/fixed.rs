@@ -377,6 +377,9 @@ impl DrawState {
     pub fn read(
         properties: &std::collections::BTreeMap<String, virtools_runtime::assets::parameter::Value>,
     ) -> Self {
+        if properties.is_empty() {
+            return Self::default();
+        }
         let word = |name: &str| properties.get(name).and_then(|v| v.as_word().ok());
         Self {
             alpha_blend: word("alpha_blend").map(|v| v != 0),

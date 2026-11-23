@@ -67,9 +67,14 @@ impl PlayerApp {
         let parameters = game.simulation.session().parameters();
         let settings = self.settings_menu();
         let view = g.scene_view_mut();
-        let mut overlays = overlay::collect_filtered(&scene, &parameters, view, images, |id| {
-            settings.show_entity(id)
-        });
+        let mut overlays = overlay::collect_with_material_override(
+            &scene,
+            &parameters,
+            view,
+            images,
+            |id| settings.show_entity(id),
+            self.graphics_hover_material(&scene),
+        );
         overlays.extend(settings.overlays(&scene, &parameters, view, images, self.settings_hover));
         if self.preferences.show_timer
             && let Some(millis) = game.timer_millis()

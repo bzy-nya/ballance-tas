@@ -5,6 +5,8 @@ mod background;
 mod benchmark;
 mod devices;
 mod frame_rates;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+mod icon;
 mod keyboard;
 mod lighting;
 mod particles;
@@ -16,7 +18,7 @@ mod ui;
 use crate::player::Mode;
 use crate::{
     player::{NoReplay, Player, ReplaySource},
-    render::{fixed, scene},
+    render::{fixed, game_pass::GamePass, scene},
 };
 use ballance_core::{
     Error, Result, SimulationConfig, observation::GameEvent, resources::ResourcePack,
@@ -112,6 +114,7 @@ struct AppFrontend<R: ReplaySource>(Box<dyn Frontend<R>>);
 
 pub struct WindowOptions {
     pub title: &'static str,
+    pub icon_png: &'static [u8],
     pub fit_guest_viewport: bool,
     pub confirm_close: bool,
 }
@@ -135,6 +138,7 @@ fn create_app<R: ReplaySource>(
         Renderer::Metal => Backends::METAL,
     };
     let profile = options.profile.clone();
+    let renderer = options.renderer;
     let mut gui = Gui::<R>::empty(options);
     gui.fit_guest_viewport = window.fit_guest_viewport;
     let mut app = App::new();
@@ -191,8 +195,13 @@ fn create_app<R: ReplaySource>(
     if window.confirm_close {
         app.add_systems(Last, close_window::<R>.before(bevy::window::ExitSystems));
     }
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    icon::install(&mut app, window.icon_png);
     ui::install::<R>(&mut app);
     fixed::install(&mut app);
+    if renderer == Renderer::Metal {
+        app.add_plugins(GamePass);
+    }
     if let Some(path) = profile {
         if let Err(error) = trace::install::<R>(&mut app, &path) {
             eprintln!("Cannot write frame profile {}: {error}", path.display());
@@ -928,7 +937,7 @@ fn render_scene<R: ReplaySource>(
     mut images: ResMut<Assets<Image>>,
 ) {
     let _span = trace.as_deref().and_then(|t| t.span("scene"));
-    let mut scene_objects = std::mem::take(&mut g.scene_objects);
+    let g = &mut *g;
     for entity in g.stale_entities.drain(..) {
         commands.entity(entity).despawn();
     }
@@ -939,107 +948,103 @@ fn render_scene<R: ReplaySource>(
     if p.error.is_some() {
         return;
     }
-    let level_number = if g.fit_guest_viewport {
+    let level = if g.fit_guest_viewport {
         active_level(p).unwrap_or(p.level)
     } else {
         p.level
     };
-    let level = format!("Level_{level_number:02}");
     let shared = p.presentation_scene();
-    let live_scene = shared.as_ref().map(|shared| shared.borrow());
-    let mut objects = Vec::new();
-    let mut runtime = false;
-    if let Some(scene) = &live_scene {
-        scene_objects.refresh(scene, g.revision, level_number);
-        runtime = g.fit_guest_viewport || scene_objects.runtime;
-        if runtime {
-            for &id in &scene_objects.entities {
-                let Ok(o) = scene.object(id) else {
-                    continue;
-                };
-                // TT Sky is drawn with its own projection and depth pass.
-                if o.properties.contains_key("sky_distortion") {
-                    scene_objects.skies.push(o.id);
-                    continue;
-                }
-                let (Some(matrix), Some(mesh)) = (o.matrix, o.current_mesh) else {
-                    continue;
-                };
-                if let Ok(mesh) = scene.object(mesh) {
-                    if let Some(source) = scene.resources.get(&mesh.resource) {
-                        // Runtime Show/Hide already applies explicit hierarchy
-                        // operations. A hidden transform frame does not hide
-                        // a child which the game has individually shown.
-                        let hidden = o.hidden;
-                        let generated = scene.generated_meshes.get(&mesh.id).map(|(data, map)| {
-                            scene::GeneratedMesh {
-                                mesh: std::sync::Arc::new(data.clone()),
-                                materials: map
-                                    .iter()
-                                    .map(|id| {
-                                        scene.object(*id).ok().and_then(|m| {
-                                            scene.resources.get(&m.resource).map(|r| {
-                                                scene::MaterialBinding {
-                                                    source: r.source.clone(),
-                                                    local: m.local,
-                                                    global: *id,
-                                                }
-                                            })
-                                        })
-                                    })
-                                    .collect(),
-                            }
-                        });
-                        let namespace = if generated.is_some() {
-                            format!("procedural:{}", mesh.id)
-                        } else {
-                            mesh.resource.clone()
-                        };
-                        let mesh_index = if generated.is_some() {
-                            mesh.id
-                        } else {
-                            mesh.local
-                        };
-                        objects.push(VisualObject {
-                            state: fixed::DrawState::read(&o.properties),
-                            key: format!("live:{}", o.id),
-                            resource: namespace,
-                            source: source.source.clone(),
-                            mesh: Some(mesh_index),
-                            generated,
-                            matrix,
-                            hidden,
-                        });
-                    }
-                }
-            }
-        }
+    let scene = shared.as_ref().map(|shared| shared.borrow());
+    let scene_objects = &mut g.scene_objects;
+    if let Some(scene) = &scene {
+        scene_objects.refresh(scene, g.revision, level);
     }
-    if !runtime {
-        if let Ok(source) = p.pack.resource(&level) {
-            for (&id, entity) in &source.entities {
-                if entity.current_mesh.is_some() {
-                    objects.push(VisualObject {
-                        state: Default::default(),
-                        key: format!("preview:{id}"),
-                        generated: None,
-                        resource: level.clone(),
-                        source: source.clone(),
-                        mesh: entity.current_mesh,
-                        matrix: entity.world_matrix,
-                        hidden: source.hidden(id),
-                    });
-                }
-            }
+    let live = scene
+        .as_deref()
+        .filter(|_| g.fit_guest_viewport || scene_objects.runtime);
+    g.live_view = live.is_some();
+    let generation = scene::SceneGeneration {
+        revision: g.revision,
+        level,
+        live: g.live_view,
+    };
+    let live_ids = live
+        .map(|_| scene_objects.entities.as_slice())
+        .unwrap_or_default();
+    let live_objects = live_ids.iter().filter_map(|&id| {
+        let scene = live?;
+        let object = scene.object(id).ok()?;
+        // TT Sky is drawn with its own projection and depth pass.
+        if object.properties.contains_key("sky_distortion") {
+            scene_objects.skies.push(id);
+            return None;
         }
-    }
-    g.live_view = runtime;
-    g.scene_objects = scene_objects;
-    let generation = format!("{}:{}:{runtime}", g.revision, level);
+        let matrix = object.matrix?;
+        let mesh = scene.object(object.current_mesh?).ok()?;
+        let source = &scene.resources.get(&mesh.resource)?.source;
+        let generated =
+            scene
+                .generated_meshes
+                .get(&mesh.id)
+                .map(|(mesh, map)| scene::GeneratedMesh {
+                    mesh,
+                    materials: map
+                        .iter()
+                        .map(|id| {
+                            let material = scene.object(*id).ok()?;
+                            Some(scene::MaterialBinding {
+                                source: scene.resources.get(&material.resource)?.source.clone(),
+                                local: material.local,
+                                global: *id,
+                            })
+                        })
+                        .collect(),
+                });
+        let (resource, mesh) = if generated.is_some() {
+            (format!("procedural:{}", mesh.id).into(), mesh.id)
+        } else {
+            (
+                std::borrow::Cow::Borrowed(mesh.resource.as_str()),
+                mesh.local,
+            )
+        };
+        Some(VisualObject {
+            id,
+            resource,
+            source,
+            mesh: Some(mesh),
+            generated,
+            matrix,
+            // A hidden parent does not hide a child the game explicitly showed.
+            hidden: object.hidden,
+            state: fixed::DrawState::read(&object.properties),
+        })
+    });
+    let preview = live
+        .is_none()
+        .then(|| {
+            let name = format!("Level_{level:02}");
+            p.pack.resource(&name).ok().map(|source| (name, source))
+        })
+        .flatten();
+    let preview_objects = preview.iter().flat_map(|(name, source)| {
+        source.entities.iter().filter_map(|(&id, entity)| {
+            Some(VisualObject {
+                id,
+                resource: std::borrow::Cow::Borrowed(name.as_str()),
+                source,
+                mesh: Some(entity.current_mesh?),
+                matrix: entity.world_matrix,
+                hidden: source.hidden(id),
+                generated: None,
+                state: Default::default(),
+            })
+        })
+    });
     g.view.sync(
-        &generation,
-        objects,
-        live_scene.as_deref().filter(|_| runtime),
+        generation,
+        live_objects.chain(preview_objects),
+        live,
         &mut commands,
         &mut meshes,
         &mut materials,
@@ -1202,25 +1207,29 @@ fn camera<R: ReplaySource>(
             g.center = scene::position(ball.position);
         }
     }
-    let (sy, cy) = g.yaw.sin_cos();
-    let (sp, cp) = g.pitch.sin_cos();
-    *transform =
-        Transform::from_translation(g.center + Vec3::new(sy * cp, sp, cy * cp) * g.distance)
-            .looking_at(g.center, Vec3::Y);
-    // Returning to the editor camera also restores its lens.
-    if let Projection::Perspective(p) = &mut *projection {
-        p.fov = std::f32::consts::FRAC_PI_4;
-        p.near = 0.1;
-        p.far = 10_000.;
-    }
-    if let Some((view, camera)) = authored_view(&g) {
-        *transform = view;
-        if let (Some(camera), Projection::Perspective(p)) = (camera, &mut *projection) {
+    let (view, lens) = if let Some((view, camera)) = authored_view(&g) {
+        let lens = camera.map(|camera| {
             let aspect = (rect.width() / rect.height()).max(0.1);
-            p.fov = 2. * ((camera.horizontal_fov * 0.5).tan() / aspect).atan();
-            p.near = camera.near.max(0.01);
-            p.far = camera.far.max(p.near + 1.);
-        }
+            let fov = 2. * ((camera.horizontal_fov * 0.5).tan() / aspect).atan();
+            let near = camera.near.max(0.01);
+            (fov, near, camera.far.max(near + 1.))
+        });
+        (view, lens)
+    } else {
+        let (sy, cy) = g.yaw.sin_cos();
+        let (sp, cp) = g.pitch.sin_cos();
+        let view =
+            Transform::from_translation(g.center + Vec3::new(sy * cp, sp, cy * cp) * g.distance)
+                .looking_at(g.center, Vec3::Y);
+        (view, None)
+    };
+    transform.set_if_neq(view);
+    // Returning to the editor camera also restores its lens.
+    let lens = lens.unwrap_or((std::f32::consts::FRAC_PI_4, 0.1, 10_000.));
+    if matches!(&*projection, Projection::Perspective(p) if (p.fov, p.near, p.far) != lens)
+        && let Projection::Perspective(p) = &mut *projection
+    {
+        (p.fov, p.near, p.far) = lens;
     }
 }
 fn authored_view<R: ReplaySource>(

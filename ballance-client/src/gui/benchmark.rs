@@ -491,18 +491,43 @@ fn profile_lifecycle() {
 #[test]
 #[ignore = "requires a GPU; run with --release --ignored --nocapture"]
 fn profile_gpu_lifecycle() {
+    use ballance_core::runtime::GameplayRuntime;
     use bevy::window::ExitCondition;
+    let scale = std::env::var("BALLANCE_GPU_BENCH_SCALE")
+        .map(|value| value.parse::<u32>().unwrap())
+        .unwrap_or(1);
+    assert!((1..=3).contains(&scale));
+    let [width, height] = [1280 * scale, 960 * scale];
+    let diagnostics = std::env::var_os("BALLANCE_GPU_BENCH_DIAGNOSTICS").is_some();
+    let renderer = if cfg!(target_os = "macos") {
+        Renderer::Metal
+    } else {
+        Renderer::Vulkan
+    };
+    let fused = renderer == Renderer::Metal
+        && std::env::var_os("BALLANCE_GPU_BENCH_STOCK_PASSES").is_none();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
-    let (pack, config) = ballance_core::resources::load(&root, b"..").unwrap();
+    let custom_movie = std::env::var_os("BALLANCE_GPU_BENCH_TAS");
+    let level = std::env::var("BALLANCE_GPU_BENCH_LEVEL")
+        .map(|level| level.parse().unwrap())
+        .unwrap_or(1);
+    let default_hs01 = custom_movie.is_none() && level == 1;
+    let movie = custom_movie
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("../fixtures/tas/HS01_37c3b04d633b.tas"));
+    let runtime = if std::env::var_os("BALLANCE_GPU_BENCH_NATIVE").is_some() {
+        GameplayRuntime::Rules
+    } else {
+        GameplayRuntime::Virtools
+    };
+    let (pack, config) =
+        ballance_core::resources::load_for_runtime(&root, b"..", level, runtime).unwrap();
     let mut player = Player::new(pack, config)
+        .with_gameplay_runtime(runtime)
         .with_replay_skip_opening()
         .unwrap();
-    player.movie = Some(
-        Recording::decode(
-            &std::fs::read(root.join("../fixtures/tas/HS01_37c3b04d633b.tas")).unwrap(),
-        )
-        .unwrap(),
-    );
+    player.level = level;
+    player.movie = Some(Recording::decode(&std::fs::read(&movie).unwrap()).unwrap());
     player.seek(0).unwrap();
     while player.starting || player.seek_target.is_some() {
         player.update(1000. / 60., &Default::default(), Duration::from_secs(1));
@@ -511,7 +536,8 @@ fn profile_gpu_lifecycle() {
     let mut gui = Gui::empty(Options::default());
     gui.player = Some(player);
     gui.view = SceneView::new(&root).unwrap();
-    gui.viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280., 960.));
+    gui.viewport =
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32));
     let mut app = App::new();
     app.insert_non_send(gui).add_plugins(
         DefaultPlugins
@@ -522,10 +548,9 @@ fn profile_gpu_lifecycle() {
             })
             .set(RenderPlugin {
                 render_creation: WgpuSettings {
-                    backends: Some(if cfg!(target_os = "macos") {
-                        Backends::METAL
-                    } else {
-                        Backends::VULKAN
+                    backends: Some(match renderer {
+                        Renderer::Metal => Backends::METAL,
+                        Renderer::Vulkan => Backends::VULKAN,
                     }),
                     ..default()
                 }
@@ -537,6 +562,12 @@ fn profile_gpu_lifecycle() {
             .disable::<bevy::audio::AudioPlugin>(),
     );
     fixed::install(&mut app);
+    if let Some(path) = std::env::var_os("BALLANCE_GPU_BENCH_TRACE") {
+        trace::install::<Recording>(&mut app, &PathBuf::from(path)).unwrap();
+    }
+    if fused {
+        app.add_plugins(GamePass);
+    }
     app.add_systems(
         Update,
         (
@@ -558,8 +589,8 @@ fn profile_gpu_lifecycle() {
         .world_mut()
         .resource_mut::<Assets<Image>>()
         .add(Image::new_target_texture(
-            1280,
-            960,
+            width,
+            height,
             bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
             None,
         ));
@@ -603,7 +634,7 @@ fn profile_gpu_lifecycle() {
             let p = gui.player.as_mut().unwrap();
             if display >= 30 {
                 p.playing = true;
-                p.update(1000. / 60., &Default::default(), Duration::from_millis(7));
+                p.update(1000. / 60., &Default::default(), Duration::from_secs(1));
             }
             assert!(p.error.is_none(), "{:?}", p.error);
             p.cursor
@@ -614,9 +645,33 @@ fn profile_gpu_lifecycle() {
         let cpu_render_ms = start.elapsed().as_secs_f64() * 1000.;
         wait_for_gpu(&app);
         let gpu_completed_ms = start.elapsed().as_secs_f64() * 1000.;
-        rows.push(serde_json::json!({"display":display,"cursor":cursor,"simulation_ms":simulation_ms,"cpu_render_ms":cpu_render_ms,"gpu_completed_ms":gpu_completed_ms}));
+        rows.push(serde_json::json!({
+            "display": display,
+            "cursor": cursor,
+            "simulation_ms": simulation_ms,
+            "cpu_render_ms": cpu_render_ms,
+            "gpu_completed_ms": gpu_completed_ms,
+        }));
     }
-    // Hold the last simulation state fixed and draw every frame. Allow several
+    let seek_frame = |app: &mut App, cursor| {
+        let mut gui = app.world_mut().non_send_mut::<Gui>();
+        let player = gui.player.as_mut().unwrap();
+        if player.cursor != cursor {
+            player.seek(cursor).unwrap();
+            while player.starting || player.seek_target.is_some() {
+                player.update(1000. / 60., &Default::default(), Duration::from_secs(1));
+                assert!(player.error.is_none(), "{:?}", player.error);
+            }
+            gui.revision += 1;
+        }
+        assert_eq!(gui.player.as_ref().unwrap().cursor, cursor);
+    };
+    seek_frame(&mut app, 1320);
+    for _ in 0..8 {
+        app.update();
+        wait_for_gpu(&app);
+    }
+    // Hold the same replay input fixed and draw every frame. Allow several
     // GPU submissions in flight so this measures throughput, not fence latency.
     const BATCH_SIZE: usize = 8;
     const BATCHES: usize = 30;
@@ -635,18 +690,11 @@ fn profile_gpu_lifecycle() {
         "frames_per_second": draws as f64 / seconds,
         "mean_ms": seconds * 1000. / draws as f64,
     });
-    // A wall-time budget can leave the timed replay a few inputs behind.
-    let mut gui = app.world_mut().non_send_mut::<Gui>();
-    let player = gui.player.as_mut().unwrap();
-    if player.cursor != 1320 {
-        player.seek(1320).unwrap();
-        while player.starting || player.seek_target.is_some() {
-            player.update(1000. / 60., &Default::default(), Duration::from_secs(1));
-            assert!(player.error.is_none(), "{:?}", player.error);
-        }
-    }
-    assert_eq!(player.cursor, 1320);
-    drop(gui);
+    let pass_gpu_ms = if fused && diagnostics {
+        measure_gpu_passes(&mut app)
+    } else {
+        Vec::new()
+    };
     let capture = |app: &mut App| {
         let (send, receive) = mpsc::sync_channel(1);
         app.world_mut()
@@ -668,29 +716,127 @@ fn profile_gpu_lifecycle() {
     // Check the actual color output. A misbuilt instance buffer still
     // submits meshes and draws particles, even when most geometry disappears.
     let pixels = capture(&mut app);
-    assert_eq!(pixels.len(), 1280 * 960 * 4);
-    let rgb = |x: usize, y: usize| {
-        let offset = (y * 1280 + x) * 4;
-        <[u8; 3]>::try_from(&pixels[offset..offset + 3]).unwrap()
-    };
-    let [red, green, blue] = rgb(100, 900);
-    assert!(
-        red > 200 && red.saturating_sub(green) > 40 && green.saturating_sub(blue) > 25,
-        "missing HS01 sky at input 1320: {red}, {green}, {blue}"
-    );
-    let [red, green, blue] = rgb(640, 375);
-    assert!(
-        red > 120
-            && (5..=30).contains(&red.saturating_sub(green))
-            && (6..=40).contains(&green.saturating_sub(blue)),
-        "missing HS01 track at input 1320: {red}, {green}, {blue}"
-    );
-    let out = root.join("../local/reports/gpu-lifecycle.json");
+    assert_eq!(pixels.len(), (width * height * 4) as usize);
+    if default_hs01 {
+        let rgb = |x: usize, y: usize| {
+            let offset = ((y * width as usize + x) * scale as usize) * 4;
+            <[u8; 3]>::try_from(&pixels[offset..offset + 3]).unwrap()
+        };
+        let [red, green, blue] = rgb(100, 900);
+        assert!(
+            red > 200 && red.saturating_sub(green) > 40 && green.saturating_sub(blue) > 25,
+            "missing HS01 sky at input 1320: {red}, {green}, {blue}"
+        );
+        let [red, green, blue] = rgb(640, 375);
+        assert!(
+            red > 120
+                && (5..=30).contains(&red.saturating_sub(green))
+                && (6..=40).contains(&green.saturating_sub(blue)),
+            "missing HS01 track at input 1320: {red}, {green}, {blue}"
+        );
+    }
+    if let Some(path) = std::env::var_os("BALLANCE_GPU_BENCH_CAPTURES") {
+        let path = PathBuf::from(path);
+        std::fs::create_dir_all(&path).unwrap();
+        for cursor in [1320, 160, 480, 900, 2200] {
+            seek_frame(&mut app, cursor);
+            for _ in 0..8 {
+                app.update();
+                wait_for_gpu(&app);
+            }
+            let pixels = capture(&mut app);
+            std::fs::write(path.join(format!("{cursor}.rgba")), pixels).unwrap();
+            let g = app.world().non_send::<Gui>();
+            let p = g.player.as_ref().unwrap();
+            std::fs::write(
+                path.join(format!("{cursor}.json")),
+                serde_json::to_vec(p.observation().unwrap()).unwrap(),
+            )
+            .unwrap();
+        }
+    }
+    let out = std::env::var_os("BALLANCE_GPU_BENCH_OUT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("../local/reports/gpu-lifecycle.json"));
     let report = serde_json::json!({
-        "scope": "1280x960 offscreen game view; render preparation and submitted GPU work; excludes window, UI, audio and vsync",
+        "scope": "offscreen game view; render preparation and submitted GPU work; excludes window, UI, audio and vsync",
+        "size": [width, height],
+        "movie": movie,
+        "level": level,
+        "runtime": format!("{runtime:?}"),
+        "fused_3d_passes": fused,
+        "pass_gpu_ms": { "columns": ["sky", "world"], "samples": pass_gpu_ms },
         "rows": rows,
         "throughput": throughput,
     });
     std::fs::write(&out, serde_json::to_vec(&report).unwrap()).unwrap();
     println!("GPU_LIFECYCLE {}", out.display());
+}
+
+fn measure_gpu_passes(app: &mut App) -> Vec<[Option<f64>; 2]> {
+    use crate::render::game_pass::PassTimestamps;
+    use bevy::render::{RenderApp, renderer::RenderQueue};
+    let device = app.world().resource::<RenderDevice>().clone();
+    let device = device.wgpu_device();
+    if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+        return Vec::new();
+    }
+    let queue = app.world().resource::<RenderQueue>().clone();
+    let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
+        label: Some("Ballance sky and world timings"),
+        ty: wgpu::QueryType::Timestamp,
+        count: 4,
+    });
+    let byte_len = 4 * size_of::<u64>() as u64;
+    let buffer = |usage| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: byte_len,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    let resolve = buffer(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC);
+    let readback = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+    app.sub_app_mut(RenderApp)
+        .insert_resource(PassTimestamps(queries.clone()));
+    let ms_per_tick = f64::from(queue.get_timestamp_period()) / 1_000_000.;
+    let samples = (0..32)
+        .map(|_| {
+            app.update();
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.resolve_query_set(&queries, 0..4, &resolve, 0);
+            encoder.copy_buffer_to_buffer(&resolve, 0, &readback, 0, byte_len);
+            queue.submit([encoder.finish()]);
+            let slice = readback.slice(..);
+            let (send, receive) = mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                send.send(result).unwrap();
+            });
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            receive.recv().unwrap().unwrap();
+            let times: [u64; 4] = {
+                let mapped = slice.get_mapped_range();
+                std::array::from_fn(|i| {
+                    let offset = i * size_of::<u64>();
+                    u64::from_le_bytes(
+                        mapped[offset..offset + size_of::<u64>()]
+                            .try_into()
+                            .unwrap(),
+                    )
+                })
+            };
+            readback.unmap();
+            // Drivers can return incomplete pass counters. Keep missing
+            // samples distinct from valid pass durations in the report.
+            [(times[0], times[1]), (times[2], times[3])].map(|(start, end)| {
+                (start > 0 && end != u64::MAX && end > start)
+                    .then(|| (end - start) as f64 * ms_per_tick)
+            })
+        })
+        .collect();
+    app.sub_app_mut(RenderApp)
+        .world_mut()
+        .remove_resource::<PassTimestamps>();
+    samples
 }

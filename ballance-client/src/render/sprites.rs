@@ -73,6 +73,7 @@ struct Instance {
     entity: Entity,
     material: Handle<fixed::FixedMaterial>,
     sprite: Sprite3d,
+    pose: (Transform, Visibility),
 }
 #[derive(Default)]
 pub struct SpriteView {
@@ -166,20 +167,24 @@ impl SpriteView {
                     commands.entity(old.entity).despawn();
                 }
             }
-            if let Some(instance) = self.instances.get(&object.id) {
+            let pose = (
+                sprite_transform(&sprite, matrix, camera),
+                if object.hidden {
+                    Visibility::Hidden
+                } else {
+                    Visibility::Visible
+                },
+            );
+            if let Some(instance) = self.instances.get_mut(&object.id) {
                 if let Some(mut current) = materials.get_mut(&instance.material) {
                     if *current != material {
                         *current = material;
                     }
                 }
-                commands.entity(instance.entity).insert((
-                    sprite_transform(&sprite, matrix, camera),
-                    if object.hidden {
-                        Visibility::Hidden
-                    } else {
-                        Visibility::Visible
-                    },
-                ));
+                if instance.pose != pose {
+                    commands.entity(instance.entity).insert(pose);
+                    instance.pose = pose;
+                }
             } else {
                 let handle = materials.add(material);
                 let entity = commands
@@ -187,12 +192,7 @@ impl SpriteView {
                         GameSprite,
                         Mesh3d(meshes.add(sprite_mesh(&sprite))),
                         MeshMaterial3d(handle.clone()),
-                        sprite_transform(&sprite, matrix, camera),
-                        if object.hidden {
-                            Visibility::Hidden
-                        } else {
-                            Visibility::Visible
-                        },
+                        pose,
                     ))
                     .id();
                 self.instances.insert(
@@ -201,6 +201,7 @@ impl SpriteView {
                         entity,
                         material: handle,
                         sprite,
+                        pose,
                     },
                 );
             }

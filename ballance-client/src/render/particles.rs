@@ -28,6 +28,7 @@ struct Instance {
     entity: Entity,
     mesh: Handle<Mesh>,
     key: RenderKey,
+    pose: (Transform, Visibility),
 }
 #[derive(Component)]
 pub struct GameParticle;
@@ -229,7 +230,25 @@ impl ParticleView {
                     commands.entity(old.entity).despawn();
                 }
             }
-            if !self.instances.contains_key(&id) {
+            let pose = (
+                Transform::from_translation(origin),
+                if owner.is_some_and(|o| o.hidden) {
+                    Visibility::Hidden
+                } else {
+                    Visibility::Visible
+                },
+            );
+            if let Some(instance) = self.instances.get_mut(&id) {
+                if let Some(mut current) = meshes.get_mut(&instance.mesh)
+                    && *current != mesh
+                {
+                    *current = mesh;
+                }
+                if instance.pose != pose {
+                    commands.entity(instance.entity).insert(pose);
+                    instance.pose = pose;
+                }
+            } else {
                 let mut color_key = false;
                 let texture = if matches!(key.mode, 1 | 2) {
                     None
@@ -258,24 +277,21 @@ impl ParticleView {
                     .spawn((
                         Mesh3d(mesh.clone()),
                         MeshMaterial3d(materials.add(material)),
-                        Transform::from_translation(origin),
+                        pose,
                         bevy::camera::visibility::NoFrustumCulling,
                         GameParticle,
                     ))
                     .id();
-                self.instances.insert(id, Instance { entity, mesh, key });
-            } else if let Some(mut current) = meshes.get_mut(&self.instances[&id].mesh) {
-                *current = mesh;
+                self.instances.insert(
+                    id,
+                    Instance {
+                        entity,
+                        mesh,
+                        key,
+                        pose,
+                    },
+                );
             }
-            let entity = self.instances[&id].entity;
-            commands.entity(entity).insert((
-                Transform::from_translation(origin),
-                if owner.is_some_and(|o| o.hidden) {
-                    Visibility::Hidden
-                } else {
-                    Visibility::Visible
-                },
-            ));
         }
         let removed = self
             .instances

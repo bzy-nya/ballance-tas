@@ -48,6 +48,7 @@ pub fn run(options: Options) {
         options.desktop,
         WindowOptions {
             title: "Ballance TAS",
+            icon_png: include_bytes!("../../../assets/icons/ballance-tas-gui.png"),
             fit_guest_viewport: false,
             confirm_close: true,
         },

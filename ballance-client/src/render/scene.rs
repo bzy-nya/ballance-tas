@@ -9,7 +9,8 @@ use bevy::{
     render::render_resource::{Extent3d, PrimitiveTopology, TextureDimension, TextureFormat},
 };
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -56,16 +57,32 @@ pub struct SceneView {
     images: HashMap<(PathBuf, Option<[u8; 3]>, u8, bool), Handle<Image>>,
     movies: HashMap<u32, MovieImage>,
     files: HashMap<String, PathBuf>,
-    entities: HashMap<String, (Option<u32>, Vec<Entity>)>,
-    object_materials: HashMap<String, Vec<Handle<FixedMaterial>>>,
-    poses: HashMap<String, ([[f32; 4]; 4], bool)>,
+    objects: HashMap<u32, DrawObject>,
     pub warnings: Vec<String>,
     pub triangles: usize,
     pub visible: usize,
-    generation: String,
-    generated: HashMap<String, GeneratedMesh>,
-    states: HashMap<String, DrawState>,
+    generation: SceneGeneration,
+    generated: HashMap<u32, CachedGeneratedMesh>,
     live_materials: HashMap<AssetId<FixedMaterial>, LiveMaterial>,
+    frame: u64,
+}
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SceneGeneration {
+    pub revision: u64,
+    pub level: u8,
+    pub live: bool,
+}
+struct DrawObject {
+    mesh: Option<u32>,
+    entities: Vec<Entity>,
+    materials: Vec<Handle<FixedMaterial>>,
+    pose: ([[f32; 4]; 4], bool),
+    state: DrawState,
+    frame: u64,
+}
+struct CachedGeneratedMesh {
+    mesh: virtools_runtime::assets::geometry::Mesh,
+    materials: Vec<Option<u32>>,
 }
 struct MovieImage {
     file: Vec<u8>,
@@ -88,30 +105,27 @@ pub struct MaterialBinding {
     pub local: u32,
     pub global: u32,
 }
-#[derive(Clone)]
-pub struct GeneratedMesh {
-    pub mesh: Arc<virtools_runtime::assets::geometry::Mesh>,
+pub(crate) struct GeneratedMesh<'a> {
+    pub mesh: &'a virtools_runtime::assets::geometry::Mesh,
     pub materials: Vec<Option<MaterialBinding>>,
 }
-pub struct VisualObject {
-    pub key: String,
-    pub resource: String,
-    pub source: Arc<SceneResource>,
+pub(crate) struct VisualObject<'a> {
+    pub id: u32,
+    pub resource: Cow<'a, str>,
+    pub source: &'a Arc<SceneResource>,
     pub mesh: Option<u32>,
     pub matrix: [[f32; 4]; 4],
     pub hidden: bool,
-    pub generated: Option<GeneratedMesh>,
+    pub generated: Option<GeneratedMesh<'a>>,
     pub state: DrawState,
 }
 
 impl SceneView {
     pub fn drain_entities(&mut self) -> Vec<Entity> {
-        self.poses.clear();
-        self.object_materials.clear();
         self.movies.clear();
-        self.entities
+        self.objects
             .drain()
-            .flat_map(|(_, (_, entities))| entities)
+            .flat_map(|(_, object)| object.entities)
             .collect()
     }
     pub fn new(root: &Path) -> Result<Self> {
@@ -340,7 +354,7 @@ impl SceneView {
         namespace: &str,
         source: &Arc<SceneResource>,
         mesh: u32,
-        generated: Option<&GeneratedMesh>,
+        generated: Option<&GeneratedMesh<'_>>,
         live: Option<&SceneContext>,
         meshes: &mut Assets<Mesh>,
         materials: &mut Assets<FixedMaterial>,
@@ -351,7 +365,7 @@ impl SceneView {
             return parts.clone();
         }
         let Some(data) = generated
-            .map(|g| g.mesh.as_ref())
+            .map(|g| g.mesh)
             .or_else(|| source.meshes.get(&mesh))
         else {
             self.warn(format!("Missing mesh {namespace}:{mesh}"));
@@ -485,10 +499,10 @@ impl SceneView {
         self.mesh_cache.insert(key, parts.clone());
         parts
     }
-    pub fn sync(
+    pub(crate) fn sync<'a>(
         &mut self,
-        generation: &str,
-        objects: Vec<VisualObject>,
+        generation: SceneGeneration,
+        objects: impl IntoIterator<Item = VisualObject<'a>>,
         live: Option<&SceneContext>,
         commands: &mut Commands,
         meshes: &mut Assets<Mesh>,
@@ -500,36 +514,28 @@ impl SceneView {
             self.live_materials.clear();
             self.triangles = 0;
             self.generated.clear();
-            self.states.clear();
-            self.poses.clear();
-            self.object_materials.clear();
-            for (_, (_, parts)) in self.entities.drain() {
-                for e in parts {
-                    commands.entity(e).despawn();
+            for (_, draw) in self.objects.drain() {
+                for entity in draw.entities {
+                    commands.entity(entity).despawn();
                 }
             }
-            self.generation = generation.into();
+            self.generation = generation;
         }
-        let mut retained = HashSet::new();
+        self.frame = self.frame.wrapping_add(1);
+        let frame = self.frame;
         self.visible = 0;
         for object in objects {
-            retained.insert(object.key.clone());
-            let state_changed = self
-                .states
-                .get(&object.key)
-                .is_some_and(|state| *state != object.state);
-            self.states.insert(object.key.clone(), object.state);
             if let Some(g) = &object.generated {
-                let changed = self.generated.get(&object.key).is_none_or(|old| {
-                    old.mesh != g.mesh
+                let changed = self.generated.get(&object.id).is_none_or(|old| {
+                    &old.mesh != g.mesh
                         || old
                             .materials
                             .iter()
-                            .map(|m| m.as_ref().map(|m| m.global))
+                            .copied()
                             .ne(g.materials.iter().map(|m| m.as_ref().map(|m| m.global)))
                 });
                 if changed {
-                    let compatible = self.generated.get(&object.key).is_some_and(|old| {
+                    let compatible = self.generated.get(&object.id).is_some_and(|old| {
                         old.mesh.flags == g.mesh.flags
                             && old.mesh.positions.len() == g.mesh.positions.len()
                             && old.mesh.triangles == g.mesh.triangles
@@ -538,10 +544,10 @@ impl SceneView {
                             && old
                                 .materials
                                 .iter()
-                                .map(|m| m.as_ref().map(|m| m.global))
+                                .copied()
                                 .eq(g.materials.iter().map(|m| m.as_ref().map(|m| m.global)))
                     });
-                    let key = object.mesh.map(|id| (object.resource.clone(), id));
+                    let key = object.mesh.map(|id| (object.resource.to_string(), id));
                     if compatible
                         && key
                             .as_ref()
@@ -581,9 +587,8 @@ impl SceneView {
                             }
                         }
                     } else {
-                        if let Some((_, parts)) = self.entities.remove(&object.key) {
-                            self.object_materials.remove(&object.key);
-                            for entity in parts {
+                        if let Some(draw) = self.objects.remove(&object.id) {
+                            for entity in draw.entities {
                                 commands.entity(entity).despawn();
                             }
                         }
@@ -591,99 +596,18 @@ impl SceneView {
                             self.mesh_cache.remove(&key);
                         }
                     }
-                    self.generated.insert(object.key.clone(), g.clone());
+                    self.generated.insert(
+                        object.id,
+                        CachedGeneratedMesh {
+                            mesh: g.mesh.clone(),
+                            materials: g
+                                .materials
+                                .iter()
+                                .map(|m| m.as_ref().map(|m| m.global))
+                                .collect(),
+                        },
+                    );
                 }
-            }
-            if self
-                .entities
-                .get(&object.key)
-                .is_some_and(|(mesh, _)| *mesh != object.mesh)
-            {
-                self.object_materials.remove(&object.key);
-                for e in self.entities.remove(&object.key).unwrap().1 {
-                    commands.entity(e).despawn();
-                }
-            }
-            let created = !self.entities.contains_key(&object.key);
-            if !created
-                && state_changed
-                && let (Some(mesh), Some(current)) =
-                    (object.mesh, self.object_materials.get_mut(&object.key))
-                && let Some(base) = self.mesh_cache.get(&(object.resource.clone(), mesh))
-            {
-                for ((handle, (_, base)), &entity) in current
-                    .iter_mut()
-                    .zip(base)
-                    .zip(&self.entities[&object.key].1)
-                {
-                    let mut next = materials.get(base).unwrap().clone();
-                    object.state.apply(&mut next);
-                    if handle == base {
-                        // Detach a shared material on the first override. Fade steps
-                        // then update the same material and keep their draw entity.
-                        *handle = materials.add(next);
-                        if let Some(mut binding) = self.live_materials.get(&base.id()).cloned() {
-                            binding.state = object.state;
-                            self.live_materials.insert(handle.id(), binding);
-                        }
-                        commands
-                            .entity(entity)
-                            .insert(MeshMaterial3d(handle.clone()));
-                    } else {
-                        if materials.get(handle.id()).is_some_and(|old| *old != next) {
-                            *materials.get_mut(handle.id()).unwrap() = next;
-                        }
-                        if let Some(binding) = self.live_materials.get_mut(&handle.id()) {
-                            binding.state = object.state;
-                        }
-                    }
-                }
-            }
-            if created {
-                let mut entities = Vec::new();
-                let mut object_materials = Vec::new();
-                if let Some(mesh) = object.mesh {
-                    for (mesh, material) in self.parts(
-                        &object.resource,
-                        &object.source,
-                        mesh,
-                        object.generated.as_ref(),
-                        live,
-                        meshes,
-                        materials,
-                        images,
-                    ) {
-                        let material = if object.state != DrawState::default() {
-                            let mut value = materials.get(&material).unwrap().clone();
-                            object.state.apply(&mut value);
-                            let handle = materials.add(value);
-                            if let Some(mut binding) =
-                                self.live_materials.get(&material.id()).cloned()
-                            {
-                                binding.state = object.state;
-                                self.live_materials.insert(handle.id(), binding);
-                            }
-                            handle
-                        } else {
-                            material
-                        };
-                        object_materials.push(material.clone());
-                        entities.push(
-                            commands
-                                .spawn((
-                                    GameMesh,
-                                    Mesh3d(mesh),
-                                    MeshMaterial3d(material),
-                                    transform(object.matrix),
-                                ))
-                                .id(),
-                        );
-                    }
-                }
-                self.entities
-                    .insert(object.key.clone(), (object.mesh, entities));
-                self.object_materials
-                    .insert(object.key.clone(), object_materials);
             }
             let visibility = if object.hidden {
                 Visibility::Hidden
@@ -692,40 +616,132 @@ impl SceneView {
                 Visibility::Visible
             };
             let pose = (object.matrix, object.hidden);
-            if created || self.poses.get(&object.key) != Some(&pose) {
-                let transform = transform(object.matrix);
-                for &entity in &self.entities[&object.key].1 {
-                    commands.entity(entity).insert((transform, visibility));
+            if let Some(draw) = self.objects.get_mut(&object.id)
+                && draw.mesh == object.mesh
+            {
+                draw.frame = frame;
+                if draw.state != object.state
+                    && let Some(mesh) = object.mesh
+                    && let Some(base) = self.mesh_cache.get(&(object.resource.to_string(), mesh))
+                {
+                    for ((handle, (_, base)), &entity) in
+                        draw.materials.iter_mut().zip(base).zip(&draw.entities)
+                    {
+                        let mut next = materials.get(base).unwrap().clone();
+                        object.state.apply(&mut next);
+                        if handle == base {
+                            // Keep a stable draw entity and private material through fades.
+                            *handle = materials.add(next);
+                            if let Some(mut binding) = self.live_materials.get(&base.id()).cloned()
+                            {
+                                binding.state = object.state;
+                                self.live_materials.insert(handle.id(), binding);
+                            }
+                            commands
+                                .entity(entity)
+                                .insert(MeshMaterial3d(handle.clone()));
+                        } else {
+                            if materials.get(handle.id()).is_some_and(|old| *old != next) {
+                                *materials.get_mut(handle.id()).unwrap() = next;
+                            }
+                            if let Some(binding) = self.live_materials.get_mut(&handle.id()) {
+                                binding.state = object.state;
+                            }
+                        }
+                    }
                 }
-                self.poses.insert(object.key, pose);
+                draw.state = object.state;
+                if draw.pose != pose {
+                    let transform = transform(object.matrix);
+                    for &entity in &draw.entities {
+                        commands.entity(entity).insert((transform, visibility));
+                    }
+                    draw.pose = pose;
+                }
+                continue;
             }
-        }
-        let removed = self
-            .entities
-            .keys()
-            .filter(|k| !retained.contains(*k))
-            .cloned()
-            .collect::<Vec<_>>();
-        for key in removed {
-            self.object_materials.remove(&key);
-            self.states.remove(&key);
-            self.poses.remove(&key);
-            for e in self.entities.remove(&key).unwrap().1 {
-                commands.entity(e).despawn();
+            if let Some(previous) = self.objects.remove(&object.id) {
+                for entity in previous.entities {
+                    commands.entity(entity).despawn();
+                }
             }
+            let mut draw = DrawObject {
+                mesh: object.mesh,
+                entities: Vec::new(),
+                materials: Vec::new(),
+                pose,
+                state: object.state,
+                frame,
+            };
+            if let Some(mesh) = object.mesh {
+                let transform = transform(object.matrix);
+                for (mesh, material) in self.parts(
+                    &object.resource,
+                    object.source,
+                    mesh,
+                    object.generated.as_ref(),
+                    live,
+                    meshes,
+                    materials,
+                    images,
+                ) {
+                    let material = if object.state != DrawState::default() {
+                        let mut value = materials.get(&material).unwrap().clone();
+                        object.state.apply(&mut value);
+                        let handle = materials.add(value);
+                        if let Some(mut binding) = self.live_materials.get(&material.id()).cloned()
+                        {
+                            binding.state = object.state;
+                            self.live_materials.insert(handle.id(), binding);
+                        }
+                        handle
+                    } else {
+                        material
+                    };
+                    draw.materials.push(material.clone());
+                    draw.entities.push(
+                        commands
+                            .spawn((
+                                GameMesh,
+                                Mesh3d(mesh),
+                                MeshMaterial3d(material),
+                                transform,
+                                visibility,
+                            ))
+                            .id(),
+                    );
+                }
+            }
+            self.objects.insert(object.id, draw);
         }
+        self.objects.retain(|_, draw| {
+            if draw.frame == frame {
+                return true;
+            }
+            for &entity in &draw.entities {
+                commands.entity(entity).despawn();
+            }
+            false
+        });
         if let Some(scene) = live {
             self.live_materials.retain(|id, binding| {
-                let Some(mut current) = materials.get_mut(*id) else {
+                let Some(current) = materials.get(*id) else {
                     return false;
                 };
                 if let Ok(object) = scene.object(binding.source) {
+                    // The base already contains the authored blend and color key.
+                    if object.properties.is_empty()
+                        && binding.state == DrawState::default()
+                        && *current == binding.base
+                    {
+                        return true;
+                    }
                     let mut next = binding.base.clone();
                     next.properties(&object.properties);
                     binding.state.apply(&mut next);
                     next.color_key(next.texture_cutout);
                     if *current != next {
-                        *current = next;
+                        *materials.get_mut(*id).unwrap() = next;
                     }
                 }
                 true
@@ -758,10 +774,10 @@ mod tests {
             },
         );
         let source = Arc::new(source);
-        let object = |key: &str, namespace: &str, state| VisualObject {
-            key: key.into(),
-            resource: namespace.into(),
-            source: source.clone(),
+        let object = |id, namespace, state| VisualObject {
+            id,
+            resource: Cow::Borrowed(namespace),
+            source: &source,
             mesh: Some(0),
             matrix: Mat4::IDENTITY.to_cols_array_2d(),
             hidden: false,
@@ -801,10 +817,10 @@ mod tests {
                 DrawState::default()
             };
             view.sync(
-                "first",
+                SceneGeneration::default(),
                 vec![
-                    object("fading", "preview", state),
-                    object("shared", "preview", DrawState::default()),
+                    object(1, "preview", state),
+                    object(2, "preview", DrawState::default()),
                 ],
                 None,
                 &mut Commands::new(&mut queue, &world),
@@ -813,7 +829,7 @@ mod tests {
                 &mut images,
             );
             queue.apply(&mut world);
-            let current = view.entities["fading"].1[0];
+            let current = view.objects[&1].entities[0];
             assert_eq!(*entity.get_or_insert(current), current);
             let handle = &world
                 .get::<MeshMaterial3d<FixedMaterial>>(current)
@@ -822,7 +838,7 @@ mod tests {
             if step > 0 {
                 assert_eq!(*private_material.get_or_insert(handle.id()), handle.id());
             }
-            let shared = view.entities["shared"].1[0];
+            let shared = view.objects[&2].entities[0];
             let base = &world
                 .get::<MeshMaterial3d<FixedMaterial>>(shared)
                 .unwrap()
@@ -841,8 +857,11 @@ mod tests {
             assert_eq!(materials.len(), if step == 0 { 1 } else { 2 });
         }
         view.sync(
-            "restart",
-            vec![object("fading", "runtime", DrawState::default())],
+            SceneGeneration {
+                revision: 1,
+                ..default()
+            },
+            vec![object(1, "runtime", DrawState::default())],
             None,
             &mut Commands::new(&mut queue, &world),
             &mut meshes,
@@ -851,7 +870,7 @@ mod tests {
         );
         queue.apply(&mut world);
         assert!(world.get_entity(entity.unwrap()).is_err());
-        let current = view.entities["fading"].1[0];
+        let current = view.objects[&1].entities[0];
         assert_eq!(
             world.get::<Mesh3d>(current).unwrap().0.id(),
             shared_geometry.unwrap()

@@ -140,7 +140,7 @@ impl SkyView {
         scene: Option<SkyScene<'_>>,
         viewport_aspect: f32,
         main: Option<(&Transform, &Projection)>,
-        camera: Option<(&mut Transform, &mut Projection)>,
+        camera: Option<(Mut<Transform>, Mut<Projection>)>,
         commands: &mut Commands,
         assets: RenderAssets<'_>,
     ) {
@@ -260,18 +260,28 @@ impl SkyView {
             self.key = key;
             self.mesh = Some(data);
         }
-        if let (Some((view, Projection::Perspective(p))), Some((sky, projection))) = (main, camera)
+        if let (Some((view, Projection::Perspective(p))), Some((mut sky, mut projection))) =
+            (main, camera)
         {
             // Render the sky around the origin with only the view rotation.
-            *sky = Transform::from_rotation(view.rotation);
+            sky.set_if_neq(Transform::from_rotation(view.rotation));
             let aspect = viewport_aspect.max(0.1);
-            *projection = Projection::Perspective(PerspectiveProjection {
+            let next = PerspectiveProjection {
                 fov: sky_fov(p.fov, aspect, distortion),
                 aspect_ratio: aspect,
                 near: 1.,
                 far: 200.,
                 ..default()
-            });
+            };
+            if !matches!(&*projection, Projection::Perspective(p)
+                if p.fov == next.fov
+                    && p.aspect_ratio == next.aspect_ratio
+                    && p.near == next.near
+                    && p.far == next.far
+                    && p.near_clip_plane == next.near_clip_plane)
+            {
+                *projection = Projection::Perspective(next);
+            }
         }
     }
 }

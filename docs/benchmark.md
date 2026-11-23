@@ -279,7 +279,7 @@ BALLANCE_PLAYER_PROFILE_LIMIT=240 \
 
 ### 画面准备的 CPU 耗时
 
-在 Apple M4 Pro 上用 `profile_presentation` 从 HS01 输入 900 开始回放，以 60 Hz 驱动更新，丢弃前 30 帧后统计 300 次显示更新。测试含模拟和渲染提交前的 CPU 准备，无窗口和音频设备。下表是恢复原渲染路径后的数据。
+在 Apple M4 Pro 上用 `profile_presentation` 从 HS01 输入 900 开始回放，以 60 Hz 驱动更新，丢弃前 30 帧后统计 300 次显示更新。测试含模拟和渲染提交前的 CPU 准备。下表保留了按组件拆分的一轮测量。
 
 | 组件 | P50（ms） | P95（ms） |
 | --- | ---: | ---: |
@@ -307,17 +307,59 @@ cargo test --release --offline -p ballance-client --features gui --lib \
 
 ### 离屏 GPU 绘制
 
-在同一台 Apple M4 Pro 上以 Metal 绘制 1,280 × 960 的 HS01 视口。此前的 Metal CPU 网格实例构建实验导致跑道和天空大面积缺失。离屏对照只切换实例构建方式就复现了问题。现已恢复 Bevy 默认的 GPU 网格实例构建和原相机输出。测试在 HS01 输入 1,320 读取像素，检查天空和跑道是否真正绘出。
+在同一台 Apple M4 Pro 上以 Metal 绘制 1,280 × 960 的 HS01 视口。按不透明、Alpha 测试和半透明的原有顺序在同一个 GPU 绘制通道中提交网格，避免通道之间重复读写颜色和深度缓冲区。天空可将多重采样颜色直接解析到视口纹理，省掉一次全屏拷贝。关卡相机独立清除深度，并按原有 Alpha 合成规则绘制到天空之上。Vulkan 使用 Bevy 通用通道。
 
-| 测量项 | 恢复后 P50（ms） |
-| --- | ---: |
-| 场景同步到提交 | 2.85 |
-| 场景同步到 GPU 完成 | 4.26 |
+每套运行时分别做两组交替测量，两种 Metal 路径使用同一版场景同步。单帧 P50 取预热后的 180 次绘制，再取两轮的中位数。吞吐固定在输入 1,320 的画面，实际绘制 240 帧，每 8 帧等待一次 GPU 完成。测试范围包括场景同步、渲染准备、提交和 GPU 绘制。窗口呈现、界面合成和垂直同步另有独立采样。
 
-单帧数据取稳定段的 180 次绘制。固定在最后一个采样输入的画面，实际绘制 240 帧，每 8 帧等待一次 GPU 完成，测得约 332 帧/秒。测试不含窗口呈现、界面合成和垂直同步。
+| 运行时 | 测量项 | Bevy 通用通道 | 优化后的 Metal 通道 |
+| --- | --- | ---: | ---: |
+| Virtools | 场景同步到提交 P50（ms） | 3.093 | 2.948 |
+| Virtools | 场景同步到 GPU 完成 P50（ms） | 5.766 | 5.568 |
+| Virtools | 吞吐（帧/秒） | 300.6 | 328.8 |
+| `ballance-runtime` | 场景同步到提交 P50（ms） | 3.046 | 3.012 |
+| `ballance-runtime` | 场景同步到 GPU 完成 P50（ms） | 5.726 | 5.612 |
+| `ballance-runtime` | 吞吐（帧/秒） | 306.1 | 322.4 |
+
+HS01 在两套运行时下的五个回放观测逐字节一致。截图仅出现通用通道两次采样之间也有的微小波动，单通道最大差值为 2/255。SR10 在 Virtools 下的五个截图与观测逐字节一致。本地 `ballance-runtime` 资源包涵盖 Level 01。
 
 ```sh
-cargo test --release --offline -p ballance-client --features gui --lib \
+BALLANCE_GPU_BENCH_STOCK_PASSES=1 \
+BALLANCE_GPU_BENCH_OUT=/tmp/ballance-gpu-stock.json \
+BALLANCE_GPU_BENCH_CAPTURES=/tmp/ballance-gpu-stock \
+  cargo test --release --offline -p ballance-client --features gui --lib \
+  gui::benchmark::profile_gpu_lifecycle -- --ignored --nocapture
+
+BALLANCE_GPU_BENCH_OUT=/tmp/ballance-gpu-fused.json \
+BALLANCE_GPU_BENCH_CAPTURES=/tmp/ballance-gpu-fused \
+  cargo test --release --offline -p ballance-client --features gui --lib \
+  gui::benchmark::profile_gpu_lifecycle -- --ignored --nocapture
+```
+
+两条命令默认使用 Virtools。两次都加 `BALLANCE_GPU_BENCH_NATIVE=1` 可对照 `ballance-runtime`。输出目录包含输入 160、480、900、1,320 和 2,200 的 RGBA 像素和回放观测。使用 Virtools 时，指定 `BALLANCE_GPU_BENCH_LEVEL=10` 和 `BALLANCE_GPU_BENCH_TAS="$PWD/fixtures/tas/SR10_911644d21ff8.tas"` 可用同样的方式检查 SR10。
+
+### 渲染分阶段诊断
+
+在 Apple M4 Pro 的 HS01 离屏测量中，1,280 × 960 视口的渲染准备和提交区段中位数分别约为 0.66 和 0.53 ms。准备阶段包含渲染队列与 GPU 绑定等 CPU 工作。提交阶段是 CPU 墙钟计时。
+
+GPU 阶段用 Metal 绘制通道首尾的时间戳测量。固定在 HS01 输入 1,320 时，1,280 × 960 下天空绘制的中位耗时约 0.28 ms。2,560 × 1,920 下的两轮诊断中，天空绘制的中位数为 0.76 至 1.00 ms，关卡绘制为 1.25 至 1.66 ms。两轮高分辨率关卡采样分别取得 29 和 26 个有效读数，每轮共 32 次。低分辨率的关卡样本有效读数较少。报告用 `null` 标记无效时间戳，GPU 通道计时单独跑在吞吐测量之后。
+
+游戏相机和天空相机只在变换或投影实际变化时写回 Bevy。奖励精灵和粒子只在变换或可见性变化时更新实体组件，粒子网格内容相同时复用 GPU 上的资源。
+
+HS01 的 Virtools 离屏对照保留了上节的 Metal 绘制通道。每个分辨率交替测量两组，吞吐取两轮的中位数。
+
+| 视口 | 优化前（帧/秒） | 优化后（帧/秒） | 提升 |
+| --- | ---: | ---: | ---: |
+| 1,280 × 960 | 323.1 | 333.2 | 3.1% |
+| 2,560 × 1,920 | 304.7 | 324.5 | 6.5% |
+
+提升来自固定回放输入、连续提交的吞吐测量。逐帧等待 GPU 完成的测试尚未观察到稳定降幅。HS01 在两套运行时下以及 SR10 在 Virtools 下的回放观测均逐字节一致。截图中可见的少量色阶波动也出现在此前的渲染对照中。
+
+```sh
+BALLANCE_GPU_BENCH_SCALE=2 \
+BALLANCE_GPU_BENCH_DIAGNOSTICS=1 \
+BALLANCE_GPU_BENCH_TRACE=/tmp/ballance-gpu-stages.jsonl \
+BALLANCE_GPU_BENCH_OUT=/tmp/ballance-gpu-stages.json \
+  cargo test --release --offline -p ballance-client --features gui --lib \
   gui::benchmark::profile_gpu_lifecycle -- --ignored --nocapture
 ```
 

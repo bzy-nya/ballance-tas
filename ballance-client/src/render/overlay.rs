@@ -45,7 +45,19 @@ pub fn collect_filtered(
     parameters: &ParameterContext,
     view: &mut SceneView,
     images: &mut Assets<Image>,
+    show: impl FnMut(u32) -> bool,
+) -> Vec<Overlay> {
+    collect_with_material_override(scene, parameters, view, images, show, None)
+}
+
+/// Replace one sprite's material while retaining its layer and text.
+pub fn collect_with_material_override(
+    scene: &SceneContext,
+    parameters: &ParameterContext,
+    view: &mut SceneView,
+    images: &mut Assets<Image>,
     mut show: impl FnMut(u32) -> bool,
+    material_override: Option<(u32, u32)>,
 ) -> Vec<Overlay> {
     let mut labels = BTreeMap::<_, Vec<_>>::new();
     for ((resource, node), binding) in &scene.render_bindings {
@@ -82,7 +94,10 @@ pub fn collect_filtered(
         }
 
         let order = (entity.flags & 0x40 == 0, entity.z_order, id);
-        let mut sprite = entity_sprite(scene, view, images, object, entity, bounds, None);
+        let material = material_override
+            .filter(|&(target, _)| target == id)
+            .map(|(_, material)| material);
+        let mut sprite = entity_sprite(scene, view, images, object, entity, bounds, material);
         sprite.text = object
             .properties
             .get("text")

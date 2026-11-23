@@ -24,6 +24,7 @@ pub(crate) type Gui = ballance_client::gui::Gui<NoReplay>;
 
 pub(crate) const WINDOW: WindowOptions = WindowOptions {
     title: "Ballance Player",
+    icon_png: include_bytes!("../../assets/icons/ballance-player.png"),
     fit_guest_viewport: true,
     confirm_close: false,
 };
@@ -157,6 +158,16 @@ impl PlayerApp {
             );
         }
         player_settings::Menu::default()
+    }
+
+    pub(super) fn graphics_hover_material(
+        &self,
+        scene: &virtools_runtime::context::SceneContext,
+    ) -> Option<(u32, u32)> {
+        let Hover::Guest(id) = self.hovered? else {
+            return None;
+        };
+        player_settings::graphics_choice_hover_material(scene, id).map(|material| (id, material))
     }
 
     fn unavailable_level_at(&self, point: [f32; 2]) -> Option<u8> {
@@ -429,11 +440,12 @@ fn hovered_button(scene: &virtools_runtime::context::SceneContext) -> Option<u32
     let button = scene.pick_2d(scene.mouse_position).ok()??;
     let object = scene.object(button).ok()?;
     let material = object.properties.get("material")?.object_id().ok()??;
-    scene
+    let highlighted = scene
         .object(material)
         .ok()?
         .name
-        .eq_ignore_ascii_case(b"M_Button_Over")
+        .eq_ignore_ascii_case(b"M_Button_Over");
+    (highlighted || player_settings::graphics_choice_hover_material(scene, button).is_some())
         .then_some(button)
 }
 

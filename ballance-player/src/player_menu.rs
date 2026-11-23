@@ -350,7 +350,7 @@ mod tests {
     }
 
     fn check_graphics_sync(runtime: GameplayRuntime, menu: Option<Box<dyn PlayerMenu>>) {
-        let (mut app, _) = desktop_app(Options::default(), runtime, menu);
+        let (mut app, frontend) = desktop_app(Options::default(), runtime, menu);
         until(&mut app, "main menu options", |g| {
             pickable(g, b"M_Main_But_3").is_some()
         });
@@ -361,6 +361,15 @@ mod tests {
         let initial = current_sync(&app);
         for enabled in [!initial, initial] {
             click_window(&mut app, b"M_Options_But_1");
+            for _ in 0..75 {
+                update(&mut app);
+            }
+            check_graphics_choice_hover(&mut app, &frontend, [yes, no]);
+            check_graphics_choice_hover(
+                &mut app,
+                &frontend,
+                [b"M_Opt_Gra_CloudsYes", b"M_Opt_Gra_CloudsNo"],
+            );
             let [selected, other] = if enabled { [yes, no] } else { [no, yes] };
             click_window(&mut app, selected);
             assert_ne!(current_sync(&app), enabled);
@@ -393,6 +402,86 @@ mod tests {
             );
             assert!(pickable(gui, b"M_Options_But_1").is_some(), "{runtime:?}");
         }
+    }
+
+    fn check_graphics_choice_hover(
+        app: &mut App,
+        frontend: &RefCell<PlayerApp>,
+        names: [&[u8]; 2],
+    ) {
+        let state = |app: &App| {
+            let gui = app.world().non_send::<Gui>();
+            let shared = gui.player.as_ref().unwrap().presentation_scene().unwrap();
+            let scene = shared.borrow();
+            names.map(|name| {
+                let id = scene.find_global(name, 27).unwrap();
+                let material = scene.object(id).unwrap().properties["material"]
+                    .object_id()
+                    .unwrap()
+                    .unwrap();
+                (
+                    material,
+                    scene.object(material).unwrap().name.clone(),
+                    scene.rect_2d(id).unwrap(),
+                )
+            })
+        };
+        let mut images = Assets::default();
+        let mut drawn = |app: &mut App, bounds: [[f32; 4]; 2]| {
+            let mut gui = app.world_mut().non_send_mut::<Gui>();
+            let overlays = frontend.borrow().collect_overlays(&mut gui, &mut images);
+            bounds.map(|bounds| {
+                overlays
+                    .iter()
+                    .filter(|overlay| overlay.bounds == bounds)
+                    .find_map(|overlay| overlay.image.clone())
+                    .unwrap()
+            })
+        };
+        let world = app.world_mut();
+        world
+            .query_filtered::<&mut Window, With<PrimaryWindow>>()
+            .single_mut(world)
+            .unwrap()
+            .set_cursor_position(None);
+        for _ in 0..3 {
+            update(app);
+        }
+        let before = state(app);
+        let inactive = before
+            .iter()
+            .position(|(_, name, _)| name == b"M_Button_Inactive")
+            .unwrap();
+        let selected = 1 - inactive;
+        let bounds = std::array::from_fn(|i| before[i].2);
+        let idle = drawn(app, bounds);
+        point_window(app, names[inactive]);
+        for _ in 0..3 {
+            update(app);
+        }
+        let hovering = drawn(app, bounds);
+        assert_ne!(
+            hovering[inactive],
+            idle[inactive],
+            "inactive button {} should highlight on hover",
+            String::from_utf8_lossy(names[inactive])
+        );
+        assert_ne!(hovering[inactive], hovering[selected]);
+        assert_eq!(
+            state(app)[inactive],
+            before[inactive],
+            "hover must preserve the menu selection"
+        );
+
+        point_window(app, names[selected]);
+        for _ in 0..3 {
+            update(app);
+        }
+        assert_eq!(
+            drawn(app, bounds)[inactive],
+            idle[inactive],
+            "highlight should clear when the pointer leaves"
+        );
     }
 
     #[test]

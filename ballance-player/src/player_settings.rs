@@ -217,6 +217,37 @@ struct Entry {
     appearance: Appearance,
 }
 
+impl Entry {
+    fn label_bounds(&self) -> egui::Rect {
+        let mut bounds = self.bounds;
+        if matches!(
+            self.appearance,
+            Appearance::Value(_) | Appearance::ChoiceField
+        ) {
+            // Center field captions in the same band above their values or choices.
+            bounds.max.y = bounds.top() + bounds.height() * 0.60;
+        }
+        bounds
+    }
+
+    fn value_bounds(&self, scene: &SceneContext) -> egui::Rect {
+        let template = |name| scene.find_global(name, 27).and_then(|id| rect(scene, id));
+        let (Some(field), Some(choice)) = (template(SYNC[0]), template(SYNC[1])) else {
+            let mut bounds = self.bounds;
+            bounds.min.y += bounds.height() * 0.54;
+            return bounds;
+        };
+        // Transfer the authored Yes button's vertical text area to the value field.
+        let y = |position| {
+            self.bounds.top() + (position - field.top()) * (self.bounds.height() / field.height())
+        };
+        egui::Rect::from_min_max(
+            egui::pos2(self.bounds.left(), y(choice.top())),
+            egui::pos2(self.bounds.right(), y(choice.bottom())),
+        )
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Menu {
     entries: Vec<Entry>,
@@ -247,6 +278,21 @@ fn option_row_centers(scene: &SceneContext) -> Option<[f32; 4]> {
     let start = title.center().y;
     let spacing = (back.center().y - start) / 5.;
     (spacing > 0.).then(|| std::array::from_fn(|index| start + spacing * (index + 1) as f32))
+}
+
+pub(super) fn graphics_choice_hover_material(scene: &SceneContext, id: u32) -> Option<u32> {
+    let button = scene.object(id).ok()?;
+    if button.resource != "Menu"
+        || ![SYNC[1], SYNC[2], CLOUDS[1], CLOUDS[2]].contains(&button.name.as_slice())
+    {
+        return None;
+    }
+    let material = button.properties.get("material")?.object_id().ok()??;
+    if scene.object(material).ok()?.name != b"M_Button_Inactive" {
+        return None;
+    }
+    // Use the authored deselected fill as the base of the hover preview.
+    scene.find("Menu", b"M_Button_Up", 30).ok()
 }
 
 pub(super) fn arrange_menu_options(scene: &mut SceneContext) {
@@ -526,27 +572,16 @@ impl Menu {
             } else {
                 b"GameFont_03"
             };
-            let mut text_bounds = entry.bounds;
-            match &entry.appearance {
-                Appearance::Value(value) => {
-                    let split = entry.bounds.top() + entry.bounds.height() * 0.54;
-                    text_bounds.max.y = split;
-                    let mut value_bounds = entry.bounds;
-                    value_bounds.min.y = split;
-                    overlays.extend(atlas_text(
-                        scene,
-                        parameters,
-                        view,
-                        images,
-                        font,
-                        value,
-                        coords(value_bounds),
-                    ));
-                }
-                Appearance::ChoiceField => {
-                    text_bounds.max.y = entry.bounds.top() + entry.bounds.height() * 0.43;
-                }
-                _ => {}
+            if let Appearance::Value(value) = &entry.appearance {
+                overlays.extend(atlas_text(
+                    scene,
+                    parameters,
+                    view,
+                    images,
+                    font,
+                    value,
+                    coords(entry.value_bounds(scene)),
+                ));
             }
             overlays.extend(atlas_text(
                 scene,
@@ -555,7 +590,7 @@ impl Menu {
                 images,
                 font,
                 entry.label,
-                coords(text_bounds),
+                coords(entry.label_bounds()),
             ));
         }
         if let Some((bounds, title)) = self.title {
@@ -661,6 +696,22 @@ mod tests {
         };
         let original_choice_offsets = choice_offsets(&shared.borrow());
         arrange_menu_options(&mut shared.borrow_mut());
+        let assert_field_label_position = |entry: &Entry| {
+            let position =
+                (entry.label_bounds().center().y - entry.bounds.top()) / entry.bounds.height();
+            assert!((position - 0.30).abs() < 0.0001, "{}", entry.label);
+        };
+        let assert_value_position = |scene: &SceneContext, entry: &Entry| {
+            let template = |name| rect(scene, scene.find_global(name, 27).unwrap()).unwrap();
+            let relative_center = |text: egui::Rect, field: egui::Rect| {
+                (text.center().y - field.top()) / field.height()
+            };
+            let value = relative_center(entry.value_bounds(scene), entry.bounds);
+            for name in [SYNC[1], SYNC[2]] {
+                let choice = relative_center(template(name), template(SYNC[0]));
+                assert!((value - choice).abs() < 0.0001, "{}", entry.label);
+            }
+        };
         {
             let scene = shared.borrow();
             let options = Menu::layout(&scene, Preferences::default(), false);
@@ -697,6 +748,15 @@ mod tests {
                 ..Default::default()
             };
             let general = Menu::layout(&scene, preferences, true);
+            assert_value_position(&scene, &general.entries[0]);
+            for entry in &general.entries {
+                match entry.appearance {
+                    Appearance::Value(_) | Appearance::ChoiceField => {
+                        assert_field_label_position(entry)
+                    }
+                    _ => assert_eq!(entry.label_bounds(), entry.bounds),
+                }
+            }
             let controls: Vec<_> = general.controls().collect();
             assert_eq!(
                 controls
@@ -801,6 +861,8 @@ mod tests {
         assert_eq!(controls.len(), 1);
         let (control, limit) = controls[0];
         assert_eq!(control, Control::FrameLimit);
+        assert_field_label_position(&graphics.entries[0]);
+        assert_value_position(&scene, &graphics.entries[0]);
 
         let [resolution, synch, clouds, back] =
             [RESOLUTION_FIELD, SYNC[0], CLOUDS[0], GRAPHICS_BACK]

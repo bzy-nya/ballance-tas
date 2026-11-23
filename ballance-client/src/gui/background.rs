@@ -51,10 +51,7 @@ pub fn sync<R: ReplaySource>(
         sky,
         g.viewport.width() / g.viewport.height(),
         main.single().ok(),
-        camera
-            .single_mut()
-            .ok()
-            .map(|(transform, projection)| (transform.into_inner(), projection.into_inner())),
+        camera.single_mut().ok(),
         &mut commands,
         RenderAssets {
             meshes: &mut meshes,
