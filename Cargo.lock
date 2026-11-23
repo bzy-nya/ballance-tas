@@ -521,6 +521,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ballance-transfer"
+version = "0.1.0"
+dependencies = [
+ "ballance-core",
+ "ballance-runtime",
+ "flate2",
+ "serde_json",
+ "sha2",
+ "virtools-runtime",
+]
+
+[[package]]
 name = "bevy"
 version = "0.19.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
