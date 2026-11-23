@@ -35,11 +35,6 @@ const CLOUDS: [&[u8]; 3] = [
     b"M_Opt_Gra_CloudsYes",
     b"M_Opt_Gra_CloudsNo",
 ];
-const OPTIONS_ROWS: [&[&[u8]]; 3] = [
-    &[OPTIONS_BUTTONS[0]],
-    &[OPTIONS_BUTTONS[1]],
-    &[OPTIONS_BUTTONS[2]],
-];
 const GRAPHICS_ROWS: [&[&[u8]]; 3] = [&[RESOLUTION_FIELD], &SYNC, &CLOUDS];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,6 +241,14 @@ fn added_row(first: egui::Rect, back: egui::Rect, authored_rows: usize) -> egui:
     ))
 }
 
+fn option_row_centers(scene: &SceneContext) -> Option<[f32; 4]> {
+    let title = rect(scene, scene.find_global(OPTIONS_TITLE, 27)?)?;
+    let back = rect(scene, scene.find_global(OPTIONS_BACK, 27)?)?;
+    let start = title.center().y;
+    let spacing = (back.center().y - start) / 5.;
+    (spacing > 0.).then(|| std::array::from_fn(|index| start + spacing * (index + 1) as f32))
+}
+
 pub(super) fn arrange_menu_options(scene: &mut SceneContext) {
     let visible = |name| {
         scene
@@ -254,8 +257,12 @@ pub(super) fn arrange_menu_options(scene: &mut SceneContext) {
     };
     let options_open = visible(OPTIONS_BACK);
     let graphics_open = visible(GRAPHICS_BACK);
-    if options_open {
-        arrange_rows(scene, &OPTIONS_ROWS, OPTIONS_BACK);
+    if options_open && let Some([_, graphics, controls, sound]) = option_row_centers(scene) {
+        for (name, center) in OPTIONS_BUTTONS.into_iter().zip([graphics, controls, sound]) {
+            if let Some(id) = scene.find_global(name, 27) {
+                move_to_y(scene, id, center);
+            }
+        }
     }
     if options_open || graphics_open {
         // General borrows Graphics' row and button geometry even while Graphics is hidden.
@@ -399,11 +406,12 @@ impl Menu {
                     label: terms.back,
                     appearance: Appearance::Button,
                 });
-            } else {
+            } else if let Some([center, ..]) = option_row_centers(scene) {
                 menu.entries.push(Entry {
                     control: Some(Control::General),
                     entity: first,
-                    bounds: added_row(first_bounds, back_bounds, OPTIONS_ROWS.len()),
+                    bounds: first_bounds
+                        .translate(egui::vec2(0., center - first_bounds.center().y)),
                     label: terms.general,
                     appearance: Appearance::Button,
                 });
@@ -495,12 +503,13 @@ impl Menu {
         let mut overlays = Vec::new();
         let up = scene.find_global(b"M_Button_Up", 30);
         let over = scene.find_global(b"M_Button_Over", 30);
-        let selected = scene.find_global(b"M_Button_Inactive", 30);
+        let outline = scene.find_global(b"M_Button_Inactive", 30);
         for entry in &self.entries {
             let highlight = entry.control.is_some() && entry.control == hovered;
             let material = match entry.appearance {
-                Appearance::Choice { selected: true } => selected,
+                Appearance::Choice { selected: true } => up,
                 _ if highlight => over,
+                Appearance::Choice { selected: false } => outline,
                 _ => up,
             };
             overlays.extend(sprite(
@@ -663,16 +672,13 @@ mod tests {
                 [Control::General]
             );
             let general_center = options.controls().next().unwrap().1.center().y;
-            let mut centers: Vec<_> = OPTIONS_BUTTONS
-                .into_iter()
-                .map(|name| {
-                    let id = scene.find_global(name, 27).unwrap();
-                    let center = rect(&scene, id).unwrap().center();
-                    assert_eq!(scene.pick_2d([center.x, center.y]).unwrap(), Some(id));
-                    center.y
-                })
-                .collect();
-            centers.push(general_center);
+            let mut centers = vec![general_center];
+            centers.extend(OPTIONS_BUTTONS.into_iter().map(|name| {
+                let id = scene.find_global(name, 27).unwrap();
+                let center = rect(&scene, id).unwrap().center();
+                assert_eq!(scene.pick_2d([center.x, center.y]).unwrap(), Some(id));
+                center.y
+            }));
             centers.push(
                 rect(&scene, scene.find_global(OPTIONS_BACK, 27).unwrap())
                     .unwrap()
@@ -745,6 +751,47 @@ mod tests {
                 })
                 .collect();
             assert_eq!(selected, [Control::Fps(true), Control::Timer(false)]);
+
+            let mut view = SceneView::new(&assets).unwrap();
+            let mut images = Assets::default();
+            let overlays = general.overlays(
+                &scene,
+                &simulation.session().parameters(),
+                &mut view,
+                &mut images,
+                None,
+            );
+            for &(control, bounds) in &controls[1..5] {
+                let expected_name = if selected.contains(&control) {
+                    b"M_Button_Up".as_slice()
+                } else {
+                    b"M_Button_Inactive".as_slice()
+                };
+                let entry = general
+                    .entries
+                    .iter()
+                    .find(|e| e.control == Some(control))
+                    .unwrap();
+                let expected = sprite(
+                    &scene,
+                    &mut view,
+                    &mut images,
+                    entry.entity,
+                    coords(bounds),
+                    scene.find_global(expected_name, 30),
+                )
+                .unwrap()
+                .image;
+                assert!(expected.is_some());
+                assert_eq!(
+                    overlays
+                        .iter()
+                        .find(|o| o.bounds == coords(bounds))
+                        .unwrap()
+                        .image,
+                    expected,
+                );
+            }
         }
         click(&mut simulation, &mut input, OPTIONS_BUTTONS[0]);
         arrange_menu_options(&mut shared.borrow_mut());

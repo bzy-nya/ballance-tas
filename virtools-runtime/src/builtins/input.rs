@@ -79,7 +79,10 @@ pub(super) fn execute(
         let scene = r.scene.borrow();
         // The game hides the OS cursor while moving its own 2D cursor
         // sprite. Picking still uses the current guest mouse position.
-        let state = i32::from(scene.pick_2d(scene.mouse_position)? == Some(target));
+        let picked = scene.pick_2d(scene.mouse_position)?;
+        let state = i32::from(
+            picked == Some(target) || picked.is_some_and(|id| graphics_row_hit(&scene, target, id)),
+        );
         c.set_local(1, Value::truth(down))?;
         if state != old {
             c.set_local(0, Value::integer(state))?;
@@ -177,6 +180,30 @@ pub(super) fn execute(
     } else {
         BlockResult::Done
     }))
+}
+
+fn graphics_row_hit(scene: &crate::context::SceneContext, target: u32, picked: u32) -> bool {
+    let (Ok(row), Ok(control)) = (scene.object(target), scene.object(picked)) else {
+        return false;
+    };
+    if row.resource != "Menu" || control.resource != row.resource {
+        return false;
+    }
+    // Menu_Opt_Graphics's Up/Down Switch enters a row on the field's
+    // Roll Over output. Its higher-z controls are picked separately.
+    matches!(
+        (row.name.as_slice(), control.name.as_slice()),
+        (
+            b"M_Opt_Gra_ResField",
+            b"M_Opt_Gra_ResButLeft" | b"M_Opt_Gra_ResButRight"
+        ) | (
+            b"M_Opt_Graph_SynchField",
+            b"M_Opt_Gra_SynchYes" | b"M_Opt_Gra_SynchNo"
+        ) | (
+            b"M_Opt_Gra_CloudsField",
+            b"M_Opt_Gra_CloudsYes" | b"M_Opt_Gra_CloudsNo"
+        )
+    ) && scene.visible_2d(target).unwrap_or(false)
 }
 
 fn pick(c: &mut BlockContext<'_>, r: &RuntimeContext<'_>) -> Result<BlockResult> {

@@ -32,7 +32,7 @@ use bevy::{
         settings::{Backends, WgpuSettings},
         view::screenshot::{Screenshot, save_to_disk},
     },
-    window::{CursorOptions, PrimaryWindow},
+    window::{CursorOptions, PresentMode, PrimaryWindow},
     winit::{UpdateMode, WinitSettings},
 };
 pub use bevy::{
@@ -373,6 +373,7 @@ pub struct Gui<R: ReplaySource = NoReplay> {
     pub options: Options,
     fit_guest_viewport: bool,
     pub frame_limit: u32,
+    pub sync_to_screen: bool,
     pub cursor_visible: bool,
     pub exit_requested: bool,
     loader: Option<mpsc::Receiver<Loaded>>,
@@ -426,6 +427,7 @@ impl<R: ReplaySource> Gui<R> {
             options,
             fit_guest_viewport: false,
             frame_limit: 0,
+            sync_to_screen: true,
             cursor_visible: true,
             exit_requested: false,
             loader: None,
@@ -882,16 +884,24 @@ fn tick<R: ReplaySource>(
 
 fn update_window<R: ReplaySource>(
     g: NonSend<Gui<R>>,
-    mut window: Query<&mut CursorOptions, With<PrimaryWindow>>,
+    mut window: Query<(&mut Window, &mut CursorOptions), With<PrimaryWindow>>,
     mut exit: MessageWriter<bevy::app::AppExit>,
 ) {
     if g.exit_requested {
         exit.write(bevy::app::AppExit::Success);
     }
-    if let Ok(mut options) = window.single_mut()
-        && options.visible != g.cursor_visible
-    {
-        options.visible = g.cursor_visible;
+    if let Ok((mut window, mut options)) = window.single_mut() {
+        if options.visible != g.cursor_visible {
+            options.visible = g.cursor_visible;
+        }
+        let present_mode = if g.sync_to_screen {
+            PresentMode::Fifo
+        } else {
+            PresentMode::AutoNoVsync
+        };
+        if window.present_mode != present_mode {
+            window.present_mode = present_mode;
+        }
     }
 }
 
@@ -1711,6 +1721,25 @@ mod tests {
         assert_active(&mut app);
         app.world_mut().despawn(request);
         assert_idle(&mut app);
+    }
+
+    #[test]
+    fn window_switches_presentation_mode_when_screen_sync_changes() {
+        let mut app = App::new();
+        app.insert_non_send(super::Gui::<NoReplay>::empty(Options::default()))
+            .add_systems(Update, update_window::<NoReplay>);
+        let window = app
+            .world_mut()
+            .spawn((Window::default(), PrimaryWindow))
+            .id();
+        let present_mode = |app: &App| app.world().get::<Window>(window).unwrap().present_mode;
+        for (sync, expected) in [(false, PresentMode::AutoNoVsync), (true, PresentMode::Fifo)] {
+            app.world_mut()
+                .non_send_mut::<super::Gui<NoReplay>>()
+                .sync_to_screen = sync;
+            app.update();
+            assert_eq!(present_mode(&app), expected);
+        }
     }
 
     #[test]

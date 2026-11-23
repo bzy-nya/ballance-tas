@@ -340,6 +340,62 @@ mod tests {
     }
 
     #[test]
+    fn graphics_sync_changes_the_desktop_on_ok_and_fills_the_selected_button() {
+        check_graphics_sync(GameplayRuntime::Virtools, None);
+        #[cfg(feature = "ballance-runtime")]
+        check_graphics_sync(
+            GameplayRuntime::Rules,
+            Some(Box::new(crate::menu::Menu::new(&Options::default().assets))),
+        );
+    }
+
+    fn check_graphics_sync(runtime: GameplayRuntime, menu: Option<Box<dyn PlayerMenu>>) {
+        let (mut app, _) = desktop_app(Options::default(), runtime, menu);
+        until(&mut app, "main menu options", |g| {
+            pickable(g, b"M_Main_But_3").is_some()
+        });
+        click_window(&mut app, b"M_Main_But_3");
+        let yes = b"M_Opt_Gra_SynchYes".as_slice();
+        let no = b"M_Opt_Gra_SynchNo".as_slice();
+        let current_sync = |app: &App| app.world().non_send::<Gui>().sync_to_screen;
+        let initial = current_sync(&app);
+        for enabled in [!initial, initial] {
+            click_window(&mut app, b"M_Options_But_1");
+            let [selected, other] = if enabled { [yes, no] } else { [no, yes] };
+            click_window(&mut app, selected);
+            assert_ne!(current_sync(&app), enabled);
+            {
+                let gui = app.world().non_send::<Gui>();
+                let shared = gui.player.as_ref().unwrap().presentation_scene().unwrap();
+                let scene = shared.borrow();
+                let material = |button| {
+                    let id = scene.find_global(button, 27).unwrap();
+                    let value = &scene.object(id).unwrap().properties["material"];
+                    &scene
+                        .object(value.object_id().unwrap().unwrap())
+                        .unwrap()
+                        .name
+                };
+                assert_eq!(material(selected), b"M_Button_Over", "{runtime:?}");
+                assert_eq!(material(other), b"M_Button_Inactive", "{runtime:?}");
+            }
+            click_window(&mut app, b"M_Opt_Gra_Back");
+            for _ in 0..80 {
+                update(&mut app);
+            }
+            let gui = app.world().non_send::<Gui>();
+            assert_eq!(
+                gui.sync_to_screen,
+                enabled,
+                "{runtime:?} after Graphics OK (Options visible: {}, Graphics visible: {})",
+                pickable(gui, b"M_Options_But_1").is_some(),
+                pickable(gui, b"M_Opt_Gra_Back").is_some()
+            );
+            assert!(pickable(gui, b"M_Options_But_1").is_some(), "{runtime:?}");
+        }
+    }
+
+    #[test]
     fn virtools_desktop_starts_a_level_and_samples_live_input() {
         let (mut app, frontend) = desktop_app(Options::default(), GameplayRuntime::Virtools, None);
         until(&mut app, "main menu", |g| {

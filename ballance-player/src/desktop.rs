@@ -347,6 +347,10 @@ impl Frontend<NoReplay> for PlayerApp {
             let shared = game.simulation.session().scene();
             let scene = shared.borrow();
             g.exit_requested = scene.exit_requested();
+            // Menu_Opt_Graphics commits the choice through Time Settings
+            // on OK. The host frame limit is a separate desktop control.
+            g.sync_to_screen =
+                scene.timing.frame_rate == virtools_runtime::timing::FrameRate::Synchronized;
             let guest_cursor = scene
                 .environment
                 .get("cursor_visible")
