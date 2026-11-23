@@ -1,234 +1,167 @@
-# ballance-core API：如何输入、推进和读取结果
+# Core API
 
-这个 crate 要提供的基本操作是：**选择一个关卡，逐帧给出按键和时间，让游戏向前运行，再读取状态或画面数据。** TAS 回放、人工操作和后续优化器都使用这套接口。
+`ballance_core::Simulation` 是游戏模拟的入口。一次 `step` 消费一份 `InputFrame`，执行一帧脚本与物理，返回帧末的 `Observation`。窗口、TAS 文件编解码、播放限速和轨迹输出由调用端处理。
 
-library 已经实现输入格式、回放驱动、SR 计时算术，以及纯 Rust 的 `NativeBackend` 自由运动子集；轨迹导入与比较由同一 package 中的 CLI 提供。**原版关卡、碰撞和行为图尚未实现**，因此目前还不能模拟 TAS 通关。
+## 最小示例
 
-## 1. 先分清三个角色
-
-| 角色 | 负责什么 | 当前状态 |
-| --- | --- | --- |
-| `Recording` / `InputFrame` | 保存或生成每帧输入：这一帧经过多久、哪些键按住或释放 | 已实现 |
-| `Session` | 管理一次模拟的调用顺序、帧号，以及按原速或不限速回放 | 已实现 |
-| `Backend` | 保存执行状态，推进受支持场景并提供观测 | `NativeBackend` 已支持自由运动子集，原版关卡待实现 |
-
-```mermaid
-flowchart LR
-    A[TAS 文件] --> B[逐帧输入 InputFrame]
-    C[人工输入或优化器] --> B
-    B --> D[Session 调用驱动]
-    D --> E[Backend 执行：已支持自由运动子集]
-    E --> F[Observation 状态：用于验证]
-```
-
-使用内核的应用通常调用 `Session`。实现模拟器的人负责实现 `Backend`，再把它交给 `Session`。`Session` 本身不计算碰撞，也不加载关卡资源。
-
-`observation` 定义 `Observation` 及其组成数据，包括球、物体、关卡、计时、相机和事件；`runtime` 定义目标运行环境标识。GUI 和渲染适配层由上层 crate 实现。
-
-`validation` 是 `src/bin/ballance-core/` 下的 CLI 私有模块，负责轨迹文件、文本导入和差异比较。library 不导出这些工具类型。
-
-## 2. 一帧输入是什么
-
-`InputFrame` 只有两部分：
-
-| 字段 | 含义 | 例子 |
-| --- | --- | --- |
-| `delta` | 本次游戏更新经过的时间，单位毫秒 | 264 FPS 对应 `1000.0_f32 / 264.0` 毫秒 |
-| `state` | 这一帧的键盘、鼠标和摇杆状态 | 上、右键按住，其余键未按住 |
-
-`delta` 的类型是 `utility::DeltaTime`，保留输入中的 f32 毫秒值，并在构造或反序列化时拒绝负数和非有限值。
-
-264 FPS 在这里仅用于举例，Ballance 并没有默认固定为 264 Hz 的逻辑时钟。需要区分调用频率与每帧传入的时间：普通游玩的 `delta` 来自引擎计时，受时间上下限和倍速等设置影响；帧率限制主要控制何时调用更新和绘制，不保证每帧 `delta` 严格相等。[时间管理器接口说明](https://github.com/doyaGu/CK2/blob/122a5c896fb2d56d239063ba17d595b73de470de/include/CKTimeManager.h)
-
-历史 TASSupport 录制时保存 `GetLastDeltaTime()`，回放时用文件中的逐帧值调用 `SetLastDeltaTime()`。因此回放使用录像的时间序列，而非当前电脑实际执行每帧所花的时间；原格式允许不同帧具有不同的时长。[录制与回放代码](https://github.com/Gamepiaynmo/BML-Mods/blob/0a15845416ce4faab0b3777a1f4baa209033328d/TASSupport/TASSupport.cpp#L160)
-
-现有 35 份验证输入恰好各自采用固定帧时长，其中 13 份为 240 FPS、19 份为 264 FPS、3 份为 132 FPS。`InputFrame` 仍逐帧携带原始 f32 `delta`，不按清单中的 `frame_rate` 重新生成时间序列。
-
-社区 TAS 榜的现行条款明确要求整段记录的帧时间间隔固定。因此，以该榜单为目标的优化应固定 `delta`、搜索按键；逐帧修改 `delta` 虽然可由 API 表达，却不符合该收录要求。见[时间约束与规则来源](behavior-contract.md#tas-成绩收录的时间约束)。
-
-这里的“一帧”指一次引擎逻辑更新，文中也称为 tick。它与 GUI 显示一张画面、物理求解器做一次积分分别是不同的操作；内部需要几次物理计算由 `Backend` 决定。
-
-旧 `.tas` 文件解码为 `Recording`，里面保存每帧的 `delta` 和按键位。文件本身没有关卡名称、球位置或通关状态；关卡由调用者另外指定。可以通过下面两个方法使用它：
-
-- `recording.frames()`：读取文件中的原始帧。
-- `recording.inputs(bindings, semantics)`：按指定键位和按键语义，将原始帧转换为 `InputFrame`，交给模拟器。
-
-`bindings` 指游戏中的实际键位，使用 CK/DirectInput 扫描码。旧 TAS 只提供上下左右、Shift、Space、Q、Esc 八个通道；鼠标和摇杆可以通过手动构造 `InputFrame` 接入。文件中的其他按键位会保留，但目前不会注入游戏。
-
-`semantics` 指播放器如何报告按键释放：`LegacyHeldOnly` 只写入按住状态；`LookAheadRelease` 还会在最后一帧按住时标记释放。调用者应按目标播放器选择，当前没有自动识别功能。
-
-输入相关代码统一放在 `ballance-core/src/input/`：
-
-```text
-input/
-├── mod.rs     # 定义 InputFrame、InputState；导出设备状态和 tas 子模块
-├── device.rs  # 键盘、鼠标和摇杆状态
-└── tas.rs     # 旧 TAS 编解码、原始按键位、键位映射和释放语义
-```
-
-模拟器统一接收 `input::InputFrame`。TAS 类型通过 `input::tas` 访问，转换关系是：`Recording` → `recording.inputs(...)` → `InputFrame`。人工操作和优化器可以直接生成 `InputFrame`；批量回放只要求输入能迭代产生这种帧，不需要实现额外的输入源 trait。
-
-`TasFrame` 与 `InputFrame` 保留为两个类型：前者忠实保存文件中的按键位，包括保留位；后者是经过键位映射和释放语义处理后，交给游戏执行的完整设备状态。
-
-## 3. 一次完整回放怎么调用
-
-基本顺序是：创建 `Session` → 初始化场景 → 提供输入 → 逐帧读取结果。现有具体实现是 `NativeBackend`，可以运行[自由运动示例](../ballance-core/examples/free_flight.rs)，范围见 [NativeBackend 说明](native-backend.md)。
-
-下面的泛型函数展示调用关系，并收集每帧球状态。调用者需要提供支持该场景和输入的 `Backend`。`NativeBackend` 当前仅支持显式配置的自由运动场景、中性输入和球运动学观测，不能传入原版关卡名称执行 TAS。
+以下程序从仓库根目录加载 `assets`，提交一帧空输入，并打印该帧的编号和采样阶段。
 
 ```rust
 use ballance_core::{
-    Result,
-    backend::{Backend, Capture, ObservationDetail, ResetMode, ResetRequest},
-    input::tas::{KeyBindings, KeyboardSemantics, Recording},
-    replay::{Pacing, ReplayReport, Session},
-    observation::{Observation, SamplePhase},
+    Simulation, environment, input::InputFrame, utility::DeltaTime,
 };
-use std::ops::ControlFlow;
+use std::path::Path;
 
-fn replay_tas<B: Backend>(
-    backend: B,
-    tas_bytes: &[u8],
-    level: &str,
-    bindings: KeyBindings,
-    semantics: KeyboardSemantics,
-) -> Result<(ReplayReport, Vec<Observation>)> {
-    let recording = Recording::decode(tas_bytes)?;
-    let mut session = Session::new(backend);
-
-    session.reset(&ResetRequest {
-        level: level.into(), // 例如 "Level_01"，由调用者指定
-        mode: ResetMode::FreshRuntime,
-    })?;
-
-    let capture = Capture {
-        phase: SamplePhase::PostLogic,
-        detail: ObservationDetail::BallKinematics,
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (resources, config) = environment::load(Path::new("assets"), b"..")?;
+    let mut simulation = Simulation::new(resources, config)?;
+    let input = InputFrame {
+        delta: DeltaTime::from_hz(120.0)?,
+        state: Default::default(),
     };
-    let mut samples = Vec::new();
-    let report = session.replay(
-        recording.inputs(bindings, semantics),
-        Pacing::Unlimited,
-        Some(capture),
-        |output| {
-            if let Some(sample) = &output.observation {
-                samples.push(sample.clone());
-            }
-            ControlFlow::Continue(())
-        },
-    )?;
 
-    Ok((report, samples))
+    let observation = simulation.step(&input)?;
+    println!("frame {} ({:?})", observation.frame, observation.phase);
+    Ok(())
 }
 ```
 
-这个例子回放全部输入，并在每次逻辑更新完成后采集球状态。返回值中，`report` 是帧数和耗时统计，`samples` 是逐帧状态。要保存成可比较的 `Trace`，还需要补充第 7 节的环境元数据。
+默认配置加载入口资源 `base`，下一帧编号从 0 开始。首次 `step` 完成入口场景所需的生命周期初始化，然后执行提交的那一帧。选关可由菜单输入或 BML 兼容层触发。要从初始状态完整重放，使用相同的资源和配置重新创建 `Simulation`。
 
-`reset` 的三种模式需要明确区分：
+## 输入、步进和错误处理
 
-| 模式 | 要求后端做什么 |
+`InputFrame` 包含时长 `delta` 和设备状态 `state`。设备状态可包含键盘扫描码、鼠标和摇杆。录制中的按键位字段由 TAS 调用端转换成设备状态，游戏脚本读取这些状态并决定动作。
+
+`DeltaTime` 保存输入的 `f32` 毫秒值，允许零，拒绝负数、NaN 和无穷。TAS 回放逐帧传入录制的时长。交互调用端若要应用游戏的限幅与缩放，可以先用 `scene.timing.delta_from_elapsed(...)` 转换宿主时间，再构造输入。`step` 直接使用提交的时长，内部的物理 PSI 数由物理管理器决定。
+
+| 接口 | 调用契约 |
 | --- | --- |
-| `FreshRuntime` | 恢复到全新运行时的状态，包括引擎和物理模块的全局状态 |
-| `ReloadLevel` | 按目标游戏的关卡重新加载流程处理 |
-| `RestartLevel` | 按目标游戏的关卡重开流程处理 |
+| `step(&input)` | 执行一帧，成功后 `next_frame()` 加一。 |
+| `step_batch(inputs, sink)` | 接受 `InputFrame` 或其引用的迭代器，逐帧执行同一个 `step`，每帧成功后调用一次 `sink`。 |
+| `observation()` | 借用最近成功完成的观测。首帧完成前或实例失效后返回 `None`。 |
 
-后两者保留哪些历史状态，要由真实游戏行为决定。后端如果无法做到 `FreshRuntime`，必须报错。每次成功 `reset` 后，`Session` 的帧号从 0 开始；再次调用 `replay` 会继续当前状态，重新回放必须先调用 `reset`。
+批量回调返回 `ControlFlow::Break(())` 时，已经交给回调的这一帧计入结果，下一份输入留在迭代器中。检查点、死亡和通关由调用端用回调判断。`BatchReport` 给出完成帧数 `processed_frames`、输入时长总和 `simulation_ms` 和是否提前停止 `interrupted`。Core 逐帧推进，调用端可以独立控制播放速度和绘制频率。
 
-## 4. 原速、高速和单步有什么区别
+```rust
+use ballance_core::{
+    Simulation, input::InputFrame, simulation::{BatchError, BatchReport},
+    tas_support::BmlCompatibility,
+};
+use std::ops::ControlFlow;
 
-以 264 FPS 的输入为例：无论使用哪种驱动，每次传给游戏的 `delta` 都约为 3.788 毫秒。
+fn play_until_finish(
+    simulation: &mut Simulation<BmlCompatibility>,
+    inputs: &[InputFrame],
+) -> Result<BatchReport, BatchError> {
+    simulation.step_batch(inputs, |frame| {
+        if frame.events.iter().any(|event| event.name == "OnLevelFinish") {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    })
+}
+```
 
-| 方式 | 调用方式 | 执行节奏 |
-| --- | --- | --- |
-| 原速回放 | `session.replay(..., Pacing::RealTime, ...)` | 按输入累计时间等待，让模拟进度尽量与现实时间一致；计算太慢时会落后，但不丢帧 |
-| 高速回放 | `session.replay(..., Pacing::Unlimited, ...)` | 处理相同输入和帧时长，省去等待，速度取决于后端性能 |
-| 手动单步 | `session.step(&input, capture, external_clock_ns)` | 调用一次就推进一次，由调用者决定何时调用下一次 |
+输入校验发生在步进之前，可以修正无效输入并重试。脚本、物理或观测在执行中途发生错误时，实例保留已发生的变更并进入失效状态，后续步进需要重新构造实例。批量错误 `BatchError` 给出完成前缀 `completed`、失败帧的绝对编号 `failed_frame` 和原始错误 `source`。
 
-例如，同一段输入累计有 10 秒，后端可能用 0.2 秒执行完。原速模式会补足等待，高速模式会直接返回；两种模式传给后端的输入序列不变。原速驱动目前是阻塞调用，交互应用应将它放在工作线程中。
+## 读取观测
 
-GUI 的“暂停模拟”可以通过停止调用 `step` 实现。游戏内按 Esc 暂停则是一帧输入，后端仍要继续执行暂停期间应运行的逻辑。
-
-每次 `step` 返回一个 `StepOutput`：
+`step` 和批量回调借用同一份可复用的帧末观测。需要在下一帧之后继续使用数据时，可复制需要的字段，或对整份 `Observation` 调用 `clone()`。观测用于展示、导出和对照，恢复回放需要重建实例并重新提交输入。
 
 | 字段 | 含义 |
 | --- | --- |
-| `status` | `Running`、`Dead` 或 `Finished`，由后端报告 |
-| `observation` | 按 `capture` 要求采集的状态；传入 `None` 就不要求采集 |
-| `events` | 这一帧产生的有序游戏事件，例如变球、检查点等 |
+| `frame`、`delta`、`phase` | 实例内从 0 开始的输入编号、原始毫秒时长和采样阶段。主接口总是在 `PostLogic` 采样。 |
+| `input` | 该帧提交的设备状态。 |
+| `ball` | `CurrentLevel.ActiveBall` 指向的已物理化玩家球，包含位置、线速度和可用的角速度。球尚未物理化时为 `None`。 |
+| `world.bodies` | 按实体 ID 排序的动态刚体，包含世界矩阵、速度和休眠状态。 |
+| `world.level` | 关卡、段落、分数与生命数来自 `CurrentLevel`、`Energy` 和 `IngameParameter` 的实时数据。数据表齐备后才出现。生命周期 `phase` 由兼容扩展提供。 |
+| `world.camera` | 可选的相机世界矩阵与投影矩阵，可由提供相机信息的观测方填充。 |
+| `events` | 按发生顺序记录本帧事件。BML 兼容扩展从实际执行的图回调中采集事件。 |
 
-`replay` 内部逐帧调用 `step`，每帧都把结果交给回调。默认不会在死亡或通关时停止；调用者可以检查 `status`，返回 `ControlFlow::Break(())` 停止，并在报告中得到 `interrupted = true`。后端执行或采集失败后，需要重新 `reset` 才能继续。
+Core 的实时观测会提供 `input` 和 `world`。导入只采集玩家球的参考轨迹时，这两个字段可以缺失。矩阵使用 CK 的原生顺序，渲染端负责坐标转换。进程帧号包含菜单和起播前的所有输入，TAS 游标由外层单独计数。
 
-`external_clock_ns` 用于单独提供外部参考时钟，例如日后对接依赖系统时钟的插件。`None` 表示没有指定；`replay` 当前始终传入 `None`，需要控制这个时钟时应逐次调用 `step`。RealTimeMeter 和系统时钟虚拟化尚未实现。
+## 加载资源并选择运行时
 
-## 5. 读取游戏状态
+- `environment::load(root, guest_directory)` 同时准备场景资源和游戏可见文件，并返回填好虚拟系统的 `SimulationConfig`。仓库里的游戏资源以 `b".."` 作为游戏内的资产路径。
+- `ResourcePack::load(root)` 从目录读取 NMO/CMO。自带资源字节的调用端可用 `ResourcePack::decode`，传入相对路径和原始字节。场景命名冲突或路径无效会报错。
+- `SimulationConfig` 可指定入口、物理环境和虚拟系统，也可按调用场景设置显示脚本、粒子和音效。其他游戏可见文件可挂载到 `config.system.files`。游戏写入作用于实例的内存副本。
 
-`step` 按 `capture` 请求在 `StepOutput.observation` 中返回 `observation::Observation`，用于查看和验证这一帧的游戏状态。
+多个实例可以共享以 `Arc` 保存的场景定义和初始文件字节。每个实例独立持有场景对象、参数、脚本执行状态、虚拟系统、物理世界和时钟。并行调用端可以在各工作线程上用共享资源包分别构造实例。`simulation.identity()` 提供资源哈希、游戏文件指纹与配置，方便记录和核对复现条件。
 
-`Capture` 有两个独立选择：
+### TAS 起播
 
-| 选择 | 取值 | 含义 |
-| --- | --- | --- |
-| 何时采集 `phase` | `PostInput` / `PostLogic` | 分别在输入处理后、整次逻辑更新完成后采集 |
-| 采集范围 `detail` | `BallKinematics` / `ObservableWorld` | 分别要求球的位置与速度，或世界状态，包括关卡、计时和动态物体等 |
+`BmlCompatibility::with_tas_startup` 接收关卡编号和 SR 计时器版本。启动时由兼容层自动选关，在 `OnPreLoadLevel` 建立起播锚点，恢复 Env_A 菜单预热对应的运动检查状态，并在随后一帧的物理阶段结束后重置计时。调用端提交启动用的空输入，直到 `ready()` 为真，然后从录制的第 0 帧开始提交输入。已有的宿主帧间隔可通过 `tas_support::startup_input` 转成空输入。
 
-前面的示例选用 `PostLogic`。对接现代 BallanceTAS 文本轨迹时应选 `PostInput`，才能与其采样点一致。不同采样点的状态可能不同，比较器会拒绝直接比较。
+默认的 `GameplayRuntime::Virtools` 执行原版行为图。`GameplayRuntime::Rules` 需要对应关卡的原生规则和场景包，当前仓库提供 Level_01。调用方需要用同一个 `runtime` 加载资产和配置兼容扩展。 [原生运行时与资产](ballance-runtime.md)
 
-上层 GUI 可以读取 `Observation`，结合关卡资源构建可视化。模型、材质、资源加载和渲染数据协议由 GUI 或适配层定义。观测中的相机和物体矩阵属于游戏状态，也可用于轨迹验证。
+下面以启用了 Player `SkipOpening` 的录制为例，在构造实例前应用对应的资源补丁。
 
-线程由上层应用管理。例如，在模拟线程中逐帧推进并采集状态，再把需要展示的观测数据交给 GUI；GUI 可以降低显示频率，而验证继续逐帧采集。
+```rust
+use ballance_core::{
+    Result, Simulation, environment, input::InputFrame, resources::player_hotfix,
+    runtime::GameplayRuntime,
+    tas_support::{BmlCompatibility, advance_to_tas_start, sr_timer::SrTimerVersion},
+};
+use std::path::Path;
 
-## 6. 三种“时间”分别是什么
-
-| 时间 | 从哪里读取 | 表示什么 |
-| --- | --- | --- |
-| 输入累计时间 | `ReplayReport.simulation_ms` | 本次 `replay` 消费的所有帧 `delta` 之和 |
-| 运行耗时 | `ReplayReport.host_elapsed` | 本次回放在主机上实际花费的时间，包含驱动等待与回调耗时 |
-| 游戏 SR 成绩 | 世界状态中的 `TimerState` | 按目标计时器的启停事件和累加规则得到的成绩 |
-
-`SrTimer` 已实现两版 BML+ 的计时算术。后端需要在对应游戏回调处调用 `event`，并在 HUD 更新位置调用 `on_hud_process`；`Session` 不会自动调用它。因此，上面的 10 秒输入并不一定对应 10 秒 SR 成绩。
-
-## 7. 如何验证模拟结果
-
-验证需要两条状态轨迹：一条来自目标游戏环境，另一条来自待测后端。`.tas` 只提供输入，不能直接提供预期球位置。
-
-CLI 使用的 `Trace` 文件结构由两部分组成：
-
-- `metadata`：目标环境、组件及资源哈希、运行设置、输入文件哈希、采样点和采集范围。
-- `samples`：从输入帧 0 开始、连续编号的 `Observation`。
-
-目标环境由 `runtime::RuntimeIdentity` 描述：
-
-- `ComponentIdentity` 标记一个组件，例如 Player、物理模块、BML 或 TAS 插件，记录名称、版本和文件 SHA-256。
-- `RuntimeIdentity` 汇总组件、资源哈希、运行设置和浮点环境。两份轨迹的元数据必须一致才可比较，以免把不同环境造成的差异归因于模拟实现。
-
-这些类型用于描述和校验目标环境，不会自动加载插件、应用设置或计算文件哈希。元数据随每条轨迹保存，填写格式见[参考元数据模板](../fixtures/reference/reference-metadata.template.json)。其中 `runtime.profile` 只是环境名称字符串，不会加载独立配置文件。模板中的空值需要用实际采集信息补齐。
-
-通过 `cargo run -p ballance-core -- compare reference.json actual.json` 比较两条轨迹。CLI 的比较器首先检查元数据相同，再逐帧检查状态；环境、输入文件或采样范围不同会报错。结果会给出是否匹配、不同帧数，以及首个差异的帧号、输入累计时间和字段，例如 `ball.position[0]`。
-
-CLI 当前使用 `ExactBits`，要求浮点位模式一致。私有比较器也支持 `Tolerance`，允许指定浮点绝对/相对误差，帧时长与整数仍精确比较；目前没有对应的命令行选项。轨迹元数据中的输入采集范围为无输入、仅旧 TAS 八键或全部设备；仅采集八键时，其他设备不参与比较。
-
-球位置和速度一致，只能说明所采集的球状态一致。若要验证 SR 计时和机关，需要采集 `ObservableWorld`；当前还没有真实游戏参考轨迹，`NativeBackend` 的自由运动子集也不支持这些游戏状态。`Observation` 不能用于恢复模拟存档。
-
-## 8. 现在可以直接运行的命令
-
-```bash
-# 读取 TAS，输出帧数和输入累计时间
-cargo run -p ballance-core -- inspect fixtures/tas/SR01_e51759cef1e6.tas
-
-# 执行纯 Rust 自由运动子集，不加载原版关卡
-cargo run -p ballance-core --example free_flight --release --offline
-
-# 将目标游戏导出的 BallanceTAS 文本轨迹转成 Trace
-# metadata.json 需按上述模板填写实际环境信息
-cargo run -p ballance-core -- import-dump reference.txt metadata.json reference.json
-
-# 比较两份已采集的 Trace，使用 ExactBits
-cargo run -p ballance-core -- compare reference.json actual.json
-
-# 生成 Rust 类型和方法文档
-cargo doc -p ballance-core --no-deps
+fn start_tas(
+    level: u8,
+    runtime: GameplayRuntime,
+    startup_inputs: impl IntoIterator<Item = InputFrame>,
+) -> Result<Simulation<BmlCompatibility>> {
+    let (mut resources, config) =
+        environment::load_for_runtime(Path::new("assets"), b"..", level, runtime)?;
+    player_hotfix::skip_opening(&mut resources)?;
+    let hooks = BmlCompatibility::with_tas_startup(SrTimerVersion::BmlPlus034, level)?
+        .with_gameplay_runtime(runtime)?;
+    let mut simulation = Simulation::with_hooks(resources, config, hooks)?;
+    advance_to_tas_start(&mut simulation, startup_inputs, |_| {})?;
+    Ok(simulation)
+}
 ```
 
-`import-dump` 当前要求输入为含球运动学的 `PostInput` 文本，元数据使用 `BallKinematics`、`LegacyKeys` 和 `includes_events = true`。它不能从文本补出机关或计时状态。CLI 的退出码为：0 成功或匹配，1 状态有差异，2 输入格式或元数据错误。
+在命令行回放或 TAS Studio 中，`--ballance-runtime` 启用规则模式。该模式的报告记录 `control_flow = rules`、`scheduler = state_machines`，以及规则和场景包的 SHA-256。与原版逐帧比较时，使用参考包对应的资产、启动环境和录制输入。 [一致性检测](consistency.md#一致性检测)
 
-现在没有 `simulate` 或 `play` 命令；`inspect` 只检查输入文件。Lua TAS 执行、关卡与物理实现、存档恢复都还需要后续实现；GUI 属于上层应用。
+## 显式场景与扩展
+
+自定义场景由调用端控制资源实例化和脚本激活。
+
+1. 用 `SimulationConfig { auto_start: false, ..Default::default() }` 构造仅注册资源的空实例。
+2. 调用 `instantiate_resource("Level_04", "level", None)` 创建名为 `level` 的场景实例。加载回调在下一帧执行。`instance_entity` 将资源局部 ID 映射成实例中的实体 ID。
+3. 用 `set_script_active` 请求在下一次脚本阶段激活或停用脚本。用 `activate_body` 和 `deactivate_body` 管理物理实体，用 `add_constraint`、`add_spring` 和 `remove_constraint` 管理约束。
+
+`Simulation::with_hooks` 接收 `SimulationHooks`。常用接入点如下。
+
+| 接入点 | 用途 |
+| --- | --- |
+| `prepare_resources` | 在注册资源和计算运行标识之前改写资源。 |
+| `after_load`、`flow` | 在首个脚本运行前读取加载结果，或监听实际执行的图信号。 |
+| `before_scripts`、`before_physics`、`after_physics` | 在脚本前或物理推进两侧读取场景与参数、更新刚体。 |
+| `commands`、`observe` | 返回消息或端口命令，并补充帧末观测。 |
+| `override_block` | 在节点默认分派前按 GUID、版本、资源实例或局部节点 ID 匹配。返回 `None` 继续分派，返回 `Some(BlockResult)` 时由替代实现负责参数、输出端口和调度。 |
+
+`Simulation::with_physics_driver` 接收显式的 `Box<dyn PhysicsDriver>`，用于在同一脚本流程中比较外部求解器。驱动错误会传递给调用端。 [物理模拟](physics.md)
+
+需要接入另一套完整执行后端时，可以实现 `backend::Backend` 的 `identity`、`reset` 和 `step`。调用端通过 `StepRequest` 提交帧号和输入，可用 `Capture` 指定采样阶段与观测粒度。 [后端接口](../ballance-core/src/backend/mod.rs)
+
+### PlayMinion 兼容选项
+
+BML 兼容层默认执行原版 `PlayMinion`。使用 `with_play_minion_mode` 可以选择以下模式。
+
+| 模式 | 行为 | 命令行参数 |
+| --- | --- | --- |
+| `Intercept` | 保留参数读取和端口执行，省去瞬态音效实例。 | `--suppress-sound-instances` |
+| `Rewrite` | 在注册前删减符合条件的节点、端口和连边，必要时重连到父图输出。 | `--rewrite-play-minion` |
+
+改写要求一条即时入边，输出为空或直达父图输出。含惰性参数运算、外部引用、延迟连边或额外分支的节点沿用原执行。改写保留其余节点的调度顺序与对象 ID。原版 `Balls` 和 `Sound` 中有 20 个节点符合条件。`replay-level`、`reference_replay`、`rust_replay` 的报告记录所选模式、拦截次数和改写节点数。
+
+## 工作区分工
+
+| crate | 负责内容 |
+| --- | --- |
+| `ballance-core` | 游戏资源准备、单帧模拟、物理、观测及 BML/TASSupport 兼容。 |
+| `virtools-runtime` | NMO/CMO 解码，场景、参数与行为图执行。 |
+| `ballance-runtime` | 编译后的关卡规则、帧计划与机关状态机。 |
+| `ballance-tas` | 录制编解码、播放节奏、轨迹比较与 TAS Studio。 |
+| `ballance-client` | 共用的桌面窗口、输入采集、渲染与音频。 |
+| `ballance-player` | 独立游戏播放器、菜单与设置。 |

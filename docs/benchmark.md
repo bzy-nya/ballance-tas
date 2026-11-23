@@ -25,14 +25,16 @@ cargo run --release --offline -p ballance-tas --example world_benchmark -- 16000
 
 ### 实际关卡物理阶段
 
-`physics_benchmark` 对 Env_A 回放窗口计时，包含物理管理器、碰撞回调和场景姿态同步。脚本、资源加载、起播和观测序列化在计时窗外。每个窗口重复三次。
+`physics_benchmark` 对 Env_A 回放窗口计时，包含物理管理器、碰撞回调和场景姿态同步。脚本、资源加载、起播和观测序列化在计时窗外。每个窗口重复三次。下表为 2026-11-21 用 Rust 1.100.0 复测的结果。
 
 | 关卡窗口 | 每次输入数 | 每次 PSI 步数 | 中位吞吐（帧/秒） | 单帧 P95（ms） | 最大活跃动态刚体数 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| HS01，从输入 900 起 | 1,600 | 880 | 55,561 | 0.052 | 1 |
-| HS12，从输入 33,000 起 | 3,500 | 1,925 | 1,674 | 1.616 | 37 |
+| HS01，从输入 900 起 | 1,600 | 880 | 104,786 | 0.031 | 1 |
+| HS12，从输入 33,000 起 | 3,500 | 1,925 | 2,418 | 1.121 | 37 |
 
-P95 按三次的全部输入统计。HS12 的窗口包含大量同时活动的机关，每帧成本和尾部耗时显著高于 HS01。
+P95 按三轮的全部输入统计。2026-11-21 优化前用相同命令测得的三轮中位数为 HS01 53,906 帧/秒、HS12 1,643 帧/秒。优化前后，每轮窗口的观测 SHA-256 均相同，最大接触数分别为 25 和 98。HS01 达到 100,000 帧/秒目标。HS12 的中位吞吐为目标 5,000 帧/秒的 48.4%，每输入平均约 414 μs，目标预算为 200 μs。
+
+同一 HS12 窗口启用 `physics-profile` 后，3,500 个输入的物理管理器耗时中位数为 1,477 ms。其中接触检测为 181 ms，检测后的接触响应为 591 ms，最早碰撞事件查询为 418 ms。三轮的 PSI 步数、最大接触数及观测哈希均与常规 Release 构建一致。
 
 ```sh
 cargo run --release --offline -p ballance-tas --example physics_benchmark -- \
@@ -43,20 +45,22 @@ cargo run --release --offline -p ballance-tas --example physics_benchmark -- \
 
 ### 物理组件耗时
 
-2026-11-20 用当前源码的分项计时构建，重复运行上面的 HS01 Env_A 1,600 输入窗口三次。下表为各计时点累计耗时的中位数。分项计时构建与常规构建的逐帧观测哈希、PSI 步数一致。各行有包含关系，接触检测与检测后的处理均计入接触求解。
+2026-11-22 用分项计时构建，重复运行上面的 HS01 Env_A 1,600 输入窗口三次。下表为各计时点累计耗时的中位数。三次的逐帧观测哈希、PSI 步数都与本节常规构建的存档结果一致。
 
 | 物理组件 | 调用次数 | 累计耗时（ms） |
 | --- | ---: | ---: |
-| 物理管理器及场景同步 | 1,600 | 30.88 |
-| 世界推进 | 1,600 | 29.28 |
-| PSI 阶段 | 880 | 13.70 |
-| 更新最近距离查询 | 2,562 | 8.67 |
-| 筛选下一次碰撞事件 | 2,562 | 3.13 |
-| 接触求解合计 | 948 | 9.17 |
-| 接触检测 | 948 | 2.91 |
-| 接触检测后处理（含响应） | 948 | 6.19 |
+| 物理管理器合计 | 1,600 | 18.50 |
+| 世界推进 | 1,600 | 16.54 |
+| 碰撞与持续接触通知 | 1,600 | 0.51 |
+| 场景姿态同步 | 1,600 | 1.31 |
+| PSI 阶段 | 880 | 4.83 |
+| 更新最近距离查询 | 962 | 5.32 |
+| 筛选下一次碰撞事件 | 2,562 | 3.43 |
+| 接触求解合计 | 948 | 4.11 |
+| 接触检测 | 948 | 1.36 |
+| 接触检测后处理（含响应） | 948 | 2.66 |
 
-接触检测后的筛选、响应与维护合计约占接触求解耗时的 68%。[物理优化记录](physics.md)
+各计时点有包含关系。世界推进约占物理管理器耗时的 89%，包括 PSI、碰撞查询和接触求解。 [物理实现](physics.md)
 
 启用 `physics-profile` 后，JSON 的 `component_summary` 给出每个组件的累计耗时中位数（`median_total_ms`）和各次调用数（`calls_per_run`）。每次测量的明细在 `runs[].component_timings` 中。
 
@@ -70,14 +74,12 @@ cargo run --release --offline -p ballance-tas --features physics-profile \
 
 ### 无界面整关回放
 
-SR01 `e51759cef1e6` 用 `rust_replay` 交替运行 Virtools 和 `ballance-runtime`，各三次。两边均处理 20,587 个输入后通关，检查点和通关事件的输入游标及球状态一致。以下为中位数。回放循环包括规则或脚本、物理和观测，资源加载另在循环前完成。原生模式使用命令行的无界面配置，跳过粒子、部分音效和显示脚本。
+2026-11-21 在关卡原生组装改造前，用常规 Release 构建测量 SR01 `e51759cef1e6`。Virtools 和 `ballance-runtime` 各预热一次后交替测量五次。每次均处理 20,587 个输入后通关，回放事件、首个球状态、计时激活时的球状态与末帧球状态一致。回放循环计入脚本、物理和观测，资源加载、实例构造和起播在计时窗外。
 
-| 运行方式 | 构造 Simulation（ms） | 起播（ms） | 回放循环（ms） | 回放吞吐（帧/秒） |
-| --- | ---: | ---: | ---: | ---: |
-| Virtools | 4.42 | 81.80 | 2,660.49 | 7,738 |
-| `ballance-runtime` | 3.24 | 48.07 | 840.95 | 24,481 |
-
-这个 SR01 工作负载的无界面回放吞吐提高到约 3.16 倍。整条命令行路径的配置随运行模式一起切换，单独的调度器收益需看分阶段测量。[运行时配置](new-runtime.md#入口资源和宿主)
+| 运行方式 | 回放循环中位数（ms） | 实测范围（ms） | 回放吞吐（帧/秒） |
+| --- | ---: | ---: | ---: |
+| Virtools | 2,807.53 | 2,786.27–3,150.96 | 7,333 |
+| `ballance-runtime` | 820.33 | 796.50–834.01 | 25,096 |
 
 ```sh
 # 移去末尾的 --ballance-runtime 即可测默认 Virtools
@@ -97,32 +99,42 @@ cargo run --release --offline -p ballance-tas --example level_benchmark -- \
 
 ### 运行时组件耗时
 
-2026-11-20 用当前构建交替测量 SR01 `e51759cef1e6` 的无界面回放，每种运行时三次，均在处理 20,587 个输入后通关。表中是各阶段整段累计墙钟耗时的中位数，计时从录制首个输入开始，资产加载、起播预热和观测收集均在八个帧阶段之外。
+2026-11-21 用 Release 构建和 `runtime-profile` 对照 SR01 `e51759cef1e6`。两种运行时均使用无界面默认配置，`ballance-runtime` 启用了 Level_01 原生组装。各预热一次后交替测量五次，每次处理 20,587 个输入后通关，回放事件与所核对的球状态一致。表中为每次回放累计墙钟耗时的算术平均值。资源加载、起播和帧末观测收集在八个帧阶段之外。
 
 | 帧阶段 | Virtools（ms） | `ballance-runtime`（ms） |
 | --- | ---: | ---: |
-| 帧内资源初始化 | 0.35 | 0.36 |
-| 设备和媒体采样 | 2.13 | 2.10 |
-| 状态转移与激活 | 2.54 | 1.75 |
-| 脚本与机关执行 | 2,182.17 | 324.57 |
-| 消息投递 | 4.83 | 4.08 |
-| 物理推进与宿主回调 | 548.28 | 515.76 |
-| 应用宿主命令 | 1.18 | 0.42 |
-| 清理销毁对象 | 10.93 | 8.84 |
+| 帧内资源初始化 | 0.34 | 0.35 |
+| 设备和媒体采样 | 2.48 | 6.68 |
+| 状态转移与激活 | 2.55 | 1.89 |
+| 脚本与机关执行 | 2,121.70 | 259.03 |
+| 消息投递 | 4.64 | 4.66 |
+| 物理推进与宿主回调 | 356.00 | 337.57 |
+| 应用宿主命令 | 1.16 | 0.43 |
+| 清理销毁对象 | 10.65 | 10.17 |
 
-状态转移、脚本执行和消息投递的整段合计中位数从 2,189.17 ms 降到 330.40 ms，主要差异在脚本与机关执行。两列各使用对应的无界面回放配置，原生配置也跳过了粒子、部分音效和显示脚本。
+`ballance-runtime` 的八个阶段合计 620.78 ms，其中物理推进与宿主回调占 54.4%。脚本与机关执行比同批测量的 Virtools 少 87.8%。
 
-下表列出部分顶层脚本的累计耗时中位数。同名脚本的多个实例合计，耗时已计入上表的「脚本与机关执行」。
+「脚本与机关执行」涵盖顶层入口耗时，以及入口计时区间之外的活动入口查询、派发和计时登记等工作。下面先在每次回放里合并同名实例并计算入口小计，再用阶段总耗时减去入口小计，得到阶段内其余耗时。各项按同一批样本取平均值，「其他顶层入口」包含显示时的舍入差额，使明细能直接加总。 [阶段与入口计时](../virtools-runtime/src/session.rs) · [原生机关派发](../virtools-runtime/src/session/mechanisms.rs)
 
-| 顶层脚本 | Virtools（ms） | `ballance-runtime`（ms） |
+| 「脚本与机关执行」明细 | Virtools（ms） | `ballance-runtime`（ms） |
 | --- | ---: | ---: |
-| `Gameplay_Ingame` | 380.18 | 92.71 |
-| `Levelinit_build` | 113.94 | 50.01 |
-| `Gameplay_Energy` | 212.75 | 31.10 |
-| `Sound_Manager` | 269.49 | 13.43 |
-| `Music_Manager` | 101.48 | 未调度 |
+| `Gameplay_Ingame` | 371.52 | 90.66 |
+| `Gameplay_Energy` | 206.48 | 4.86 |
+| `Gameplay_Events` | 66.90 | 8.95 |
+| `Event_handler` | 144.85 | 4.00 |
+| `Levelinit_build` | 110.57 | 61.96 |
+| `Loading_Manager` | 16.47 | 17.13 |
+| `P_Extra_Point_MF Script` | 127.64 | 30.55 |
+| 奖励小球粒子脚本（`P_Extra_Point_Frame1 script` 至 `P_Extra_Point_Frame6 script`） | 251.47 | 0.03 |
+| `Sound_Manager` | 263.47 | 0.00 |
+| `Music_Manager` | 99.26 | 0.00 |
+| `Gameplay_Sky`、`Ball_Shadow` 和 `P_Extra_Life Anim Script` | 252.01 | 0.00 |
+| 其他顶层入口（两边各 30 个名称） | 126.59 | 32.23 |
+| **顶层入口小计** | **2,037.23** | **250.37** |
+| 阶段内其余耗时 | 84.47 | 8.66 |
+| **脚本与机关执行合计** | **2,121.70** | **259.03** |
 
-从仓库根目录分别运行以下命令，每种运行时重复三次可取中位数。JSON 的 `runtime_profile.phases` 和 `runtime_profile.scripts` 分别记录帧阶段和顶层脚本的调用数及累计耗时。
+JSON 的 `runtime_profile.phases` 中，`run_mechanisms` 是阶段合计。`runtime_profile.scripts` 列出全部顶层入口，按 `name` 合并同名实例即可得到各组耗时。 [无界面配置](../ballance-tas/src/environment.rs)
 
 ```sh
 # Virtools
@@ -135,6 +147,107 @@ cargo run --release --offline -p ballance-tas --features runtime-profile \
   --example rust_replay -- \
   assets fixtures/tas/SR01_e51759cef1e6.tas 1 - 30000 skip-opening until-finish \
   --ballance-runtime
+```
+
+### 原生运行时热点优化
+
+2026-11-22 用同一份 v2 关卡包和 SR01 `e51759cef1e6` 对照优化前后的无界面 `ballance-runtime`。两边各预热一次后交替测量五对。表中是累计墙钟耗时的中位数。整关计时从第一个 TAS 输入开始，到通关后结束。另用逐帧观测对照两份构建，20,587 个输入的记录完全一致。
+
+| 测量项 | 改动前（ms） | 改动后（ms） |
+| --- | ---: | ---: |
+| 设备和媒体采样 | 8.86 | 5.07 |
+| `Gameplay_Ingame` | 126.95 | 122.51 |
+| `Levelinit_build` | 80.02 | 80.48 |
+| `Loading_Manager` | 26.56 | 23.04 |
+| `P_Extra_Point_MF Script` | 41.97 | 40.34 |
+| 脚本与机关执行合计 | 356.36 | 355.15 |
+| 消息投递 | 6.70 | 6.60 |
+| 物理推进与宿主回调 | 462.95 | 473.32 |
+| 清理销毁对象 | 14.01 | 14.12 |
+| **带插桩的整关回放** | **888.05** | **894.77** |
+
+媒体采样五对均下降，中位数降低 42.8%。整关的两组实测范围分别是 871.32–967.43 ms 和 876.58–950.45 ms。测量时同机有其他进程运行，其余组件与整关的差异仍落在本批样本的波动内。
+
+玩法扫描沿用 `Gameplay.nmo` 的每帧组迭代和即时检测，只缓存静态网格的局部包围盒，检测时仍取实时姿态。模板复制沿用 `CKDependenciesContext::Copy` 的依赖重映射，直接绑定复制好的活动参数。奖励球按 `Extra.cpp` 逐帧旋转并归一化，在无界面模式下通过同一次对象查询读取和写回平移。音频按 `WavePlay.cpp` 的播放状态推进完成信号，静音时仅推进活动时钟。物理宿主按 `CKIpionManager::UpdateObjectWorldMatrix` 写入活跃刚体姿态，无父子关联的实体直接写世界矩阵。
+
+另开详细计时单测一次。JSON 的 `runtime_profile.components` 中，`depth_scan` 执行 20,476 次，累计 17.62 ms，`ball_scan` 执行 19,653 次，累计 8.69 ms。两项覆盖扫描节点，计入 `Gameplay_Ingame`。共享的 `object_copy` 路径在整关执行 18 次，累计 37.81 ms。物理世界推进、接触通知和场景同步的分项见本页「物理组件耗时」。
+
+```sh
+# 对改动前后的源码分别运行
+cargo run --release --offline -p ballance-tas --features gui,runtime-profile \
+  --example rust_replay -- \
+  assets fixtures/tas/SR01_e51759cef1e6.tas 1 - 30000 skip-opening until-finish \
+  --ballance-runtime
+
+# 单独打开详细计时
+BALLANCE_RUNTIME_DETAIL_PROFILE=1 \
+  cargo run --release --offline -p ballance-tas --features gui,runtime-profile \
+  --example rust_replay -- \
+  assets fixtures/tas/SR01_e51759cef1e6.tas 1 - 30000 skip-opening until-finish \
+  --ballance-runtime
+```
+
+### 奖励点小球状态机
+
+另用 SR01 `e51759cef1e6` 配对比较改动前后的无界面 `ballance-runtime`。两组使用 `runtime-profile`，各预热一次后交替测量五对。每次处理 20,587 个输入后通关，回放事件和所核对的球状态一致。
+
+| 测量项 | 改动前中位数（ms） | 改动后中位数（ms） |
+| --- | ---: | ---: |
+| `P_Extra_Point_MF Script`（四个实例累计） | 69.01 | 32.19 |
+| 脚本与机关执行 | 298.57 | 264.71 |
+| 带插桩的整关回放 | 878.69 | 839.82 |
+
+四个奖励点累计执行 60,316 次，其中 54,519 次直接推进控制器或距离检查的倒计时，120,474 次小球更新只写入世界平移。主入口耗时下降 53.4%，五对样本均下降。这份录制主要覆盖绕转和距离检查。另一份 SR01 的定向测试覆盖散开、拾取和逐帧计分。 [奖励点实现](ballance-runtime.md#奖励分数与生命)
+
+```sh
+# 对改动前后的源码分别运行
+cargo run --release --offline -p ballance-tas --features runtime-profile \
+  --example rust_replay -- \
+  assets fixtures/tas/SR01_e51759cef1e6.tas 1 - 30000 skip-opening until-finish \
+  --ballance-runtime
+
+cargo test --release --offline -p ballance-tas --test original_game \
+  rust_sr01_reward_satellite_pickup_matches_virtools -- --exact
+```
+
+### Level_01 场景组装
+
+在无界面 `ballance-runtime` 中，用同一个 Release 插桩构建交替回放 SR01 的前 1,200 个输入。对照使用一份未部署 `Level_01.assembly.json` 的资产副本。各预热一次再测量五次，比较 `Levelinit_build` 入口 98 次调用的累计墙钟耗时。加载完成、开始计时的帧及核对的球状态一致。
+
+| 关卡加载方式 | 累计耗时中位数（ms） | 实测范围（ms） |
+| --- | ---: | ---: |
+| 场景包机关表 | 61.68 | 56.06–81.75 |
+| Rust 组装器 | 61.33 | 52.36–67.34 |
+
+这组样本的波动超过了中位数差异。计时窗口仍包含实例复制、物理注册和媒体准备。下面的回放在第 1,200 个输入停止，并在 JSON 中输出入口计时。 [组装器实现](ballance-runtime.md#level_01-场景组装)
+
+```sh
+cargo run --release --offline -p ballance-tas --features runtime-profile \
+  --example rust_replay -- \
+  assets fixtures/tas/SR01_e51759cef1e6.tas 1 - 1200 skip-opening --ballance-runtime
+```
+
+### v2 关卡包
+
+2026-11-22 在同一个 Release 构建中对照 Level_01 的 v1 资产和 v2 关卡包。各预热一次，再交替测量五对。资源加载从读取场景包开始，到 Core 建立资源目录和物理缓存为止。首次加载时内存里没有已绑定的共享包，系统文件缓存已预热。尺寸含 v1 组装 JSON 或 v2 共享包。规则文件相同。
+
+| 项目 | v1 | v2 |
+| --- | ---: | ---: |
+| 资产磁盘大小 | 3.94 MB | 2.49 MB |
+| 解压后数据大小 | 28.61 MB | 14.56 MB |
+| 首次加载中位数 | 201.49 ms | 79.22 ms |
+
+保留共享目录后，再加载 Level_01 的中位数为 19.60 ms。另导出 Level_02，可复用同一个共享包及已绑定的 `Gameplay` 资源。
+
+同一批构建还用 SR01 的前 1,200 个输入对照 `Levelinit_build`，两种格式的加载完成、关卡开始、计时启用帧及核对的球状态一致。入口累计耗时中位数从 125.15 ms 变为 91.32 ms，五对样本中有两对更快，装配耗时仍随样本波动。 [组装与包格式](ballance-runtime.md#原生场景包与机关状态机)
+
+```sh
+cargo run --release --offline -p ballance-core --example native_pack_benchmark -- \
+  /path/to/v1-assets assets 1
+
+cargo run --release --offline -p ballance-tas --features runtime-profile \
+  --example rust_replay -- \
+  assets fixtures/tas/SR01_e51759cef1e6.tas 1 - 1200 skip-opening --ballance-runtime
 ```
 
 ## GUI 与渲染
