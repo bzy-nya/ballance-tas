@@ -4,8 +4,10 @@
 use super::{Body, Contact, ContactKey, collision::Triangle, math::*};
 use super::ccd::inverse_sqrt as inverse_sqrt_wide;
 use crate::numerics::{
-    add, add_single, load, load_single, mul, mul_single, spill_double, spill_single, square_root,
-    store_double, store_single, sub, sub_double, sub_double_spilled,
+    SplitExtended, add, add_single, certify_double_sum, certify_single, div_to_double,
+    exact_mul_ok, load, load_single, mul, mul_single, multiply_to_double, spill_double,
+    spill_single, square_root, store_double, store_single, sub, sub_double, sub_double_spilled,
+    two_sum,
 };
 use crate::numerics::Extended as E;
 type F = [f32; 3];
@@ -735,6 +737,9 @@ impl Core {
         if self.fixed {
             return [0.; 3];
         }
+        if let Some(speed) = self.surface_speed_fast() {
+            return speed;
+        }
         let c = cross(self.angular, self.point);
         std::array::from_fn(|axis| {
             let mut v = add(
@@ -750,6 +755,53 @@ impl Core {
             let v = add(v, f(self.velocity[axis]));
             store_single(if axis == 2 { spill_double(v) } else { v })
         })
+    }
+
+    #[inline]
+    fn surface_speed_fast(&self) -> Option<F> {
+        let a = self.angular.map(f64::from);
+        let p = self.point.map(f64::from);
+        let p0a = a[1] * p[2];
+        let p0b = a[2] * p[1];
+        let c0 = p0a - p0b;
+        let c0_err = (p0a.abs() + p0b.abs()) * (2. * f64::EPSILON);
+
+        let p1a = a[2] * p[0];
+        let p1b = a[0] * p[2];
+        let c1 = p1a - p1b;
+        let c1_err = (p1a.abs() + p1b.abs()) * (2. * f64::EPSILON);
+
+        let p2a = a[0] * p[1];
+        let p2b = a[1] * p[0];
+        let c2_raw = p2a - p2b;
+        let c2_f32 = certify_single(c2_raw, (p2a.abs() + p2b.abs()) * (8. * f64::EPSILON) + f64::MIN_POSITIVE)?;
+        let c2 = f64::from(c2_f32);
+
+        let mut out = [0.0_f32; 3];
+        for axis in 0..3 {
+            let m = self.matrix[axis];
+            let t2 = c2 * m[2];
+            let t1 = c1 * m[1];
+            let t0 = c0 * m[0];
+            let dot_v = (t2 + t1) + t0;
+            let dot_err = (t2.abs() + t1.abs() + t0.abs()) * (16. * f64::EPSILON)
+                + c1_err * m[1].abs()
+                + c0_err * m[0].abs()
+                + f64::MIN_POSITIVE;
+            if axis != 2 {
+                let spilled = certify_single(dot_v, dot_err)?;
+                let vel = self.velocity[axis];
+                if !vel.is_finite() {
+                    return None;
+                }
+                out[axis] = add_single(spilled, vel);
+            } else {
+                let sum = dot_v + f64::from(self.velocity[2]);
+                let total_err = dot_err + sum.abs() * (16. * f64::EPSILON);
+                out[2] = certify_single(sum, total_err)?;
+            }
+        }
+        Some(out)
     }
     fn closing(&self, normal: F) -> E {
         if self.fixed {
@@ -826,6 +878,180 @@ struct Reaction {
     angular: [[[f32; 3]; 2]; 2],
     axes: [F; 2],
 }
+#[inline]
+fn certified_add_scaled_single(value: f32, factor: f32, scale: f64) -> Option<f32> {
+    if !value.is_finite() || !factor.is_finite() || !scale.is_finite() {
+        return None;
+    }
+    let p = f64::from(factor) * scale;
+    if !exact_mul_ok(f64::from(factor), scale, p) {
+        return None;
+    }
+    let sum = f64::from(value) + p;
+    let err = (p.abs() + sum.abs()) * 2.0_f64.powi(-49) + f64::MIN_POSITIVE;
+    certify_single(sum, err)
+}
+
+#[inline]
+fn certified_cross_projected(offset: F, axis: F, matrix: M) -> Option<(F, f64, f64, f64)> {
+    let o = offset.map(f64::from);
+    let a = axis.map(f64::from);
+    let p0a = o[1] * a[2];
+    let p0b = o[2] * a[1];
+    let (r0, r0_e) = two_sum(p0a, -p0b);
+    let r0_err = (p0a.abs() + p0b.abs()) * (2. * f64::EPSILON);
+
+    let p1a = o[2] * a[0];
+    let p1b = o[0] * a[2];
+    let (r1, r1_e) = two_sum(p1a, -p1b);
+    let r1_err = (p1a.abs() + p1b.abs()) * (2. * f64::EPSILON);
+
+    let p2a = o[0] * a[1];
+    let p2b = o[1] * a[0];
+    let r2_raw = p2a - p2b;
+    let r2_f32 = certify_single(r2_raw, (p2a.abs() + p2b.abs()) * (8. * f64::EPSILON) + f64::MIN_POSITIVE)?;
+    let r2 = f64::from(r2_f32);
+
+    let mut out = [0.0_f32; 3];
+    for i in 0..2 {
+        let t2 = r2 * matrix[2][i];
+        let t1 = r1 * matrix[1][i];
+        let t0 = r0 * matrix[0][i];
+        let val = (t2 + t1) + t0;
+        let err = (t2.abs() + t1.abs() + t0.abs()) * (16. * f64::EPSILON)
+            + r1_err * matrix[1][i].abs()
+            + r0_err * matrix[0][i].abs()
+            + f64::MIN_POSITIVE;
+        out[i] = certify_single(val, err)?;
+    }
+    // Axis 2: compute compensated sum so k==0 can also certify `spill_double(proj2 * inv_inertia[2])`.
+    let m22 = matrix[2][2];
+    let m12 = matrix[1][2];
+    let m02 = matrix[0][2];
+    let t2 = r2 * m22;
+    let t1 = r1 * m12;
+    let t0 = r0 * m02;
+    if !exact_mul_ok(r2, m22, t2) || !exact_mul_ok(r1, m12, t1) || !exact_mul_ok(r0, m02, t0) {
+        return None;
+    }
+    let e2 = r2.mul_add(m22, -t2);
+    let e1 = r1.mul_add(m12, -t1) + r1_e * m12;
+    let e0 = r0.mul_add(m02, -t0) + r0_e * m02;
+    let (s21, et21) = two_sum(t2, t1);
+    let (proj2_s, et0) = two_sum(s21, t0);
+    let proj2_e = (et21 + et0) + ((e2 + e1) + e0);
+    let proj2_abs = t2.abs() + t1.abs() + t0.abs() + s21.abs() + proj2_s.abs()
+        + (r1_e.abs() * m12.abs() + r0_e.abs() * m02.abs()) * 2.0_f64.powi(10);
+    let err2 = (t2.abs() + t1.abs() + t0.abs()) * (16. * f64::EPSILON)
+        + r1_err * m12.abs()
+        + r0_err * m02.abs()
+        + f64::MIN_POSITIVE;
+    out[2] = certify_single(proj2_s, err2)?;
+    Some((out, proj2_s, proj2_e, proj2_abs))
+}
+
+#[inline]
+fn certified_dot_f32(a: F, b: F) -> (f64, f64) {
+    let p0 = f64::from(a[0]) * f64::from(b[0]);
+    let p1 = f64::from(a[1]) * f64::from(b[1]);
+    let p2 = f64::from(a[2]) * f64::from(b[2]);
+    let (s21, e21) = two_sum(p2, p1);
+    let (s, e0) = two_sum(s21, p0);
+    (s, e21 + e0)
+}
+
+#[inline]
+fn accumulate_normal_matrix_entry(
+    current: f64,
+    translation: F,
+    row_normal: F,
+    rotation: F,
+    row_normal_cross: F,
+    spill_rotation: bool,
+    negate: bool,
+) -> f64 {
+    if let Some(val) = accumulate_normal_matrix_entry_fast(
+        current,
+        translation,
+        row_normal,
+        rotation,
+        row_normal_cross,
+        spill_rotation,
+        negate,
+    ) {
+        return val;
+    }
+    let sign = if negate { load(-1.) } else { load(1.) };
+    let rot = dot(rotation, row_normal_cross);
+    let rot = if spill_rotation { spill_double(rot) } else { rot };
+    store_double(add(
+        load(current),
+        mul(add(dot(translation, row_normal), rot), sign),
+    ))
+}
+
+#[inline]
+fn accumulate_normal_matrix_entry_fast(
+    current: f64,
+    translation: F,
+    row_normal: F,
+    rotation: F,
+    row_normal_cross: F,
+    spill_rotation: bool,
+    negate: bool,
+) -> Option<f64> {
+    if !current.is_finite() {
+        return None;
+    }
+    let t0 = f64::from(translation[0]) * f64::from(row_normal[0]);
+    let t1 = f64::from(translation[1]) * f64::from(row_normal[1]);
+    let t2 = f64::from(translation[2]) * f64::from(row_normal[2]);
+    let r0 = f64::from(rotation[0]) * f64::from(row_normal_cross[0]);
+    let r1 = f64::from(rotation[1]) * f64::from(row_normal_cross[1]);
+    let r2 = f64::from(rotation[2]) * f64::from(row_normal_cross[2]);
+
+    let (t21, et1) = two_sum(t2, t1);
+    let (t_s, et2) = two_sum(t21, t0);
+    let t_err = et1 + et2;
+    let t_abs = t0.abs() + t1.abs() + t2.abs() + t21.abs() + t_s.abs();
+
+    let (r21, er1) = two_sum(r2, r1);
+    let (mut r_s, er2) = two_sum(r21, r0);
+    let mut r_err = er1 + er2;
+    let mut r_abs = r0.abs() + r1.abs() + r2.abs() + r21.abs() + r_s.abs();
+
+    if !t_abs.is_finite() || !r_abs.is_finite() {
+        return None;
+    }
+    if spill_rotation {
+        if r_s == 0. && r_err == 0. {
+            r_abs = 0.;
+        } else {
+            r_s = certify_double_sum(r_s, r_err, r_abs * 2.0_f64.powi(-61))?;
+            r_err = 0.;
+            r_abs = 0.;
+        }
+    }
+    let (mut term_s, e_tr) = two_sum(t_s, r_s);
+    let mut term_err = e_tr + (t_err + r_err);
+    let term_abs = term_s.abs();
+    if negate {
+        term_s = -term_s;
+        term_err = -term_err;
+    }
+    let (sum, tail) = if current == 0. {
+        if current.to_bits() != 0 {
+            return None;
+        }
+        (term_s, term_err)
+    } else {
+        let (s, e_c) = two_sum(current, term_s);
+        (s, e_c + term_err)
+    };
+    let uncertainty = (t_abs + r_abs + term_abs + sum.abs()) * 2.0_f64.powi(-60);
+    certify_double_sum(sum, tail, uncertainty)
+}
+
 impl Reaction {
     fn new(cores: &[Core; 2], point: V, positions: [V; 2], axes: [F; 2]) -> Self {
         let mut out = Self {
@@ -839,65 +1065,177 @@ impl Reaction {
                 continue;
             }
             let offset = std::array::from_fn(|i| {
-                store_single(sub(load(point[i]), load(positions[index][i])))
+                let d = point[i] - positions[index][i];
+                let err = (point[i].abs() + positions[index][i].abs()) * (8. * f64::EPSILON) + f64::MIN_POSITIVE;
+                certify_single(d, err)
+                    .unwrap_or_else(|| store_single(sub(load(point[i]), load(positions[index][i]))))
             });
             let mut crosses = [[0.; 3]; 2];
             for k in 0..2 {
-                let raw = cross(offset, axes[k]);
-                let projected = std::array::from_fn::<_, 3, _>(|i| {
-                    add(
+                let fast_proj = certified_cross_projected(offset, axes[k], core.matrix);
+                let mut exact_proj2 = None;
+                let proj2_comp = if let Some((c_f32, proj2_s, proj2_e, proj2_abs)) = fast_proj {
+                    crosses[k] = c_f32;
+                    Some((proj2_s, proj2_e, proj2_abs))
+                } else {
+                    let raw = cross(offset, axes[k]);
+                    let projected_wide = std::array::from_fn::<_, 3, _>(|i| {
                         add(
-                            mul(raw[2], load(core.matrix[2][i])),
-                            mul(raw[1], load(core.matrix[1][i])),
-                        ),
-                        mul(raw[0], load(core.matrix[0][i])),
-                    )
-                });
-                crosses[k] = projected.map(store_single);
+                            add(
+                                mul(raw[2], load(core.matrix[2][i])),
+                                mul(raw[1], load(core.matrix[1][i])),
+                            ),
+                            mul(raw[0], load(core.matrix[0][i])),
+                        )
+                    });
+                    crosses[k] = projected_wide.map(store_single);
+                    exact_proj2 = Some(projected_wide[2]);
+                    None
+                };
                 out.angular[index][k] =
                     std::array::from_fn(|i| crosses[k][i] * core.inverse_inertia[i]);
                 if k == 0 {
-                    let iz = spill_double(mul(projected[2], f(core.inverse_inertia[2])));
-                    out.angular[index][k][2] = store_single(iz);
-                    let diag = add(
-                        add(
-                            add(
-                                mul(
-                                    mul_single(crosses[k][1], core.inverse_inertia[1]),
-                                    f(crosses[k][1]),
-                                ),
-                                f(core.inverse_mass),
-                            ),
-                            mul(iz, f(crosses[k][2])),
-                        ),
-                        mul_single(crosses[k][0], out.angular[index][k][0]),
-                    );
-                    out.matrix[0][0] = store_double(add(diag, load(out.matrix[0][0])));
-                } else {
-                    out.matrix[1][1] = store_double(add(
-                        load(out.matrix[1][1]),
-                        add(
+                    let fast_k0 = proj2_comp.and_then(|(proj2_s, proj2_e, proj2_abs)| {
+                        let inv_iz = f64::from(core.inverse_inertia[2]);
+                        let iz_p = proj2_s * inv_iz;
+                        if !exact_mul_ok(proj2_s, inv_iz, iz_p) {
+                            return None;
+                        }
+                        let iz_f64 = if iz_p == 0. && proj2_e == 0. {
+                            if iz_p.to_bits() != 0 {
+                                return None;
+                            }
+                            0.
+                        } else {
+                            let iz_tail = proj2_s.mul_add(inv_iz, -iz_p) + proj2_e * inv_iz;
+                            let iz_unc = (proj2_abs * inv_iz.abs() + iz_p.abs()) * 2.0_f64.powi(-60);
+                            certify_double_sum(iz_p, iz_tail, iz_unc)?
+                        };
+                        let iz_f32 = iz_f64 as f32;
+                        // diag = (((crosses[0][1]*inv_i1)*crosses[0][1] + inv_m) + iz*crosses[0][2]) + crosses[0][0]*ang[0][0]
+                        let t1_a = f64::from(crosses[0][1]) * f64::from(core.inverse_inertia[1]);
+                        let c01 = f64::from(crosses[0][1]);
+                        let t1 = t1_a * c01;
+                        if !exact_mul_ok(t1_a, c01, t1) {
+                            return None;
+                        }
+                        let e_t1 = t1_a.mul_add(c01, -t1);
+                        let im = f64::from(core.inverse_mass);
+                        let (s1, e1) = two_sum(t1, im);
+                        let c02 = f64::from(crosses[0][2]);
+                        let t2 = iz_f64 * c02;
+                        if !exact_mul_ok(iz_f64, c02, t2) {
+                            return None;
+                        }
+                        let e_t2 = iz_f64.mul_add(c02, -t2);
+                        let (s2, e2) = two_sum(s1, t2);
+                        let t0 = f64::from(crosses[0][0]) * f64::from(out.angular[index][0][0]);
+                        let (s3, e3) = two_sum(s2, t0);
+                        let (sum, e4) = two_sum(s3, out.matrix[0][0]);
+                        let tail = ((e1 + e2) + (e3 + e4)) + (e_t1 + e_t2);
+                        let mag = t1.abs() + im.abs() + s1.abs() + t2.abs() + s2.abs() + t0.abs() + s3.abs() + sum.abs();
+                        let m00 = certify_double_sum(sum, tail, mag * 2.0_f64.powi(-60))?;
+                        Some((iz_f32, m00))
+                    });
+                    if let Some((iz_f32, m00)) = fast_k0 {
+                        out.angular[index][0][2] = iz_f32;
+                        out.matrix[0][0] = m00;
+                    } else {
+                        let raw_proj2 = exact_proj2.unwrap_or_else(|| {
+                            let raw = cross(offset, axes[0]);
                             add(
                                 add(
-                                    f(core.inverse_mass),
-                                    mul_single(out.angular[index][1][2], crosses[1][2]),
+                                    mul(raw[2], load(core.matrix[2][2])),
+                                    mul(raw[1], load(core.matrix[1][2])),
                                 ),
-                                mul_single(out.angular[index][1][1], crosses[1][1]),
+                                mul(raw[0], load(core.matrix[0][2])),
+                            )
+                        });
+                        let iz = spill_double(mul(raw_proj2, f(core.inverse_inertia[2])));
+                        out.angular[index][0][2] = store_single(iz);
+                        let diag = add(
+                            add(
+                                add(
+                                    mul(
+                                        mul_single(crosses[0][1], core.inverse_inertia[1]),
+                                        f(crosses[0][1]),
+                                    ),
+                                    f(core.inverse_mass),
+                                ),
+                                mul(iz, f(crosses[0][2])),
                             ),
-                            mul_single(out.angular[index][1][0], crosses[1][0]),
-                        ),
-                    ));
-                    out.matrix[0][1] = store_double(add(
-                        load(out.matrix[0][1]),
-                        dot(out.angular[index][1], crosses[0]),
-                    ));
+                            mul_single(crosses[0][0], out.angular[index][0][0]),
+                        );
+                        out.matrix[0][0] = store_double(add(diag, load(out.matrix[0][0])));
+                    }
+                } else {
+                    let m11_fast = {
+                        let p2 = f64::from(out.angular[index][1][2]) * f64::from(crosses[1][2]);
+                        let p1 = f64::from(out.angular[index][1][1]) * f64::from(crosses[1][1]);
+                        let p0 = f64::from(out.angular[index][1][0]) * f64::from(crosses[1][0]);
+                        let im = f64::from(core.inverse_mass);
+                        let (s1, e1) = two_sum(im, p2);
+                        let (s2, e2) = two_sum(s1, p1);
+                        let (s3, e3) = two_sum(s2, p0);
+                        let (sum, e4) = two_sum(out.matrix[1][1], s3);
+                        let tail = ((e1 + e2) + e3) + e4;
+                        let mag = im.abs() + p2.abs() + p1.abs() + p0.abs() + s1.abs() + s2.abs() + s3.abs() + sum.abs();
+                        certify_double_sum(sum, tail, mag * 2.0_f64.powi(-60))
+                    };
+                    out.matrix[1][1] = m11_fast.unwrap_or_else(|| {
+                        store_double(add(
+                            load(out.matrix[1][1]),
+                            add(
+                                add(
+                                    add(
+                                        f(core.inverse_mass),
+                                        mul_single(out.angular[index][1][2], crosses[1][2]),
+                                    ),
+                                    mul_single(out.angular[index][1][1], crosses[1][1]),
+                                ),
+                                mul_single(out.angular[index][1][0], crosses[1][0]),
+                            ),
+                        ))
+                    });
+                    let m01_fast = {
+                        let (d_s, d_e) = certified_dot_f32(out.angular[index][1], crosses[0]);
+                        let (sum, e_s) = two_sum(out.matrix[0][1], d_s);
+                        let mag = out.matrix[0][1].abs()
+                            + (f64::from(out.angular[index][1][0]) * f64::from(crosses[0][0])).abs()
+                            + (f64::from(out.angular[index][1][1]) * f64::from(crosses[0][1])).abs()
+                            + (f64::from(out.angular[index][1][2]) * f64::from(crosses[0][2])).abs()
+                            + d_s.abs()
+                            + sum.abs();
+                        certify_double_sum(sum, d_e + e_s, mag * 2.0_f64.powi(-60))
+                    };
+                    out.matrix[0][1] = m01_fast.unwrap_or_else(|| {
+                        store_double(add(
+                            load(out.matrix[0][1]),
+                            dot(out.angular[index][1], crosses[0]),
+                        ))
+                    });
                 }
                 // Dot products return double values before this sum.
-                let speed = add(dot(core.angular, crosses[k]), dot(core.velocity, axes[k]));
-                out.speed[k] = store_single(add(
-                    f(out.speed[k]),
-                    mul(speed, load(if index == 0 { 1. } else { -1. })),
-                ));
+                let speed_fast = {
+                    let a0 = f64::from(core.angular[0]) * f64::from(crosses[k][0]);
+                    let a1 = f64::from(core.angular[1]) * f64::from(crosses[k][1]);
+                    let a2 = f64::from(core.angular[2]) * f64::from(crosses[k][2]);
+                    let v0 = f64::from(core.velocity[0]) * f64::from(axes[k][0]);
+                    let v1 = f64::from(core.velocity[1]) * f64::from(axes[k][1]);
+                    let v2 = f64::from(core.velocity[2]) * f64::from(axes[k][2]);
+                    let s = ((a2 + a1) + a0) + ((v2 + v1) + v0);
+                    let signed = if index == 0 { s } else { -s };
+                    let total = f64::from(out.speed[k]) + signed;
+                    let mag = a0.abs() + a1.abs() + a2.abs() + v0.abs() + v1.abs() + v2.abs() + total.abs();
+                    certify_single(total, mag * (32. * f64::EPSILON) + f64::MIN_POSITIVE)
+                };
+                out.speed[k] = speed_fast.unwrap_or_else(|| {
+                    let speed = add(dot(core.angular, crosses[k]), dot(core.velocity, axes[k]));
+                    store_single(add(
+                        f(out.speed[k]),
+                        mul(speed, load(if index == 0 { 1. } else { -1. })),
+                    ))
+                });
             }
         }
         out
@@ -913,14 +1251,23 @@ impl Reaction {
                 } else {
                     -impulses[k]
                 };
-                let scale = store_double(mul_single(impulse, core.inverse_mass));
+                let scale = f64::from(impulse) * f64::from(core.inverse_mass);
+                let scale = if scale.is_finite() {
+                    scale
+                } else {
+                    store_double(mul_single(impulse, core.inverse_mass))
+                };
                 for i in 0..3 {
-                    let value = add(f(core.velocity[i]), mul(f(self.axes[k][i]), load(scale)));
-                    core.velocity[i] = store_single(if i == 2 {
-                        spill_double(value)
+                    if let Some(v) = certified_add_scaled_single(core.velocity[i], self.axes[k][i], scale) {
+                        core.velocity[i] = v;
                     } else {
-                        value
-                    });
+                        let value = add(f(core.velocity[i]), mul(f(self.axes[k][i]), load(scale)));
+                        core.velocity[i] = store_single(if i == 2 {
+                            spill_double(value)
+                        } else {
+                            value
+                        });
+                    }
                 }
             }
             for k in 0..2 {
@@ -929,16 +1276,21 @@ impl Reaction {
                 } else {
                     -impulses[k]
                 };
+                let impulse_f64 = f64::from(impulse);
                 for i in 0..3 {
-                    let value = add(
-                        f(core.angular[i]),
-                        mul_single(self.angular[index][k][i], impulse),
-                    );
-                    core.angular[i] = store_single(if i != 0 {
-                        spill_double(value)
+                    if let Some(v) = certified_add_scaled_single(core.angular[i], self.angular[index][k][i], impulse_f64) {
+                        core.angular[i] = v;
                     } else {
-                        value
-                    });
+                        let value = add(
+                            f(core.angular[i]),
+                            mul_single(self.angular[index][k][i], impulse),
+                        );
+                        core.angular[i] = store_single(if i != 0 {
+                            spill_double(value)
+                        } else {
+                            value
+                        });
+                    }
                 }
             }
         }
@@ -1098,6 +1450,113 @@ impl SpringLimit {
     }
 }
 
+#[inline]
+fn solve_tangent_2x2_fast(
+    matrix: [[f64; 2]; 2],
+    speed: [f32; 2],
+    spans: [f32; 2],
+    old_energy: f32,
+    inverse_psi: E,
+    maximum: f64,
+    dt: f64,
+) -> Option<Option<([f32; 2], f32, f32)>> {
+    let m00 = matrix[0][0];
+    let m01 = matrix[0][1];
+    let m11 = matrix[1][1];
+    let inv_psi = store_double(inverse_psi);
+    if !m00.is_finite()
+        || !m01.is_finite()
+        || !m11.is_finite()
+        || !inv_psi.is_finite()
+        || !maximum.is_finite()
+        || !dt.is_finite()
+        || !old_energy.is_finite()
+    {
+        return None;
+    }
+    let p_diag = m00 * m11;
+    let p_off = m01 * m01;
+    let det = p_diag - p_off;
+    let det_mag = p_diag.abs() + p_off.abs();
+    if !det.is_finite() || !det_mag.is_finite() {
+        return None;
+    }
+    let det_sq = det * det;
+    if det_sq < 0.99e-38 && det_mag * 2.0_f64.powi(-48) < 1e-21 {
+        // Clearly below threshold 1e-38.
+        if (det.abs() + det_mag * 2.0_f64.powi(-48)).powi(2) < 1e-38 {
+            return Some(None);
+        }
+    }
+    if det_sq < 1.01e-38 || det.abs() <= det_mag * 1e-4 {
+        return None;
+    }
+    // Well-conditioned 2x2: relative error in det is <= 2^-37.
+    let inv = 1. / det;
+    let i00 = m11 * inv;
+    let i01 = -m01 * inv;
+    let i11 = inv * m00;
+    if !i00.is_finite() || !i01.is_finite() || !i11.is_finite() {
+        return None;
+    }
+    let s0 = f64::from(spans[0]);
+    let s1 = f64::from(spans[1]);
+    let v0 = f64::from(speed[0]);
+    let v1 = f64::from(speed[1]);
+    let aa = s0 * inv_psi - v0;
+    let bb = s1 * inv_psi - v1;
+    let aa_err = ((s0 * inv_psi).abs() + v0.abs()) * 2.0_f64.powi(-47) + f64::MIN_POSITIVE;
+    let bb_err = ((s1 * inv_psi).abs() + v1.abs()) * 2.0_f64.powi(-47) + f64::MIN_POSITIVE;
+    let imp0 = i01 * bb + i00 * aa;
+    let imp1 = i11 * bb + i01 * aa;
+    let imp0_err = ((i01 * bb).abs() + (i00 * aa).abs()) * 2.0_f64.powi(-34)
+        + (i01.abs() * bb_err + i00.abs() * aa_err) * 2.
+        + f64::MIN_POSITIVE;
+    let imp1_err = ((i11 * bb).abs() + (i01 * aa).abs()) * 2.0_f64.powi(-34)
+        + (i11.abs() * bb_err + i01.abs() * aa_err) * 2.
+        + f64::MIN_POSITIVE;
+    let impulses = [
+        certify_single(imp0, imp0_err)?,
+        certify_single(imp1, imp1_err)?,
+    ];
+    let square = f64::from(impulses[1]) * f64::from(impulses[1])
+        + f64::from(impulses[0]) * f64::from(impulses[0]);
+    let max_sq = maximum * maximum;
+    if !square.is_finite() || !max_sq.is_finite() {
+        return None;
+    }
+    let sq_margin = (square + max_sq) * 2.0_f64.powi(-45) + f64::MIN_POSITIVE;
+    if (square - max_sq).abs() <= sq_margin {
+        return None;
+    }
+    if square > max_sq {
+        // Native uses inverse_sqrt(store_single(square), 3) which has ~2^-23
+        // Newton precision starting from the f32 seed; keep the exact path when
+        // clipping to avoid any subtle seed-rounding discrepancy.
+        return None;
+    }
+    let spring_sq = s0 * s0 + s1 * s1;
+    let radicand = spring_sq * ((dt * dt) * square);
+    if !(radicand >= 0. && radicand.is_finite()) {
+        return None;
+    }
+    let energy = 0.5 * radicand.sqrt();
+    let e_err = energy * 2.0_f64.powi(-42) + f64::MIN_POSITIVE;
+    let new_old_energy = if radicand == 0. {
+        0.0_f32
+    } else {
+        certify_single(energy, e_err)?
+    };
+    let diff = energy - f64::from(old_energy);
+    let diff_err = (energy + f64::from(old_energy).abs()) * 2.0_f64.powi(-42) + f64::MIN_POSITIVE;
+    let energy_change = if radicand == 0. && old_energy == 0. {
+        0.0_f32
+    } else {
+        certify_single(diff, diff_err)?
+    };
+    Some(Some((impulses, energy_change, new_old_energy)))
+}
+
 pub(super) fn solve_tangent(
     a: &mut Body,
     b: &mut Body,
@@ -1142,38 +1601,61 @@ pub(super) fn solve_tangent(
     }
     if let Some(maximum) = tangent_impulse_limit(state.pressure, friction, dt) {
         let reaction = Reaction::new(&cores, point, [sphere.motion.core_position, mesh.motion.core_position], axes);
-        let m00 = load(reaction.matrix[0][0]);
-        let m01 = load(reaction.matrix[0][1]);
-        let m11 = load(reaction.matrix[1][1]);
-        let det = sub(mul(m00, m11), mul(m01, m01));
-        if mul(det, det) >= load(1e-38) {
-            let inv = div(load(1.), det);
-            // The tangential controller reads the event's f64 inverse
-            // duration directly (0x1001b73b, 0x1001b748).
-            let aa = sub(mul(f(state.spans[0]), inverse_psi), f(reaction.speed[0]));
-            let bb = sub(mul(f(state.spans[1]), inverse_psi), f(reaction.speed[1]));
-            let i00 = spill_double(mul(m11, inv));
-            let i01 = spill_double(-mul(m01, inv));
-            let mut impulses = [
-                store_single(add(mul(i01, bb), mul(i00, aa))),
-                store_single(add(mul(mul(inv, m00), bb), mul(i01, aa))),
-            ];
-            let square = add(
-                mul_single(impulses[1], impulses[1]),
-                mul_single(impulses[0], impulses[0]),
-            );
-            if square > mul(load(maximum), load(maximum)) {
-                let factor = mul(load(maximum), inverse_sqrt(store_single(square)));
-                impulses = impulses.map(|v| store_single(mul(f(v), factor)));
+        let trace = super::trace::settings()
+            .normal
+            .is_some_and(|time| state.last_time >= time && state.last_time < time + 0.001);
+        let fast_solved = if !trace {
+            solve_tangent_2x2_fast(
+                reaction.matrix,
+                reaction.speed,
+                state.spans,
+                state.old_energy,
+                inverse_psi,
+                maximum,
+                dt,
+            )
+        } else {
+            None
+        };
+        if let Some(outcome) = fast_solved {
+            if let Some((impulses, energy_change, old_energy)) = outcome {
+                reaction.apply(&mut cores, impulses);
+                state.energy_change = energy_change;
+                state.old_energy = old_energy;
             }
-            let trace=super::trace::settings().normal.is_some_and(|time|state.last_time>=time&&state.last_time<time+0.001);
-            if trace {eprintln!("TANGENT_INPUT primary={} feature={} point={point:?} positions={:?} axes={axes:?} spans={:?} pressure={} cores={cores:?} impulses={impulses:?}",sphere.id,contact.key.feature,[sphere.position,mesh.position],state.spans,state.pressure);}
-            reaction.apply(&mut cores, impulses);
-            if trace {eprintln!("TANGENT_RESULT cores={cores:?}");}
-            let spring_square=add(mul(f(state.spans[0]),f(state.spans[0])),mul(f(state.spans[1]),f(state.spans[1])));
-            let energy=mul(load(0.5),square_root(mul(spring_square,mul(mul(load(dt),load(dt)),spill_double(square)))));
-            state.energy_change=store_single(sub(energy,f(state.old_energy)));
-            state.old_energy=store_single(energy);
+        } else {
+            let m00 = load(reaction.matrix[0][0]);
+            let m01 = load(reaction.matrix[0][1]);
+            let m11 = load(reaction.matrix[1][1]);
+            let det = sub(mul(m00, m11), mul(m01, m01));
+            if mul(det, det) >= load(1e-38) {
+                let inv = div(load(1.), det);
+                // The tangential controller reads the event's f64 inverse
+                // duration directly (0x1001b73b, 0x1001b748).
+                let aa = sub(mul(f(state.spans[0]), inverse_psi), f(reaction.speed[0]));
+                let bb = sub(mul(f(state.spans[1]), inverse_psi), f(reaction.speed[1]));
+                let i00 = spill_double(mul(m11, inv));
+                let i01 = spill_double(-mul(m01, inv));
+                let mut impulses = [
+                    store_single(add(mul(i01, bb), mul(i00, aa))),
+                    store_single(add(mul(mul(inv, m00), bb), mul(i01, aa))),
+                ];
+                let square = add(
+                    mul_single(impulses[1], impulses[1]),
+                    mul_single(impulses[0], impulses[0]),
+                );
+                if square > mul(load(maximum), load(maximum)) {
+                    let factor = mul(load(maximum), inverse_sqrt(store_single(square)));
+                    impulses = impulses.map(|v| store_single(mul(f(v), factor)));
+                }
+                if trace {eprintln!("TANGENT_INPUT primary={} feature={} point={point:?} positions={:?} axes={axes:?} spans={:?} pressure={} cores={cores:?} impulses={impulses:?}",sphere.id,contact.key.feature,[sphere.position,mesh.position],state.spans,state.pressure);}
+                reaction.apply(&mut cores, impulses);
+                if trace {eprintln!("TANGENT_RESULT cores={cores:?}");}
+                let spring_square=add(mul(f(state.spans[0]),f(state.spans[0])),mul(f(state.spans[1]),f(state.spans[1])));
+                let energy=mul(load(0.5),square_root(mul(spring_square,mul(mul(load(dt),load(dt)),spill_double(square)))));
+                state.energy_change=store_single(sub(energy,f(state.old_energy)));
+                state.old_energy=store_single(energy);
+            }
         }
     }
     for (body, core) in [(sphere, &cores[0]), (mesh, &cores[1])] {
@@ -1396,15 +1878,14 @@ pub(super) fn shared_spring<'a>(
 pub(super) fn system_roots(
     bodies: &super::BodyMap,
     links: impl IntoIterator<Item = (u32, u32)>,
-) -> std::collections::BTreeMap<u32, u32> {
-    use std::collections::BTreeMap;
-    fn root(parent: &BTreeMap<u32, u32>, mut id: u32) -> u32 {
+) -> super::FastMap<u32, u32> {
+    fn root(parent: &super::FastMap<u32, u32>, mut id: u32) -> u32 {
         while parent[&id] != id {
             id = parent[&id];
         }
         id
     }
-    let mut parent = BTreeMap::new();
+    let mut parent = super::FastMap::default();
     let mut previous = None;
     for (a, b) in links {
         if previous.replace((a, b)) == Some((a, b)) {
@@ -1429,8 +1910,8 @@ pub(super) fn system_roots(
 
 #[derive(Clone)]
 pub(super) struct FrictionSystems {
-    pub owners: std::collections::BTreeMap<u32, u32>,
-    rows_by_owner: std::collections::BTreeMap<u32, usize>,
+    pub owners: super::FastMap<u32, u32>,
+    rows_by_owner: super::FastMap<u32, usize>,
     pub total_rows: usize,
 }
 
@@ -1451,11 +1932,10 @@ pub(super) fn systems<'a>(
     contacts: impl Iterator<Item = &'a Contact>,
     pending_splits: &std::collections::BTreeSet<(u32, u32)>,
 ) -> FrictionSystems {
-    use std::collections::BTreeMap;
     let pairs = contacts.map(|c| (c.key.a, c.key.b)).collect::<Vec<_>>();
     let owners = system_roots(bodies, pairs.iter().chain(pending_splits).copied());
     let total_rows = pairs.len();
-    let mut rows_by_owner = BTreeMap::<u32, usize>::new();
+    let mut rows_by_owner = super::FastMap::<u32, usize>::default();
     for (a, b) in pairs {
         if let Some(owner) = owners.get(&a).or_else(|| owners.get(&b)) {
             *rows_by_owner.entry(*owner).or_default() += 1;
@@ -1525,28 +2005,69 @@ fn dot_wide(a: [E; 3], b: [E; 3]) -> E {
 }
 
 fn accumulate_normal_impulse(core: &Core, normal: F, impulse: f64, change: &mut EnergyPush) {
-    let impulse = load(impulse);
-    let translation = mul(impulse, f(core.inverse_mass));
-    // The first core uses add_multiple (0x100365b2 → 0x10010290).
-    // The second inlines it at 0x1003660f and keeps the scale in x87.
-    let translation = if core.second { translation } else { spill_double(translation) };
+    let trans_f64 = impulse * f64::from(core.inverse_mass);
+    let trans_ok = exact_mul_ok(impulse, f64::from(core.inverse_mass), trans_f64);
+    let mut wide_cache = None;
     for axis in 0..3 {
-        let linear = add(f(change.linear[axis]), mul(f(normal[axis]), translation));
-        let linear = if axis == 2 || (core.second && axis == 1) {
-            spill_double(linear)
+        let lin_fast = if trans_ok {
+            let p = f64::from(normal[axis]) * trans_f64;
+            let sum = f64::from(change.linear[axis]) + p;
+            let err = (p.abs() + sum.abs()) * 2.0_f64.powi(-48) + f64::MIN_POSITIVE;
+            certify_single(sum, err)
         } else {
-            linear
+            None
         };
-        change.linear[axis] = store_single(linear);
-
-        let lever = mul_single(core.normal_cross[axis], core.inverse_inertia[axis]);
-        let lever = if core.second && axis == 0 { lever } else { spill_single(lever) };
-        let angular = add(f(change.angular[axis]), mul(lever, impulse));
-        change.angular[axis] = store_single(if !core.second && axis == 2 {
-            spill_double(angular)
+        if let Some(v) = lin_fast {
+            change.linear[axis] = v;
         } else {
-            angular
-        });
+            let (_, translation) = *wide_cache.get_or_insert_with(|| {
+                let imp = load(impulse);
+                let t = mul(imp, f(core.inverse_mass));
+                (imp, if core.second { t } else { spill_double(t) })
+            });
+            let linear = add(f(change.linear[axis]), mul(f(normal[axis]), translation));
+            let linear = if axis == 2 || (core.second && axis == 1) {
+                spill_double(linear)
+            } else {
+                linear
+            };
+            change.linear[axis] = store_single(linear);
+        }
+
+        let lever_f64 = if core.second && axis == 0 {
+            f64::from(core.normal_cross[axis]) * f64::from(core.inverse_inertia[axis])
+        } else {
+            f64::from(core.normal_cross[axis] * core.inverse_inertia[axis])
+        };
+        let ang_fast = if lever_f64.is_finite() && impulse.is_finite() {
+            let p = lever_f64 * impulse;
+            if exact_mul_ok(lever_f64, impulse, p) {
+                let sum = f64::from(change.angular[axis]) + p;
+                let err = (p.abs() + sum.abs()) * 2.0_f64.powi(-48) + f64::MIN_POSITIVE;
+                certify_single(sum, err)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(v) = ang_fast {
+            change.angular[axis] = v;
+        } else {
+            let (imp, _) = *wide_cache.get_or_insert_with(|| {
+                let imp = load(impulse);
+                let t = mul(imp, f(core.inverse_mass));
+                (imp, if core.second { t } else { spill_double(t) })
+            });
+            let lever = mul_single(core.normal_cross[axis], core.inverse_inertia[axis]);
+            let lever = if core.second && axis == 0 { lever } else { spill_single(lever) };
+            let angular = add(f(change.angular[axis]), mul(lever, imp));
+            change.angular[axis] = store_single(if !core.second && axis == 2 {
+                spill_double(angular)
+            } else {
+                angular
+            });
+        }
     }
 }
 
@@ -1785,20 +2306,16 @@ pub(super) fn solve_normal_system(
             let translation = normal.map(|v| v * core.inverse_mass);
             for &(_, row, row_side) in &rows_by_core[scratch.core_row_ranges[column][side].clone()] {
                 let (row_normal, row_cores, _, _) = &infos[row];
-                let row_core=&row_cores[row_side];
-                let sign=if side==row_side {load(1.)}else {load(-1.)};
-                let rotation = dot(rotation, row_core.normal_cross);
-                // The first applying core stores its rotational term before
-                // adding translation. This spill follows the column's core.
-                let rotation = if side == 0 {
-                    spill_double(rotation)
-                } else {
-                    rotation
-                };
-                matrix[row][column] = store_double(add(
-                    load(matrix[row][column]),
-                    mul(add(dot(translation, *row_normal), rotation),sign),
-                ));
+                let row_core = &row_cores[row_side];
+                matrix[row][column] = accumulate_normal_matrix_entry(
+                    matrix[row][column],
+                    translation,
+                    *row_normal,
+                    rotation,
+                    row_core.normal_cross,
+                    side == 0,
+                    side != row_side,
+                );
             }
         }
     }
@@ -1816,18 +2333,15 @@ pub(super) fn solve_normal_system(
     } else {
         max_desired
     };
-    let desired_scale = spill_double(div(load(1.), load(max_desired)));
-    let result_scale = store_double(mul(scale, load(max_desired)));
+    let desired_scale = div_to_double(1., max_desired);
+    let scale_split = SplitExtended::new(scale);
+    let result_scale = scale_split.mul_to_double(max_desired);
     // Both normalization multipliers are positive or +0. The retail
     // FMUL/FSTP loops (0x10036285 and 0x100362aa) keep either sign of zero.
-    for v in matrix.as_mut_slice().iter_mut() {
-        if *v != 0. {
-            *v = store_double(mul(scale, load(*v)));
-        }
-    }
+    matrix.normalize_and_index(scale_split);
     for v in desired.iter_mut() {
         if *v != 0. {
-            *v = store_double(mul(load(*v), desired_scale));
+            *v = multiply_to_double(*v, desired_scale);
         }
     }
     if trace {eprintln!("NORMAL_SYSTEM indices={indices:?} matrix={matrix:?} desired={desired:?} result_scale={result_scale} infos={infos:?}");}
@@ -1873,7 +2387,7 @@ pub(super) fn solve_normal_system(
     }));
     if trace {eprintln!("NORMAL_RESULT result={result:?}");}
     for (index, (normal, cores, _,ids)) in infos.iter().enumerate() {
-        let impulse = store_double(mul(load(result[index]), load(result_scale)));
+        let impulse = multiply_to_double(result[index], result_scale);
         let c = &mut contacts[indices[index]];
         let state = c.friction.as_mut().unwrap();
         state.pull_since=if impulse>0. {if state.pull_since>=0 {-1}else {state.pull_since-1}}
@@ -2443,5 +2957,81 @@ mod tests {
         // contact+0x74. The rounded pressure diagonal would accept it.
         assert!(!solve(inverse));
         assert!(solve(f32::from_bits(0x3fc5_1eb9)));
+    }
+
+    #[test]
+    fn certified_friction_fast_paths_match_pc64_bit_for_bit() {
+        let mut seed = 0x41c6_4e6d_1234_5679_u64;
+        fn next_u64(seed: &mut u64) -> u64 {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            *seed
+        }
+        fn next_f32(seed: &mut u64) -> f32 {
+            let bits = next_u64(seed) as u32;
+            let exp = 127 + ((bits >> 24) as i32 % 16) - 8;
+            f32::from_bits((bits & 0x807f_ffff) | ((exp as u32) << 23))
+        }
+        fn next_f64(seed: &mut u64) -> f64 {
+            let bits = next_u64(seed);
+            let exp = 1023 + ((bits >> 55) as i32 % 32) - 16;
+            f64::from_bits((bits & 0x800f_ffff_ffff_ffff) | ((exp as u64) << 52))
+        }
+        for trial in 0..10_000 {
+            let current = if trial % 2 == 0 { 0.0 } else { next_f64(&mut seed) };
+            let translation = [next_f32(&mut seed), next_f32(&mut seed), next_f32(&mut seed)];
+            let row_normal = [next_f32(&mut seed), next_f32(&mut seed), next_f32(&mut seed)];
+            let rotation = [next_f32(&mut seed), next_f32(&mut seed), next_f32(&mut seed)];
+            let row_cross = [next_f32(&mut seed), next_f32(&mut seed), next_f32(&mut seed)];
+            let spill = trial % 2 == 0;
+            let negate = trial % 3 == 0;
+            let got = accumulate_normal_matrix_entry(
+                current, translation, row_normal, rotation, row_cross, spill, negate,
+            );
+            let sign = if negate { load(-1.) } else { load(1.) };
+            let rot = dot(rotation, row_cross);
+            let rot = if spill { spill_double(rot) } else { rot };
+            let expected = store_double(add(
+                load(current),
+                mul(add(dot(translation, row_normal), rot), sign),
+            ));
+            assert_eq!(got.to_bits(), expected.to_bits());
+
+            // Verify surface_speed_fast against exact PC64 reference.
+            let core = Core {
+                matrix: std::array::from_fn(|_| [
+                    next_f64(&mut seed),
+                    next_f64(&mut seed),
+                    next_f64(&mut seed),
+                ]),
+                point: [next_f32(&mut seed), next_f32(&mut seed), next_f32(&mut seed)],
+                normal_cross: [0.; 3],
+                inverse_mass: 1.,
+                inverse_inertia: [1.; 3],
+                velocity: [next_f32(&mut seed), next_f32(&mut seed), next_f32(&mut seed)],
+                angular: [next_f32(&mut seed), next_f32(&mut seed), next_f32(&mut seed)],
+                fixed: false,
+                second: false,
+            };
+            if let Some(fast_speed) = core.surface_speed_fast() {
+                let c = cross(core.angular, core.point);
+                let exact_speed: F = std::array::from_fn(|axis| {
+                    let mut v = add(
+                        add(
+                            mul(c[2], load(core.matrix[axis][2])),
+                            mul(c[1], load(core.matrix[axis][1])),
+                        ),
+                        mul(c[0], load(core.matrix[axis][0])),
+                    );
+                    if axis != 2 {
+                        v = spill_single(v);
+                    }
+                    let v = add(v, f(core.velocity[axis]));
+                    store_single(if axis == 2 { spill_double(v) } else { v })
+                });
+                assert_eq!(fast_speed.map(f32::to_bits), exact_speed.map(f32::to_bits));
+            }
+        }
     }
 }

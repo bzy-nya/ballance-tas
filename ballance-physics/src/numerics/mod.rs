@@ -182,6 +182,279 @@ pub(super) fn multiply_to_double(a: f64, b: f64) -> f64 {
     store_double(mul(load(a), load(b)))
 }
 
+/// Certified hardware binary64 evaluation of `store_double(load(a) / load(b))`.
+/// A normal binary64 quotient with an even low bit cannot double-round through
+/// PC64. For an odd quotient, its FMA remainder locates `a / b` relative to
+/// the halfway interval that could double-round.
+#[inline]
+pub(super) fn div_to_double(a: f64, b: f64) -> f64 {
+    let q = a / b;
+    let q_abs_bits = q.abs().to_bits();
+    let q_exp = q_abs_bits & 0x7ff0_0000_0000_0000;
+    if (1 << 52..0x7ff0_0000_0000_0000).contains(&q_exp) {
+        if q_abs_bits & 1 == 0 {
+            return q;
+        }
+        let a_exp = a.abs().to_bits() & 0x7ff0_0000_0000_0000;
+        if q_exp >= (64 << 52) && a_exp >= (120 << 52) {
+            // Since q is odd, q is not a power of two, so both midpoints lie at
+            // distance 2^(e - 53). Leave generous margin for PC64 half-ulp (2^-64)
+            // and f64 rounding of the FMA remainder and bound.
+            let threshold_factor = f64::from_bits(q_exp - (53 << 52) - (1 << 43));
+            let bound = b.abs() * threshold_factor;
+            if (-q).mul_add(b, a).abs() < bound {
+                return q;
+            }
+        }
+    } else if a == 0. && b.is_finite() && b != 0. {
+        return q;
+    }
+    store_double(load(a) / load(b))
+}
+
+/// Exact two-double split of a PC64 scalar (`wide == hi + lo` with zero bits
+/// lost when `fast` is true), enabling hardware-certified multiplication of
+/// many `f64` values by a single `Extended` reciprocal or scale factor.
+#[derive(Clone, Copy)]
+pub(super) struct SplitExtended {
+    wide: Extended,
+    hi: f64,
+    lo: f64,
+    fast: bool,
+}
+
+impl SplitExtended {
+    #[inline]
+    pub(super) fn new(wide: Extended) -> Self {
+        if wide.is_finite() && !wide.is_zero() {
+            let hi = store_double(wide);
+            let hi_exp = hi.abs().to_bits() & 0x7ff0_0000_0000_0000;
+            if (64 << 52..1980 << 52).contains(&hi_exp) {
+                let lo = store_double(sub(wide, load(hi)));
+                if lo.is_finite() {
+                    return Self { wide, hi, lo, fast: true };
+                }
+            }
+        }
+        Self { wide, hi: 0., lo: 0., fast: false }
+    }
+
+    #[inline]
+    pub(super) fn mul_to_double(self, a: f64) -> f64 {
+        if a == 0. && self.wide.is_finite() && !self.wide.is_zero() {
+            return if a.is_sign_negative() ^ self.wide.is_negative() { -0. } else { 0. };
+        }
+        if self.fast {
+            let p = a * self.hi;
+            if exact_mul_ok(a, self.hi, p) {
+                let e = a.mul_add(self.hi, -p);
+                let p2 = a * self.lo;
+                let tail = e + p2;
+                let uncertainty = p.abs() * 2.0_f64.powi(-62);
+                if let Some(rounded) = certify_double_sum(p, tail, uncertainty) {
+                    return rounded;
+                }
+            }
+        }
+        store_double(mul(load(a), self.wide))
+    }
+}
+
+/// Compensated hardware `Dot2` accumulator that certifies N-term dot products
+/// against sequential PC64 `mul` + `add` accumulation.
+#[derive(Clone, Copy)]
+pub(super) struct CertifiedDot {
+    sum: f64,
+    err: f64,
+    abs_acc: f64,
+    p_abs_sum: f64,
+    count: u32,
+    ok: bool,
+    nonzero: bool,
+}
+
+impl CertifiedDot {
+    #[inline]
+    pub(super) fn new() -> Self {
+        Self {
+            sum: 0.,
+            err: 0.,
+            abs_acc: 0.,
+            p_abs_sum: 0.,
+            count: 0,
+            ok: true,
+            nonzero: false,
+        }
+    }
+
+    #[inline]
+    pub(super) fn with_initial(init: f64) -> Self {
+        let abs = init.abs();
+        Self {
+            sum: init,
+            err: 0.,
+            abs_acc: abs,
+            p_abs_sum: abs,
+            count: u32::from(init != 0.),
+            ok: init.is_finite(),
+            nonzero: init != 0.,
+        }
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, a: f64, b: f64) {
+        if a == 0. || b == 0. {
+            if !a.is_finite() || !b.is_finite() {
+                self.ok = false;
+            }
+            return;
+        }
+        let p = a * b;
+        let p_abs = p.abs();
+        if !(p_abs >= 2.0_f64.powi(-963) && p_abs < f64::INFINITY) {
+            self.ok = false;
+            return;
+        }
+        let e = a.mul_add(b, -p);
+        let (s, s_err) = two_sum(self.sum, p);
+        self.err += s_err + e;
+        self.sum = s;
+        self.abs_acc += p_abs + s.abs();
+        self.p_abs_sum += p_abs;
+        self.count += 1;
+        self.nonzero = true;
+    }
+
+    #[inline]
+    pub(super) fn push_sub(&mut self, a: f64, b: f64) {
+        self.push(-a, b);
+    }
+
+    #[inline]
+    pub(super) fn add_scalar(&mut self, c: f64) {
+        if c == 0. {
+            return;
+        }
+        if !c.is_finite() {
+            self.ok = false;
+            return;
+        }
+        let c_abs = c.abs();
+        let (s, s_err) = two_sum(self.sum, c);
+        self.err += s_err;
+        self.sum = s;
+        self.abs_acc += c_abs + s.abs();
+        self.p_abs_sum += c_abs;
+        self.count += 1;
+        self.nonzero = true;
+    }
+
+    #[inline]
+    pub(super) fn finish_double(self) -> Option<f64> {
+        if !self.ok {
+            return None;
+        }
+        if !self.nonzero {
+            return (self.sum.to_bits() == 0).then_some(0.);
+        }
+        certify_double_sum(self.sum, self.err, self.abs_acc * 2.0_f64.powi(-61))
+    }
+
+    /// Permutation-invariant certification: certifies `store_double` against
+    /// sequential PC64 accumulation in *any* permutation of the pushed terms.
+    #[inline]
+    pub(super) fn finish_double_unordered(self) -> Option<f64> {
+        if !self.ok || self.count > 4096 {
+            return None;
+        }
+        if !self.nonzero {
+            return (self.sum.to_bits() == 0).then_some(0.);
+        }
+        let uncertainty = self.p_abs_sum * f64::from(self.count + 2) * 2.0_f64.powi(-62);
+        certify_double_sum(self.sum, self.err, uncertainty)
+    }
+
+    /// Certify `store_double(load(lhs) - self)`.
+    #[inline]
+    pub(super) fn finish_sub_from_double(self, lhs: f64) -> Option<f64> {
+        if !self.ok || !lhs.is_finite() {
+            return None;
+        }
+        if !self.nonzero {
+            if self.sum.to_bits() == 0 {
+                return Some(if lhs == 0. { lhs } else { lhs });
+            }
+            return None;
+        }
+        let (s, s_err) = two_sum(lhs, -self.sum);
+        if !s.is_finite() {
+            return None;
+        }
+        let tail = s_err - self.err;
+        let uncertainty = (self.abs_acc + s.abs()) * 2.0_f64.powi(-61);
+        certify_double_sum(s, tail, uncertainty)
+    }
+
+    /// Certify `store_double(self / load(divisor))`.
+    #[inline]
+    pub(super) fn finish_div_double(self, divisor: f64) -> Option<f64> {
+        if !self.ok || !divisor.is_normal() {
+            return None;
+        }
+        if !self.nonzero {
+            return (self.sum.to_bits() == 0).then(|| 0. / divisor);
+        }
+        let (s, t) = two_sum(self.sum, self.err);
+        let s_exp = s.abs().to_bits() & 0x7ff0_0000_0000_0000;
+        if !(120 << 52..0x7ff0_0000_0000_0000).contains(&s_exp) {
+            return None;
+        }
+        let q = s / divisor;
+        let q_abs_bits = q.abs().to_bits();
+        let q_exp = q_abs_bits & 0x7ff0_0000_0000_0000;
+        if !(64 << 52..0x7ff0_0000_0000_0000).contains(&q_exp) {
+            return None;
+        }
+        let rem = (-q).mul_add(divisor, s);
+        let uncertainty = self.abs_acc * 2.0_f64.powi(-61);
+        let num_err = (rem + t).abs()
+            + (rem.abs() + t.abs()) * 2.0_f64.powi(-51)
+            + uncertainty
+            + 2.0_f64.powi(-1020);
+        let half_ulp = f64::from_bits(q_exp)
+            * if q_abs_bits == q_exp {
+                2.0_f64.powi(-54)
+            } else {
+                2.0_f64.powi(-53)
+            };
+        let bound = divisor.abs() * (half_ulp * (1. - 2.0_f64.powi(-9)));
+        (num_err < bound).then_some(q)
+    }
+
+    /// Certify whether `self < 0` in PC64. Returns `None` if within uncertainty.
+    #[inline]
+    pub(super) fn finish_is_negative(self) -> Option<bool> {
+        if !self.ok {
+            return None;
+        }
+        if !self.nonzero {
+            return Some(false);
+        }
+        let total = self.sum + self.err;
+        if !total.is_finite() {
+            return None;
+        }
+        let margin = self.abs_acc * 2.0_f64.powi(-60);
+        if total < -margin {
+            Some(true)
+        } else if total > margin {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
 /// A binary32 product fits exactly in binary64. FastTwoSum checks whether
 /// the two ordered additions are also exact before using their hardware result.
 #[inline]
@@ -225,7 +498,7 @@ pub(super) fn dot_single_xyz(a: [f32; 3], b: [f32; 3]) -> Extended {
 }
 
 #[inline]
-fn exact_mul_ok(a: f64, b: f64, p: f64) -> bool {
+pub(super) fn exact_mul_ok(a: f64, b: f64, p: f64) -> bool {
     let exp = p.to_bits() & 0x7ff0_0000_0000_0000;
     (60 << 52..0x7ff0_0000_0000_0000).contains(&exp)
         || (a == 0. && b.is_finite())
@@ -233,14 +506,24 @@ fn exact_mul_ok(a: f64, b: f64, p: f64) -> bool {
 }
 
 #[inline]
-fn two_sum(a: f64, b: f64) -> (f64, f64) {
+pub(super) fn two_sum(a: f64, b: f64) -> (f64, f64) {
     let s = a + b;
     let v = s - a;
     (s, (a - (s - v)) + (b - v))
 }
 
 #[inline]
-fn certify_double_sum(sum: f64, tail: f64, uncertainty: f64) -> Option<f64> {
+pub(super) fn certify_single(value: f64, error: f64) -> Option<f32> {
+    if !value.is_finite() || !error.is_finite() {
+        return None;
+    }
+    let lo = (value - error) as f32;
+    let hi = (value + error) as f32;
+    (lo.to_bits() == hi.to_bits()).then_some(lo)
+}
+
+#[inline]
+pub(super) fn certify_double_sum(sum: f64, tail: f64, uncertainty: f64) -> Option<f64> {
     let rounded = sum + tail;
     if !sum.is_normal() || !rounded.is_normal() {
         return None;
@@ -513,11 +796,27 @@ pub(super) fn linear_damping_scale(factor: f64, delta: f64) -> Extended {
     if translation < load(0.25) { load(1.) - translation } else { exp(-translation) }
 }
 
+#[inline]
 pub(super) fn add_scaled_single(value: f32, speed: f32, delta: f64) -> f32 {
     // Gravity and controller axes are commonly zero. A finite zero
     // product needs only its sign, including when the initial speed is -0.
     if speed == 0. && delta.is_finite() && value.is_finite() {
         return value + (speed * delta.signum() as f32);
+    }
+    if value.is_finite() && speed.is_finite() && delta.is_finite() {
+        let s = f64::from(speed);
+        let p = s * delta;
+        if exact_mul_ok(s, delta, p) {
+            let sum = f64::from(value) + p;
+            if sum.is_finite() {
+                let err = (p.abs() + sum.abs()) * 2.0_f64.powi(-50) + f64::MIN_POSITIVE;
+                let lo = (sum - err) as f32;
+                let hi = (sum + err) as f32;
+                if lo.to_bits() == hi.to_bits() {
+                    return lo;
+                }
+            }
+        }
     }
     let product = load_single(speed) * load(delta);
     store_single(load_single(value) + product)
@@ -794,6 +1093,192 @@ mod tests {
                     load(a[0]),
                 ));
                 assert_eq!(got.to_bits(), expected.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn div_to_double_matches_pc64_across_boundaries() {
+        let specials = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            2.0,
+            3.0,
+            7.0,
+            f64::from_bits(1),
+            -f64::from_bits(1),
+            f64::MIN_POSITIVE,
+            f64::MAX,
+            -f64::MAX,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            f64::from_bits(0x3ff0_0000_0000_0001),
+            f64::from_bits(0x3fef_ffff_ffff_ffff),
+        ];
+        for a in specials {
+            for b in specials {
+                let got = div_to_double(a, b);
+                let expected = store_double(load(a) / load(b));
+                if expected.is_nan() {
+                    assert!(got.is_nan());
+                } else {
+                    assert_eq!(got.to_bits(), expected.to_bits(), "{a:?} / {b:?}");
+                }
+            }
+        }
+        let mut word = 0x7a12_c590_e3f1_4b29_u64;
+        let mut next = || {
+            word ^= word << 13;
+            word ^= word >> 7;
+            word ^= word << 17;
+            word
+        };
+        for i in 0..150_000 {
+            let a = f64::from_bits(next());
+            let b = if i % 3 == 0 {
+                f64::from_bits(next())
+            } else if i % 3 == 1 {
+                f64::from_bits(1_f64.to_bits() + (next() & 0x0fff))
+            } else {
+                // Adversarial near-midpoint quotients
+                let q = f64::from_bits(0x3ff0_0000_0000_0001 | ((next() & 0xffff) << 1));
+                let d = f64::from_bits(0x3ff0_0000_0000_0000 | (next() & 0x000f_ffff_ffff_ffff));
+                let num = q.mul_add(d, d * 2.0_f64.powi(-53));
+                let got = div_to_double(num, d);
+                let expected = store_double(load(num) / load(d));
+                assert_eq!(got.to_bits(), expected.to_bits());
+                continue;
+            };
+            let got = div_to_double(a, b);
+            let expected = store_double(load(a) / load(b));
+            if expected.is_nan() {
+                assert!(got.is_nan());
+            } else {
+                assert_eq!(got.to_bits(), expected.to_bits(), "{a:?} / {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn split_extended_matches_pc64_mul_store() {
+        let mut seed = 0xd1b5_4a32_d192_ed03_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let edge_a = [0.0, -0.0, 1.0, -1.0, f64::MIN_POSITIVE, f64::from_bits(1), f64::MAX, f64::INFINITY];
+        for _ in 0..2000 {
+            let d = f64::from_bits(next());
+            let recip = load(1.0) / load(d);
+            let split = SplitExtended::new(recip);
+            for a in edge_a {
+                let got = split.mul_to_double(a);
+                let expected = store_double(mul(load(a), recip));
+                if expected.is_nan() {
+                    assert!(got.is_nan());
+                } else {
+                    assert_eq!(got.to_bits(), expected.to_bits());
+                }
+            }
+            for _ in 0..20 {
+                let a = f64::from_bits(next());
+                let got = split.mul_to_double(a);
+                let expected = store_double(mul(load(a), recip));
+                if expected.is_nan() {
+                    assert!(got.is_nan());
+                } else {
+                    assert_eq!(got.to_bits(), expected.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn certified_dot_matches_pc64_including_cancellation_and_div() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next_bits = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut next_f64 = || {
+            let b = next_bits();
+            let exp = 1023 + ((b >> 55) as i32 - 256);
+            f64::from_bits((b & 0x800f_ffff_ffff_ffff) | ((exp as u64) << 52))
+        };
+        for trial in 0..10_000 {
+            let len = (trial % 32) + 1;
+            let init = if trial % 4 == 0 { 0.0 } else { next_f64() };
+            let mut dot = CertifiedDot::with_initial(init);
+            let mut exact = load(init);
+            for k in 0..len {
+                let a = if k % 3 == 0 { 0.0 } else { next_f64() };
+                let b = if k % 5 == 0 { 0.0 } else { next_f64() };
+                if trial % 2 == 0 {
+                    dot.push(a, b);
+                    if !(a == 0.0 && b.is_finite()) && !(b == 0.0 && a.is_finite()) {
+                        exact = add(exact, mul(load(a), load(b)));
+                    }
+                } else {
+                    dot.push_sub(a, b);
+                    if !(a == 0.0 && b.is_finite()) && !(b == 0.0 && a.is_finite()) {
+                        exact = sub(exact, mul(load(a), load(b)));
+                    }
+                }
+            }
+            if let Some(got) = dot.finish_double() {
+                assert_eq!(got.to_bits(), store_double(exact).to_bits());
+            }
+            let divisor = next_f64();
+            if let Some(got) = dot.finish_div_double(divisor) {
+                assert_eq!(got.to_bits(), store_double(exact / load(divisor)).to_bits());
+            }
+            if let Some(neg) = dot.finish_is_negative() {
+                assert_eq!(neg, exact < load(0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn add_scaled_single_matches_pc64() {
+        let mut seed = 0x5544_3322_1100_aabb_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let specials_f32 = [0.0, -0.0, 1.0, -1.0, f32::MIN_POSITIVE, f32::from_bits(1), f32::MAX, f32::INFINITY, f32::NAN];
+        let specials_f64 = [0.0, -0.0, 1.0, -1.0, 0.015, f64::MIN_POSITIVE, f64::MAX, f64::INFINITY, f64::NAN];
+        for v in specials_f32 {
+            for s in specials_f32 {
+                for d in specials_f64 {
+                    let got = add_scaled_single(v, s, d);
+                    let expected = store_single(load_single(v) + load_single(s) * load(d));
+                    if expected.is_nan() {
+                        assert!(got.is_nan());
+                    } else {
+                        assert_eq!(got.to_bits(), expected.to_bits(), "{v:?} + {s:?} * {d:?}");
+                    }
+                }
+            }
+        }
+        for _ in 0..100_000 {
+            let v = f32::from_bits(next() as u32);
+            let s = f32::from_bits(next() as u32);
+            let d = f64::from_bits(next());
+            let got = add_scaled_single(v, s, d);
+            let expected = store_single(load_single(v) + load_single(s) * load(d));
+            if expected.is_nan() {
+                assert!(got.is_nan());
+            } else {
+                assert_eq!(got.to_bits(), expected.to_bits(), "{v:?} + {s:?} * {d:?}");
             }
         }
     }

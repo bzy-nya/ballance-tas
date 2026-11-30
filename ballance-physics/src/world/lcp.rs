@@ -1,5 +1,8 @@
 //! Feasible principal pivots for coupled unilateral contact constraints.
-use crate::numerics::{Extended, add as wide_add, mul, sub as wide_sub, load, store_double};
+use crate::numerics::{
+    CertifiedDot, Extended, SplitExtended, add as wide_add, div_to_double, load, mul,
+    multiply_to_double, store_double, sub as wide_sub,
+};
 
 mod incremental;
 pub(super) use incremental::Scratch as IncrementalPressureScratch;
@@ -8,11 +11,15 @@ pub(super) use incremental::Scratch as IncrementalPressureScratch;
 // (0x100362f0 and 0x10034104–0x1003410a).
 const MATRIX_EPS: f64 = 1e-9;
 
-/// Contiguous row-major square scratch matrix (zero nested row allocations).
+/// Contiguous row-major square scratch matrix (zero nested row allocations),
+/// with optional CSR nonzero column indices built once per solve.
 #[derive(Default, Debug)]
 pub(super) struct FlatMatrix {
     data: Vec<f64>,
     stride: usize,
+    row_nz_offsets: Vec<usize>,
+    row_nz_cols: Vec<usize>,
+    has_sparsity: bool,
 }
 
 impl FlatMatrix {
@@ -20,6 +27,67 @@ impl FlatMatrix {
         self.stride = n;
         self.data.clear();
         self.data.resize(n * n, 0.0);
+        self.has_sparsity = false;
+    }
+
+    pub(super) fn normalize_and_index(&mut self, scale: SplitExtended) {
+        let n = self.stride;
+        let build = n >= 8;
+        if build {
+            self.row_nz_offsets.clear();
+            self.row_nz_cols.clear();
+            self.row_nz_offsets.reserve(n + 1);
+            self.row_nz_offsets.push(0);
+        }
+        for r in 0..n {
+            let row = &mut self.data[r * n..(r + 1) * n];
+            for (c, v) in row.iter_mut().enumerate() {
+                if *v != 0. {
+                    let scaled = scale.mul_to_double(*v);
+                    *v = scaled;
+                    if build && scaled != 0. {
+                        self.row_nz_cols.push(c);
+                    }
+                }
+            }
+            if build {
+                self.row_nz_offsets.push(self.row_nz_cols.len());
+            }
+        }
+        self.has_sparsity = build;
+    }
+
+    #[cfg(test)]
+    pub(super) fn build_sparsity(&mut self) {
+        let n = self.stride;
+        if n < 8 {
+            self.has_sparsity = false;
+            return;
+        }
+        self.row_nz_offsets.clear();
+        self.row_nz_cols.clear();
+        self.row_nz_offsets.reserve(n + 1);
+        self.row_nz_offsets.push(0);
+        for r in 0..n {
+            let row = &self.data[r * n..(r + 1) * n];
+            for (c, &v) in row.iter().enumerate() {
+                if v != 0.0 {
+                    self.row_nz_cols.push(c);
+                }
+            }
+            self.row_nz_offsets.push(self.row_nz_cols.len());
+        }
+        self.has_sparsity = true;
+    }
+
+    #[inline]
+    pub(super) fn nonzero_cols(&self, row: usize) -> Option<&[usize]> {
+        if !self.has_sparsity {
+            return None;
+        }
+        let start = self.row_nz_offsets[row];
+        let end = self.row_nz_offsets[row + 1];
+        Some(&self.row_nz_cols[start..end])
     }
 
     #[cfg(test)]
@@ -29,17 +97,20 @@ impl FlatMatrix {
         for row in rows {
             data.extend_from_slice(&row[..n]);
         }
-        Self { data, stride: n }
+        let mut m = Self {
+            data,
+            stride: n,
+            row_nz_offsets: Vec::new(),
+            row_nz_cols: Vec::new(),
+            has_sparsity: false,
+        };
+        m.build_sparsity();
+        m
     }
 
     #[inline]
     pub(super) fn rows(&self) -> std::slice::ChunksExact<'_, f64> {
         self.data.chunks_exact(self.stride.max(1))
-    }
-
-    #[inline]
-    pub(super) fn as_mut_slice(&mut self) -> &mut [f64] {
-        &mut self.data
     }
 }
 
@@ -84,6 +155,7 @@ pub(super) struct WarmPressureScratch {
     matrix: Vec<f64>,
     rhs: Vec<f64>,
     result: Vec<f64>,
+    is_active: Vec<bool>,
 }
 
 pub(super) fn warm_pressures<'a>(
@@ -99,9 +171,13 @@ pub(super) fn warm_pressures<'a>(
     // and both vectors (0x10036316–0x10036399).
     let impulses = eliminate_active(a, b, active, MATRIX_EPS, &mut scratch.matrix, &mut scratch.rhs)?;
     let minimum = mul(load(f64::from(0.01_f32)), load(f64::from(gravity)));
+    let n = b.len();
     let result = &mut scratch.result;
-    result.resize(b.len(), 0.);
+    result.resize(n, 0.);
     result.fill(0.);
+    let is_active = &mut scratch.is_active;
+    is_active.resize(n, false);
+    is_active.fill(false);
     for (&index, &impulse) in active.iter().zip(impulses) {
         let inverse_mass = load(f64::from(inverse_mass(index)));
         let velocity_change = mul(mul(inverse_mass, load(impulse_scale)), load(impulse));
@@ -109,34 +185,38 @@ pub(super) fn warm_pressures<'a>(
             return None;
         }
         result[index] = impulse;
+        is_active[index] = true;
     }
     // The native warm solve tolerates an inactive row's residual in
     // proportion to its requested velocity (0x10033d80).
-    for (index, row) in a.rows().enumerate().take(b.len()) {
-        if active.binary_search(&index).is_ok() {
+    for (index, row) in a.rows().enumerate().take(n) {
+        if is_active[index] {
             continue;
         }
-        let response = row.iter().zip(result.iter()).fold(load(0.), |sum, (&coefficient, &impulse)| {
-            accumulate_product(sum, coefficient, impulse)
+        let mut dot = CertifiedDot::new();
+        if let Some(cols) = a.nonzero_cols(index) {
+            for &col in cols {
+                dot.push(row[col], result[col]);
+            }
+        } else {
+            for (&coefficient, &impulse) in row.iter().zip(result.iter()) {
+                dot.push(coefficient, impulse);
+            }
+        }
+        dot.push(b[index].abs(), f64::from(1e-5_f32));
+        dot.add_scalar(-b[index]);
+        let failed = dot.finish_is_negative().unwrap_or_else(|| {
+            let response = row.iter().zip(result.iter()).fold(load(0.), |sum, (&coefficient, &impulse)| {
+                accumulate_product(sum, coefficient, impulse)
+            });
+            let tolerance = mul(load(b[index].abs()), load(f64::from(1e-5_f32)));
+            wide_add(response, tolerance) < load(b[index])
         });
-        let tolerance = mul(load(b[index].abs()), load(f64::from(1e-5_f32)));
-        if wide_add(response, tolerance) < load(b[index]) {
+        if failed {
             return None;
         }
     }
     Some(result)
-}
-
-fn eliminate(
-    a: &FlatMatrix,
-    b: &[f64],
-    active: &[usize],
-    constraint_epsilon: f64,
-) -> Option<Vec<f64>> {
-    let mut matrix = Vec::new();
-    let mut rhs = Vec::new();
-    eliminate_active(a, b, active, constraint_epsilon, &mut matrix, &mut rhs)?;
-    Some(rhs)
 }
 
 fn eliminate_active<'a>(
@@ -183,7 +263,7 @@ fn eliminate_in_place_flat(
         if diagonal.abs() < constraint_epsilon {
             continue;
         }
-        let inv = load(store_double(load(-1.) / load(diagonal)));
+        let inv = div_to_double(-1., diagonal);
         let (processed, remaining) = m.split_at_mut((p + 1) * n);
         let pivot = &processed[p * n + p + 1..(p + 1) * n];
         let desired_pivot = x[p];
@@ -191,9 +271,13 @@ fn eliminate_in_place_flat(
             if row[p].abs() <= constraint_epsilon {
                 continue;
             }
-            let factor = store_double(mul(load(row[p]), inv));
+            let factor = multiply_to_double(row[p], inv);
             let wide_factor = load(factor);
+            let factor_finite = factor.is_finite();
             for (&source, target) in pivot.iter().zip(&mut row[p + 1..n]) {
+                if source == 0. && factor_finite && target.is_finite() && target.to_bits() != (-0.0_f64).to_bits() {
+                    continue;
+                }
                 *target = scaled_entry::<false>(*target, source, factor, wide_factor);
             }
             *desired = scaled_entry::<false>(*desired, desired_pivot, factor, wide_factor);
@@ -201,11 +285,22 @@ fn eliminate_in_place_flat(
     }
     for i in (0..n).rev() {
         let row = &m[i * n..(i + 1) * n];
+        let diag = row[i];
+        if diag.abs() >= constraint_epsilon {
+            let mut dot = CertifiedDot::with_initial(x[i]);
+            for j in (i + 1..n).rev() {
+                dot.push_sub(x[j], row[j]);
+            }
+            if let Some(val) = dot.finish_div_double(diag) {
+                x[i] = val;
+                continue;
+            }
+        }
         let mut rhs = load(x[i]);
         for j in (i + 1..n).rev() {
             rhs = wide_sub(rhs, mul(load(x[j]), load(row[j])));
         }
-        if row[i].abs() < constraint_epsilon {
+        if diag.abs() < constraint_epsilon {
             let residual_limit = mul(load(constraint_epsilon), load(1000.));
             if rhs.abs() < residual_limit {
                 x[i] = 0.;
@@ -213,7 +308,7 @@ fn eliminate_in_place_flat(
                 return None;
             }
         } else {
-            x[i] = store_double(rhs / load(row[i]));
+            x[i] = store_double(rhs / load(diag));
         }
     }
     Some(())
@@ -238,7 +333,7 @@ fn eliminate_in_place<Row: AsRef<[f64]> + AsMut<[f64]>>(
             // (ivp_great_matrix.cxx, Physics_RT 0x10033f80) skips this column.
             continue;
         }
-        let inv = load(store_double(load(-1.) / load(diagonal)));
+        let inv = div_to_double(-1., diagonal);
         let (processed, remaining) = m.split_at_mut(p + 1);
         let pivot = &processed[p].as_ref()[p + 1..n];
         let desired_pivot = x[p];
@@ -247,9 +342,13 @@ fn eliminate_in_place<Row: AsRef<[f64]> + AsMut<[f64]>>(
             if row[p].abs() <= constraint_epsilon {
                 continue;
             }
-            let factor = store_double(mul(load(row[p]), inv));
+            let factor = multiply_to_double(row[p], inv);
             let wide_factor = load(factor);
+            let factor_finite = factor.is_finite();
             for (&source, target) in pivot.iter().zip(&mut row[p + 1..n]) {
+                if source == 0. && factor_finite && target.is_finite() && target.to_bits() != (-0.0_f64).to_bits() {
+                    continue;
+                }
                 *target = scaled_entry::<false>(*target, source, factor, wide_factor);
             }
             *desired = scaled_entry::<false>(*desired, desired_pivot, factor, wide_factor);
@@ -257,11 +356,22 @@ fn eliminate_in_place<Row: AsRef<[f64]> + AsMut<[f64]>>(
     }
     for i in (0..n).rev() {
         let row = m[i].as_ref();
+        let diag = row[i];
+        if diag.abs() >= constraint_epsilon {
+            let mut dot = CertifiedDot::with_initial(x[i]);
+            for j in (i + 1..n).rev() {
+                dot.push_sub(x[j], row[j]);
+            }
+            if let Some(val) = dot.finish_div_double(diag) {
+                x[i] = val;
+                continue;
+            }
+        }
         let mut rhs = load(x[i]);
         for j in (i + 1..n).rev() {
             rhs = wide_sub(rhs, mul(load(x[j]), load(row[j])));
         }
-        if row[i].abs() < constraint_epsilon {
+        if diag.abs() < constraint_epsilon {
             // solve_lower_null_matrix (ivp_great_matrix.cxx, Physics_RT
             // 0x10034030) sets a free component to zero for a consistent row.
             let residual_limit = mul(load(constraint_epsilon), load(1000.));
@@ -271,7 +381,7 @@ fn eliminate_in_place<Row: AsRef<[f64]> + AsMut<[f64]>>(
                 return None;
             }
         } else {
-            x[i] = store_double(rhs / load(row[i]));
+            x[i] = store_double(rhs / load(diag));
         }
     }
     Some(())
