@@ -31,6 +31,24 @@ fn suppress_unchanged_modifiers(
     }
 }
 
+#[derive(Default)]
+pub(super) struct UiDrawCache {
+    style_initialized: bool,
+    overlay_textures: std::collections::HashMap<AssetId<Image>, egui::TextureId>,
+    overlay_labels: std::collections::HashMap<OverlayLabelKey, Option<(std::sync::Arc<egui::Galley>, egui::Pos2)>>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct OverlayLabelKey {
+    text: String,
+    size_bits: u32,
+    bounds_bits: [u32; 4],
+    color: [u8; 4],
+    alignment: u32,
+    wrap: bool,
+    ppp_bits: u32,
+}
+
 pub(super) fn draw<R: ReplaySource>(
     trace: Option<Res<super::trace::Trace>>,
     mut g: NonSendMut<Gui<R>>,
@@ -38,6 +56,7 @@ pub(super) fn draw<R: ReplaySource>(
     adapter: Option<Res<RenderAdapterInfo>>,
     mut images: Option<ResMut<Assets<Image>>>,
     mut frontend: Option<NonSendMut<AppFrontend<R>>>,
+    mut cache: Local<UiDrawCache>,
 ) -> bevy::prelude::Result {
     let _span = trace.as_deref().and_then(|t| t.span("ui"));
     if g.target_id.is_none()
@@ -47,12 +66,15 @@ pub(super) fn draw<R: ReplaySource>(
             Some(contexts.add_image(bevy_egui::EguiTextureHandle::Strong(target.clone())));
     }
     let ctx = contexts.ctx_mut()?.clone();
-    ctx.set_visuals(egui::Visuals::dark());
-    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
-    style.visuals.panel_fill = egui::Color32::from_rgb(19, 25, 34);
-    style.visuals.selection.bg_fill = egui::Color32::from_rgb(24, 96, 96);
-    style.spacing.item_spacing = egui::vec2(8., 8.);
-    ctx.set_style_of(egui::Theme::Dark, style);
+    if !cache.style_initialized {
+        ctx.set_visuals(egui::Visuals::dark());
+        let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
+        style.visuals.panel_fill = egui::Color32::from_rgb(19, 25, 34);
+        style.visuals.selection.bg_fill = egui::Color32::from_rgb(24, 96, 96);
+        style.spacing.item_spacing = egui::vec2(8., 8.);
+        ctx.set_style_of(egui::Theme::Dark, style);
+        cache.style_initialized = true;
+    }
     let mut root = egui::Ui::new(
         ctx.clone(),
         "workspace".into(),
@@ -117,7 +139,14 @@ pub(super) fn draw<R: ReplaySource>(
     {
         if let Some(images) = images.as_deref_mut() {
             let overlays = frontend.0.overlays(&mut g, images);
-            paint_overlays(&root, viewport, g.guest_size, overlays, &mut contexts);
+            paint_overlays(
+                &root,
+                viewport,
+                g.guest_size,
+                overlays,
+                &mut contexts,
+                &mut cache,
+            );
         }
         frontend.0.draw_viewport(&mut root, &mut g);
     }
@@ -131,16 +160,19 @@ fn paint_overlays(
     [width, height]: [f32; 2],
     overlays: Vec<crate::render::overlay::Overlay>,
     contexts: &mut EguiContexts,
+    cache: &mut UiDrawCache,
 ) {
     let painter = root.painter().with_clip_rect(viewport);
     let scale = egui::vec2(viewport.width() / width, viewport.height() / height);
     let color = |[r, g, b, a]: [f32; 4]| egui::Rgba::from_rgba_unmultiplied(r, g, b, a).into();
     let screen_point = |x, y| viewport.min + egui::vec2(x * scale.x, y * scale.y);
     for overlay in overlays {
-        let texture = overlay
-            .image
-            .as_ref()
-            .map(|h| contexts.add_image(bevy_egui::EguiTextureHandle::Weak(h.id())));
+        let texture = overlay.image.as_ref().map(|h| {
+            let asset_id = h.id();
+            *cache.overlay_textures.entry(asset_id).or_insert_with(|| {
+                contexts.add_image(bevy_egui::EguiTextureHandle::Weak(asset_id))
+            })
+        });
         let [x0, y0, x1, y1] = overlay.bounds;
         let rect = egui::Rect::from_min_max(screen_point(x0, y0), screen_point(x1, y1));
         if let Some(texture) = texture {
@@ -151,7 +183,7 @@ fn paint_overlays(
             painter.rect_filled(rect, 0., color(overlay.color));
         }
         if let Some(label) = overlay.text {
-            draw_overlay_label(&painter, rect.intersect(viewport), label, scale.y);
+            draw_overlay_label(&painter, rect.intersect(viewport), label, scale.y, cache);
         }
     }
 }
@@ -161,14 +193,38 @@ fn draw_overlay_label(
     rect: egui::Rect,
     label: crate::render::overlay::Label,
     scale: f32,
+    cache: &mut UiDrawCache,
 ) {
     if !rect.is_positive() {
         return;
     }
     let [r, g, b, a] = label.color;
     let color: egui::Color32 = egui::Rgba::from_rgba_unmultiplied(r, g, b, a).into();
-    if let Some((text, position)) = fit_overlay_label(painter, rect, &label, scale, color) {
-        painter.with_clip_rect(rect).galley(position, text, color);
+    let key = OverlayLabelKey {
+        text: label.text.clone(),
+        size_bits: (label.size * scale).to_bits(),
+        bounds_bits: [
+            rect.min.x.to_bits(),
+            rect.min.y.to_bits(),
+            rect.max.x.to_bits(),
+            rect.max.y.to_bits(),
+        ],
+        color: color.to_array(),
+        alignment: label.alignment,
+        wrap: label.wrap,
+        ppp_bits: painter.ctx().pixels_per_point().to_bits(),
+    };
+    if cache.overlay_labels.len() > 128 {
+        cache.overlay_labels.clear();
+    }
+    let fitted = cache
+        .overlay_labels
+        .entry(key)
+        .or_insert_with(|| fit_overlay_label(painter, rect, &label, scale, color));
+    if let Some((text, position)) = fitted {
+        painter
+            .with_clip_rect(rect)
+            .galley(*position, text.clone(), color);
     }
 }
 

@@ -6,13 +6,13 @@ use ballance_host::scene::SceneContext;
 use bevy::{
     asset::RenderAssetUsages,
     image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor},
-    mesh::Indices,
+    mesh::{Indices, VertexAttributeValues},
     prelude::*,
     render::render_resource::{Extent3d, PrimitiveTopology, TextureDimension, TextureFormat},
 };
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -48,22 +48,127 @@ fn rgba_image([width, height]: [u32; 2], rgba: Vec<u8>, address: ImageAddressMod
     image
 }
 
+const STATIC_BATCH_MIN_PARTS: usize = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SharedMaterialKey {
+    Live {
+        source: u32,
+        prelit: bool,
+    },
+    Authored {
+        resource_ptr: usize,
+        local: u32,
+        prelit: bool,
+    },
+    Default {
+        prelit: bool,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MaterialValueKey {
+    diffuse: [u32; 4],
+    ambient: [u32; 4],
+    specular: [u32; 4],
+    emissive: [u32; 4],
+    settings: [u32; 4],
+    alpha_test: [u32; 4],
+    texture: Option<AssetId<Image>>,
+    alpha_kind: u8,
+    alpha_cutoff: u32,
+    double_sided: bool,
+    blend: Option<[u8; 2]>,
+    depth_write: bool,
+    depth_compare: u8,
+    texture_cutout: bool,
+}
+
+impl MaterialValueKey {
+    fn from_material(m: &FixedMaterial) -> Self {
+        let (alpha_kind, alpha_cutoff) = match m.alpha {
+            AlphaMode::Opaque => (0, 0),
+            AlphaMode::Mask(c) => (1, c.to_bits()),
+            AlphaMode::Blend => (2, 0),
+            AlphaMode::Premultiplied => (3, 0),
+            AlphaMode::AlphaToCoverage => (4, 0),
+            AlphaMode::Add => (5, 0),
+            AlphaMode::Multiply => (6, 0),
+        };
+        Self {
+            diffuse: m.surface.diffuse.to_array().map(f32::to_bits),
+            ambient: m.surface.ambient.to_array().map(f32::to_bits),
+            specular: m.surface.specular.to_array().map(f32::to_bits),
+            emissive: m.surface.emissive.to_array().map(f32::to_bits),
+            settings: m.surface.settings.to_array().map(f32::to_bits),
+            alpha_test: m.surface.alpha_test.to_array(),
+            texture: m.texture.as_ref().map(Handle::id),
+            alpha_kind,
+            alpha_cutoff,
+            double_sided: m.double_sided,
+            blend: m.blend,
+            depth_write: m.depth_write,
+            depth_compare: m.depth_compare,
+            texture_cutout: m.texture_cutout,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct BatchKey {
+    material: MaterialValueKey,
+    has_uv: bool,
+    has_color: bool,
+}
+
+struct StaticBatchMember {
+    object_id: u32,
+    source_mesh: Handle<Mesh>,
+    matrix: [[f32; 4]; 4],
+    live_material_source: Option<u32>,
+}
+
+struct StaticBatch {
+    entity: Entity,
+    mesh: Handle<Mesh>,
+    members: Vec<StaticBatchMember>,
+    dirty: bool,
+}
+
+struct BatchedObject {
+    mesh_id: Option<u32>,
+    matrix: [[f32; 4]; 4],
+    batches: Vec<BatchKey>,
+    partial_unbatched: bool,
+}
+
 #[derive(Component)]
 pub struct GameMesh;
 #[derive(Default)]
 pub struct SceneView {
     mesh_cache: HashMap<(String, u32), Vec<(Handle<Mesh>, Handle<FixedMaterial>)>>,
+    shared_materials: HashMap<SharedMaterialKey, Handle<FixedMaterial>>,
     geometry_cache: HashMap<(usize, u32), CachedGeometry>,
     images: HashMap<(PathBuf, Option<[u8; 3]>, u8, bool), Handle<Image>>,
     movies: HashMap<u32, MovieImage>,
     files: HashMap<String, PathBuf>,
     objects: HashMap<u32, DrawObject>,
+    batched_objects: HashMap<u32, BatchedObject>,
+    static_batches: HashMap<BatchKey, StaticBatch>,
+    dynamic_objects: HashSet<u32>,
+    mesh_owners: HashMap<u32, Vec<u32>>,
     pub warnings: Vec<String>,
     pub triangles: usize,
     pub visible: usize,
     generation: SceneGeneration,
+    live_instance: Option<u64>,
+    last_visual_revision: u64,
+    last_full_revision: u64,
+    dirty_scratch: Vec<u32>,
+    dirty_entities_scratch: Vec<u32>,
     generated: HashMap<u32, CachedGeneratedMesh>,
     live_materials: HashMap<AssetId<FixedMaterial>, LiveMaterial>,
+    live_materials_by_source: HashMap<u32, Vec<AssetId<FixedMaterial>>>,
     frame: u64,
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -123,10 +228,22 @@ pub(crate) struct VisualObject<'a> {
 impl SceneView {
     pub fn drain_entities(&mut self) -> Vec<Entity> {
         self.movies.clear();
-        self.objects
+        self.batched_objects.clear();
+        self.dynamic_objects.clear();
+        self.mesh_owners.clear();
+        self.shared_materials.clear();
+        self.live_materials.clear();
+        self.live_materials_by_source.clear();
+        self.live_instance = None;
+        self.last_visual_revision = 0;
+        self.last_full_revision = 0;
+        let mut entities: Vec<Entity> = self
+            .objects
             .drain()
             .flat_map(|(_, object)| object.entities)
-            .collect()
+            .collect();
+        entities.extend(self.static_batches.drain().map(|(_, batch)| batch.entity));
+        entities
     }
     pub fn new(root: &Path) -> Result<Self> {
         fn collect(root: &Path, dir: &Path, files: &mut HashMap<String, PathBuf>) -> Result<()> {
@@ -422,9 +539,9 @@ impl SceneView {
                 meshes.add(mesh)
             };
             geometry.push(mesh.clone());
-            let mut material = FixedMaterial::default();
+            let prelit = data.flags & 0x80 != 0;
             let mut live_id = None;
-            material.surface.settings.y = f32::from(data.flags & 0x80 != 0);
+            let mut authored_mat: Option<(&SceneResource, u32)> = None;
             if let Some(id) = data.materials.get(slot as usize).copied().flatten() {
                 let (material_source, id) = if let Some(g) = generated {
                     let Some(binding) = g.materials.get(id as usize).and_then(Option::as_ref)
@@ -446,8 +563,28 @@ impl SceneView {
                             .map(|r| (r.source.as_ref(), o.local))
                     })
                     .unwrap_or((material_source, id));
-                if let Some(m) = material_source.material(id) {
-                    material = FixedMaterial::authored(m, data.flags & 0x80 != 0);
+                authored_mat = Some((material_source, id));
+            }
+            let shared_key = if let Some(source) = live_id {
+                SharedMaterialKey::Live { source, prelit }
+            } else if let Some((material_source, id)) = authored_mat {
+                SharedMaterialKey::Authored {
+                    resource_ptr: material_source as *const SceneResource as usize,
+                    local: id,
+                    prelit,
+                }
+            } else {
+                SharedMaterialKey::Default { prelit }
+            };
+            let handle = if let Some(existing) = self.shared_materials.get(&shared_key) {
+                existing.clone()
+            } else {
+                let mut material = FixedMaterial::default();
+                material.surface.settings.y = f32::from(prelit);
+                if let Some((material_source, id)) = authored_mat
+                    && let Some(m) = material_source.material(id)
+                {
+                    material = FixedMaterial::authored(m, prelit);
                     let address = match m.modes >> 28 {
                         2 => ImageAddressMode::MirrorRepeat,
                         3 | 4 => ImageAddressMode::ClampToEdge,
@@ -462,18 +599,20 @@ impl SceneView {
                             .is_some_and(|t| t.transparent_color.is_some()),
                     );
                 }
-            }
-            let handle = materials.add(material.clone());
-            if let Some(source) = live_id {
-                self.live_materials.insert(
-                    handle.id(),
-                    LiveMaterial {
-                        source,
-                        base: material,
-                        state: DrawState::default(),
-                    },
-                );
-            }
+                let handle = materials.add(material.clone());
+                self.shared_materials.insert(shared_key, handle.clone());
+                if let Some(source) = live_id {
+                    self.register_live_material(
+                        handle.id(),
+                        LiveMaterial {
+                            source,
+                            base: material,
+                            state: DrawState::default(),
+                        },
+                    );
+                }
+                handle
+            };
             parts.push((mesh, handle));
         }
         if generated.is_none() {
@@ -487,6 +626,804 @@ impl SceneView {
         self.mesh_cache.insert(key, parts.clone());
         parts
     }
+    fn register_live_material(&mut self, id: AssetId<FixedMaterial>, binding: LiveMaterial) {
+        let source = binding.source;
+        self.live_materials.insert(id, binding);
+        let list = self.live_materials_by_source.entry(source).or_default();
+        if !list.contains(&id) {
+            list.push(id);
+        }
+    }
+
+    fn reset_generation(&mut self, generation: SceneGeneration, commands: &mut Commands) {
+        self.mesh_cache.clear();
+        self.shared_materials.clear();
+        self.live_materials.clear();
+        self.live_materials_by_source.clear();
+        self.triangles = 0;
+        self.visible = 0;
+        self.generated.clear();
+        self.batched_objects.clear();
+        self.dynamic_objects.clear();
+        self.mesh_owners.clear();
+        self.live_instance = None;
+        self.last_visual_revision = 0;
+        self.last_full_revision = 0;
+        for (_, draw) in self.objects.drain() {
+            for entity in draw.entities {
+                commands.entity(entity).despawn();
+            }
+        }
+        for (_, batch) in self.static_batches.drain() {
+            commands.entity(batch.entity).despawn();
+        }
+        self.generation = generation;
+    }
+
+    fn clear_batches_only(&mut self, commands: &mut Commands) {
+        self.batched_objects.clear();
+        for (_, batch) in self.static_batches.drain() {
+            commands.entity(batch.entity).despawn();
+        }
+    }
+
+    fn build_live_visual_object<'a>(
+        scene: &'a SceneContext,
+        id: u32,
+        skies: &mut Vec<u32>,
+    ) -> Option<VisualObject<'a>> {
+        let object = scene.object(id).ok()?;
+        // TT Sky is drawn with its own projection and depth pass.
+        if object.properties.contains_key("sky_distortion") {
+            if !skies.contains(&id) {
+                skies.push(id);
+            }
+            return None;
+        }
+        let matrix = object.matrix?;
+        let mesh = scene.object(object.current_mesh?).ok()?;
+        let source = &scene.resources.get(&mesh.resource)?.source;
+        let generated = scene
+            .generated_meshes
+            .get(&mesh.id)
+            .map(|(mesh, map)| GeneratedMesh {
+                mesh,
+                materials: map
+                    .iter()
+                    .map(|id| {
+                        let material = scene.object(*id).ok()?;
+                        Some(MaterialBinding {
+                            source: scene.resources.get(&material.resource)?.source.clone(),
+                            local: material.local,
+                            global: *id,
+                        })
+                    })
+                    .collect(),
+            });
+        let (resource, mesh_id) = if generated.is_some() {
+            (format!("procedural:{}", mesh.id).into(), mesh.id)
+        } else {
+            (Cow::Borrowed(mesh.resource.as_str()), mesh.local)
+        };
+        Some(VisualObject {
+            id,
+            resource,
+            source,
+            mesh: Some(mesh_id),
+            generated,
+            matrix,
+            // A hidden parent does not hide a child the game explicitly showed.
+            hidden: object.hidden,
+            state: DrawState::read(&object.properties),
+        })
+    }
+
+    fn sync_generated_mesh(
+        &mut self,
+        object: &VisualObject<'_>,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+    ) {
+        let Some(g) = &object.generated else {
+            return;
+        };
+        let changed = self.generated.get(&object.id).is_none_or(|old| {
+            &old.mesh != g.mesh
+                || old
+                    .materials
+                    .iter()
+                    .copied()
+                    .ne(g.materials.iter().map(|m| m.as_ref().map(|m| m.global)))
+        });
+        if !changed {
+            return;
+        }
+        let compatible = self.generated.get(&object.id).is_some_and(|old| {
+            old.mesh.flags == g.mesh.flags
+                && old.mesh.positions.len() == g.mesh.positions.len()
+                && old.mesh.triangles == g.mesh.triangles
+                && old.mesh.materials == g.mesh.materials
+                && old.mesh.material_indices == g.mesh.material_indices
+                && old
+                    .materials
+                    .iter()
+                    .copied()
+                    .eq(g.materials.iter().map(|m| m.as_ref().map(|m| m.global)))
+        });
+        let key = object.mesh.map(|id| (object.resource.to_string(), id));
+        if compatible
+            && key
+                .as_ref()
+                .is_some_and(|key| self.mesh_cache.contains_key(key))
+        {
+            for (handle, _) in &self.mesh_cache[key.as_ref().unwrap()] {
+                if let Some(mut mesh) = meshes.get_mut(handle) {
+                    mesh.insert_attribute(
+                        Mesh::ATTRIBUTE_POSITION,
+                        g.mesh
+                            .positions
+                            .iter()
+                            .map(|p| [p[0], p[1], -p[2]])
+                            .collect::<Vec<_>>(),
+                    );
+                    if g.mesh.uvs.len() == g.mesh.positions.len() {
+                        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, g.mesh.uvs.clone());
+                    }
+                    if !g.mesh.normals.is_empty() {
+                        mesh.insert_attribute(
+                            Mesh::ATTRIBUTE_NORMAL,
+                            g.mesh
+                                .normals
+                                .iter()
+                                .map(|p| [p[0], p[1], -p[2]])
+                                .collect::<Vec<_>>(),
+                        );
+                    }
+                    if g.mesh.flags & 0x80 != 0 && g.mesh.colors.len() == g.mesh.positions.len() {
+                        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, g.mesh.colors.clone());
+                    }
+                }
+            }
+        } else {
+            if let Some(draw) = self.objects.remove(&object.id) {
+                if !draw.pose.1 {
+                    self.visible = self.visible.saturating_sub(1);
+                }
+                for entity in draw.entities {
+                    commands.entity(entity).despawn();
+                }
+            }
+            if let Some(key) = key {
+                self.mesh_cache.remove(&key);
+            }
+        }
+        self.generated.insert(
+            object.id,
+            CachedGeneratedMesh {
+                mesh: g.mesh.clone(),
+                materials: g
+                    .materials
+                    .iter()
+                    .map(|m| m.as_ref().map(|m| m.global))
+                    .collect(),
+            },
+        );
+    }
+
+    fn upsert_draw_object(
+        &mut self,
+        object: VisualObject<'_>,
+        live: Option<&SceneContext>,
+        frame: u64,
+        track_visible_delta: bool,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        materials: &mut Assets<FixedMaterial>,
+        images: &mut Assets<Image>,
+    ) {
+        self.sync_generated_mesh(&object, commands, meshes);
+        let visibility = if object.hidden {
+            Visibility::Hidden
+        } else {
+            if !track_visible_delta {
+                self.visible += 1;
+            }
+            Visibility::Visible
+        };
+        let pose = (object.matrix, object.hidden);
+        if let Some(draw) = self.objects.get_mut(&object.id)
+            && draw.mesh == object.mesh
+        {
+            let was_hidden = draw.pose.1;
+            draw.frame = frame;
+            if draw.state != object.state
+                && let Some(mesh) = object.mesh
+                && let Some(base) = self.mesh_cache.get(&(object.resource.to_string(), mesh))
+            {
+                let mut new_live_bindings = Vec::new();
+                for ((handle, (_, base)), &entity) in
+                    draw.materials.iter_mut().zip(base).zip(&draw.entities)
+                {
+                    let mut next = materials.get(base).unwrap().clone();
+                    object.state.apply(&mut next);
+                    if handle == base {
+                        // Keep a stable draw entity and private material through fades.
+                        *handle = materials.add(next);
+                        if let Some(mut binding) = self.live_materials.get(&base.id()).cloned() {
+                            binding.state = object.state;
+                            new_live_bindings.push((handle.id(), binding));
+                        }
+                        commands
+                            .entity(entity)
+                            .insert(MeshMaterial3d(handle.clone()));
+                    } else {
+                        if materials.get(handle.id()).is_some_and(|old| *old != next) {
+                            *materials.get_mut(handle.id()).unwrap() = next;
+                        }
+                        if let Some(binding) = self.live_materials.get_mut(&handle.id()) {
+                            binding.state = object.state;
+                        }
+                    }
+                }
+                for (id, binding) in new_live_bindings {
+                    self.register_live_material(id, binding);
+                }
+            }
+            let draw = self.objects.get_mut(&object.id).unwrap();
+            draw.state = object.state;
+            if draw.pose != pose {
+                let transform = transform(object.matrix);
+                for &entity in &draw.entities {
+                    commands.entity(entity).insert((transform, visibility));
+                }
+                draw.pose = pose;
+                if track_visible_delta && was_hidden != object.hidden {
+                    if object.hidden {
+                        self.visible = self.visible.saturating_sub(1);
+                    } else {
+                        self.visible += 1;
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(previous) = self.objects.remove(&object.id) {
+            if track_visible_delta && !previous.pose.1 {
+                self.visible = self.visible.saturating_sub(1);
+            }
+            for entity in previous.entities {
+                commands.entity(entity).despawn();
+            }
+        }
+        let mut draw = DrawObject {
+            mesh: object.mesh,
+            entities: Vec::new(),
+            materials: Vec::new(),
+            pose,
+            state: object.state,
+            frame,
+        };
+        if let Some(mesh) = object.mesh {
+            let transform = transform(object.matrix);
+            for (mesh, material) in self.parts(
+                &object.resource,
+                object.source,
+                mesh,
+                object.generated.as_ref(),
+                live,
+                meshes,
+                materials,
+                images,
+            ) {
+                let material = if object.state != DrawState::default() {
+                    let mut value = materials.get(&material).unwrap().clone();
+                    object.state.apply(&mut value);
+                    let handle = materials.add(value);
+                    if let Some(mut binding) = self.live_materials.get(&material.id()).cloned() {
+                        binding.state = object.state;
+                        self.register_live_material(handle.id(), binding);
+                    }
+                    handle
+                } else {
+                    material
+                };
+                draw.materials.push(material.clone());
+                draw.entities.push(
+                    commands
+                        .spawn((
+                            GameMesh,
+                            Mesh3d(mesh),
+                            MeshMaterial3d(material),
+                            transform,
+                            visibility,
+                        ))
+                        .id(),
+                );
+            }
+        }
+        if track_visible_delta && !object.hidden {
+            self.visible += 1;
+        }
+        self.objects.insert(object.id, draw);
+    }
+
+    fn demote_batched_object(&mut self, object_id: u32, commands: &mut Commands) -> bool {
+        let Some(batched) = self.batched_objects.remove(&object_id) else {
+            return false;
+        };
+        self.dynamic_objects.insert(object_id);
+        if batched.partial_unbatched {
+            if let Some(partial) = self.objects.remove(&object_id) {
+                for entity in partial.entities {
+                    commands.entity(entity).despawn();
+                }
+            }
+        }
+        self.visible = self.visible.saturating_sub(1);
+        for key in batched.batches {
+            if let Some(batch) = self.static_batches.get_mut(&key) {
+                let before = batch.members.len();
+                batch.members.retain(|m| m.object_id != object_id);
+                if batch.members.len() != before {
+                    batch.dirty = true;
+                }
+            }
+        }
+        true
+    }
+
+    fn rebuild_dirty_batches(&mut self, commands: &mut Commands, meshes: &mut Assets<Mesh>) {
+        let mut empty_keys = Vec::new();
+        for (&key, batch) in &mut self.static_batches {
+            if !batch.dirty {
+                continue;
+            }
+            batch.dirty = false;
+            if batch.members.is_empty() {
+                commands.entity(batch.entity).despawn();
+                empty_keys.push(key);
+            } else {
+                let combined = build_batched_mesh(&batch.members, key.has_uv, key.has_color, meshes);
+                if let Some(mut current) = meshes.get_mut(&batch.mesh) {
+                    *current = combined;
+                }
+            }
+        }
+        for key in empty_keys {
+            self.static_batches.remove(&key);
+        }
+    }
+
+    fn update_live_material_entry(
+        id: AssetId<FixedMaterial>,
+        binding: &LiveMaterial,
+        scene: &SceneContext,
+        materials: &mut Assets<FixedMaterial>,
+    ) -> Option<bool> {
+        let current = materials.get(id)?;
+        let Ok(object) = scene.object(binding.source) else {
+            return Some(false);
+        };
+        // The base already contains the authored blend and color key.
+        if object.properties.is_empty()
+            && binding.state == DrawState::default()
+            && *current == binding.base
+        {
+            return Some(false);
+        }
+        let mut next = binding.base.clone();
+        next.properties(&object.properties);
+        binding.state.apply(&mut next);
+        next.color_key(next.texture_cutout);
+        if *current != next {
+            *materials.get_mut(id).unwrap() = next;
+            return Some(true);
+        }
+        Some(false)
+    }
+
+    fn sync_all_live_materials(&mut self, scene: &SceneContext, materials: &mut Assets<FixedMaterial>) {
+        let mut removed = Vec::new();
+        for (&id, binding) in &self.live_materials {
+            if Self::update_live_material_entry(id, binding, scene, materials).is_none() {
+                removed.push((id, binding.source));
+            }
+        }
+        for (id, source) in removed {
+            self.live_materials.remove(&id);
+            if let Some(list) = self.live_materials_by_source.get_mut(&source) {
+                list.retain(|&entry| entry != id);
+            }
+        }
+    }
+
+    pub(crate) fn sync_live(
+        &mut self,
+        generation: SceneGeneration,
+        scene: &SceneContext,
+        entity_ids: &[u32],
+        skies: &mut Vec<u32>,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        materials: &mut Assets<FixedMaterial>,
+        images: &mut Assets<Image>,
+    ) {
+        let instance_id = scene.visual_instance_id();
+        let visual_rev = scene.visual_revision();
+        let full_rev = scene.visual_full_revision();
+
+        if self.generation == generation
+            && self.live_instance == Some(instance_id)
+            && self.last_full_revision == full_rev
+        {
+            if self.last_visual_revision == visual_rev {
+                return;
+            }
+            // Fast path: incremental dirty-list update.
+            let mut dirty_ids = std::mem::take(&mut self.dirty_scratch);
+            dirty_ids.clear();
+            dirty_ids.extend(scene.visual_dirty_since(self.last_visual_revision));
+            dirty_ids.sort_unstable();
+            dirty_ids.dedup();
+
+            let mut dirty_entities = std::mem::take(&mut self.dirty_entities_scratch);
+            dirty_entities.clear();
+            let mut demote_material_sources = Vec::new();
+
+            for &id in &dirty_ids {
+                if let Some(mat_ids) = self.live_materials_by_source.get(&id).cloned() {
+                    let mut any_changed = false;
+                    for mat_id in mat_ids {
+                        if let Some(binding) = self.live_materials.get(&mat_id)
+                            && Self::update_live_material_entry(mat_id, binding, scene, materials)
+                                == Some(true)
+                        {
+                            any_changed = true;
+                        }
+                    }
+                    if any_changed {
+                        demote_material_sources.push(id);
+                    }
+                }
+                if let Some(owners) = self.mesh_owners.get(&id) {
+                    dirty_entities.extend_from_slice(owners);
+                }
+                if self.objects.contains_key(&id)
+                    || self.batched_objects.contains_key(&id)
+                    || scene.object(id).is_ok_and(|o| o.matrix.is_some())
+                {
+                    dirty_entities.push(id);
+                }
+            }
+            for source_id in demote_material_sources {
+                let affected_objects: Vec<u32> = self
+                    .static_batches
+                    .values()
+                    .flat_map(|b| b.members.iter())
+                    .filter(|m| m.live_material_source == Some(source_id))
+                    .map(|m| m.object_id)
+                    .collect();
+                for obj_id in affected_objects {
+                    if self.demote_batched_object(obj_id, commands) {
+                        dirty_entities.push(obj_id);
+                    }
+                }
+            }
+            dirty_entities.sort_unstable();
+            dirty_entities.dedup();
+
+            let frame = self.frame;
+            for &id in &dirty_entities {
+                let maybe_obj = Self::build_live_visual_object(scene, id, skies);
+                let Some(object) = maybe_obj else {
+                    self.demote_batched_object(id, commands);
+                    if let Some(draw) = self.objects.remove(&id) {
+                        if !draw.pose.1 {
+                            self.visible = self.visible.saturating_sub(1);
+                        }
+                        for entity in draw.entities {
+                            commands.entity(entity).despawn();
+                        }
+                    }
+                    continue;
+                };
+                if let Some(batched) = self.batched_objects.get(&id) {
+                    let unchanged = !object.hidden
+                        && object.generated.is_none()
+                        && object.state == DrawState::default()
+                        && batched.mesh_id == object.mesh
+                        && batched.matrix == object.matrix;
+                    if unchanged {
+                        continue;
+                    }
+                    self.demote_batched_object(id, commands);
+                }
+                self.upsert_draw_object(
+                    object,
+                    Some(scene),
+                    frame,
+                    true,
+                    commands,
+                    meshes,
+                    materials,
+                    images,
+                );
+            }
+            self.rebuild_dirty_batches(commands, meshes);
+            self.dirty_scratch = dirty_ids;
+            self.dirty_entities_scratch = dirty_entities;
+            self.last_visual_revision = visual_rev;
+            return;
+        }
+
+        // Full sync path (new generation or structural scene change).
+        if self.generation != generation {
+            self.reset_generation(generation, commands);
+        } else {
+            self.clear_batches_only(commands);
+            self.mesh_owners.clear();
+        }
+        self.frame = self.frame.wrapping_add(1);
+        let frame = self.frame;
+        self.visible = 0;
+
+        // First collect live visual objects and prepare their parts/materials.
+        struct BatchCandidate {
+            object_id: u32,
+            mesh_id: Option<u32>,
+            matrix: [[f32; 4]; 4],
+            parts: Vec<(Option<BatchKey>, Handle<Mesh>, Handle<FixedMaterial>, Option<u32>)>,
+        }
+        let mut batch_counts: HashMap<BatchKey, usize> = HashMap::new();
+        let mut candidates: Vec<BatchCandidate> = Vec::new();
+        let mut unbatched_ids: Vec<u32> = Vec::new();
+
+        for &id in entity_ids {
+            if let Ok(obj) = scene.object(id)
+                && let Some(mesh_obj_id) = obj.current_mesh
+            {
+                self.mesh_owners.entry(mesh_obj_id).or_default().push(id);
+            }
+            let Some(object) = Self::build_live_visual_object(scene, id, skies) else {
+                continue;
+            };
+            // Check eligibility for static batching.
+            let det = transform(object.matrix).to_matrix().determinant();
+            let eligible = !object.hidden
+                && object.generated.is_none()
+                && object.state == DrawState::default()
+                && !self.dynamic_objects.contains(&object.id)
+                && object.mesh.is_some()
+                && det.abs() > 1e-12;
+            if !eligible {
+                self.upsert_draw_object(
+                    object,
+                    Some(scene),
+                    frame,
+                    false,
+                    commands,
+                    meshes,
+                    materials,
+                    images,
+                );
+                continue;
+            }
+            let mesh_id = object.mesh.unwrap();
+            let parts = self.parts(
+                &object.resource,
+                object.source,
+                mesh_id,
+                None,
+                Some(scene),
+                meshes,
+                materials,
+                images,
+            );
+            // Apply live material properties before checking AlphaMode::Blend!
+            let mut part_keys = Vec::with_capacity(parts.len());
+            let mut any_batchable = false;
+            for (mesh_handle, mat_handle) in parts {
+                let live_source = self.live_materials.get(&mat_handle.id()).map(|b| b.source);
+                if let Some(binding) = self.live_materials.get(&mat_handle.id()) {
+                    let _ = Self::update_live_material_entry(
+                        mat_handle.id(),
+                        binding,
+                        scene,
+                        materials,
+                    );
+                }
+                let mat_val_key = materials.get(&mat_handle).and_then(|m| {
+                    (!matches!(m.alpha, AlphaMode::Blend)).then(|| MaterialValueKey::from_material(m))
+                });
+                let mesh_layout = meshes.get(&mesh_handle).and_then(|m| {
+                    if !matches!(m.indices(), Some(Indices::U32(_)))
+                        || m.attribute(Mesh::ATTRIBUTE_POSITION).is_none()
+                        || m.attribute(Mesh::ATTRIBUTE_NORMAL).is_none()
+                    {
+                        return None;
+                    }
+                    Some((
+                        m.attribute(Mesh::ATTRIBUTE_UV_0).is_some(),
+                        m.attribute(Mesh::ATTRIBUTE_COLOR).is_some(),
+                    ))
+                });
+                let key = match (mat_val_key, mesh_layout) {
+                    (Some(mat_key), Some((has_uv, has_color))) => {
+                        any_batchable = true;
+                        let key = BatchKey {
+                            material: mat_key,
+                            has_uv,
+                            has_color,
+                        };
+                        *batch_counts.entry(key).or_default() += 1;
+                        Some(key)
+                    }
+                    _ => None,
+                };
+                part_keys.push((key, mesh_handle, mat_handle, live_source));
+            }
+            if any_batchable {
+                candidates.push(BatchCandidate {
+                    object_id: object.id,
+                    mesh_id: object.mesh,
+                    matrix: object.matrix,
+                    parts: part_keys,
+                });
+            } else {
+                self.upsert_draw_object(
+                    object,
+                    Some(scene),
+                    frame,
+                    false,
+                    commands,
+                    meshes,
+                    materials,
+                    images,
+                );
+            }
+        }
+
+        // Per-part static batching: every part whose BatchKey has >= STATIC_BATCH_MIN_PARTS
+        // instances merges into a shared world-space mesh; remaining unique/blend parts spawn normally.
+        let mut grouped: HashMap<BatchKey, (Handle<FixedMaterial>, Vec<StaticBatchMember>)> =
+            HashMap::new();
+        for candidate in candidates {
+            let any_batched = candidate.parts.iter().any(|(k, _, _, _)| {
+                k.is_some_and(|key| {
+                    batch_counts.get(&key).copied().unwrap_or(0) >= STATIC_BATCH_MIN_PARTS
+                })
+            });
+            if !any_batched {
+                unbatched_ids.push(candidate.object_id);
+                continue;
+            }
+            // Despawn any previous individual entity for this object.
+            if let Some(previous) = self.objects.remove(&candidate.object_id) {
+                for entity in previous.entities {
+                    commands.entity(entity).despawn();
+                }
+            }
+            let mut batches = Vec::new();
+            let mut leftover_entities = Vec::new();
+            let mut leftover_materials = Vec::new();
+            let obj_transform = transform(candidate.matrix);
+            for (opt_key, source_mesh, mat_handle, live_material_source) in candidate.parts {
+                if let Some(key) = opt_key
+                    && batch_counts.get(&key).copied().unwrap_or(0) >= STATIC_BATCH_MIN_PARTS
+                {
+                    if !batches.contains(&key) {
+                        batches.push(key);
+                    }
+                    grouped
+                        .entry(key)
+                        .or_insert_with(|| {
+                            // Clone a dedicated immutable FixedMaterial for this static batch so
+                            // mutating any single live_id material never affects other batched objects.
+                            let batch_mat = materials
+                                .get(&mat_handle)
+                                .cloned()
+                                .map(|m| materials.add(m))
+                                .unwrap_or(mat_handle);
+                            (batch_mat, Vec::new())
+                        })
+                        .1
+                        .push(StaticBatchMember {
+                            object_id: candidate.object_id,
+                            source_mesh,
+                            matrix: candidate.matrix,
+                            live_material_source,
+                        });
+                } else {
+                    leftover_materials.push(mat_handle.clone());
+                    leftover_entities.push(
+                        commands
+                            .spawn((
+                                GameMesh,
+                                Mesh3d(source_mesh),
+                                MeshMaterial3d(mat_handle),
+                                obj_transform,
+                                Visibility::Visible,
+                            ))
+                            .id(),
+                    );
+                }
+            }
+            let partial_unbatched = !leftover_entities.is_empty();
+            if partial_unbatched {
+                self.objects.insert(
+                    candidate.object_id,
+                    DrawObject {
+                        mesh: candidate.mesh_id,
+                        entities: leftover_entities,
+                        materials: leftover_materials,
+                        pose: (candidate.matrix, false),
+                        state: DrawState::default(),
+                        frame,
+                    },
+                );
+            }
+            self.batched_objects.insert(
+                candidate.object_id,
+                BatchedObject {
+                    mesh_id: candidate.mesh_id,
+                    matrix: candidate.matrix,
+                    batches,
+                    partial_unbatched,
+                },
+            );
+            self.visible += 1;
+        }
+        for id in unbatched_ids {
+            if let Some(object) = Self::build_live_visual_object(scene, id, skies) {
+                self.upsert_draw_object(
+                    object,
+                    Some(scene),
+                    frame,
+                    false,
+                    commands,
+                    meshes,
+                    materials,
+                    images,
+                );
+            }
+        }
+        for (key, (material, members)) in grouped {
+            let combined = build_batched_mesh(&members, key.has_uv, key.has_color, meshes);
+            let mesh = meshes.add(combined);
+            let entity = commands
+                .spawn((
+                    GameMesh,
+                    Mesh3d(mesh.clone()),
+                    MeshMaterial3d(material.clone()),
+                    Transform::IDENTITY,
+                    Visibility::Visible,
+                ))
+                .id();
+            self.static_batches.insert(
+                key,
+                StaticBatch {
+                    entity,
+                    mesh,
+                    members,
+                    dirty: false,
+                },
+            );
+        }
+        self.objects.retain(|_, draw| {
+            if draw.frame == frame {
+                return true;
+            }
+            for &entity in &draw.entities {
+                commands.entity(entity).despawn();
+            }
+            false
+        });
+        self.sync_all_live_materials(scene, materials);
+        self.live_instance = Some(instance_id);
+        self.last_visual_revision = visual_rev;
+        self.last_full_revision = full_rev;
+    }
+
     pub(crate) fn sync<'a>(
         &mut self,
         generation: SceneGeneration,
@@ -498,209 +1435,25 @@ impl SceneView {
         images: &mut Assets<Image>,
     ) {
         if self.generation != generation {
-            self.mesh_cache.clear();
-            self.live_materials.clear();
-            self.triangles = 0;
-            self.generated.clear();
-            for (_, draw) in self.objects.drain() {
-                for entity in draw.entities {
-                    commands.entity(entity).despawn();
-                }
-            }
-            self.generation = generation;
+            self.reset_generation(generation, commands);
+        } else if !self.static_batches.is_empty() {
+            self.clear_batches_only(commands);
         }
+        self.live_instance = None;
         self.frame = self.frame.wrapping_add(1);
         let frame = self.frame;
         self.visible = 0;
         for object in objects {
-            if let Some(g) = &object.generated {
-                let changed = self.generated.get(&object.id).is_none_or(|old| {
-                    &old.mesh != g.mesh
-                        || old
-                            .materials
-                            .iter()
-                            .copied()
-                            .ne(g.materials.iter().map(|m| m.as_ref().map(|m| m.global)))
-                });
-                if changed {
-                    let compatible = self.generated.get(&object.id).is_some_and(|old| {
-                        old.mesh.flags == g.mesh.flags
-                            && old.mesh.positions.len() == g.mesh.positions.len()
-                            && old.mesh.triangles == g.mesh.triangles
-                            && old.mesh.materials == g.mesh.materials
-                            && old.mesh.material_indices == g.mesh.material_indices
-                            && old
-                                .materials
-                                .iter()
-                                .copied()
-                                .eq(g.materials.iter().map(|m| m.as_ref().map(|m| m.global)))
-                    });
-                    let key = object.mesh.map(|id| (object.resource.to_string(), id));
-                    if compatible
-                        && key
-                            .as_ref()
-                            .is_some_and(|key| self.mesh_cache.contains_key(key))
-                    {
-                        for (handle, _) in &self.mesh_cache[key.as_ref().unwrap()] {
-                            if let Some(mut mesh) = meshes.get_mut(handle) {
-                                mesh.insert_attribute(
-                                    Mesh::ATTRIBUTE_POSITION,
-                                    g.mesh
-                                        .positions
-                                        .iter()
-                                        .map(|p| [p[0], p[1], -p[2]])
-                                        .collect::<Vec<_>>(),
-                                );
-                                if g.mesh.uvs.len() == g.mesh.positions.len() {
-                                    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, g.mesh.uvs.clone());
-                                }
-                                if !g.mesh.normals.is_empty() {
-                                    mesh.insert_attribute(
-                                        Mesh::ATTRIBUTE_NORMAL,
-                                        g.mesh
-                                            .normals
-                                            .iter()
-                                            .map(|p| [p[0], p[1], -p[2]])
-                                            .collect::<Vec<_>>(),
-                                    );
-                                }
-                                if g.mesh.flags & 0x80 != 0
-                                    && g.mesh.colors.len() == g.mesh.positions.len()
-                                {
-                                    mesh.insert_attribute(
-                                        Mesh::ATTRIBUTE_COLOR,
-                                        g.mesh.colors.clone(),
-                                    );
-                                }
-                            }
-                        }
-                    } else {
-                        if let Some(draw) = self.objects.remove(&object.id) {
-                            for entity in draw.entities {
-                                commands.entity(entity).despawn();
-                            }
-                        }
-                        if let Some(key) = key {
-                            self.mesh_cache.remove(&key);
-                        }
-                    }
-                    self.generated.insert(
-                        object.id,
-                        CachedGeneratedMesh {
-                            mesh: g.mesh.clone(),
-                            materials: g
-                                .materials
-                                .iter()
-                                .map(|m| m.as_ref().map(|m| m.global))
-                                .collect(),
-                        },
-                    );
-                }
-            }
-            let visibility = if object.hidden {
-                Visibility::Hidden
-            } else {
-                self.visible += 1;
-                Visibility::Visible
-            };
-            let pose = (object.matrix, object.hidden);
-            if let Some(draw) = self.objects.get_mut(&object.id)
-                && draw.mesh == object.mesh
-            {
-                draw.frame = frame;
-                if draw.state != object.state
-                    && let Some(mesh) = object.mesh
-                    && let Some(base) = self.mesh_cache.get(&(object.resource.to_string(), mesh))
-                {
-                    for ((handle, (_, base)), &entity) in
-                        draw.materials.iter_mut().zip(base).zip(&draw.entities)
-                    {
-                        let mut next = materials.get(base).unwrap().clone();
-                        object.state.apply(&mut next);
-                        if handle == base {
-                            // Keep a stable draw entity and private material through fades.
-                            *handle = materials.add(next);
-                            if let Some(mut binding) = self.live_materials.get(&base.id()).cloned()
-                            {
-                                binding.state = object.state;
-                                self.live_materials.insert(handle.id(), binding);
-                            }
-                            commands
-                                .entity(entity)
-                                .insert(MeshMaterial3d(handle.clone()));
-                        } else {
-                            if materials.get(handle.id()).is_some_and(|old| *old != next) {
-                                *materials.get_mut(handle.id()).unwrap() = next;
-                            }
-                            if let Some(binding) = self.live_materials.get_mut(&handle.id()) {
-                                binding.state = object.state;
-                            }
-                        }
-                    }
-                }
-                draw.state = object.state;
-                if draw.pose != pose {
-                    let transform = transform(object.matrix);
-                    for &entity in &draw.entities {
-                        commands.entity(entity).insert((transform, visibility));
-                    }
-                    draw.pose = pose;
-                }
-                continue;
-            }
-            if let Some(previous) = self.objects.remove(&object.id) {
-                for entity in previous.entities {
-                    commands.entity(entity).despawn();
-                }
-            }
-            let mut draw = DrawObject {
-                mesh: object.mesh,
-                entities: Vec::new(),
-                materials: Vec::new(),
-                pose,
-                state: object.state,
+            self.upsert_draw_object(
+                object,
+                live,
                 frame,
-            };
-            if let Some(mesh) = object.mesh {
-                let transform = transform(object.matrix);
-                for (mesh, material) in self.parts(
-                    &object.resource,
-                    object.source,
-                    mesh,
-                    object.generated.as_ref(),
-                    live,
-                    meshes,
-                    materials,
-                    images,
-                ) {
-                    let material = if object.state != DrawState::default() {
-                        let mut value = materials.get(&material).unwrap().clone();
-                        object.state.apply(&mut value);
-                        let handle = materials.add(value);
-                        if let Some(mut binding) = self.live_materials.get(&material.id()).cloned()
-                        {
-                            binding.state = object.state;
-                            self.live_materials.insert(handle.id(), binding);
-                        }
-                        handle
-                    } else {
-                        material
-                    };
-                    draw.materials.push(material.clone());
-                    draw.entities.push(
-                        commands
-                            .spawn((
-                                GameMesh,
-                                Mesh3d(mesh),
-                                MeshMaterial3d(material),
-                                transform,
-                                visibility,
-                            ))
-                            .id(),
-                    );
-                }
-            }
-            self.objects.insert(object.id, draw);
+                false,
+                commands,
+                meshes,
+                materials,
+                images,
+            );
         }
         self.objects.retain(|_, draw| {
             if draw.frame == frame {
@@ -712,30 +1465,112 @@ impl SceneView {
             false
         });
         if let Some(scene) = live {
-            self.live_materials.retain(|id, binding| {
-                let Some(current) = materials.get(*id) else {
-                    return false;
-                };
-                if let Ok(object) = scene.object(binding.source) {
-                    // The base already contains the authored blend and color key.
-                    if object.properties.is_empty()
-                        && binding.state == DrawState::default()
-                        && *current == binding.base
-                    {
-                        return true;
-                    }
-                    let mut next = binding.base.clone();
-                    next.properties(&object.properties);
-                    binding.state.apply(&mut next);
-                    next.color_key(next.texture_cutout);
-                    if *current != next {
-                        *materials.get_mut(*id).unwrap() = next;
-                    }
-                }
-                true
-            });
+            self.sync_all_live_materials(scene, materials);
         }
     }
+}
+
+fn build_batched_mesh(
+    members: &[StaticBatchMember],
+    has_uv: bool,
+    has_color: bool,
+    meshes: &Assets<Mesh>,
+) -> Mesh {
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut normals: Vec<[f32; 3]> = Vec::new();
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
+    let mut colors: Vec<[f32; 4]> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let mut remap: Vec<u32> = Vec::new();
+
+    for member in members {
+        let Some(src) = meshes.get(&member.source_mesh) else {
+            continue;
+        };
+        let Some(VertexAttributeValues::Float32x3(src_pos)) =
+            src.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            continue;
+        };
+        let Some(VertexAttributeValues::Float32x3(src_norm)) =
+            src.attribute(Mesh::ATTRIBUTE_NORMAL)
+        else {
+            continue;
+        };
+        let src_uv = if has_uv {
+            match src.attribute(Mesh::ATTRIBUTE_UV_0) {
+                Some(VertexAttributeValues::Float32x2(v)) => Some(v.as_slice()),
+                _ => continue,
+            }
+        } else {
+            None
+        };
+        let src_col = if has_color {
+            match src.attribute(Mesh::ATTRIBUTE_COLOR) {
+                Some(VertexAttributeValues::Float32x4(v)) => Some(v.as_slice()),
+                _ => continue,
+            }
+        } else {
+            None
+        };
+        let Some(Indices::U32(src_idx)) = src.indices() else {
+            continue;
+        };
+        let world_mat = transform(member.matrix).to_matrix();
+        let flip_winding = world_mat.determinant() < 0.0;
+        let normal_mat = Mat3::from_mat4(world_mat).inverse().transpose();
+        remap.clear();
+        remap.resize(src_pos.len(), u32::MAX);
+        for tri in src_idx.chunks_exact(3) {
+            let ordered = if flip_winding {
+                [tri[0], tri[2], tri[1]]
+            } else {
+                [tri[0], tri[1], tri[2]]
+            };
+            for idx in ordered {
+                let i = idx as usize;
+                let mapped = if remap[i] != u32::MAX {
+                    remap[i]
+                } else {
+                    let next = positions.len() as u32;
+                    remap[i] = next;
+                    positions.push(
+                        world_mat
+                            .transform_point3(Vec3::from_array(src_pos[i]))
+                            .to_array(),
+                    );
+                    normals.push(
+                        (normal_mat * Vec3::from_array(src_norm[i]))
+                            .normalize_or_zero()
+                            .to_array(),
+                    );
+                    if let Some(uv) = src_uv {
+                        uvs.push(uv[i]);
+                    }
+                    if let Some(col) = src_col {
+                        colors.push(col[i]);
+                    }
+                    next
+                };
+                indices.push(mapped);
+            }
+        }
+    }
+
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    if has_uv {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    }
+    if has_color {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    }
+    mesh.insert_indices(Indices::U32(indices));
+    mesh
 }
 
 #[cfg(test)]

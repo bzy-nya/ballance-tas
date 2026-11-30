@@ -239,8 +239,10 @@ impl ParticleView {
                 },
             );
             if let Some(instance) = self.instances.get_mut(&id) {
-                if let Some(mut current) = meshes.get_mut(&instance.mesh)
-                    && *current != mesh
+                if meshes
+                    .get(&instance.mesh)
+                    .is_some_and(|current| *current != mesh)
+                    && let Some(mut current) = meshes.get_mut(&instance.mesh)
                 {
                     *current = mesh;
                 }

@@ -171,10 +171,12 @@ impl SpriteView {
                 },
             );
             if let Some(instance) = self.instances.get_mut(&object.id) {
-                if let Some(mut current) = materials.get_mut(&instance.material) {
-                    if *current != material {
-                        *current = material;
-                    }
+                if materials
+                    .get(&instance.material)
+                    .is_some_and(|current| *current != material)
+                    && let Some(mut current) = materials.get_mut(&instance.material)
+                {
+                    *current = material;
                 }
                 if instance.pose != pose {
                     commands.entity(instance.entity).insert(pose);

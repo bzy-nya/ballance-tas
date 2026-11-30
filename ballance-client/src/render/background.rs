@@ -171,7 +171,7 @@ impl SkyView {
             return;
         };
         let key = format!("{}:{}", assets_path.display(), level);
-        let mut data = None;
+        let mut live_mesh: Option<&ballance_host::assets::geometry::Mesh> = None;
         let mut distortion = static_settings.map_or(1.0, |s| s.distortion);
         if let Some((scene, skies)) = live {
             // A running sky controller supplies its own geometry, colour and distortion.
@@ -198,17 +198,23 @@ impl SkyView {
                     .current_mesh
                     .and_then(|id| scene.generated_meshes.get(&id))
                 {
-                    data = Some(mesh.clone());
+                    live_mesh = Some(mesh);
                     distortion = o.properties["sky_distortion"]
                         .as_scalar()
                         .unwrap_or(distortion);
                 }
             }
         }
-        let Some(data) = data.or_else(|| static_settings.map(build)) else {
+        let owned_fallback;
+        let data = if let Some(mesh) = live_mesh {
+            mesh
+        } else if let Some(s) = static_settings {
+            owned_fallback = build(s);
+            &owned_fallback
+        } else {
             return;
         };
-        if self.key != key || self.mesh.as_ref() != Some(&data) {
+        if self.key != key || self.mesh.as_ref() != Some(data) {
             for entity in self.entities.drain(..) {
                 commands.entity(entity).despawn();
             }
@@ -216,7 +222,7 @@ impl SkyView {
                 .iter()
                 .enumerate()
             {
-                let indices = face_indices(&data, slot as u32);
+                let indices = face_indices(data, slot as u32);
                 if indices.is_empty() {
                     continue;
                 }
@@ -261,7 +267,7 @@ impl SkyView {
                 self.entities.push(entity);
             }
             self.key = key;
-            self.mesh = Some(data);
+            self.mesh = Some(data.clone());
         }
         if let (Some((view, Projection::Perspective(p))), Some((mut sky, mut projection))) =
             (main, camera)

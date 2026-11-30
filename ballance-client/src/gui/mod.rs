@@ -344,7 +344,6 @@ struct SceneObjects {
 }
 impl SceneObjects {
     fn refresh(&mut self, scene: &ballance_host::scene::SceneContext, revision: u64, level: u8) {
-        self.skies.clear();
         let stamp = (revision, scene.data_array_binding_revision(), level);
         if self.stamp == Some(stamp) {
             return;
@@ -353,6 +352,7 @@ impl SceneObjects {
         self.entities.clear();
         self.lights.clear();
         self.sprites.clear();
+        self.skies.clear();
         let level_name = format!("Level_{level:02}");
         let lower = level_name.to_ascii_lowercase();
         self.runtime = scene.resources.iter().any(|(key, r)| {
@@ -367,6 +367,9 @@ impl SceneObjects {
         for object in scene.objects() {
             if object.matrix.is_some() {
                 self.entities.push(object.id);
+                if object.properties.contains_key("sky_distortion") {
+                    self.skies.push(object.id);
+                }
             }
             match object.class {
                 37 => self.sprites.push(object.id),
@@ -1120,88 +1123,46 @@ fn render_scene<R: ReplaySource>(
         level,
         live: g.live_view,
     };
-    let live_ids = live
-        .map(|_| scene_objects.entities.as_slice())
-        .unwrap_or_default();
-    let live_objects = live_ids.iter().filter_map(|&id| {
-        let scene = live?;
-        let object = scene.object(id).ok()?;
-        // TT Sky is drawn with its own projection and depth pass.
-        if object.properties.contains_key("sky_distortion") {
-            scene_objects.skies.push(id);
-            return None;
-        }
-        let matrix = object.matrix?;
-        let mesh = scene.object(object.current_mesh?).ok()?;
-        let source = &scene.resources.get(&mesh.resource)?.source;
-        let generated =
-            scene
-                .generated_meshes
-                .get(&mesh.id)
-                .map(|(mesh, map)| scene::GeneratedMesh {
-                    mesh,
-                    materials: map
-                        .iter()
-                        .map(|id| {
-                            let material = scene.object(*id).ok()?;
-                            Some(scene::MaterialBinding {
-                                source: scene.resources.get(&material.resource)?.source.clone(),
-                                local: material.local,
-                                global: *id,
-                            })
-                        })
-                        .collect(),
-                });
-        let (resource, mesh) = if generated.is_some() {
-            (format!("procedural:{}", mesh.id).into(), mesh.id)
-        } else {
-            (
-                std::borrow::Cow::Borrowed(mesh.resource.as_str()),
-                mesh.local,
-            )
-        };
-        Some(VisualObject {
-            id,
-            resource,
-            source,
-            mesh: Some(mesh),
-            generated,
-            matrix,
-            // A hidden parent does not hide a child the game explicitly showed.
-            hidden: object.hidden,
-            state: fixed::DrawState::read(&object.properties),
-        })
-    });
-    let preview = live
-        .is_none()
-        .then(|| {
+    if let Some(scene) = live {
+        g.view.sync_live(
+            generation,
+            scene,
+            &scene_objects.entities,
+            &mut scene_objects.skies,
+            &mut commands,
+            &mut meshes,
+            &mut materials,
+            &mut images,
+        );
+    } else {
+        let preview = {
             let name = format!("Level_{level:02}");
             p.pack.resource(&name).ok().map(|source| (name, source))
-        })
-        .flatten();
-    let preview_objects = preview.iter().flat_map(|(name, source)| {
-        source.entities.iter().filter_map(|(&id, entity)| {
-            Some(VisualObject {
-                id,
-                resource: std::borrow::Cow::Borrowed(name.as_str()),
-                source,
-                mesh: Some(entity.current_mesh?),
-                matrix: entity.world_matrix,
-                hidden: source.hidden(id),
-                generated: None,
-                state: Default::default(),
+        };
+        let preview_objects = preview.iter().flat_map(|(name, source)| {
+            source.entities.iter().filter_map(|(&id, entity)| {
+                Some(VisualObject {
+                    id,
+                    resource: std::borrow::Cow::Borrowed(name.as_str()),
+                    source,
+                    mesh: Some(entity.current_mesh?),
+                    matrix: entity.world_matrix,
+                    hidden: source.hidden(id),
+                    generated: None,
+                    state: Default::default(),
+                })
             })
-        })
-    });
-    g.view.sync(
-        generation,
-        live_objects.chain(preview_objects),
-        live,
-        &mut commands,
-        &mut meshes,
-        &mut materials,
-        &mut images,
-    );
+        });
+        g.view.sync(
+            generation,
+            preview_objects,
+            None,
+            &mut commands,
+            &mut meshes,
+            &mut materials,
+            &mut images,
+        );
+    }
 }
 fn capture<R: ReplaySource>(mut g: NonSendMut<Gui<R>>, mut commands: Commands) {
     if g.options.screenshot.is_some()
@@ -1247,7 +1208,7 @@ fn camera<R: ReplaySource>(
     };
     let rect = g.viewport;
     if rect.is_positive() {
-        if let Some(mut image) = g.target.as_ref().and_then(|h| images.get_mut(h)) {
+        if let Some(target) = g.target.as_ref() {
             let mut width = rect.width() * g.ui_scale;
             let mut height = rect.height() * g.ui_scale;
             let limit = if g.fit_guest_viewport {
@@ -1267,7 +1228,13 @@ fn camera<R: ReplaySource>(
                 height: height.round().clamp(1., limit) as u32,
                 depth_or_array_layers: 1,
             };
-            if image.texture_descriptor.size != size {
+            // Check size read-only first so `Assets::get_mut` does not emit
+            // `AssetEvent::Modified` and force GPU image re-preparation every frame.
+            if images
+                .get(target)
+                .is_some_and(|image| image.texture_descriptor.size != size)
+                && let Some(mut image) = images.get_mut(target)
+            {
                 image.resize(size);
             }
         }
