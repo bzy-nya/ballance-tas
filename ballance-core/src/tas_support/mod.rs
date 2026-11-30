@@ -6,7 +6,10 @@ pub use {bootstrap::prepare_ball_explosions, play_minion::prepare as prepare_pla
 #[doc(hidden)]
 pub mod events;
 mod play_minion;
+mod search;
 pub mod sr_timer;
+
+pub use search::{FrameEventFlags, SearchTracker};
 
 use crate::{
     Error, Result, Simulation,
@@ -18,17 +21,16 @@ use crate::{
     runtime::GameplayRuntime,
     simulation::{FrameContext, SimulationHooks},
 };
-use ballance_runtime::level::{FramePlan, Phase};
-use ballance_runtime::rules::{Action, CounterEvent, LoadAction, Machine, State};
+use ballance_host::{
+    action::play_sound_instance,
+    action::{BlockContext, BlockResult, FlowPoint},
+    binding::Effect,
+    host::{Command, RuntimeContext},
+};
 use events::EventHooks;
 use serde::{Deserialize, Serialize};
 use sr_timer::{SrTimer, SrTimerVersion, TimerEvent};
 use std::{collections::BTreeMap, sync::Arc};
-use virtools_runtime::{
-    behavior::{BlockContext, BlockResult, FlowPoint},
-    host::{Command, RuntimeContext},
-    media::{PLAY_MINION, execute_play_minion},
-};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TimerState {
@@ -47,23 +49,79 @@ pub enum PlayMinionMode {
     Rewrite,
 }
 
+/// Mutually exclusive startup and menu policy for `BmlCompatibility`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupPolicy {
+    /// Leave menu and level selection to caller/scene inputs.
+    Manual { expected_level: Option<u8> },
+    /// Desktop player standalone menu; delegates level selection back to the host.
+    DesktopMenu,
+    /// Desktop player direct level entry from the external menu.
+    DesktopLevelEntry { level: u8 },
+    /// Automatically enter a stock level via the authored menu without Env_A clock reset.
+    AutoLevel { level: u8 },
+    /// Env_A TASSupport startup with ball explosion edits and physics-clock reset handoff.
+    TasEnvA { level: u8 },
+}
+
+impl Default for StartupPolicy {
+    fn default() -> Self {
+        Self::Manual {
+            expected_level: None,
+        }
+    }
+}
+
+impl StartupPolicy {
+    pub const fn level(self) -> Option<u8> {
+        match self {
+            Self::Manual { expected_level } => expected_level,
+            Self::DesktopMenu => None,
+            Self::DesktopLevelEntry { level }
+            | Self::AutoLevel { level }
+            | Self::TasEnvA { level } => Some(level),
+        }
+    }
+
+    pub const fn auto_select_level(self) -> bool {
+        matches!(self, Self::AutoLevel { .. } | Self::TasEnvA { .. })
+    }
+
+    pub const fn is_tas_startup(self) -> bool {
+        matches!(self, Self::TasEnvA { .. })
+    }
+
+    pub const fn is_desktop_menu(self) -> bool {
+        matches!(self, Self::DesktopMenu)
+    }
+
+    pub const fn is_desktop_level_entry(self) -> bool {
+        matches!(self, Self::DesktopLevelEntry { .. })
+    }
+
+    fn validate_level(level: u8) -> Result<u8> {
+        if !(1..=13).contains(&level) {
+            return Err(Error("expected original level 1 through 13".into()));
+        }
+        Ok(level)
+    }
+}
+
+#[derive(Clone)]
 pub struct BmlCompatibility {
     timer: SrTimer,
     phase: Option<LevelPhase>,
     events: Vec<GameEvent>,
     hooks: BTreeMap<String, Arc<EventHooks>>,
-    native_events: BTreeMap<usize, Arc<EventHooks>>,
-    selected_level: Option<u8>,
-    auto_select_level: bool,
-    desktop_level_entry: bool,
-    desktop_menu: Option<FramePlan>,
-    tas_startup: bool,
+    event_bindings: BTreeMap<usize, Arc<EventHooks>>,
+    startup: StartupPolicy,
+    expected_runtime: Option<GameplayRuntime>,
+    native: bool,
     font_atlas_registered: bool,
     tas_link_endpoint_registered: bool,
     ready: bool,
     tick: u64,
     load_at: Option<u64>,
-    load_actions: Option<Vec<LoadAction>>,
     clock_reset_at: Option<u64>,
     restore_menu_movement_phase: bool,
     level_owner: Option<u32>,
@@ -72,10 +130,10 @@ pub struct BmlCompatibility {
     play_minion_mode: PlayMinionMode,
     suppressed_sound_calls: u64,
     rewritten_play_minion_nodes: usize,
-    use_rules: bool,
-    rules: Option<(Machine, String)>,
+    checkpoint_pending: bool,
+    checkpoints: u32,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct PhysicsTimer {
     start: Option<std::time::Instant>,
     pub elapsed: std::time::Duration,
@@ -83,23 +141,25 @@ struct PhysicsTimer {
 impl BmlCompatibility {
     /// BML callback/timer emulation without automatic level selection.
     pub fn new(timer: SrTimerVersion) -> Self {
+        Self::with_startup_policy(timer, StartupPolicy::default())
+    }
+
+    /// Construct with an explicit startup policy.
+    pub fn with_startup_policy(timer: SrTimerVersion, startup: StartupPolicy) -> Self {
         Self {
             timer: SrTimer::new(timer),
             phase: None,
             events: vec![],
             hooks: BTreeMap::new(),
-            native_events: BTreeMap::new(),
-            selected_level: None,
-            auto_select_level: false,
-            desktop_level_entry: false,
-            desktop_menu: None,
-            tas_startup: false,
+            event_bindings: BTreeMap::new(),
+            startup,
+            expected_runtime: None,
+            native: startup.is_desktop_menu(),
             font_atlas_registered: false,
             tas_link_endpoint_registered: false,
             ready: false,
             tick: 0,
             load_at: None,
-            load_actions: None,
             clock_reset_at: None,
             restore_menu_movement_phase: false,
             level_owner: None,
@@ -108,49 +168,50 @@ impl BmlCompatibility {
             play_minion_mode: PlayMinionMode::Original,
             suppressed_sound_calls: 0,
             rewritten_play_minion_nodes: 0,
-            use_rules: false,
-            rules: None,
+            checkpoint_pending: false,
+            checkpoints: 0,
         }
     }
+
     /// Use the Env_A TASSupport startup and the legacy ball explosion script edits.
     /// This constructor does not execute a frame or wait for an anchor.
     pub fn with_tas_startup(timer: SrTimerVersion, level: u8) -> Result<Self> {
-        let mut hooks = Self::with_level_startup(timer, level)?;
-        hooks.tas_startup = true;
-        Ok(hooks)
+        let level = StartupPolicy::validate_level(level)?;
+        Ok(Self::with_startup_policy(
+            timer,
+            StartupPolicy::TasEnvA { level },
+        ))
     }
     /// Select a level through the authored menu's game-event hooks, without
     /// installing the legacy TAS physics-clock reset.
     pub fn with_level_startup(timer: SrTimerVersion, level: u8) -> Result<Self> {
-        if !(1..=13).contains(&level) {
-            return Err(Error("expected original level 1 through 13".into()));
-        }
-        let mut hooks = Self::new(timer);
-        hooks.selected_level = Some(level);
-        hooks.auto_select_level = true;
-        Ok(hooks)
+        let level = StartupPolicy::validate_level(level)?;
+        Ok(Self::with_startup_policy(
+            timer,
+            StartupPolicy::AutoLevel { level },
+        ))
     }
     /// Keep the level binding for native scene assets while letting the
     /// authored menu handle the user's input and request level loads.
     pub fn with_manual_menu(mut self) -> Self {
-        self.auto_select_level = false;
+        self.startup = StartupPolicy::Manual {
+            expected_level: self.startup.level(),
+        };
         self
     }
     /// Start gameplay with a selection supplied by the desktop player's menu.
     pub fn with_desktop_level_entry(timer: SrTimerVersion, level: u8) -> Result<Self> {
-        let mut hooks = Self::with_level_startup(timer, level)?.with_manual_menu();
-        hooks.desktop_level_entry = true;
-        Ok(hooks)
+        let level = StartupPolicy::validate_level(level)?;
+        Ok(Self::with_startup_policy(
+            timer,
+            StartupPolicy::DesktopLevelEntry { level },
+        ))
     }
     pub fn desktop_menu(timer: SrTimerVersion) -> Self {
-        let mut hooks = Self::new(timer);
-        hooks.desktop_menu = Some(FramePlan {
-            entry: "base".into(),
-            scene: "Menu".into(),
-            phases: Phase::ORDER,
-        });
-        hooks.use_rules = true;
-        hooks
+        Self::with_startup_policy(timer, StartupPolicy::DesktopMenu)
+    }
+    pub fn startup_policy(&self) -> StartupPolicy {
+        self.startup
     }
     pub fn with_physics_timing(mut self) -> Self {
         self.physics_timer = Some(PhysicsTimer::default());
@@ -182,18 +243,48 @@ impl BmlCompatibility {
     pub fn rewritten_play_minion_nodes(&self) -> usize {
         self.rewritten_play_minion_nodes
     }
-    /// Select the authored Virtools or native rules backend.
+    /// Optionally enforce the expected gameplay backend for the supplied scene assets.
     pub fn with_gameplay_runtime(mut self, runtime: GameplayRuntime) -> Result<Self> {
-        self.use_rules = runtime == GameplayRuntime::Rules;
-        if self.use_rules && self.selected_level.is_none() && self.desktop_menu.is_none() {
-            return Err(Error("level rules require a selected level".into()));
+        self.expected_runtime = Some(runtime);
+        self.native = runtime == GameplayRuntime::Rules;
+        if self.native && self.startup.level().is_none() && !self.startup.is_desktop_menu() {
+            return Err(Error("native gameplay requires a selected level".into()));
         }
         Ok(self)
     }
-    pub fn rule_checkpoints(&self) -> Option<u32> {
-        self.rules
-            .as_ref()
-            .map(|(machine, _)| machine.checkpoints())
+
+    /// Produce an allocation-free `SearchTracker` once startup has reached the
+    /// recording anchor on a native simulation.
+    pub fn to_search_tracker(&self) -> Result<SearchTracker> {
+        if !self.native {
+            return Err(Error(
+                "SearchTracker requires the native ballance-runtime backend".into(),
+            ));
+        }
+        if !self.ready || self.load_at.is_some() || self.restore_menu_movement_phase {
+            return Err(Error(
+                "cannot hand off to SearchTracker before TAS startup reaches the anchor".into(),
+            ));
+        }
+        if let Some(reset_tick) = self.clock_reset_at
+            && reset_tick != self.tick
+        {
+            return Err(Error(
+                "unexpected pending physics-clock reset offset during SearchTracker handoff".into(),
+            ));
+        }
+        Ok(SearchTracker::from_bootstrap(
+            self.timer,
+            self.phase,
+            self.checkpoints,
+            self.checkpoint_pending,
+            self.startup.is_tas_startup(),
+            self.tas_link_endpoint_registered,
+            self.clock_reset_at.is_some(),
+        ))
+    }
+    pub fn checkpoints(&self) -> u32 {
+        self.checkpoints
     }
     pub fn suppressed_sound_calls(&self) -> u64 {
         self.suppressed_sound_calls
@@ -209,108 +300,158 @@ impl BmlCompatibility {
             external_elapsed_ms: None,
         }
     }
-
-    fn apply_rule_event(&mut self, event: &str) {
-        let (machine, _) = self.rules.as_mut().expect("prepared level rules");
-        let actions = machine.signal(event).to_vec();
-        self.phase = match machine.state() {
-            State::Boot => None,
-            State::Menu => Some(LevelPhase::Menu),
-            State::Loading => Some(LevelPhase::Loading),
-            State::Starting | State::Playing => Some(LevelPhase::Playing),
-            State::Paused => Some(LevelPhase::Paused),
-            State::Dead => Some(LevelPhase::Dead),
-            State::Finished => Some(LevelPhase::Finished),
-        };
-        for action in actions {
-            match action {
-                Action::LoadSelectedLevel { frames, actions } => {
-                    if self.auto_select_level && !self.ready {
-                        self.load_at = Some(self.tick + u64::from(frames));
-                        self.load_actions = Some(actions);
-                    }
-                }
-                Action::ResetReplayClock { frames } => {
-                    if self.tas_startup {
-                        self.restore_menu_movement_phase |= !self.ready;
-                        self.clock_reset_at = Some(self.tick + u64::from(frames));
-                    }
-                }
-                Action::ReachInputAnchor => self.ready = true,
-                Action::Counter { event } => self.timer.event(match event {
-                    CounterEvent::StartLevel => TimerEvent::LevelStart,
-                    CounterEvent::Pause => TimerEvent::PauseLevel,
-                    CounterEvent::Resume => TimerEvent::UnpauseLevel,
-                    CounterEvent::Enable => TimerEvent::CounterActive,
-                    CounterEvent::Disable => TimerEvent::CounterInactive,
-                }),
-                Action::BeginCheckpoint => machine.begin_checkpoint(),
-                Action::CommitCheckpoint => machine.commit_checkpoint(),
-            }
+}
+impl BmlCompatibility {
+    fn publish_game_event(
+        &mut self,
+        event: &str,
+        point: FlowPoint,
+        r: &RuntimeContext<'_>,
+    ) -> Result<()> {
+        if event == "OnDesktopSelectLevel" && self.startup.is_desktop_menu() {
+            let scene = r.scene.borrow();
+            let selection = scene
+                .find_global(b"CurrentLevel", 52)
+                .and_then(|id| scene.tables.get(&id))
+                .and_then(|table| {
+                    let column = table.columns.iter().position(|c| c.name == b"Level ID")?;
+                    table
+                        .cell_value(0, column as i32, r.parameters)
+                        .ok()
+                        .flatten()
+                })
+                .ok_or_else(|| Error("missing menu level selection".into()))?
+                .as_int()?;
+            self.events.push(GameEvent {
+                name: event.into(),
+                data: selection.to_string(),
+            });
+            return Ok(());
         }
+        if event == "OnPreLoadLevel" && self.startup.is_desktop_level_entry() && !self.ready {
+            // Gameplay loading waits for the menu backdrop's unload
+            // acknowledgement. The desktop menu never instantiates it.
+            let owner = self
+                .level_owner
+                .ok_or_else(|| Error("game event handler has no level owner".into()))?;
+            self.commands
+                .push(bootstrap::send(b"Deleted_LoadID", owner));
+        }
+        match event {
+            "OnStartLevel" => {
+                self.phase = Some(LevelPhase::Playing);
+                self.timer.event(TimerEvent::LevelStart);
+            }
+            "OnPauseLevel" => {
+                self.phase = Some(LevelPhase::Paused);
+                self.timer.event(TimerEvent::PauseLevel);
+            }
+            "OnUnpauseLevel" => {
+                self.phase = Some(LevelPhase::Playing);
+                self.timer.event(TimerEvent::UnpauseLevel);
+            }
+            "OnCounterActive" => self.timer.event(TimerEvent::CounterActive),
+            "OnCounterInactive" => self.timer.event(TimerEvent::CounterInactive),
+            "OnPostStartMenu" => {
+                self.phase = Some(LevelPhase::Menu);
+                if self.startup.auto_select_level() && !self.ready {
+                    self.load_at = Some(self.tick + 2);
+                }
+            }
+            "OnPreLoadLevel" => {
+                self.phase = Some(LevelPhase::Loading);
+                if self.startup.is_tas_startup() {
+                    self.restore_menu_movement_phase |= !self.ready;
+                    self.clock_reset_at = Some(self.tick + 1);
+                }
+                self.ready = true;
+            }
+            "OnDead" | "OnGameOver" => self.phase = Some(LevelPhase::Dead),
+            "OnLevelFinish" => self.phase = Some(LevelPhase::Finished),
+            "OnPreCheckpointReached" => self.checkpoint_pending = true,
+            "OnPostCheckpointReached" if std::mem::take(&mut self.checkpoint_pending) => {
+                self.checkpoints += 1;
+            }
+            _ => (),
+        }
+        self.events.push(GameEvent {
+            name: event.into(),
+            data: format!("{}:{point:?}", r.resource),
+        });
+        Ok(())
     }
 }
 impl SimulationHooks for BmlCompatibility {
-    fn level_rules(&self) -> Option<(&FramePlan, &str)> {
-        if let Some(menu) = &self.desktop_menu {
-            return Some((menu, "builtin-desktop-menu-v1"));
+    fn allow_sound_instance(&mut self) -> bool {
+        if self.play_minion_mode == PlayMinionMode::Intercept {
+            self.suppressed_sound_calls += 1;
+            false
+        } else {
+            true
         }
-        self.rules
-            .as_ref()
-            .map(|(machine, hash)| (machine.frame(), hash.as_str()))
     }
     fn override_block(
         &mut self,
         c: &mut BlockContext<'_>,
         r: &RuntimeContext<'_>,
     ) -> Result<Option<BlockResult>> {
-        if self.play_minion_mode == PlayMinionMode::Intercept
-            && (c.behavior.prototype, c.behavior.version)
-                == (Some(PLAY_MINION.0), Some(PLAY_MINION.1))
-        {
-            let result = execute_play_minion(c, r, false)?;
+        if self.play_minion_mode == PlayMinionMode::Intercept {
+            if c.effect() != Some(Effect::PlaySoundInstance) {
+                return Ok(None);
+            }
+            let result = play_sound_instance(c, r, false)?;
             self.suppressed_sound_calls += 1;
             return Ok(Some(result));
         }
         Ok(None)
     }
     fn prepare_resources(&mut self, resources: &mut ResourcePack) -> Result<()> {
-        if self.use_rules && resources.rule_assets_sha256().is_none() {
-            return Err(Error(
-                "rule execution requires a native scene archive".into(),
-            ));
+        let pack_is_native = resources.native_sha256().is_some();
+        if let Some(expected) = self.expected_runtime {
+            if (expected == GameplayRuntime::Rules) != pack_is_native {
+                return Err(Error("gameplay backend and scene archive disagree".into()));
+            }
         }
-        if self.tas_startup {
+        self.native = pack_is_native;
+        if self.startup.is_tas_startup() {
             prepare_ball_explosions(resources)?;
         }
         if self.play_minion_mode == PlayMinionMode::Rewrite {
             self.rewritten_play_minion_nodes = prepare_play_minion(resources)?;
         }
-        if self.desktop_level_entry {
+        if self.startup.is_desktop_level_entry() {
             let level = self
-                .selected_level
+                .startup
+                .level()
                 .ok_or_else(|| Error("missing desktop level selection".into()))?;
             crate::resources::player_hotfix::start_selected_level(resources, level)?;
         }
-        if self.desktop_menu.is_some() {
+        if self.startup.is_desktop_menu() && !self.native {
             crate::resources::player_hotfix::redirect_menu_selection(resources)?;
         }
-        if self.use_rules && self.desktop_menu.is_none() {
+        if self.native && !self.startup.is_desktop_menu() {
             let level = self
-                .selected_level
-                .ok_or_else(|| Error("level rules require a selected level".into()))?;
-            self.rules = Some(resources.load_level_rules(level)?);
+                .startup
+                .level()
+                .ok_or_else(|| Error("native gameplay requires a selected level".into()))?;
+            resources.resource(&format!("Level_{level:02}"))?;
         }
-        if self.use_rules {
-            for entry in resources.entries() {
-                let events = entry
-                    .native_events
-                    .as_ref()
-                    .ok_or_else(|| Error("scene has no native event bindings".into()))?
-                    .bind(&entry.scene)?;
-                self.native_events
-                    .insert(Arc::as_ptr(&entry.scene) as usize, Arc::new(events));
+        self.event_bindings.clear();
+        for entry in resources.entries() {
+            let mut bindings = entry.event_hooks()?;
+            if self.startup.is_desktop_menu() && !self.native && entry.namespace == "Menu" {
+                for point in
+                    crate::resources::player_hotfix::desktop_level_selection(entry.scene())?
+                {
+                    bindings
+                        .points
+                        .entry(point)
+                        .or_default()
+                        .push("OnDesktopSelectLevel".into());
+                }
             }
+            self.event_bindings
+                .insert(Arc::as_ptr(entry.scene()) as usize, Arc::new(bindings));
         }
         Ok(())
     }
@@ -321,25 +462,32 @@ impl SimulationHooks for BmlCompatibility {
         self.register_tas_link_endpoint(r)?;
         let scene = r.scene.borrow();
         let source = &scene.resources[r.resource].source;
-        let events = if self.use_rules {
-            let id = Arc::as_ptr(source) as usize;
-            self.native_events
-                .get(&id)
-                .cloned()
-                .ok_or_else(|| Error("scene has no native event bindings".into()))?
-        } else {
-            Arc::new(EventHooks::bind(source)?)
-        };
+        let events = self
+            .event_bindings
+            .get(&(Arc::as_ptr(source) as usize))
+            .cloned()
+            .ok_or_else(|| Error("scene has no game event bindings".into()))?;
         drop(scene);
         if let Some(entry) = events.level_owner_entry {
-            self.level_owner = Some(r.owner(entry)?);
+            let scene = r.scene.borrow();
+            let resource = &scene.resources[r.resource];
+            let owner = resource
+                .source
+                .owners
+                .iter()
+                .find(|(_, o)| o.scripts.contains(&entry))
+                .ok_or_else(|| Error("missing level event owner".into()))?;
+            self.level_owner = Some(resource.mapping[*owner.0 as usize]);
+            drop(scene);
             bootstrap::register_bml_on_load(r)?;
             events.register_level_event_blocks(r)?;
         }
         match r.resource.split('#').next() {
             Some("Gameplay") => EventHooks::register_gameplay_event_blocks(r)?,
-            Some("Menu") if self.tas_startup => EventHooks::register_options_menu(r)?,
-            Some("Levelinit") if self.tas_startup => EventHooks::register_level_loading_branch(r)?,
+            Some("Menu") if self.startup.is_tas_startup() => EventHooks::register_options_menu(r)?,
+            Some("Levelinit") if self.startup.is_tas_startup() => {
+                EventHooks::register_level_loading_branch(r)?
+            }
             Some("P_Extra_Life") => EventHooks::fix_extra_life_emitter_inputs(r)?,
             _ => (),
         }
@@ -347,9 +495,114 @@ impl SimulationHooks for BmlCompatibility {
         Ok(())
     }
     fn trace_unbound_flow(&self) -> bool {
-        !self.use_rules
+        !self.native
+    }
+    fn select_menu_level(&mut self, level: i32) -> bool {
+        if self.startup.is_desktop_menu() {
+            self.events.push(GameEvent {
+                name: "OnDesktopSelectLevel".into(),
+                data: level.to_string(),
+            });
+        }
+        self.startup.is_desktop_menu()
     }
 
+    fn level_event(
+        &mut self,
+        event: ballance_host::host::LevelEvent,
+        r: &RuntimeContext<'_>,
+    ) -> Result<()> {
+        // Archived BML observations include the original game's location in their
+        // diagnostic payload. Preserve that public trace format at the BML boundary.
+        use ballance_host::host::LevelEvent::*;
+        let (name, location) = match event {
+            PreStartMenu => ("OnPreStartMenu", FlowPoint::Link(4659)),
+            PostStartMenu => (
+                "OnPostStartMenu",
+                FlowPoint::Output {
+                    node: 3617,
+                    slot: 0,
+                },
+            ),
+            PreLoad => ("OnPreLoadLevel", FlowPoint::Link(4679)),
+            PostLoad => (
+                "OnPostLoadLevel",
+                FlowPoint::Output {
+                    node: 3540,
+                    slot: 0,
+                },
+            ),
+            Start => (
+                "OnStartLevel",
+                FlowPoint::Output {
+                    node: 4588,
+                    slot: 0,
+                },
+            ),
+            Pause => (
+                "OnPauseLevel",
+                FlowPoint::Output {
+                    node: 3039,
+                    slot: 0,
+                },
+            ),
+            Resume => (
+                "OnUnpauseLevel",
+                FlowPoint::Output {
+                    node: 2363,
+                    slot: 0,
+                },
+            ),
+            Dead => (
+                "OnDead",
+                FlowPoint::Output {
+                    node: 4165,
+                    slot: 0,
+                },
+            ),
+            Quit => ("OnExitGame", FlowPoint::Link(4642)),
+            PreReset => ("OnPreResetLevel", FlowPoint::Link(3475)),
+            PostReset => (
+                "OnPostResetLevel",
+                FlowPoint::Output {
+                    node: 3049,
+                    slot: 0,
+                },
+            ),
+            PreExit => ("OnPreExitLevel", FlowPoint::Link(4667)),
+            PostExit => ("OnPostExitLevel", FlowPoint::Link(4688)),
+            PreNext => ("OnPreNextLevel", FlowPoint::Link(4657)),
+            PostNext => ("OnPostNextLevel", FlowPoint::Link(4658)),
+            PreEnd => ("OnPreEndLevel", FlowPoint::Link(4653)),
+            EndMenu => (
+                "OnPostEndLevel",
+                FlowPoint::Output {
+                    node: 3913,
+                    slot: 0,
+                },
+            ),
+            HighScore => (
+                "OnPostEndLevel",
+                FlowPoint::Output {
+                    node: 3906,
+                    slot: 0,
+                },
+            ),
+            CounterActive => ("OnCounterActive", FlowPoint::Link(4959)),
+            CounterInactive => ("OnCounterInactive", FlowPoint::Link(4957)),
+            CheckpointReached => ("OnPreCheckpointReached", FlowPoint::Link(5912)),
+            CheckpointReady => (
+                "OnPostCheckpointReached",
+                FlowPoint::Output {
+                    node: 5249,
+                    slot: 0,
+                },
+            ),
+            FinishReached => ("OnLevelFinish", FlowPoint::Link(5901)),
+            GameOver => ("OnGameOver", FlowPoint::Link(5903)),
+        };
+        self.publish_game_event(name, location, r)
+    }
     fn flow(&mut self, point: FlowPoint, r: &RuntimeContext<'_>) -> Result<()> {
         if let Some(events) = self
             .hooks
@@ -359,83 +612,16 @@ impl SimulationHooks for BmlCompatibility {
         {
             for event in events {
                 let event = event.as_str();
-                if event == "OnDesktopSelectLevel" && self.desktop_menu.is_some() {
-                    let scene = r.scene.borrow();
-                    let selection = scene
-                        .find_global(b"CurrentLevel", 52)
-                        .and_then(|id| scene.tables.get(&id))
-                        .and_then(|table| {
-                            let column =
-                                table.columns.iter().position(|c| c.name == b"Level ID")?;
-                            table
-                                .cell_value(0, column as i32, r.parameters)
-                                .ok()
-                                .flatten()
-                        })
-                        .ok_or_else(|| Error("missing menu level selection".into()))?
-                        .as_int()?;
-                    self.events.push(GameEvent {
-                        name: event.into(),
-                        data: selection.to_string(),
-                    });
-                    continue;
-                }
-                if event == "OnPreLoadLevel" && self.desktop_level_entry && !self.ready {
-                    // Gameplay loading waits for the menu backdrop's unload
-                    // acknowledgement. The desktop menu never instantiates it.
-                    let owner = self
-                        .level_owner
-                        .ok_or_else(|| Error("game event handler has no level owner".into()))?;
-                    self.commands
-                        .push(bootstrap::send(b"Deleted_LoadID", owner));
-                }
-                if self.rules.is_some() {
-                    self.apply_rule_event(event);
-                } else {
-                    match event {
-                        "OnStartLevel" => {
-                            self.phase = Some(LevelPhase::Playing);
-                            self.timer.event(TimerEvent::LevelStart);
-                        }
-                        "OnPauseLevel" => {
-                            self.phase = Some(LevelPhase::Paused);
-                            self.timer.event(TimerEvent::PauseLevel);
-                        }
-                        "OnUnpauseLevel" => {
-                            self.phase = Some(LevelPhase::Playing);
-                            self.timer.event(TimerEvent::UnpauseLevel);
-                        }
-                        "OnCounterActive" => self.timer.event(TimerEvent::CounterActive),
-                        "OnCounterInactive" => self.timer.event(TimerEvent::CounterInactive),
-                        "OnPostStartMenu" => {
-                            self.phase = Some(LevelPhase::Menu);
-                            if self.auto_select_level && !self.ready {
-                                self.load_at = Some(self.tick + 2);
-                            }
-                        }
-                        "OnPreLoadLevel" => {
-                            self.phase = Some(LevelPhase::Loading);
-                            if self.tas_startup {
-                                self.restore_menu_movement_phase |= !self.ready;
-                                self.clock_reset_at = Some(self.tick + 1);
-                            }
-                            self.ready = true;
-                        }
-                        "OnDead" | "OnGameOver" => self.phase = Some(LevelPhase::Dead),
-                        "OnLevelFinish" => self.phase = Some(LevelPhase::Finished),
-                        _ => (),
-                    }
-                }
-                self.events.push(GameEvent {
-                    name: event.into(),
-                    data: format!("{}:{point:?}", r.resource),
-                });
+                self.publish_game_event(event, point, r)?;
             }
         }
         Ok(())
     }
     fn before_scripts(&mut self, frame: FrameContext<'_>) -> Result<()> {
-        if self.tas_startup && !self.font_atlas_registered && self.level_owner.is_some() {
+        if self.startup.is_tas_startup()
+            && !self.font_atlas_registered
+            && self.level_owner.is_some()
+        {
             // BML PreProcess calls ImGui_ImplCK2_NewFrame before the
             // Screen Modes graph can allocate its owned row parameters.
             // BMLPlus.dll 0x100ded46 registers the font atlas as CKTexture.
@@ -495,7 +681,7 @@ pub fn advance_to_tas_start(
     inputs: impl IntoIterator<Item = InputFrame>,
     mut sink: impl FnMut(&Observation),
 ) -> Result<u64> {
-    if !simulation.hooks().tas_startup {
+    if !simulation.hooks().startup.is_tas_startup() {
         return Err(Error("TAS startup was not selected".into()));
     }
     let mut frames = 0;

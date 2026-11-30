@@ -1,0 +1,2433 @@
+//! Resource namespaces and live object identity for the headless context.
+//! Saved parameter/graph indices stay scoped to their resource. Only object
+//! values are remapped to context IDs, including each copied module instance.
+use crate::assets::{
+    parameter::{StoredValue, Value},
+    scene::{Initial, SceneResource},
+    table::{Cell, Table},
+};
+use crate::{Error, Result};
+use std::cell::{Ref, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_LAYOUT_EPOCH: AtomicU64 = AtomicU64::new(1);
+static NEXT_RESOURCES_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+fn next_layout_epoch() -> u64 {
+    NEXT_LAYOUT_EPOCH.fetch_add(1, Ordering::Relaxed)
+}
+
+fn next_resources_epoch() -> u64 {
+    NEXT_RESOURCES_EPOCH.fetch_add(1, Ordering::Relaxed)
+}
+pub type SharedScene = Rc<RefCell<SceneContext>>;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Recipient {
+    Single(u32),
+    Group(u32),
+    Broadcast(u32),
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct Message {
+    pub kind: Vec<u8>,
+    pub sender: Option<u32>,
+    pub recipient: Recipient,
+    pub values: Vec<Value>,
+}
+
+pub mod database;
+pub mod media;
+pub mod operation;
+mod order;
+pub mod parameters;
+pub mod particles;
+pub(crate) mod slots;
+pub mod system;
+pub mod table;
+pub mod timing;
+pub mod value;
+pub use order::sort_objects;
+use slots::Slots;
+pub use table::TableMap;
+
+pub type Matrix = [[f32; 4]; 4];
+mod affine;
+pub use affine::{
+    inverse, multiply, orientation as orientation_matrix, rotation as rotation_matrix,
+};
+mod copy;
+mod intersection;
+mod object_ids;
+mod raycast;
+pub use copy::CopyResult;
+pub use raycast::RayHit;
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LoadPolicy {
+    pub reuse_meshes: bool,
+    pub reuse_materials: bool,
+    pub dynamic: bool,
+}
+pub fn identity() -> Matrix {
+    std::array::from_fn(|i| std::array::from_fn(|j| if i == j { 1.0 } else { 0.0 }))
+}
+pub fn vector(m: Matrix, v: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|j| (v[0] * m[0][j] + v[1] * m[1][j]) + v[2] * m[2][j])
+}
+pub fn point(m: Matrix, v: [f32; 3]) -> [f32; 3] {
+    let v = vector(m, v);
+    std::array::from_fn(|j| v[j] + m[3][j])
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextObject {
+    pub id: u32,
+    /// CK object number used by the original runtime's ordered tables.
+    pub ck_id: u32,
+    pub resource: String,
+    pub local: u32,
+    pub name: Vec<u8>,
+    /// Creation-time CK class identity; mutation does not convert object type.
+    pub class: u32,
+    pub parent: Option<u32>,
+    pub matrix: Option<Matrix>,
+    pub initial: Option<Matrix>,
+    pub group: Vec<u32>,
+    pub scripts: Vec<u32>,
+    pub priority: i32,
+    pub current_mesh: Option<u32>,
+    pub activity: u32,
+    pub dynamic: bool,
+    /// CK owner of a live parameter, including cells owned by a data array.
+    pub parameter_owner: Option<u32>,
+    pub hidden: bool,
+    pub attributes: BTreeMap<Vec<u8>, Option<u32>>,
+    pub properties: BTreeMap<String, crate::assets::parameter::Value>,
+}
+#[derive(Debug, Clone)]
+pub struct LoadedResource {
+    pub source: Arc<SceneResource>,
+    /// File-local slots mapped to live IDs. Pruned graph slots contain zero.
+    pub mapping: Vec<u32>,
+    pub message_mapping: Vec<i32>,
+}
+#[derive(Debug, Clone)]
+pub struct Font {
+    pub name: Vec<u8>,
+    pub texture: u32,
+    pub properties: BTreeMap<String, crate::assets::parameter::Value>,
+}
+/// A registered callback for an external renderer. Parameters remain live
+/// context channels; text metrics are written by that renderer on Render,
+/// never fabricated during Process in a headless session.
+#[derive(Debug, Clone)]
+pub struct RenderBinding {
+    pub proportional_text: Option<bool>,
+    pub target: u32,
+    pub inputs: Vec<u32>,
+    pub outputs: Vec<u32>,
+    pub locals: Vec<u32>,
+    pub immediate: bool,
+}
+#[derive(Debug, Clone)]
+struct LiveInitialState {
+    object: ContextObject,
+    local_matrix: Option<Matrix>,
+    table: Option<Table>,
+    sound: Option<crate::scene::media::Sound>,
+    wave_timeline: Option<crate::scene::media::WaveTimeline>,
+    entity_2d: Option<crate::assets::entity2d::Entity2d>,
+}
+#[derive(Clone, Debug, Default)]
+struct ObjectLookup {
+    revision: Option<u64>,
+    by_name: std::collections::HashMap<Vec<u8>, Vec<(u32, u32)>>,
+    scripts: std::collections::HashMap<u32, u32>,
+}
+
+impl ObjectLookup {
+    fn insert_object(&mut self, id: u32, class: u32, name: &[u8], scripts: &[u32]) {
+        if let Some(entries) = self.by_name.get_mut(name) {
+            let pos = entries.partition_point(|&(existing, _)| existing < id);
+            if entries.get(pos).is_some_and(|&(existing, _)| existing == id) {
+                entries[pos] = (id, class);
+            } else {
+                entries.insert(pos, (id, class));
+            }
+        } else {
+            self.by_name.insert(name.to_vec(), vec![(id, class)]);
+        }
+        for &script in scripts {
+            self.scripts
+                .entry(script)
+                .and_modify(|owner| {
+                    if id < *owner {
+                        *owner = id;
+                    }
+                })
+                .or_insert(id);
+        }
+    }
+
+    fn remove_object(
+        &mut self,
+        id: u32,
+        name: &[u8],
+        scripts: &[u32],
+        deleted: &BTreeSet<u32>,
+    ) -> bool {
+        if let Some(entries) = self.by_name.get_mut(name) {
+            if let Ok(pos) = entries.binary_search_by_key(&id, |&(existing, _)| existing) {
+                entries.remove(pos);
+            }
+            if entries.is_empty() {
+                self.by_name.remove(name);
+            }
+        }
+        self.scripts.remove(&id);
+        for &script in scripts {
+            if !deleted.contains(&script) {
+                return false;
+            }
+            self.scripts.remove(&script);
+        }
+        true
+    }
+
+    fn rename_object(&mut self, id: u32, class: u32, old_name: &[u8], new_name: &[u8]) {
+        if old_name == new_name {
+            return;
+        }
+        if let Some(entries) = self.by_name.get_mut(old_name) {
+            if let Ok(pos) = entries.binary_search_by_key(&id, |&(existing, _)| existing) {
+                entries.remove(pos);
+            }
+            if entries.is_empty() {
+                self.by_name.remove(old_name);
+            }
+        }
+        if let Some(entries) = self.by_name.get_mut(new_name) {
+            let pos = entries.partition_point(|&(existing, _)| existing < id);
+            if entries.get(pos).is_some_and(|&(existing, _)| existing == id) {
+                entries[pos] = (id, class);
+            } else {
+                entries.insert(pos, (id, class));
+            }
+        } else {
+            self.by_name.insert(new_name.to_vec(), vec![(id, class)]);
+        }
+    }
+}
+#[derive(Debug, Default, Clone)]
+struct RuntimeBehaviorParameters {
+    inputs: Vec<Option<u32>>,
+    locals: Vec<Option<u32>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SceneContext {
+    pub resources: BTreeMap<String, LoadedResource>,
+    objects: Slots<Arc<ContextObject>>,
+    children: Slots<Vec<u32>>,
+    local_matrices: Slots<Matrix>,
+    matrix_inverses: RefCell<BTreeMap<u32, (Matrix, Matrix)>>,
+    saved_mesh_bounds: RefCell<Slots<[f32; 6]>>,
+    pub tables: TableMap,
+    pub generated_meshes: BTreeMap<u32, (crate::assets::geometry::Mesh, Vec<u32>)>,
+    pub messages: Vec<Vec<u8>>,
+    pub system: crate::scene::system::VirtualSystem,
+    pub(crate) exit_requested: bool,
+    pub database: crate::scene::database::DatabaseManager,
+    pub timing: crate::scene::timing::TimeSettings,
+    pub toolbox_timer: crate::scene::timing::ToolboxTimer,
+    pub sounds: BTreeMap<u32, crate::scene::media::Sound>,
+    pub(crate) wave_timelines: BTreeMap<u32, crate::scene::media::WaveTimeline>,
+    pub(crate) wave_audio: bool,
+    pub sound_instances: Vec<crate::scene::media::SoundInstance>,
+    pub emitters: BTreeMap<u32, crate::scene::particles::Emitter>,
+    pub(crate) particle_mode: crate::scene::particles::ParticleMode,
+    pub point_emitter_mesh: Option<u32>,
+    pub planar_emitter_mesh: Option<u32>,
+    pub spherical_emitter_mesh: Option<u32>,
+
+    pub mouse_position: [f32; 2],
+    held_keys: [u64; 4],
+    pub(crate) pressed_keys: [u64; 4],
+    pub(crate) first_buffered_key_press: Option<u8>,
+    pub entities_2d: BTreeMap<u32, crate::assets::entity2d::Entity2d>,
+    pub animations: BTreeMap<u32, Arc<crate::assets::animation::Animation>>,
+    pub environment: BTreeMap<String, crate::assets::parameter::Value>,
+    pub diagnostics: Vec<(String, u32, Vec<u8>)>,
+    pub fonts: Vec<Font>,
+    pub(crate) hud_render_bindings: bool,
+    pub(crate) headless_presentation: bool,
+    pub render_bindings: BTreeMap<(String, u32), RenderBinding>,
+    live_initial: Arc<BTreeMap<u32, LiveInitialState>>,
+    structured_parameters: Arc<BTreeMap<u32, Vec<Option<u32>>>>,
+    behavior_parameters: Arc<BTreeMap<u32, RuntimeBehaviorParameters>>,
+    object_ids: object_ids::ObjectIds,
+    data_array_binding_revision: u64,
+    object_lookup: RefCell<ObjectLookup>,
+    object_lookup_revision: u64,
+    object_lookup_epoch: u64,
+    resources_epoch: u64,
+}
+
+/// Thread-safe, cache-free snapshot of `SceneContext` state for cross-thread checkpoints.
+#[derive(Clone, Debug)]
+pub struct SceneSnapshot {
+    resources: BTreeMap<String, LoadedResource>,
+    objects: Slots<Arc<ContextObject>>,
+    children: Slots<Vec<u32>>,
+    local_matrices: Slots<Matrix>,
+    tables: TableMap,
+    generated_meshes: BTreeMap<u32, (crate::assets::geometry::Mesh, Vec<u32>)>,
+    messages: Vec<Vec<u8>>,
+    system: crate::scene::system::VirtualSystem,
+    exit_requested: bool,
+    database: crate::scene::database::DatabaseManager,
+    timing: crate::scene::timing::TimeSettings,
+    toolbox_timer: crate::scene::timing::ToolboxTimer,
+    sounds: BTreeMap<u32, crate::scene::media::Sound>,
+    wave_timelines: BTreeMap<u32, crate::scene::media::WaveTimeline>,
+    wave_audio: bool,
+    sound_instances: Vec<crate::scene::media::SoundInstance>,
+    emitters: BTreeMap<u32, crate::scene::particles::Emitter>,
+    particle_mode: crate::scene::particles::ParticleMode,
+    point_emitter_mesh: Option<u32>,
+    planar_emitter_mesh: Option<u32>,
+    spherical_emitter_mesh: Option<u32>,
+    mouse_position: [f32; 2],
+    held_keys: [u64; 4],
+    pressed_keys: [u64; 4],
+    first_buffered_key_press: Option<u8>,
+    entities_2d: BTreeMap<u32, crate::assets::entity2d::Entity2d>,
+    animations: BTreeMap<u32, Arc<crate::assets::animation::Animation>>,
+    environment: BTreeMap<String, crate::assets::parameter::Value>,
+    diagnostics: Vec<(String, u32, Vec<u8>)>,
+    fonts: Vec<Font>,
+    hud_render_bindings: bool,
+    headless_presentation: bool,
+    render_bindings: BTreeMap<(String, u32), RenderBinding>,
+    live_initial: Arc<BTreeMap<u32, LiveInitialState>>,
+    structured_parameters: Arc<BTreeMap<u32, Vec<Option<u32>>>>,
+    behavior_parameters: Arc<BTreeMap<u32, RuntimeBehaviorParameters>>,
+    object_ids: object_ids::ObjectIds,
+    data_array_binding_revision: u64,
+    object_lookup_revision: u64,
+    object_lookup_epoch: u64,
+    resources_epoch: u64,
+}
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<SceneSnapshot>();
+};
+
+impl SceneSnapshot {
+    pub fn into_scene(self) -> SceneContext {
+        SceneContext {
+            resources: self.resources,
+            objects: self.objects,
+            children: self.children,
+            local_matrices: self.local_matrices,
+            matrix_inverses: RefCell::default(),
+            saved_mesh_bounds: RefCell::new(Slots::indexed()),
+            tables: self.tables,
+            generated_meshes: self.generated_meshes,
+            messages: self.messages,
+            system: self.system,
+            exit_requested: self.exit_requested,
+            database: self.database,
+            timing: self.timing,
+            toolbox_timer: self.toolbox_timer,
+            sounds: self.sounds,
+            wave_timelines: self.wave_timelines,
+            wave_audio: self.wave_audio,
+            sound_instances: self.sound_instances,
+            emitters: self.emitters,
+            particle_mode: self.particle_mode,
+            point_emitter_mesh: self.point_emitter_mesh,
+            planar_emitter_mesh: self.planar_emitter_mesh,
+            spherical_emitter_mesh: self.spherical_emitter_mesh,
+            mouse_position: self.mouse_position,
+            held_keys: self.held_keys,
+            pressed_keys: self.pressed_keys,
+            first_buffered_key_press: self.first_buffered_key_press,
+            entities_2d: self.entities_2d,
+            animations: self.animations,
+            environment: self.environment,
+            diagnostics: self.diagnostics,
+            fonts: self.fonts,
+            hud_render_bindings: self.hud_render_bindings,
+            headless_presentation: self.headless_presentation,
+            render_bindings: self.render_bindings,
+            live_initial: self.live_initial,
+            structured_parameters: self.structured_parameters,
+            behavior_parameters: self.behavior_parameters,
+            object_ids: self.object_ids,
+            data_array_binding_revision: self.data_array_binding_revision,
+            object_lookup: RefCell::default(),
+            object_lookup_revision: self.object_lookup_revision,
+            object_lookup_epoch: self.object_lookup_epoch,
+            resources_epoch: self.resources_epoch,
+        }
+    }
+
+    pub fn to_scene(&self) -> SceneContext {
+        self.clone().into_scene()
+    }
+}
+
+/// Thread-safe, presentation-only slice of a `SceneContext` for desktop rendering.
+/// Excludes simulation tables, object allocators, script parameters, and `RefCell` caches.
+#[derive(Clone, Debug, Default)]
+pub struct PresentationSnapshot {
+    pub resources: BTreeMap<String, LoadedResource>,
+    pub objects: BTreeMap<u32, ContextObject>,
+    pub generated_meshes: BTreeMap<u32, (crate::assets::geometry::Mesh, Vec<u32>)>,
+    pub system: crate::scene::system::VirtualSystem,
+    pub sounds: BTreeMap<u32, crate::scene::media::Sound>,
+    pub emitters: BTreeMap<u32, crate::scene::particles::Emitter>,
+    pub environment: BTreeMap<String, crate::assets::parameter::Value>,
+    pub data_array_binding_revision: u64,
+}
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<PresentationSnapshot>();
+};
+
+impl PresentationSnapshot {
+    pub fn object(&self, id: u32) -> Result<&ContextObject> {
+        self.objects
+            .get(&id)
+            .ok_or_else(|| Error(format!("unknown presentation object {id}")))
+    }
+
+    pub fn objects(&self) -> impl Iterator<Item = &ContextObject> {
+        self.objects.values()
+    }
+
+    pub fn resolve(&self, resource: &str, local: u32) -> Result<u32> {
+        let loaded = self
+            .resources
+            .get(resource)
+            .ok_or_else(|| Error(format!("unknown presentation resource {resource}")))?;
+        loaded
+            .mapping
+            .get(local as usize)
+            .copied()
+            .filter(|&id| id != 0)
+            .ok_or_else(|| Error(format!("unresolved presentation object {resource}:{local}")))
+    }
+
+    /// Materialize this snapshot as a read-only `SceneContext` for render paths
+    /// that still inspect `&SceneContext`.
+    pub fn into_scene(self) -> SceneContext {
+        let mut objects = Slots::indexed();
+        for (id, object) in self.objects {
+            objects.insert(id, Arc::new(object));
+        }
+        SceneContext {
+            resources: self.resources,
+            objects,
+            generated_meshes: self.generated_meshes,
+            system: self.system,
+            sounds: self.sounds,
+            emitters: self.emitters,
+            environment: self.environment,
+            data_array_binding_revision: self.data_array_binding_revision,
+            ..SceneContext::default()
+        }
+    }
+}
+impl Default for SceneContext {
+    fn default() -> Self {
+        Self {
+            live_initial: Arc::default(),
+            structured_parameters: Arc::default(),
+            behavior_parameters: Arc::default(),
+            resources: BTreeMap::new(),
+            objects: Slots::indexed(),
+            children: Slots::indexed(),
+            local_matrices: Slots::indexed(),
+            matrix_inverses: RefCell::default(),
+            saved_mesh_bounds: RefCell::new(Slots::indexed()),
+            tables: TableMap::new(),
+            generated_meshes: BTreeMap::new(),
+            messages: vec![b"OnClick".to_vec(), b"OnDblClick".to_vec()],
+            system: Default::default(),
+            exit_requested: false,
+            database: Default::default(),
+            timing: Default::default(),
+            toolbox_timer: Default::default(),
+            sounds: BTreeMap::new(),
+            wave_timelines: BTreeMap::new(),
+            wave_audio: true,
+            sound_instances: Vec::new(),
+            emitters: BTreeMap::new(),
+            particle_mode: Default::default(),
+            point_emitter_mesh: None,
+            planar_emitter_mesh: None,
+            spherical_emitter_mesh: None,
+
+            mouse_position: [0.0; 2],
+            held_keys: [0; 4],
+            pressed_keys: [0; 4],
+            first_buffered_key_press: None,
+            entities_2d: BTreeMap::new(),
+            animations: BTreeMap::new(),
+            environment: BTreeMap::new(),
+            diagnostics: Vec::new(),
+            fonts: Vec::new(),
+            hud_render_bindings: true,
+            headless_presentation: false,
+            render_bindings: BTreeMap::new(),
+            object_ids: Default::default(),
+            data_array_binding_revision: 0,
+            object_lookup: RefCell::default(),
+            object_lookup_revision: 0,
+            object_lookup_epoch: next_layout_epoch(),
+            resources_epoch: next_resources_epoch(),
+        }
+    }
+}
+impl SceneContext {
+    /// Capture a thread-safe snapshot of live scene state without lazy caches.
+    pub fn snapshot(&self) -> SceneSnapshot {
+        SceneSnapshot {
+            resources: self.resources.clone(),
+            objects: self.objects.clone(),
+            children: self.children.clone(),
+            local_matrices: self.local_matrices.clone(),
+            tables: self.tables.clone(),
+            generated_meshes: self.generated_meshes.clone(),
+            messages: self.messages.clone(),
+            system: self.system.clone(),
+            exit_requested: self.exit_requested,
+            database: self.database.clone(),
+            timing: self.timing.clone(),
+            toolbox_timer: self.toolbox_timer.clone(),
+            sounds: self.sounds.clone(),
+            wave_timelines: self.wave_timelines.clone(),
+            wave_audio: self.wave_audio,
+            sound_instances: self.sound_instances.clone(),
+            emitters: self.emitters.clone(),
+            particle_mode: self.particle_mode,
+            point_emitter_mesh: self.point_emitter_mesh,
+            planar_emitter_mesh: self.planar_emitter_mesh,
+            spherical_emitter_mesh: self.spherical_emitter_mesh,
+            mouse_position: self.mouse_position,
+            held_keys: self.held_keys,
+            pressed_keys: self.pressed_keys,
+            first_buffered_key_press: self.first_buffered_key_press,
+            entities_2d: self.entities_2d.clone(),
+            animations: self.animations.clone(),
+            environment: self.environment.clone(),
+            diagnostics: self.diagnostics.clone(),
+            fonts: self.fonts.clone(),
+            hud_render_bindings: self.hud_render_bindings,
+            headless_presentation: self.headless_presentation,
+            render_bindings: self.render_bindings.clone(),
+            live_initial: self.live_initial.clone(),
+            structured_parameters: self.structured_parameters.clone(),
+            behavior_parameters: self.behavior_parameters.clone(),
+            object_ids: self.object_ids.clone(),
+            data_array_binding_revision: self.data_array_binding_revision,
+            object_lookup_revision: self.object_lookup_revision,
+            object_lookup_epoch: self.object_lookup_epoch,
+            resources_epoch: self.resources_epoch,
+        }
+    }
+
+    /// Replace live state in place from a reusable snapshot, keeping warm caches
+    /// when the restored snapshot shares the same object layout epoch.
+    pub fn restore_snapshot(&mut self, snapshot: &SceneSnapshot) {
+        if self.resources_epoch != snapshot.resources_epoch {
+            self.resources.clone_from(&snapshot.resources);
+            self.resources_epoch = snapshot.resources_epoch;
+        }
+        self.objects.restore_from(&snapshot.objects);
+        self.children.restore_from(&snapshot.children);
+        self.local_matrices.restore_from(&snapshot.local_matrices);
+        let inverses = self.matrix_inverses.get_mut();
+        if !inverses.is_empty() {
+            inverses.clear();
+        }
+        let layout_changed = self.object_lookup_epoch != snapshot.object_lookup_epoch;
+        if layout_changed {
+            self.saved_mesh_bounds.get_mut().clear();
+        }
+        self.tables.restore_from(&snapshot.tables);
+        if !self.generated_meshes.is_empty() || !snapshot.generated_meshes.is_empty() {
+            self.generated_meshes.clone_from(&snapshot.generated_meshes);
+        }
+        if self.messages != snapshot.messages {
+            self.messages.clone_from(&snapshot.messages);
+        }
+        self.system.restore_from(&snapshot.system);
+        self.exit_requested = snapshot.exit_requested;
+        self.database.restore_from(&snapshot.database);
+        self.timing.clone_from(&snapshot.timing);
+        self.toolbox_timer.clone_from(&snapshot.toolbox_timer);
+        if !self.sounds.is_empty() || !snapshot.sounds.is_empty() {
+            self.sounds.clone_from(&snapshot.sounds);
+        }
+        if !self.wave_timelines.is_empty() || !snapshot.wave_timelines.is_empty() {
+            self.wave_timelines.clone_from(&snapshot.wave_timelines);
+        }
+        self.wave_audio = snapshot.wave_audio;
+        if !self.sound_instances.is_empty() || !snapshot.sound_instances.is_empty() {
+            self.sound_instances.clone_from(&snapshot.sound_instances);
+        }
+        if !self.emitters.is_empty() || !snapshot.emitters.is_empty() {
+            self.emitters.clone_from(&snapshot.emitters);
+        }
+        self.particle_mode = snapshot.particle_mode;
+        self.point_emitter_mesh = snapshot.point_emitter_mesh;
+        self.planar_emitter_mesh = snapshot.planar_emitter_mesh;
+        self.spherical_emitter_mesh = snapshot.spherical_emitter_mesh;
+        self.mouse_position = snapshot.mouse_position;
+        self.held_keys = snapshot.held_keys;
+        self.pressed_keys = snapshot.pressed_keys;
+        self.first_buffered_key_press = snapshot.first_buffered_key_press;
+        if !self.entities_2d.is_empty() || !snapshot.entities_2d.is_empty() {
+            self.entities_2d.clone_from(&snapshot.entities_2d);
+        }
+        if !self.animations.is_empty() || !snapshot.animations.is_empty() {
+            self.animations.clone_from(&snapshot.animations);
+        }
+        if (!self.environment.is_empty() || !snapshot.environment.is_empty())
+            && self.environment != snapshot.environment
+        {
+            self.environment.clone_from(&snapshot.environment);
+        }
+        if !self.diagnostics.is_empty() || !snapshot.diagnostics.is_empty() {
+            self.diagnostics.clone_from(&snapshot.diagnostics);
+        }
+        if !self.fonts.is_empty() || !snapshot.fonts.is_empty() {
+            self.fonts.clone_from(&snapshot.fonts);
+        }
+        self.hud_render_bindings = snapshot.hud_render_bindings;
+        self.headless_presentation = snapshot.headless_presentation;
+        if !self.render_bindings.is_empty() || !snapshot.render_bindings.is_empty() {
+            self.render_bindings.clone_from(&snapshot.render_bindings);
+        }
+        if !Arc::ptr_eq(&self.live_initial, &snapshot.live_initial) {
+            self.live_initial = snapshot.live_initial.clone();
+        }
+        if !Arc::ptr_eq(&self.structured_parameters, &snapshot.structured_parameters) {
+            self.structured_parameters = snapshot.structured_parameters.clone();
+        }
+        if !Arc::ptr_eq(&self.behavior_parameters, &snapshot.behavior_parameters) {
+            self.behavior_parameters = snapshot.behavior_parameters.clone();
+        }
+        if self.object_ids != snapshot.object_ids {
+            self.object_ids.clone_from(&snapshot.object_ids);
+        }
+        self.data_array_binding_revision = snapshot.data_array_binding_revision;
+        if layout_changed {
+            let lookup = self.object_lookup.get_mut();
+            lookup.revision = None;
+            lookup.by_name.clear();
+            lookup.scripts.clear();
+            self.object_lookup_revision = snapshot.object_lookup_revision;
+            self.object_lookup_epoch = snapshot.object_lookup_epoch;
+        }
+    }
+
+    /// Lightweight read-only `SceneContext` containing only presentation and 2D HUD
+    /// fields (excluding simulation tables, initial-state snapshots, and script bindings).
+    pub fn live_presentation_scene(&self) -> SceneContext {
+        let mut objects = Slots::indexed();
+        for (id, object) in self.objects.iter() {
+            if object.matrix.is_some()
+                || matches!(object.class, 27..=32 | 34..=39)
+                || self.emitters.contains_key(&id)
+                || self.entities_2d.contains_key(&id)
+            {
+                objects.insert(id, object.clone());
+            }
+        }
+        SceneContext {
+            resources: self.resources.clone(),
+            objects,
+            generated_meshes: self.generated_meshes.clone(),
+            system: self.system.clone(),
+            sounds: self.sounds.clone(),
+            emitters: self.emitters.clone(),
+            entities_2d: self.entities_2d.clone(),
+            fonts: self.fonts.clone(),
+            render_bindings: self.render_bindings.clone(),
+            environment: self.environment.clone(),
+            data_array_binding_revision: self.data_array_binding_revision,
+            ..SceneContext::default()
+        }
+    }
+
+    /// Copy scene data used by desktop presentation without transferring the
+    /// session, script parameters, object allocators, or live simulation state.
+    pub fn presentation_snapshot(&self) -> PresentationSnapshot {
+        PresentationSnapshot {
+            resources: self.resources.clone(),
+            objects: self
+                .objects
+                .iter()
+                .filter(|(id, object)| {
+                    object.matrix.is_some()
+                        || matches!(object.class, 30..=32 | 34..=39)
+                        || self.emitters.contains_key(id)
+                })
+                .map(|(id, object)| (id, (**object).clone()))
+                .collect(),
+            generated_meshes: self.generated_meshes.clone(),
+            system: self.system.clone(),
+            sounds: self.sounds.clone(),
+            emitters: self.emitters.clone(),
+            environment: self.environment.clone(),
+            data_array_binding_revision: self.data_array_binding_revision,
+        }
+    }
+
+    /// Register the CK identities of the player renderer's private objects.
+    /// Their presentation state is supplied by the host.
+    pub fn initialize_player_renderer(&mut self) -> Result<()> {
+        self.object_ids.initialize_player_renderer()
+    }
+
+    /// Whether an authored behavior has asked the host player to exit.
+    pub fn request_exit(&mut self) {
+        self.exit_requested = true;
+    }
+    pub fn pressed_keys(&self) -> [u64; 4] {
+        self.pressed_keys
+    }
+    pub fn first_buffered_key_press(&self) -> Option<u8> {
+        self.first_buffered_key_press
+    }
+    pub fn particle_mode(&self) -> crate::scene::particles::ParticleMode {
+        self.particle_mode
+    }
+    pub fn hud_render_bindings(&self) -> bool {
+        self.hud_render_bindings
+    }
+    pub fn headless_presentation(&self) -> bool {
+        self.headless_presentation
+    }
+    pub fn set_headless_presentation(&mut self, enabled: bool) -> Result<()> {
+        if enabled != self.headless_presentation && !self.resources.is_empty() {
+            return Err(Error(
+                "headless presentation mode cannot change after loading resources".into(),
+            ));
+        }
+        self.headless_presentation = enabled;
+        Ok(())
+    }
+
+    pub fn exit_requested(&self) -> bool {
+        self.exit_requested
+    }
+
+    pub fn load(
+        &mut self,
+        key: &str,
+        resource: Arc<SceneResource>,
+        placement: Option<Matrix>,
+    ) -> Result<()> {
+        self.load_with_policy(key, resource, placement, LoadPolicy::default())
+    }
+    pub fn load_with_policy(
+        &mut self,
+        key: &str,
+        resource: Arc<SceneResource>,
+        placement: Option<Matrix>,
+        policy: LoadPolicy,
+    ) -> Result<()> {
+        if self.resources.contains_key(key) {
+            return Err(Error("resource namespace already loaded".into()));
+        }
+        self.data_array_binding_revision = self.data_array_binding_revision.wrapping_add(1);
+        self.object_lookup_revision = self.object_lookup_revision.wrapping_add(1);
+        self.object_lookup_epoch = next_layout_epoch();
+        self.resources_epoch = next_resources_epoch();
+        let message_mapping = resource
+            .messages
+            .iter()
+            .map(|name| {
+                if name.is_empty() {
+                    return -1;
+                }
+                if let Some(index) = self.messages.iter().position(|message| message == name) {
+                    index as i32
+                } else {
+                    self.messages.push(name.clone());
+                    (self.messages.len() - 1) as i32
+                }
+            })
+            .collect();
+        // Reused assets are resolved against objects present before this
+        // load. Preserve the first matching identity without scanning the
+        // entire scene separately for every incoming mesh and material.
+        let mut reusable = std::collections::HashMap::new();
+        if policy.reuse_meshes || policy.reuse_materials {
+            for object in self.objects.values() {
+                if (policy.reuse_meshes && object.class == 32)
+                    || (policy.reuse_materials && [30, 31].contains(&object.class))
+                {
+                    reusable
+                        .entry((object.class, object.name.as_slice()))
+                        .or_insert(object.id);
+                }
+            }
+        }
+        let mut mapping = Vec::new();
+        let mut ck_ids = Vec::new();
+        for (index, object) in resource.objects.iter().enumerate() {
+            let reuse = (policy.reuse_meshes && object.class == 32)
+                || (policy.reuse_materials && [30, 31].contains(&object.class));
+            if let Some(&id) = reuse
+                .then(|| reusable.get(&(object.class, object.name.as_slice())))
+                .flatten()
+            {
+                mapping.push(id);
+                ck_ids.push(self.objects[&id].ck_id);
+            } else {
+                let (id, ck_id) = self.object_ids.register()?;
+                if resource.lifecycle.level == Some(index as u32) {
+                    // CKLevel creates the embedded scene before the next
+                    // file slot (CK2.dll 0x2402c90e and 0x2402c9cb).
+                    self.object_ids.register_ck_id()?;
+                }
+                // Reserve file-slot identities even for graph objects
+                // removed by resource preparation.
+                mapping.push(if resource.has_runtime_object(index as u32) {
+                    id
+                } else {
+                    0
+                });
+                ck_ids.push(ck_id);
+            }
+        }
+        let mut initial_objects = Vec::new();
+        for (index, object) in resource.objects.iter().enumerate() {
+            let local = index as u32;
+            let id = mapping[index];
+            if id == 0 || self.objects.contains_key(&id) {
+                continue;
+            }
+            let entity = resource.entities.get(&local);
+            if let Some(parent) = entity.and_then(|e| e.parent) {
+                self.children
+                    .get_or_insert_default(mapping[parent as usize])
+                    .push(id);
+            }
+            let matrix = entity.map(|e| {
+                if let Some(placement) = placement {
+                    multiply(e.world_matrix, placement)
+                } else {
+                    e.world_matrix
+                }
+            });
+            if !self.headless_presentation {
+                if let Some(sound) = resource.sound(local) {
+                    self.sounds.insert(id, sound);
+                }
+                if let Some(mut entity) = resource.overlay(local) {
+                    entity.parent = entity.parent.map(|p| mapping[p as usize]);
+                    entity.material = entity.material.map(|p| mapping[p as usize]);
+                    self.entities_2d.insert(id, entity);
+                }
+            }
+            let descriptor = resource.lifecycle.descriptors.get(&local);
+            let flags = descriptor.copied().unwrap_or(0x41);
+            // CKScene::AddObject takes the activity flags from standalone
+            // scene objects. INTERNAL_IC saves the just-loaded state before
+            // activation (CKScene.cpp, CK2.dll 0x2402dced–0x2402dd05).
+            let capture_initial = resource.lifecycle.level.is_none()
+                && flags & crate::assets::lifecycle::INTERNAL_IC != 0;
+            if capture_initial {
+                initial_objects.push(id);
+            }
+            self.objects.insert(
+                id,
+                Arc::new(ContextObject {
+                    id,
+                    ck_id: ck_ids[index],
+                    resource: key.into(),
+                    local,
+                    name: object.name.clone(),
+                    class: object.class,
+                    parent: entity.and_then(|e| e.parent).map(|p| mapping[p as usize]),
+                    matrix,
+                    initial: matrix,
+                    group: resource.groups.get(&local).map_or_else(Vec::new, |g| {
+                        g.iter().map(|i| mapping[*i as usize]).collect()
+                    }),
+                    scripts: resource.owners.get(&local).map_or_else(Vec::new, |owner| {
+                        owner.scripts.iter().map(|i| mapping[*i as usize]).collect()
+                    }),
+                    priority: resource
+                        .owners
+                        .get(&local)
+                        .map_or(0, |owner| owner.priority),
+                    current_mesh: entity
+                        .and_then(|e| e.current_mesh)
+                        .map(|i| mapping[i as usize]),
+                    activity: flags & !(if capture_initial { 0x88 } else { 0x08 }),
+                    dynamic: policy.dynamic,
+                    parameter_owner: None,
+                    hidden: resource.hidden(local),
+                    attributes: resource
+                        .owners
+                        .get(&local)
+                        .map_or_else(BTreeMap::new, |owner| {
+                            owner
+                                .attributes
+                                .iter()
+                                .map(|attribute| {
+                                    (
+                                        resource.attribute_types[attribute.kind as usize]
+                                            .as_ref()
+                                            .unwrap()
+                                            .name
+                                            .clone(),
+                                        attribute.parameter.map(|id| mapping[id as usize]),
+                                    )
+                                })
+                                .collect()
+                        }),
+                    properties: BTreeMap::new(),
+                }),
+            );
+        }
+        for (index, table) in &resource.tables {
+            let table_id = mapping[*index as usize];
+            let mut table = table.clone();
+            for row in &mut table.rows {
+                for cell in row {
+                    if let Cell::Object(Some(id)) | Cell::Parameter(Some(id)) = cell {
+                        *id = mapping[*id as usize];
+                    }
+                    // CKDataArray::PostLoad claims loaded parameters without
+                    // an owner so a subsequent reset frees only owned cells.
+                    if let Cell::Parameter(Some(id)) = cell
+                        && let Some(parameter) = self.objects.get_mut(id)
+                    {
+                        Arc::make_mut(parameter).parameter_owner.get_or_insert(table_id);
+                    }
+                }
+            }
+            self.tables.insert(table_id, table);
+        }
+        for id in initial_objects {
+            self.save_initial(id, false)?;
+        }
+        self.resources.insert(
+            key.into(),
+            LoadedResource {
+                source: resource,
+                mapping,
+                message_mapping,
+            },
+        );
+        Ok(())
+    }
+    pub fn resolve(&self, resource: &str, local: u32) -> Result<u32> {
+        self.resources
+            .get(resource)
+            .and_then(|r| r.mapping.get(local as usize))
+            .copied()
+            .filter(|&id| id != 0)
+            .ok_or_else(|| Error(format!("unresolved object {resource}:{local}")))
+    }
+    pub fn bind_structured_parameters(
+        &mut self,
+        key: &str,
+        parameters: &crate::scene::parameters::ParameterGraph,
+    ) -> Result<()> {
+        let instance = &self.resources[key];
+        let mut pending = Vec::with_capacity(instance.source.structures.len());
+        for (&slot, definition) in &instance.source.structures {
+            let id = instance.mapping[slot as usize];
+            if id == 0 {
+                continue;
+            }
+            let mut structure = definition.clone();
+            for (_, value, file_relative) in &mut structure.members {
+                if *file_relative && let StoredValue::Object(reference) = &mut value.stored {
+                    *reference = reference
+                        .and_then(|local| instance.mapping.get(local as usize).copied())
+                        .filter(|&id| id != 0);
+                }
+            }
+            pending.push((id, structure, self.object(id)?.dynamic));
+        }
+        // CKFile creates the file slots before loading parameters.
+        // CKStructCreator then creates their live CKParameterOut members
+        // (CK2.dll 0x24032b74–0x24032bb0).
+        for (parent, structure, dynamic) in pending {
+            let mut members = Vec::with_capacity(structure.members.len());
+            for (name, value, _) in structure.members {
+                let member = self.create(3, name, key, dynamic)?;
+                parameters.insert(member, value)?;
+                members.push(Some(member));
+            }
+            let value = Value::objects(structure.guid, members.iter().copied());
+            if parameters.contains(parent) {
+                parameters.write(parent, value)?;
+            } else {
+                parameters.insert(parent, value)?;
+            }
+            Arc::make_mut(&mut self.structured_parameters).insert(parent, members);
+        }
+        Ok(())
+    }
+
+    pub fn include_structured_members(&self, ids: &mut std::collections::BTreeSet<u32>) {
+        let children = ids
+            .iter()
+            .filter_map(|id| self.structured_parameters.get(id))
+            .flat_map(|members| members.iter().flatten().copied())
+            .collect::<Vec<_>>();
+        ids.extend(children);
+    }
+    pub fn find(&self, resource: &str, name: &[u8], class: u32) -> Result<u32> {
+        let resource = self
+            .resources
+            .get(resource)
+            .ok_or_else(|| Error("resource not loaded".into()))?;
+        let local = resource.source.find(name, class)?;
+        Ok(resource.mapping[local as usize])
+    }
+    pub fn object(&self, id: u32) -> Result<&ContextObject> {
+        self.objects
+            .get(&id)
+            .map(Arc::as_ref)
+            .ok_or_else(|| Error(format!("unknown runtime object {id}")))
+    }
+    pub fn object_mut(&mut self, id: u32) -> Result<&mut ContextObject> {
+        // Data-array metadata can affect resolved query bindings. Cell and
+        // schema edits use `tables` and are validated separately by readers.
+        if self.objects.get(&id).is_some_and(|o| o.class == 52) {
+            self.data_array_binding_revision = self.data_array_binding_revision.wrapping_add(1);
+        }
+        self.objects
+            .get_mut(&id)
+            .map(Arc::make_mut)
+            .ok_or_else(|| Error(format!("unknown runtime object {id}")))
+    }
+    pub fn create(
+        &mut self,
+        class: u32,
+        name: Vec<u8>,
+        resource: &str,
+        dynamic: bool,
+    ) -> Result<u32> {
+        let prev_lookup_rev = self.object_lookup_revision;
+        self.data_array_binding_revision = self.data_array_binding_revision.wrapping_add(1);
+        self.object_lookup_revision = self.object_lookup_revision.wrapping_add(1);
+        self.object_lookup_epoch = next_layout_epoch();
+        let (id, ck_id) = self.object_ids.register()?;
+        if !self.headless_presentation {
+            if class == 25 {
+                self.sounds.insert(id, Default::default());
+            }
+            if crate::scene::value::is_child_class(class, 27) {
+                self.entities_2d.insert(
+                    id,
+                    crate::assets::entity2d::Entity2d {
+                        flags: 0,
+                        rect: [0.0, 0.0, 1.0, 1.0],
+                        source: [0.0, 0.0, 1.0, 1.0],
+                        z_order: 0,
+                        parent: None,
+                        material: None,
+                    },
+                );
+            }
+        }
+
+        let matrix = crate::scene::value::is_child_class(class, 33).then(identity);
+        let lookup = self.object_lookup.get_mut();
+        if lookup.revision == Some(prev_lookup_rev) {
+            lookup.insert_object(id, class, &name, &[]);
+            lookup.revision = Some(self.object_lookup_revision);
+        }
+        self.objects.insert(
+            id,
+            Arc::new(ContextObject {
+                id,
+                ck_id,
+                resource: resource.into(),
+                local: u32::MAX,
+                name,
+                class,
+                parent: None,
+                matrix,
+                initial: matrix,
+                group: Vec::new(),
+                scripts: Vec::new(),
+                priority: 0,
+                current_mesh: None,
+                activity: 0x41,
+                dynamic,
+                parameter_owner: None,
+                hidden: false,
+                attributes: BTreeMap::new(),
+                properties: BTreeMap::new(),
+            }),
+        );
+        if class == 52 {
+            self.tables.insert(
+                id,
+                Table {
+                    columns: vec![],
+                    rows: vec![],
+                    order: 0,
+                    column_index: 0,
+                    key_column: -1,
+                },
+            );
+        }
+        Ok(id)
+    }
+    pub(crate) fn append_behavior_parameter(
+        &mut self,
+        owner: u32,
+        id: u32,
+        input: bool,
+    ) -> Result<()> {
+        self.object_mut(id)?.parameter_owner = Some(owner);
+        let parameters = Arc::make_mut(&mut self.behavior_parameters)
+            .entry(owner)
+            .or_default();
+        if input {
+            parameters.inputs.push(Some(id));
+        } else {
+            parameters.locals.push(Some(id));
+        }
+        Ok(())
+    }
+
+    pub fn appended_behavior_input(&self, behavior: u32, index: usize) -> Option<u32> {
+        self.behavior_parameters
+            .get(&behavior)?
+            .inputs
+            .get(index)
+            .copied()
+            .flatten()
+    }
+
+    pub(crate) fn owns_instruction_data(&self, object: &ContextObject) -> bool {
+        object.class == 8
+            || (object.class == 0
+                && self.resources.get(&object.resource).is_some_and(|r| {
+                    r.source.bindings.actions.contains_key(&object.local)
+                        || r.source
+                            .bindings
+                            .template_members
+                            .contains_key(&object.local)
+                }))
+    }
+
+    fn behavior_dependencies(&self, object: &ContextObject) -> impl Iterator<Item = u32> + '_ {
+        let resource = &self.resources[&object.resource];
+        let map = |local: u32| resource.mapping[local as usize];
+        let bindings = &resource.source.bindings;
+        let template = bindings.template_members.get(&object.local);
+        let instruction = bindings
+            .actions
+            .get(&object.local)
+            .filter(|_| template.is_none());
+        let added = self
+            .behavior_parameters
+            .get(&object.id)
+            .filter(|_| template.is_none());
+        let inputs = added.map_or(&[][..], |p| p.inputs.as_slice());
+        let locals = added.map_or(&[][..], |p| p.locals.as_slice());
+        let owned = template.or_else(|| instruction.map(|i| &i.owned));
+        owned
+            .into_iter()
+            .flatten()
+            .copied()
+            .map(map)
+            .chain(inputs.iter().flatten().copied())
+            .chain(
+                instruction
+                    .into_iter()
+                    .flat_map(|i| {
+                        i.operands
+                            .output_parameters
+                            .iter()
+                            .chain(&i.operands.local_parameters)
+                    })
+                    .copied()
+                    .map(map),
+            )
+            .chain(locals.iter().flatten().copied())
+    }
+
+    pub fn delete(&mut self, ids: &BTreeSet<u32>) {
+        let mut expanded = ids.clone();
+        self.include_structured_members(&mut expanded);
+        self.release_ck_ids(ids.iter().copied(), false, &mut BTreeSet::new());
+        self.remove_deleted_objects(&expanded);
+    }
+
+    pub fn delete_scheduled(
+        &mut self,
+        destroyed: &BTreeSet<u32>,
+        normal: Vec<u32>,
+        reusable: Vec<u32>,
+        dynamic: Vec<u32>,
+    ) {
+        let mut released = BTreeSet::new();
+        // CKObjectManager::PostProcess (0x2400f435) finishes each flags
+        // batch before moving to the next, then handles DeleteAllDynamicObjects.
+        self.release_ck_ids(normal.into_iter(), false, &mut released);
+        self.release_ck_ids(reusable.into_iter(), true, &mut released);
+        self.release_ck_ids(dynamic.into_iter(), false, &mut released);
+        self.remove_deleted_objects(destroyed);
+    }
+
+    fn release_ck_ids(
+        &mut self,
+        ids: impl Iterator<Item = u32>,
+        force_reuse: bool,
+        released: &mut BTreeSet<u32>,
+    ) {
+        let objects = &self.objects;
+        let structured = &self.structured_parameters;
+        self.object_ids.release_batch(
+            ids.flat_map(|id| {
+                std::iter::once(id)
+                    .chain(structured.get(&id).into_iter().flatten().flatten().copied())
+            })
+            .filter(|&id| released.insert(id))
+            .filter_map(|id| objects.get(&id))
+            .map(|object| (object.ck_id, object.dynamic || force_reuse)),
+        );
+    }
+
+    fn remove_deleted_objects(&mut self, ids: &BTreeSet<u32>) {
+        if ids.is_empty() {
+            return;
+        }
+        if self.structured_parameters.iter().any(|(id, members)| {
+            ids.contains(id) || members.iter().flatten().any(|m| ids.contains(m))
+        }) {
+            Arc::make_mut(&mut self.structured_parameters).retain(|id, members| {
+                for member in members {
+                    if member.is_some_and(|id| ids.contains(&id)) {
+                        *member = None;
+                    }
+                }
+                !ids.contains(id)
+            });
+        }
+        if self.behavior_parameters.iter().any(|(owner, parameters)| {
+            ids.contains(owner)
+                || parameters
+                    .inputs
+                    .iter()
+                    .chain(&parameters.locals)
+                    .flatten()
+                    .any(|p| ids.contains(p))
+        }) {
+            Arc::make_mut(&mut self.behavior_parameters).retain(|owner, parameters| {
+                for parameter in parameters.inputs.iter_mut().chain(&mut parameters.locals) {
+                    if parameter.is_some_and(|id| ids.contains(&id)) {
+                        *parameter = None;
+                    }
+                }
+                !ids.contains(owner)
+            });
+        }
+        {
+            let inverses = self.matrix_inverses.get_mut();
+            let bounds = self.saved_mesh_bounds.get_mut();
+            for id in ids {
+                inverses.remove(id);
+                self.local_matrices.remove(id);
+                bounds.remove(id);
+            }
+        }
+        let prev_lookup_rev = self.object_lookup_revision;
+        self.data_array_binding_revision = self.data_array_binding_revision.wrapping_add(1);
+        self.object_lookup_revision = self.object_lookup_revision.wrapping_add(1);
+        self.object_lookup_epoch = next_layout_epoch();
+        let lookup = self.object_lookup.get_mut();
+        if lookup.revision == Some(prev_lookup_rev) {
+            let mut ok = true;
+            for id in ids {
+                if let Some(obj) = self.objects.get(id) {
+                    if !lookup.remove_object(*id, &obj.name, &obj.scripts, ids) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                lookup.revision = Some(self.object_lookup_revision);
+            } else {
+                lookup.revision = None;
+            }
+        }
+        if !self.render_bindings.is_empty() {
+            self.render_bindings.retain(|(key, node), binding| {
+                !ids.contains(&binding.target)
+                    && self
+                        .resources
+                        .get(key)
+                        .and_then(|r| r.mapping.get(*node as usize))
+                        .is_none_or(|id| !ids.contains(id))
+            });
+        }
+        for value in self.environment.values_mut() {
+            value.clear_deleted_objects(ids);
+        }
+
+        if ids.iter().any(|id| self.live_initial.contains_key(id)) {
+            let live_initial = Arc::make_mut(&mut self.live_initial);
+            for id in ids {
+                live_initial.remove(id);
+            }
+        }
+        if !self.animations.is_empty() {
+            for id in ids {
+                self.animations.remove(id);
+            }
+        }
+        if !self.entities_2d.is_empty() {
+            for id in ids {
+                self.entities_2d.remove(id);
+            }
+            for entity in self.entities_2d.values_mut() {
+                if entity.parent.is_some_and(|id| ids.contains(&id)) {
+                    entity.parent = None;
+                }
+                if entity.material.is_some_and(|id| ids.contains(&id)) {
+                    entity.material = None;
+                }
+            }
+        }
+
+        if !self.emitters.is_empty() {
+            self.emitters
+                .retain(|id, e| !ids.contains(id) && !ids.contains(&e.owner));
+        }
+        if self.point_emitter_mesh.is_some_and(|id| ids.contains(&id)) {
+            self.point_emitter_mesh = None;
+        }
+        if self.planar_emitter_mesh.is_some_and(|id| ids.contains(&id)) {
+            self.planar_emitter_mesh = None;
+        }
+        if self
+            .spherical_emitter_mesh
+            .is_some_and(|id| ids.contains(&id))
+        {
+            self.spherical_emitter_mesh = None;
+        }
+        if !self.generated_meshes.is_empty() {
+            for id in ids {
+                self.generated_meshes.remove(id);
+            }
+        }
+        if !self.sounds.is_empty() {
+            for id in ids {
+                self.sounds.remove(id);
+            }
+        }
+        if !self.wave_timelines.is_empty() {
+            for id in ids {
+                self.wave_timelines.remove(id);
+            }
+        }
+        self.objects.remove_set(ids);
+        for id in ids {
+            self.tables.remove(id);
+        }
+        self.children.remove_set(ids);
+        self.children.mutate_matching(
+            |_, children| children.iter().any(|id| ids.contains(id)),
+            |_, children| children.retain(|id| !ids.contains(id)),
+        );
+        self.objects.mutate_matching(
+            |_, object| {
+                object.parent.is_some_and(|id| ids.contains(&id))
+                    || object.current_mesh.is_some_and(|id| ids.contains(&id))
+                    || object.parameter_owner.is_some_and(|id| ids.contains(&id))
+                    || object.group.iter().any(|id| ids.contains(id))
+                    || object.scripts.iter().any(|id| ids.contains(id))
+                    || object.attributes.values().flatten().any(|id| ids.contains(id))
+                    || object.properties.values().any(|v| v.references_any(ids))
+            },
+            |_, slot| {
+                let object = Arc::make_mut(slot);
+                for value in object.properties.values_mut() {
+                    value.clear_deleted_objects(ids);
+                }
+                if object.parent.is_some_and(|id| ids.contains(&id)) {
+                    object.parent = None;
+                }
+                if object.current_mesh.is_some_and(|id| ids.contains(&id)) {
+                    object.current_mesh = None;
+                }
+                if object.parameter_owner.is_some_and(|id| ids.contains(&id)) {
+                    object.parameter_owner = None;
+                }
+                object.group.retain(|id| !ids.contains(id));
+                object.scripts.retain(|id| !ids.contains(id));
+                for parameter in object.attributes.values_mut() {
+                    if parameter.is_some_and(|id| ids.contains(&id)) {
+                        *parameter = None;
+                    }
+                }
+            },
+        );
+        self.tables.mutate_matching(
+            |_, table| {
+                table.rows.iter().flatten().any(|cell| {
+                    matches!(
+                        cell,
+                        Cell::Object(Some(id)) | Cell::Parameter(Some(id)) if ids.contains(id)
+                    )
+                })
+            },
+            |_, table| {
+                for cell in table.rows.iter_mut().flatten() {
+                    match cell {
+                        Cell::Object(id) | Cell::Parameter(id)
+                            if id.is_some_and(|id| ids.contains(&id)) =>
+                        {
+                            *id = None;
+                        }
+                        _ => (),
+                    }
+                }
+            },
+        );
+    }
+    /// Mandatory ownership dependencies are deleted even with CK_DEPENDENCIES_NONE.
+    pub fn deletion_set(&self, target: u32, full: bool) -> Result<std::collections::BTreeSet<u32>> {
+        use crate::assets::lifecycle::Dependencies;
+        let policy = if full {
+            Dependencies::Full
+        } else {
+            Dependencies::None
+        };
+        Ok(self.deletion_order(target, &policy)?.into_iter().collect())
+    }
+    pub fn deletion_order(
+        &self,
+        target: u32,
+        policy: &crate::assets::lifecycle::Dependencies,
+    ) -> Result<Vec<u32>> {
+        let mut result = Vec::new();
+        let mut visited = BTreeSet::new();
+        let mut pending = vec![(target, false)];
+        let mut dependencies = Vec::new();
+        while let Some((id, parent_dynamic)) = pending.pop() {
+            let object = self.object(id)?;
+            // CKObject::PrepareDependencies checks the parent before recording the ID.
+            if (parent_dynamic && !object.dynamic) || !visited.insert(id) {
+                continue;
+            }
+            result.push(id);
+            dependencies.extend(&object.scripts);
+            dependencies.extend(object.attributes.values().flatten());
+            if let Some(members) = self.structured_parameters.get(&id) {
+                dependencies.extend(members.iter().flatten());
+            }
+            if object.class == 23 && policy.mask(23) & 1 != 0 {
+                dependencies.extend(object.group.iter().copied().filter(|member| {
+                    self.objects.get(member).is_some_and(|object| {
+                        !crate::scene::value::is_child_class(object.class, 10)
+                            && !crate::scene::value::is_child_class(object.class, 21)
+                    })
+                }));
+            }
+            if crate::scene::value::is_child_class(object.class, 33) && policy.mask(33) & 1 != 0 {
+                dependencies.extend(object.current_mesh);
+            }
+            if crate::scene::value::is_child_class(object.class, 33) && policy.mask(33) & 2 != 0 {
+                dependencies.extend(self.children.get(&id).into_iter().flatten());
+            }
+            let animations = policy.mask(33) & 4 != 0;
+            if (object.class == 30
+                || animations && crate::scene::value::is_child_class(object.class, 33))
+                && let Some(resource) = self.resources.get(&object.resource)
+            {
+                dependencies.extend(
+                    resource
+                        .source
+                        .render_deletion_dependencies(object.local, animations)
+                        .iter()
+                        .copied()
+                        .into_iter()
+                        .filter_map(|local| resource.mapping.get(local as usize).copied())
+                        .filter(|id| self.objects.contains_key(id)),
+                );
+            }
+            if self.owns_instruction_data(object) {
+                dependencies.extend(self.behavior_dependencies(object));
+            }
+            if let Some(table) = self.tables.get(&id) {
+                dependencies.extend(table.rows.iter().flatten().filter_map(|c| match c {
+                    Cell::Parameter(Some(id)) => Some(*id),
+                    Cell::Object(Some(id)) if policy.mask(52) & 1 != 0 => Some(*id),
+                    _ => None,
+                }));
+            }
+            pending.extend(dependencies.drain(..).rev().map(|id| (id, object.dynamic)));
+        }
+        Ok(result)
+    }
+    pub fn insert_group_member(&mut self, group: u32, member: u32) -> Result<()> {
+        let members = &mut self.object_mut(group)?.group;
+        if !members.contains(&member) {
+            members.push(member);
+        }
+        Ok(())
+    }
+
+    pub fn extend_group_members(
+        &mut self,
+        group: u32,
+        additions: impl IntoIterator<Item = u32>,
+    ) -> Result<usize> {
+        let members = &mut self.object_mut(group)?.group;
+        let mut seen: std::collections::HashSet<u32> = members.iter().copied().collect();
+        let before = members.len();
+        for member in additions {
+            if seen.insert(member) {
+                members.push(member);
+            }
+        }
+        Ok(members.len() - before)
+    }
+
+    pub fn children(&self, id: u32) -> Result<&[u32]> {
+        self.object(id)?;
+        Ok(self.children.get(&id).map(Vec::as_slice).unwrap_or(&[]))
+    }
+    pub fn descendants(&self, id: u32) -> Result<Vec<u32>> {
+        self.object(id)?;
+        let mut all = Vec::new();
+        let mut pending = vec![id];
+        while let Some(parent) = pending.pop() {
+            for &child in self.children.get(&parent).into_iter().flatten() {
+                if child == id || all.contains(&child) {
+                    return Err(Error("cyclic entity hierarchy".into()));
+                }
+                all.push(child);
+                pending.push(child);
+            }
+        }
+        Ok(all)
+    }
+    pub fn set_visibility(&mut self, id: u32, visible: bool, hierarchy: bool) -> Result<()> {
+        let mut pending = vec![(id, hierarchy)];
+        let mut visited = std::collections::BTreeSet::new();
+        while let Some((id, hierarchy)) = pending.pop() {
+            if !visited.insert((id, hierarchy)) {
+                continue;
+            }
+            let object = self.object_mut(id)?;
+            object.hidden = !visible;
+            // CKGroup::Show forwards to all members even when the block's
+            // Hierarchy parameter is off.
+            if object.class == 23 {
+                pending.extend(object.group.iter().map(|&member| (member, false)));
+            } else if hierarchy {
+                if self.entities_2d.contains_key(&id) {
+                    pending.extend(
+                        self.entities_2d
+                            .iter()
+                            .filter(|(_, child)| child.parent == Some(id))
+                            .map(|(&child, _)| (child, true)),
+                    );
+                } else {
+                    pending.extend(self.children(id)?.iter().map(|&child| (child, true)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sample_keyboard(&mut self, held: [u64; 4]) {
+        let previous = std::mem::replace(&mut self.held_keys, held);
+        self.pressed_keys = std::array::from_fn(|word| held[word] & !previous[word]);
+        // The input frames carry bitsets. Use scan-code order when several
+        // events arrive in the same frame, including release events.
+        self.first_buffered_key_press = previous
+            .into_iter()
+            .zip(held)
+            .enumerate()
+            .find(|(_, (before, after))| before != after)
+            .and_then(|(word, (before, after))| {
+                let bit = (before ^ after).trailing_zeros() as u8;
+                (after & (1 << bit) != 0).then_some(word as u8 * 64 + bit)
+            });
+    }
+    pub fn objects(&self) -> impl Iterator<Item = &ContextObject> {
+        self.objects.values().map(Arc::as_ref)
+    }
+    /// Scene membership and data-array metadata revision for cached lookups.
+    /// Matrix, physics and data-array cell updates do not invalidate bindings.
+    pub fn data_array_binding_revision(&self) -> u64 {
+        self.data_array_binding_revision
+    }
+    pub fn rect_2d(&self, id: u32) -> Result<[f32; 4]> {
+        fn rect(
+            scene: &SceneContext,
+            id: u32,
+            seen: &mut std::collections::BTreeSet<u32>,
+        ) -> Result<[f32; 4]> {
+            if !seen.insert(id) {
+                return Err(Error("cyclic 2D hierarchy".into()));
+            }
+            let e = scene
+                .entities_2d
+                .get(&id)
+                .ok_or_else(|| Error("target is not 2D entity".into()))?;
+            let o = scene.object(id)?;
+            let mut bounds = e.rect;
+            if let Some(value) = o.properties.get("position_2d") {
+                let v = value.float_values()?;
+                bounds = [
+                    v[0],
+                    v[1],
+                    v[0] + bounds[2] - bounds[0],
+                    v[1] + bounds[3] - bounds[1],
+                ];
+            }
+            if let Some(value) = o.properties.get("size_2d") {
+                let v = value.float_values()?;
+                bounds[2] = bounds[0] + v[0];
+                bounds[3] = bounds[1] + v[1];
+            }
+            let homogeneous = o
+                .properties
+                .get("homogeneous_coordinates")
+                .map(|v| v.boolean())
+                .transpose()?
+                .unwrap_or(e.flags & 0x200 != 0);
+            if homogeneous {
+                let parent = if let Some(parent) = e.parent {
+                    rect(scene, parent, seen)?
+                } else {
+                    let mode = usize::try_from(scene.system.current_driver)
+                        .ok()
+                        .and_then(|i| scene.system.drivers.get(i))
+                        .and_then(|d| {
+                            usize::try_from(scene.system.current_mode)
+                                .ok()
+                                .and_then(|i| d.modes.get(i))
+                        })
+                        .ok_or_else(|| Error("no active display mode".into()))?;
+                    [0.0, 0.0, mode.width as f32, mode.height as f32]
+                };
+                for (i, value) in bounds.iter_mut().enumerate() {
+                    let k = i % 2;
+                    *value = parent[k] + *value * (parent[k + 2] - parent[k]);
+                }
+            }
+            Ok(bounds)
+        }
+        rect(self, id, &mut Default::default())
+    }
+    pub fn visible_2d(&self, id: u32) -> Result<bool> {
+        let mut current = Some(id);
+        let mut seen = std::collections::BTreeSet::new();
+        let mut visible = true;
+        while let Some(id) = current {
+            if !seen.insert(id) {
+                return Err(Error("cyclic 2D hierarchy".into()));
+            }
+            visible &= !self.object(id)?.hidden;
+            current = self.entities_2d.get(&id).and_then(|e| e.parent);
+        }
+        Ok(visible)
+    }
+    pub fn pick_2d(&self, position: [f32; 2]) -> Result<Option<u32>> {
+        let mut candidates = Vec::new();
+        for (&id, e) in &self.entities_2d {
+            if e.flags & 0x80 != 0 {
+                continue;
+            }
+            if !self.visible_2d(id)? {
+                continue;
+            }
+            let rect = self.rect_2d(id)?;
+            if position[0] >= rect[0]
+                && position[0] <= rect[2]
+                && position[1] >= rect[1]
+                && position[1] <= rect[3]
+            {
+                candidates.push((e.flags & 0x40 == 0, e.z_order, id));
+            }
+        }
+        Ok(candidates.into_iter().max().map(|(_, _, id)| id))
+    }
+    /// CKContext's name lookup returns the first registered compatible object.
+    pub fn find_global(&self, name: &[u8], class: u32) -> Option<u32> {
+        let lookup = self.object_lookup();
+        let entries = lookup.by_name.get(name)?;
+        entries
+            .iter()
+            .find(|&&(_, obj_class)| crate::scene::value::is_child_class(obj_class, class))
+            .map(|&(id, _)| id)
+    }
+
+    pub fn activation_layout_revision(&self) -> u64 {
+        self.object_lookup_revision
+    }
+
+    pub fn script_owner(&self, script: u32) -> Option<u32> {
+        self.object_lookup().scripts.get(&script).copied()
+    }
+    fn object_lookup(&self) -> Ref<'_, ObjectLookup> {
+        if self.object_lookup.borrow().revision != Some(self.object_lookup_revision) {
+            let mut lookup = self.object_lookup.borrow_mut();
+            lookup.by_name.clear();
+            lookup.scripts.clear();
+            // Slots iteration yields objects in ascending ID order, preserving
+            // CK's first-match behavior for both name and script-owner lookups.
+            for object in self.objects.values() {
+                lookup
+                    .by_name
+                    .entry(object.name.clone())
+                    .or_default()
+                    .push((object.id, object.class));
+                for &script in &object.scripts {
+                    lookup.scripts.entry(script).or_insert(object.id);
+                }
+            }
+            lookup.revision = Some(self.object_lookup_revision);
+        }
+        self.object_lookup.borrow()
+    }
+    pub fn behavior_owner(&self, key: &str, node: u32) -> Result<u32> {
+        let resource = self
+            .resources
+            .get(key)
+            .ok_or_else(|| Error("resource not loaded".into()))?;
+        resource
+            .source
+            .indexed_owner(node)
+            .map(|id| resource.mapping[id as usize])
+            .ok_or_else(|| Error(format!("behavior {key}:{node} has no owner")))
+    }
+    pub fn set_name(&mut self, id: u32, name: Vec<u8>) -> Result<()> {
+        let prev_lookup_rev = self.object_lookup_revision;
+        self.data_array_binding_revision = self.data_array_binding_revision.wrapping_add(1);
+        self.object_lookup_revision = self.object_lookup_revision.wrapping_add(1);
+        self.object_lookup_epoch = next_layout_epoch();
+        let object = self
+            .objects
+            .get_mut(&id)
+            .ok_or_else(|| Error("unknown object".into()))?;
+        let class = object.class;
+        let lookup = self.object_lookup.get_mut();
+        if lookup.revision == Some(prev_lookup_rev) {
+            lookup.rename_object(id, class, &object.name, &name);
+            lookup.revision = Some(self.object_lookup_revision);
+        }
+        Arc::make_mut(object).name = name;
+        Ok(())
+    }
+    pub fn mesh(&self, id: u32) -> Result<(&crate::assets::geometry::Mesh, &[u32])> {
+        if let Some((mesh, map)) = self.generated_meshes.get(&id) {
+            return Ok((mesh, map));
+        }
+        let object = self.object(id)?;
+        let resource = &self.resources[&object.resource];
+        let mesh = resource
+            .source
+            .meshes
+            .get(&object.local)
+            .ok_or_else(|| Error("object is not a mesh".into()))?;
+        Ok((mesh, &resource.mapping))
+    }
+
+    /// Detach the geometry on its first edit so other instances keep the shared asset.
+    pub fn mesh_mut(&mut self, id: u32) -> Result<&mut crate::assets::geometry::Mesh> {
+        if !self.generated_meshes.contains_key(&id) {
+            let (mesh, mapping) = self.mesh(id)?;
+            let copy = (mesh.clone(), mapping.to_vec());
+            self.generated_meshes.insert(id, copy);
+        }
+        Ok(&mut self.generated_meshes.get_mut(&id).unwrap().0)
+    }
+    pub fn scroll_uvs(&mut self, mesh: u32, offset: [f32; 2]) -> Result<()> {
+        let uvs = &mut self.mesh_mut(mesh)?.uvs;
+        if let Some(first) = uvs.first() {
+            let dx = offset[0] - (first[0] as i32) as f32;
+            let dy = offset[1] - (first[1] as i32) as f32;
+            for uv in uvs {
+                uv[0] += dx;
+                uv[1] += dy;
+            }
+        }
+        Ok(())
+    }
+    /// Saved vertices transformed by the live world matrix. Empty meshes use
+    /// the engine's zero-sized box at the entity origin.
+    pub fn bounding_box(&self, id: u32, local: bool) -> Result<[f32; 6]> {
+        let object = self.object(id)?;
+        let matrix = object
+            .matrix
+            .ok_or_else(|| Error("object has no entity transform".into()))?;
+        self.mesh_bounding_box(object.current_mesh, matrix, local)
+    }
+
+    fn mesh_bounding_box(
+        &self,
+        mesh: Option<u32>,
+        matrix: Matrix,
+        local: bool,
+    ) -> Result<[f32; 6]> {
+        // BoxBoxIntersection uses each entity's live pose and its local mesh
+        // bounds. Saved vertices are immutable; generated meshes can change
+        // in place, including when they replace a saved mesh's geometry.
+        let cached = mesh.filter(|id| {
+            local && (self.generated_meshes.is_empty() || !self.generated_meshes.contains_key(id))
+        });
+        if let Some(id) = cached
+            && let Some(bounds) = self.saved_mesh_bounds.borrow().get(&id)
+        {
+            return Ok(*bounds);
+        }
+        let mut min = [f32::INFINITY; 3];
+        let mut max = [f32::NEG_INFINITY; 3];
+        if let Some(mesh) = mesh {
+            for &p in &self.mesh(mesh)?.0.positions {
+                let p = if local { p } else { point(matrix, p) };
+                for i in 0..3 {
+                    min[i] = min[i].min(p[i]);
+                    max[i] = max[i].max(p[i]);
+                }
+            }
+        }
+        if min[0] == f32::INFINITY {
+            min = if local {
+                [0.0; 3]
+            } else {
+                matrix[3][..3].try_into().unwrap()
+            };
+            max = min;
+        }
+        let bounds = [max[0], max[1], max[2], min[0], min[1], min[2]];
+        if let Some(id) = cached {
+            self.saved_mesh_bounds.borrow_mut().insert(id, bounds);
+        }
+        Ok(bounds)
+    }
+    pub fn set_parent(&mut self, id: u32, parent: Option<u32>) -> Result<()> {
+        self.matrix(id)?;
+        if self.object(id)?.parent == parent {
+            return Ok(());
+        }
+        let mut ancestor = parent;
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(p) = ancestor {
+            if p == id || !seen.insert(p) {
+                return Err(Error("cyclic entity hierarchy".into()));
+            }
+            self.matrix(p)?;
+            ancestor = self.object(p)?.parent;
+        }
+        if let Some(old) = self.object(id)?.parent
+            && let Some(children) = self.children.get_mut(&old)
+        {
+            children.retain(|c| *c != id);
+        }
+        Arc::make_mut(self.objects.get_mut(&id).unwrap()).parent = parent;
+        self.local_matrices.remove(&id);
+        self.cache_local_matrix(id)?;
+        if let Some(parent) = parent {
+            let children = self.children.get_or_insert_default(parent);
+            children.push(id);
+        }
+        Ok(())
+    }
+    pub fn matrix(&self, id: u32) -> Result<Matrix> {
+        self.object(id)?
+            .matrix
+            .ok_or_else(|| Error("object has no entity transform".into()))
+    }
+    pub fn camera(&self, id: u32) -> Result<Option<crate::assets::appearance::Camera>> {
+        let object = self.object(id)?;
+        let Some(resource) = self.resources.get(&object.resource) else {
+            return Ok(None);
+        };
+        let Some(mut camera) = resource.source.camera(object.local) else {
+            return Ok(None);
+        };
+        if let Some(value) = object.properties.get("camera_near") {
+            camera.near = value.float()?;
+        }
+        if let Some(value) = object.properties.get("camera_far") {
+            camera.far = value.float()?;
+        }
+        Ok(Some(camera))
+    }
+
+    pub fn camera_target(&self, id: u32) -> Result<Option<u32>> {
+        let object = self.object(id)?;
+        let Some(resource) = self.resources.get(&object.resource) else {
+            return Ok(None);
+        };
+        Ok(resource
+            .source
+            .camera_target(object.local)
+            .and_then(|slot| resource.mapping.get(slot as usize).copied())
+            .filter(|&target| self.objects.contains_key(&target)))
+    }
+
+    pub fn cached_matrix_inverse(&self, id: u32, matrix: Matrix) -> Result<Matrix> {
+        let mut inverses = self.matrix_inverses.borrow_mut();
+        if let Some((previous, inverse)) = inverses.get(&id)
+            && previous
+                .iter()
+                .flatten()
+                .zip(matrix.iter().flatten())
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        {
+            return Ok(*inverse);
+        }
+        let inverted = inverse(matrix)?;
+        inverses.insert(id, (matrix, inverted));
+        Ok(inverted)
+    }
+    pub fn local_matrix(&self, id: u32) -> Result<Matrix> {
+        if let Some(matrix) = self.local_matrices.get(&id) {
+            return Ok(*matrix);
+        }
+        let matrix = self.matrix(id)?;
+        Ok(if let Some(parent) = self.object(id)?.parent {
+            multiply(matrix, inverse(self.matrix(parent)?)?)
+        } else {
+            matrix
+        })
+    }
+    fn cache_local_matrix(&mut self, id: u32) -> Result<Option<Matrix>> {
+        if let Some(matrix) = self.local_matrices.get(&id) {
+            return Ok(Some(*matrix));
+        }
+        let Some(matrix) = self.object(id)?.matrix else {
+            return Ok(None);
+        };
+        let local = if let Some(parent) = self.object(id)?.parent {
+            multiply(matrix, inverse(self.matrix(parent)?)?)
+        } else {
+            matrix
+        };
+        self.local_matrices.insert(id, local);
+        Ok(Some(local))
+    }
+    pub fn set_matrix(&mut self, id: u32, matrix: Matrix, hierarchy: bool) -> Result<()> {
+        self.set_matrix_with_parent_frame(id, matrix, hierarchy, None)
+    }
+
+    /// Move a point reward in the renderer-free particle mode. The world
+    /// position is still live for pickup and observation. Local transforms
+    /// are recovered lazily if a caller later uses an authored scene write.
+
+    pub fn move_reward_satellite(
+        &mut self,
+        id: u32,
+        update: impl FnOnce([f32; 3]) -> [f32; 3],
+    ) -> Result<()> {
+        let matrix = self
+            .object_mut(id)?
+            .matrix
+            .as_mut()
+            .ok_or_else(|| Error("object has no entity transform".into()))?;
+        let position = update(matrix[3][..3].try_into().unwrap());
+        if position.iter().any(|v| !v.is_finite()) {
+            return Err(Error("non-finite entity transform".into()));
+        }
+        matrix[3][..3].copy_from_slice(&position);
+        self.local_matrices.remove(&id);
+        Ok(())
+    }
+
+    pub fn cache_reward_children(&mut self, id: u32) -> Result<bool> {
+        let descendants = self.descendants(id)?;
+        for &child in &descendants {
+            let object = self.object(child)?;
+            if object.current_mesh.is_some()
+                || !object.scripts.iter().all(|&script| {
+                    let Ok(script) = self.object(script) else {
+                        return false;
+                    };
+                    let source = &self.resources[&script.resource].source;
+                    source.bindings.trail_actors.contains(&script.local)
+                        || source
+                            .bindings
+                            .actions
+                            .get(&script.local)
+                            .is_some_and(|i| i.particle_only)
+                })
+            {
+                return Ok(false);
+            }
+        }
+        for child in descendants {
+            self.cache_local_matrix(child)?;
+        }
+        Ok(true)
+    }
+
+    /// Reuse an inverse from the same live parent frame when moving siblings.
+    pub fn set_matrix_with_parent_frame(
+        &mut self,
+        id: u32,
+        matrix: Matrix,
+        hierarchy: bool,
+        parent_frame: Option<(u32, &Matrix, &Matrix)>,
+    ) -> Result<()> {
+        if matrix.iter().flatten().any(|v| !v.is_finite()) {
+            return Err(Error("non-finite entity transform".into()));
+        }
+        let has_children = self
+            .children
+            .get(&id)
+            .is_some_and(|children| !children.is_empty());
+        let parent = {
+            let slot = self
+                .objects
+                .get_mut(&id)
+                .ok_or_else(|| Error(format!("unknown runtime object {id}")))?;
+            if slot.matrix.is_none() {
+                return Err(Error("object has no entity transform".into()));
+            }
+            if slot.parent.is_none() && !has_children {
+                // A root leaf's local frame is its world frame. A later reparent
+                // or child attachment can recover the frame from the live pose.
+                Arc::make_mut(slot).matrix = Some(matrix);
+                self.local_matrices.remove(&id);
+                return Ok(());
+            }
+            slot.parent
+        };
+        if has_children {
+            // Take uncached local frames before mutating their parent world frame.
+            let mut stack = [0u32; 32];
+            let mut stack_len = 0usize;
+            let mut overflow = Vec::new();
+            if let Some(children) = self.children.get(&id) {
+                for &child in children {
+                    if stack_len < stack.len() {
+                        stack[stack_len] = child;
+                        stack_len += 1;
+                    } else {
+                        overflow.push(child);
+                    }
+                }
+            }
+            while let Some(child) = if !overflow.is_empty() {
+                overflow.pop()
+            } else if stack_len > 0 {
+                stack_len -= 1;
+                Some(stack[stack_len])
+            } else {
+                None
+            } {
+                if !self.local_matrices.contains_key(&child) {
+                    self.cache_local_matrix(child)?;
+                }
+                if let Some(grandchildren) = self.children.get(&child) {
+                    for &grandchild in grandchildren {
+                        if stack_len < stack.len() {
+                            stack[stack_len] = grandchild;
+                            stack_len += 1;
+                        } else {
+                            overflow.push(grandchild);
+                        }
+                    }
+                }
+            }
+        }
+        let local = if let Some(parent) = parent {
+            let world = self.matrix(parent)?;
+            let inverse = match parent_frame {
+                Some((bound, saved, inverse))
+                    if bound == parent
+                        && saved
+                            .iter()
+                            .flatten()
+                            .zip(world.iter().flatten())
+                            .all(|(a, b)| a.to_bits() == b.to_bits()) =>
+                {
+                    *inverse
+                }
+                _ => self.cached_matrix_inverse(parent, world)?,
+            };
+            multiply(matrix, inverse)
+        } else {
+            matrix
+        };
+        self.local_matrices.insert(id, local);
+        Arc::make_mut(self.objects.get_mut(&id).unwrap()).matrix = Some(matrix);
+        if !has_children {
+            return Ok(());
+        }
+        if hierarchy {
+            let mut stack = [0u32; 32];
+            stack[0] = id;
+            let mut stack_len = 1usize;
+            let mut overflow = Vec::new();
+            let children_map = &self.children;
+            let local_matrices = &self.local_matrices;
+            let objects = &mut self.objects;
+            while let Some(parent) = if !overflow.is_empty() {
+                overflow.pop()
+            } else if stack_len > 0 {
+                stack_len -= 1;
+                Some(stack[stack_len])
+            } else {
+                None
+            } {
+                let current = objects
+                    .get(&parent)
+                    .ok_or_else(|| Error(format!("unknown runtime object {parent}")))?
+                    .matrix
+                    .ok_or_else(|| Error("object has no entity transform".into()))?;
+                if let Some(children) = children_map.get(&parent) {
+                    for &child in children {
+                        if let Some(local) = local_matrices.get(&child).copied() {
+                            Arc::make_mut(objects.get_mut(&child).unwrap()).matrix =
+                                Some(multiply(local, current));
+                            if stack_len < stack.len() {
+                                stack[stack_len] = child;
+                                stack_len += 1;
+                            } else {
+                                overflow.push(child);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let children_map = &self.children;
+            let objects = &self.objects;
+            let local_matrices = &mut self.local_matrices;
+            if let Some(children) = children_map.get(&id)
+                && !children.is_empty()
+            {
+                let current_inverse = inverse(matrix)?;
+                for &child in children {
+                    let obj = objects
+                        .get(&child)
+                        .ok_or_else(|| Error(format!("unknown runtime object {child}")))?;
+                    if let Some(world) = obj.matrix {
+                        local_matrices.insert(child, multiply(world, current_inverse));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn restore(&mut self, id: u32, hierarchy: bool) -> Result<()> {
+        let m = self
+            .object(id)?
+            .initial
+            .ok_or_else(|| Error("entity has no initial condition".into()))?;
+        self.set_matrix(id, m, hierarchy)
+    }
+    pub fn save_initial(&mut self, id: u32, hierarchy: bool) -> Result<()> {
+        let mut pending = vec![id];
+        while let Some(id) = pending.pop() {
+            let object = self.object(id)?.clone();
+            if hierarchy && crate::scene::value::is_child_class(object.class, 33) {
+                pending.extend(self.children.get(&id).into_iter().flatten());
+            }
+            let local_matrix = self.cache_local_matrix(id)?;
+            Arc::make_mut(&mut self.live_initial).insert(
+                id,
+                LiveInitialState {
+                    local_matrix,
+                    object,
+                    table: self.tables.get(&id).cloned(),
+                    sound: self.sounds.get(&id).cloned(),
+                    wave_timeline: self.wave_timelines.get(&id).copied(),
+                    entity_2d: self.entities_2d.get(&id).cloned(),
+                },
+            );
+        }
+        Ok(())
+    }
+    /// Restore saved properties and local transforms in parent-before-child order.
+    pub fn restore_initial_hierarchy(&mut self, id: u32, hierarchy: bool) -> Result<()> {
+        let children = if hierarchy && value::is_child_class(self.object(id)?.class, 33) {
+            self.descendants(id)?
+        } else {
+            Vec::new()
+        };
+        self.restore_initial(id)?;
+        for child in children {
+            self.restore_initial(child)?;
+        }
+        Ok(())
+    }
+    pub fn restore_initial(&mut self, id: u32) -> Result<()> {
+        if let Some(saved) = self.live_initial.get(&id).cloned() {
+            let (lookup_changed, is_table) = {
+                let current = self.object(id)?;
+                (
+                    current.name != saved.object.name || current.scripts != saved.object.scripts,
+                    current.class == 52 || saved.object.class == 52,
+                )
+            };
+            if lookup_changed {
+                self.object_lookup_revision = self.object_lookup_revision.wrapping_add(1);
+                self.object_lookup_epoch = next_layout_epoch();
+            }
+            if is_table {
+                self.data_array_binding_revision =
+                    self.data_array_binding_revision.wrapping_add(1);
+            }
+            if self.object(id)?.matrix.is_some() {
+                self.set_parent(id, saved.object.parent)?;
+            }
+            let active = self.object(id)?.activity;
+            let mut restored = saved.object;
+            restored.activity = active;
+            self.objects.insert(id, Arc::new(restored));
+            self.local_matrices.remove(&id);
+            if let Some(matrix) = saved.local_matrix {
+                self.local_matrices.insert(id, matrix);
+            }
+            if let Some(table) = saved.table {
+                self.tables.insert(id, table);
+            }
+            if let Some(sound) = saved.sound {
+                self.sounds.insert(id, sound);
+            }
+            if let Some(timeline) = saved.wave_timeline {
+                self.wave_timelines.insert(id, timeline);
+            } else {
+                self.wave_timelines.remove(&id);
+            }
+            if let Some(entity) = saved.entity_2d {
+                self.entities_2d.insert(id, entity);
+            }
+            return Ok(());
+        }
+        let object = self.object(id)?.clone();
+        let resource = &self.resources[&object.resource];
+        let Some(initial) = resource
+            .source
+            .presentation
+            .initial
+            .get(&object.local)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let remap = |slot: u32| {
+            resource
+                .mapping
+                .get(slot as usize)
+                .copied()
+                .ok_or_else(|| Error("initial reference outside scene".into()))
+        };
+        match initial {
+            Initial::Table(mut table) => {
+                for cell in table.rows.iter_mut().flatten() {
+                    if let Cell::Object(Some(id)) | Cell::Parameter(Some(id)) = cell {
+                        *id = remap(*id)?;
+                    }
+                }
+                self.tables.insert(id, table);
+            }
+            Initial::Overlay(mut overlay, hidden) => {
+                if !self.headless_presentation {
+                    overlay.parent = overlay.parent.map(remap).transpose()?;
+                    overlay.material = overlay.material.map(remap).transpose()?;
+                    self.entities_2d.insert(id, overlay);
+                }
+                let object = self.object_mut(id)?;
+                for property in ["position_2d", "size_2d", "homogeneous_coordinates"] {
+                    object.properties.remove(property);
+                }
+                object.hidden = hidden;
+            }
+            Initial::Matrix(matrix) => self.set_matrix(id, matrix, false)?,
+            Initial::Unavailable(error) => return Err(Error(error)),
+        }
+        Ok(())
+    }
+    pub fn set_particle_mode(&mut self, mode: crate::scene::particles::ParticleMode) -> Result<()> {
+        if mode != self.particle_mode && !self.emitters.is_empty() {
+            return Err(Error(
+                "particle mode cannot change with live emitters".into(),
+            ));
+        }
+        self.particle_mode = mode;
+        Ok(())
+    }
+
+    /// Configure whether 2D HUD text registers render bindings before loading a self.
+    pub fn set_hud_render_bindings(&mut self, enabled: bool) -> Result<()> {
+        if enabled != self.hud_render_bindings && !self.resources.is_empty() {
+            return Err(Error(
+                "HUD render bindings cannot change with loaded scenes".into(),
+            ));
+        }
+        self.hud_render_bindings = enabled;
+        Ok(())
+    }
+
+    /// Emit native wave cues to presentation as well as the frame clock.
+    pub fn reset_wave_timeline(&mut self, id: u32) {
+        if let Some(timeline) = self.wave_timelines.get_mut(&id) {
+            *timeline = media::WaveTimeline {
+                looping: timeline.looping,
+                ..Default::default()
+            };
+        }
+    }
+
+    /// The scripted timeline continues to advance when the audio transport is muted.
+    pub fn wave_transport(
+        &mut self,
+        id: u32,
+    ) -> Option<(&mut media::Sound, &mut media::WaveTimeline, bool)> {
+        let sound = self.sounds.get_mut(&id)?;
+        let timeline = self
+            .wave_timelines
+            .entry(id)
+            .or_insert_with(|| sound.timeline());
+        Some((sound, timeline, self.wave_audio))
+    }
+
+    pub fn set_wave_audio(&mut self, enabled: bool) -> Result<()> {
+        if enabled != self.wave_audio && !self.resources.is_empty() {
+            return Err(Error("wave audio cannot change with loaded scenes".into()));
+        }
+        self.wave_audio = enabled;
+        Ok(())
+    }
+
+    pub fn sample_devices_and_media(&mut self, input: &dyn crate::FrameInput) {
+        let delta = input.delta_millis();
+        self.mouse_position = input.mouse_absolute().unwrap_or_else(|| {
+            let relative = input.mouse_relative();
+            std::array::from_fn(|i| self.mouse_position[i] + relative[i])
+        });
+        self.sample_keyboard(input.held_keys());
+        if !self.wave_audio && !self.wave_timelines.is_empty() {
+            // Play-finished outputs still use the simulated WavePlayer
+            // clock. Idle sounds and paused cues do not advance.
+            for (&id, timeline) in &mut self.wave_timelines {
+                if timeline.playing
+                    && !timeline.paused
+                    && let Some(sound) = self.sounds.get(&id)
+                {
+                    timeline.advance(delta, sound.duration_ms, sound.pitch);
+                }
+            }
+            for (&id, sound) in &mut self.sounds {
+                if sound.playing && !sound.paused && !self.wave_timelines.contains_key(&id) {
+                    sound.advance(delta);
+                }
+            }
+        } else if self.wave_timelines.is_empty() {
+            for sound in self.sounds.values_mut() {
+                sound.advance(delta);
+            }
+        } else {
+            for (&id, sound) in &mut self.sounds {
+                if let Some(timeline) = self.wave_timelines.get_mut(&id) {
+                    timeline.advance(delta, sound.duration_ms, sound.pitch);
+                    if self.wave_audio {
+                        sound.set_timeline(*timeline);
+                    }
+                } else {
+                    sound.advance(delta);
+                }
+            }
+        }
+        for instance in &mut self.sound_instances {
+            instance.age_ms += delta;
+            instance.sound.advance(delta);
+        }
+        self.sound_instances
+            .retain(|instance| instance.sound.playing);
+    }
+
+    /// Directly bind a loaded resource's parameters into a `ParameterGraph` without
+    /// allocating an intermediate `ParameterStore`.
+    pub fn bind_native_parameters(
+        &self,
+        key: &str,
+        graph: &crate::scene::parameters::ParameterGraph,
+        mapping: Vec<u32>,
+    ) -> Result<crate::scene::parameters::NativeParameters> {
+        let r = self
+            .resources
+            .get(key)
+            .ok_or_else(|| Error("resource not loaded".into()))?;
+        let mut owners = Vec::new();
+        for (_, instruction) in r.source.bindings.actions.iter() {
+            let local_owner = instruction.parameter_owner;
+            let owner = local_owner.map(|id| r.mapping[id as usize]);
+            for &local in &instruction.operands.local_parameters {
+                if matches!(
+                    r.source.parameters.entries.get(&local),
+                    Some(crate::assets::parameter::Parameter::Owner)
+                ) {
+                    let class = owner.map(|id| self.objects[&id].class).unwrap_or(19);
+                    let guid = crate::scene::value::type_for_class(class)
+                        .unwrap_or([0x71d80779, 0x402f42f3]);
+                    owners.push((local, crate::assets::parameter::Value::object(guid, owner)));
+                }
+            }
+        }
+        graph.bind_native_resource(
+            &r.source.parameters,
+            mapping,
+            &r.message_mapping,
+            owners.into_iter(),
+        )
+    }
+
+    /// Bind local parameter values to objects and message slots in a loaded instance.
+    pub fn bind_instance_parameters(
+        &self,
+        key: &str,
+        parameters: &mut crate::scene::parameters::ParameterStore,
+    ) -> Result<()> {
+        let r = self
+            .resources
+            .get(key)
+            .ok_or_else(|| Error("resource not loaded".into()))?;
+        parameters.remap_objects(&r.mapping)?;
+        parameters.remap_manager(crate::assets::scene::MESSAGE_MANAGER, &r.message_mapping)?;
+        for (_, instruction) in r.source.bindings.actions.iter() {
+            let behavior = &instruction.operands;
+            let local_owner = instruction.parameter_owner;
+            let owner = local_owner.map(|id| r.mapping[id as usize]);
+            for &local in &behavior.local_parameters {
+                if matches!(
+                    r.source.parameters.entries[&local],
+                    crate::assets::parameter::Parameter::Owner
+                ) {
+                    let class = owner.map(|id| self.objects[&id].class).unwrap_or(19);
+                    let guid = crate::scene::value::type_for_class(class)
+                        .unwrap_or([0x71d80779, 0x402f42f3]);
+                    parameters
+                        .bind_owner(local, crate::assets::parameter::Value::object(guid, owner))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}

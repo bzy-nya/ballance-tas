@@ -1,14 +1,13 @@
 use super::{Label, Overlay, inset_atlas_tile, vec4};
 use crate::render::scene::SceneView;
-use bevy::prelude::*;
-use virtools_runtime::{
+use ballance_host::{
     assets::{
         parameter::{RECT, Value},
         table::{Cell, Table},
     },
-    context::{Font, RenderBinding, SceneContext},
-    parameters::ParameterContext,
+    scene::{Font, RenderBinding, SceneContext, parameters::ParameterGraph},
 };
+use bevy::prelude::*;
 
 const SCREEN: u32 = 1;
 const CLIP: u32 = 4;
@@ -56,8 +55,8 @@ impl<'a> BoundText<'a> {
     pub(super) fn read(
         binding: &'a RenderBinding,
         scene: &'a SceneContext,
-        parameters: &ParameterContext,
-        version: u32,
+        parameters: &ParameterGraph,
+        proportional_leading: bool,
     ) -> Option<Self> {
         let read = |slot| parameters.read(*binding.inputs.get(slot)?).ok();
         let value = read(1)?;
@@ -86,7 +85,7 @@ impl<'a> BoundText<'a> {
                 offset: read(4).as_ref().and_then(pair).unwrap_or_default(),
                 indent: read(5).as_ref().and_then(pair).unwrap_or_default(),
                 caret_size: read(7).and_then(|v| v.float().ok()).unwrap_or(0.1),
-                proportional_leading: version >= 0x20000,
+                proportional_leading,
             },
         })
     }
@@ -119,7 +118,7 @@ impl<'a> BoundText<'a> {
     pub(super) fn draw(
         &self,
         scene: &SceneContext,
-        parameters: &ParameterContext,
+        parameters: &ParameterGraph,
         view: &mut SceneView,
         images: &mut Assets<Image>,
         bounds: [f32; 4],

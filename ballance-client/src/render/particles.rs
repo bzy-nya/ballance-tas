@@ -4,19 +4,19 @@ use super::{
     RenderAssets, fixed,
     scene::{self, SceneView},
 };
+use ballance_host::scene::SceneContext;
 use bevy::prelude::*;
 use bevy::{asset::RenderAssetUsages, mesh::Indices, render::render_resource::PrimitiveTopology};
 use std::collections::{HashMap, HashSet};
-use virtools_runtime::context::SceneContext;
 
 pub(crate) fn parameter_id(scene: &SceneContext, emitter: u32, slot: usize) -> Option<u32> {
     let object = scene.object(emitter).ok()?;
     let source = scene.resources.get(&object.resource)?;
-    let behavior = source.source.graph.behaviors.get(&object.local)?;
+    let behavior = source.source.operands(object.local)?;
     let local = *behavior.input_parameters.get(slot)?;
     source.mapping.get(local as usize).copied()
 }
-use virtools_runtime::particles::Particle;
+use ballance_host::scene::particles::Particle;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct RenderKey {
@@ -183,7 +183,7 @@ impl ParticleView {
         &mut self,
         view: &mut SceneView,
         scene: &SceneContext,
-        parameters: &virtools_runtime::parameters::ParameterContext,
+        parameters: &ballance_host::scene::parameters::ParameterContext,
         delta: f32,
         camera: &Transform,
         commands: &mut Commands,
@@ -262,11 +262,8 @@ impl ParticleView {
                                 .map(|r| (r.source.clone(), o.local))
                         })
                         .and_then(|(s, id)| {
-                            color_key = s
-                                .texture(id)
-                                .ok()
-                                .flatten()
-                                .is_some_and(|t| t.transparent_color.is_some());
+                            color_key =
+                                s.texture(id).is_some_and(|t| t.transparent_color.is_some());
                             view.image(&s, id, images, bevy::image::ImageAddressMode::ClampToEdge)
                         })
                 };

@@ -9,18 +9,18 @@ fn median(samples: &mut [f64]) -> f64 {
 
 fn load(root: &Path, level: u8) -> Result<(ResourcePack, f64)> {
     let start = Instant::now();
-    let pack = ResourcePack::load_rule_assets(root, level)?;
+    let pack = ResourcePack::load_native_level(root, level)?;
     Ok((pack, start.elapsed().as_secs_f64() * 1000.))
 }
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [older, packed, level] = args.as_slice() else {
+    let [first, second, level] = args.as_slice() else {
         return Err(Error(
-            "usage: native_pack_benchmark V1_ASSETS V2_ASSETS LEVEL".into(),
+            "usage: native_pack_benchmark FIRST_ASSETS SECOND_ASSETS LEVEL".into(),
         ));
     };
-    let roots = [Path::new(older), Path::new(packed)];
+    let roots = [Path::new(first), Path::new(second)];
     let level: u8 = level
         .to_string_lossy()
         .parse()
@@ -56,14 +56,14 @@ fn main() -> Result<()> {
     for _ in 0..5 {
         let (pack, elapsed) = load(roots[1], level)?;
         if !Arc::ptr_eq(&common, &pack.resource("Gameplay")?) {
-            return Err(Error("v2 loader did not reuse the shared catalog".into()));
+            return Err(Error("loader did not reuse the shared catalog".into()));
         }
         warm.push(elapsed);
     }
-    println!("v1 (initial catalog): {:.2} ms", median(&mut samples[0]));
-    println!("v2 (initial catalog): {:.2} ms", median(&mut samples[1]));
+    println!("first (initial catalog): {:.2} ms", median(&mut samples[0]));
+    println!("second (initial catalog): {:.2} ms", median(&mut samples[1]));
     println!(
-        "v2 (shared catalog already loaded): {:.2} ms",
+        "second (shared catalog already loaded): {:.2} ms",
         median(&mut warm)
     );
     Ok(())

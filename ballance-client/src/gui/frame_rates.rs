@@ -27,8 +27,25 @@ impl FramePacer {
     }
 }
 
+pub(super) fn effective_frame_limit(
+    limit: u32,
+    sync_to_screen: bool,
+    refresh_rate: Option<f64>,
+) -> u32 {
+    if limit == 0 {
+        return 0;
+    }
+    if sync_to_screen && refresh_rate.is_some_and(|hz| hz > 0. && f64::from(limit) >= hz - 0.5) {
+        // VSync (PresentMode::Fifo) already caps presentation to the display
+        // refresh rate. Skipping main-thread sleep avoids double-waiting and
+        // phase beating against render-thread swapchain acquisition.
+        return 0;
+    }
+    limit
+}
+
 pub(super) fn pace<R: ReplaySource>(g: NonSend<Gui<R>>, mut pacer: Local<FramePacer>) {
-    let limit = g.frame_limit;
+    let limit = effective_frame_limit(g.frame_limit, g.sync_to_screen, g.frame_rates.refresh_rate);
     if limit == 0 || !g.is_active() {
         pacer.next = None;
         return;
@@ -307,6 +324,25 @@ mod tests {
         rates.record(Duration::from_millis(500), 2, true);
         assert!((rates.render.unwrap() - 60.5).abs() < 0.1);
         assert!((rates.replay - 121.).abs() < 0.1);
+    }
+
+    #[test]
+    fn vsync_skips_redundant_software_pacing_at_or_above_display_refresh() {
+        // With VSync on at 120 Hz, limits >= 120 Hz defer to VSync to avoid
+        // double-waiting against swapchain acquire; lower limits stay active.
+        assert_eq!(effective_frame_limit(0, true, Some(120.)), 0);
+        assert_eq!(effective_frame_limit(60, true, Some(120.)), 60);
+        assert_eq!(effective_frame_limit(90, true, Some(120.)), 90);
+        assert_eq!(effective_frame_limit(120, true, Some(120.)), 0);
+        assert_eq!(effective_frame_limit(240, true, Some(120.)), 0);
+        // Fractional refresh rates like 59.94 Hz still suppress a 60 FPS cap.
+        assert_eq!(effective_frame_limit(60, true, Some(59.94)), 0);
+        // Unknown display refresh rate preserves the user's software cap.
+        assert_eq!(effective_frame_limit(120, true, None), 120);
+        // With VSync off, software pacing always enforces the requested limit.
+        assert_eq!(effective_frame_limit(120, false, Some(120.)), 120);
+        assert_eq!(effective_frame_limit(240, false, Some(120.)), 240);
+        assert_eq!(effective_frame_limit(0, false, Some(120.)), 0);
     }
 
     #[test]

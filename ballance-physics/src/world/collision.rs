@@ -175,12 +175,108 @@ struct TerminalGeometrySlot {
     geometry: OnceLock<Box<super::poly_query::TriangleGeometry>>,
 }
 
+#[inline]
+fn f32_down(v: f64) -> f32 {
+    let f = v as f32;
+    if f64::from(f) > v { f.next_down() } else { f }
+}
+
+#[inline]
+fn f32_up(v: f64) -> f32 {
+    let f = v as f32;
+    if f64::from(f) < v { f.next_up() } else { f }
+}
+
+/// 4-wide SoA BVH node with outward-rounded `f32` conservative child bounds.
+/// Exactly 128 bytes (2 cache lines) for fast iterative SIMD traversal.
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy)]
+struct QbvhNode {
+    min_x: [f32; 4],
+    min_y: [f32; 4],
+    min_z: [f32; 4],
+    max_x: [f32; 4],
+    max_y: [f32; 4],
+    max_z: [f32; 4],
+    /// When `count[i] == 0`, index of internal `QbvhNode`; otherwise start index in `triangles`.
+    child: [u32; 4],
+    /// `0` for internal `QbvhNode`, `> 0` for leaf triangle count.
+    count: [u32; 4],
+}
+
+impl QbvhNode {
+    fn empty() -> Self {
+        Self {
+            min_x: [f32::INFINITY; 4],
+            min_y: [f32::INFINITY; 4],
+            min_z: [f32::INFINITY; 4],
+            max_x: [f32::NEG_INFINITY; 4],
+            max_y: [f32::NEG_INFINITY; 4],
+            max_z: [f32::NEG_INFINITY; 4],
+            child: [0; 4],
+            count: [0; 4],
+        }
+    }
+}
+
+fn build_qbvh(nodes: &[MeshNodeImage]) -> Vec<QbvhNode> {
+    if nodes.is_empty() || nodes[0].children.is_none() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity((nodes.len() + 2) / 3);
+    fn collapse(nodes: &[MeshNodeImage], bin_idx: usize, out: &mut Vec<QbvhNode>) -> u32 {
+        let qidx = out.len() as u32;
+        out.push(QbvhNode::empty());
+        let [left, right] = nodes[bin_idx].children.unwrap();
+        let mut children = [0usize; 4];
+        let mut n = 0usize;
+        if let Some([ll, lr]) = nodes[left].children {
+            children[n] = ll;
+            children[n + 1] = lr;
+            n += 2;
+        } else {
+            children[n] = left;
+            n += 1;
+        }
+        if let Some([rl, rr]) = nodes[right].children {
+            children[n] = rl;
+            children[n + 1] = rr;
+            n += 2;
+        } else {
+            children[n] = right;
+            n += 1;
+        }
+        let mut qnode = QbvhNode::empty();
+        for i in 0..n {
+            let c = &nodes[children[i]];
+            qnode.min_x[i] = f32_down(c.bounds.min[0]);
+            qnode.min_y[i] = f32_down(c.bounds.min[1]);
+            qnode.min_z[i] = f32_down(c.bounds.min[2]);
+            qnode.max_x[i] = f32_up(c.bounds.max[0]);
+            qnode.max_y[i] = f32_up(c.bounds.max[1]);
+            qnode.max_z[i] = f32_up(c.bounds.max[2]);
+            if c.children.is_some() {
+                qnode.child[i] = collapse(nodes, children[i], out);
+                qnode.count[i] = 0;
+            } else {
+                qnode.child[i] = c.start as u32;
+                qnode.count[i] = (c.end - c.start) as u32;
+            }
+        }
+        out[qidx as usize] = qnode;
+        qidx
+    }
+    collapse(nodes, 0, &mut out);
+    out
+}
+
 #[derive(Debug, Clone)]
 pub struct CollisionMesh {
     pub vertices: Vec<V>,
     triangles: Vec<Triangle>,
     triangle_bounds: Vec<Aabb>,
     nodes: Vec<MeshNodeImage>,
+    qbvh: Vec<QbvhNode>,
     pub bounds: Aabb,
     compact_leaf: OnceLock<CompactLeaf>,
     compact_tree: OnceLock<super::ledge_order::Tree>,
@@ -240,11 +336,13 @@ impl CollisionMesh {
             return Err(Error("unreachable prepared collision node".into()));
         }
         let bounds = nodes[0].bounds;
+        let qbvh = build_qbvh(&nodes);
         Ok(Self {
             vertices,
             triangle_bounds: triangles.iter().map(Triangle::bounds).collect(),
             triangles,
             nodes,
+            qbvh,
             bounds,
             compact_leaf: OnceLock::new(),
             compact_tree: OnceLock::new(),
@@ -284,6 +382,7 @@ impl CollisionMesh {
             triangles,
             triangle_bounds: Vec::new(),
             nodes: vec![],
+            qbvh: Vec::new(),
             bounds: Aabb::empty(),
             compact_leaf: OnceLock::new(),
             compact_tree: OnceLock::new(),
@@ -292,6 +391,7 @@ impl CollisionMesh {
         };
         result.build(0, result.triangles.len());
         result.bounds = result.nodes[0].bounds;
+        result.qbvh = build_qbvh(&result.nodes);
         // The tree build reorders triangles. Compute the terminal bounds in
         // that order so ordinary scans reuse the same geometry as IVP's
         // precomputed compact-ledge bounds (0x10038bfb).
@@ -342,16 +442,122 @@ impl CollisionMesh {
         id
     }
     pub fn query(&self, bounds: Aabb, out: &mut Vec<Triangle>) {
-        self.query_node(0, bounds, out);
+        self.query_each(bounds, &mut |triangle| out.push(*triangle));
     }
-    fn query_node(&self, node: usize, bounds: Aabb, out: &mut Vec<Triangle>) {
+    pub fn query_each(&self, bounds: Aabb, visit: &mut impl FnMut(&Triangle)) {
+        if !self.nodes[0].bounds.overlaps(bounds) {
+            return;
+        }
+        if self.qbvh.is_empty() {
+            for index in self.nodes[0].start..self.nodes[0].end {
+                if self.triangle_bounds[index].overlaps(bounds) {
+                    visit(&self.triangles[index]);
+                }
+            }
+            return;
+        }
+        let qmin_x = f32_down(bounds.min[0]);
+        let qmin_y = f32_down(bounds.min[1]);
+        let qmin_z = f32_down(bounds.min[2]);
+        let qmax_x = f32_up(bounds.max[0]);
+        let qmax_y = f32_up(bounds.max[1]);
+        let qmax_z = f32_up(bounds.max[2]);
+        let mut stack = [(0u32, 0u32); 128];
+        let mut sp = 1usize;
+        stack[0] = (0, 0);
+        while sp > 0 {
+            sp -= 1;
+            let (idx, count) = stack[sp];
+            if count > 0 {
+                let start = idx as usize;
+                let end = start + count as usize;
+                for index in start..end {
+                    if self.triangle_bounds[index].overlaps(bounds) {
+                        visit(&self.triangles[index]);
+                    }
+                }
+                continue;
+            }
+            let node = &self.qbvh[idx as usize];
+            let mut hit = [false; 4];
+            for i in 0..4 {
+                hit[i] = node.min_x[i] <= qmax_x
+                    && node.max_x[i] >= qmin_x
+                    && node.min_y[i] <= qmax_y
+                    && node.max_y[i] >= qmin_y
+                    && node.min_z[i] <= qmax_z
+                    && node.max_z[i] >= qmin_z;
+            }
+            // Push in reverse order so LIFO pops in exact left-to-right DFS order.
+            if sp + 4 <= stack.len() {
+                for i in (0..4).rev() {
+                    if hit[i] {
+                        stack[sp] = (node.child[i], node.count[i]);
+                        sp += 1;
+                    }
+                }
+            } else {
+                // Pathological depth fallback: preserve exact order recursively.
+                self.query_qbvh_recursive(idx as usize, bounds, qmin_x, qmin_y, qmin_z, qmax_x, qmax_y, qmax_z, visit);
+            }
+        }
+    }
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn query_qbvh_recursive(
+        &self,
+        idx: usize,
+        bounds: Aabb,
+        qmin_x: f32,
+        qmin_y: f32,
+        qmin_z: f32,
+        qmax_x: f32,
+        qmax_y: f32,
+        qmax_z: f32,
+        visit: &mut impl FnMut(&Triangle),
+    ) {
+        let node = &self.qbvh[idx];
+        for i in 0..4 {
+            if node.min_x[i] <= qmax_x
+                && node.max_x[i] >= qmin_x
+                && node.min_y[i] <= qmax_y
+                && node.max_y[i] >= qmin_y
+                && node.min_z[i] <= qmax_z
+                && node.max_z[i] >= qmin_z
+            {
+                if node.count[i] > 0 {
+                    let start = node.child[i] as usize;
+                    let end = start + node.count[i] as usize;
+                    for index in start..end {
+                        if self.triangle_bounds[index].overlaps(bounds) {
+                            visit(&self.triangles[index]);
+                        }
+                    }
+                } else {
+                    self.query_qbvh_recursive(
+                        node.child[i] as usize,
+                        bounds,
+                        qmin_x,
+                        qmin_y,
+                        qmin_z,
+                        qmax_x,
+                        qmax_y,
+                        qmax_z,
+                        visit,
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(test)]
+    fn query_node_exact(&self, node: usize, bounds: Aabb, out: &mut Vec<Triangle>) {
         let n = &self.nodes[node];
         if !n.bounds.overlaps(bounds) {
             return;
         }
         if let Some([a, b]) = n.children {
-            self.query_node(a, bounds, out);
-            self.query_node(b, bounds, out);
+            self.query_node_exact(a, bounds, out);
+            self.query_node_exact(b, bounds, out);
         } else {
             for index in n.start..n.end {
                 if self.triangle_bounds[index].overlaps(bounds) {
@@ -368,8 +574,14 @@ impl CollisionMesh {
     }
     /// Internal spheres can reject a query that intersects a leaf's enlarged
     /// bounds. Preserve the complete compact-tree query (0x1000b950).
+    #[cfg(test)]
     pub(super) fn query_terminal_sphere(&self, center: V, radius: f64) -> Vec<Triangle> {
-        self.compact_tree().query(center, radius)
+        let mut out = Vec::new();
+        self.query_terminal_sphere_into(center, radius, &mut out);
+        out
+    }
+    pub(super) fn query_terminal_sphere_into(&self, center: V, radius: f64, out: &mut Vec<Triangle>) {
+        self.compact_tree().query_into(center, radius, out);
     }
     pub fn triangle_count(&self) -> usize {
         self.triangles.len()
@@ -1151,5 +1363,56 @@ mod tests {
             assert_eq!(bits(actual), bits(expected), "SAT case {case}");
         }
         assert!(hits > 100 && misses > 100, "hits={hits}, misses={misses}");
+    }
+
+    #[test]
+    fn qbvh_matches_exact_binary_bvh_in_identical_order() {
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        let grid = 12usize;
+        for y in 0..=grid {
+            for x in 0..=grid {
+                let xf = x as f64 * 1.123_456_789_012_345;
+                let yf = y as f64 * 0.987_654_321_098_765;
+                let zf = ((x * 7 + y * 13) % 11) as f64 * 0.17;
+                vertices.push([xf, zf, yf]);
+            }
+        }
+        let stride = grid + 1;
+        for y in 0..grid {
+            for x in 0..grid {
+                let i = (y * stride + x) as u16;
+                indices.push([i, i + 1, i + stride as u16]);
+                indices.push([i + 1, i + stride as u16 + 1, i + stride as u16]);
+            }
+        }
+        let mesh = CollisionMesh::new(&vertices, &indices).unwrap();
+        assert!(!mesh.qbvh.is_empty());
+        let mut seed = 0x1234_5678_9abc_def0_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed as f64) / (u64::MAX as f64)
+        };
+        for _ in 0..500 {
+            let cx = next() * 14.0 - 1.0;
+            let cy = next() * 2.5 - 0.5;
+            let cz = next() * 13.0 - 1.0;
+            let rx = next() * 2.0 + 1e-7;
+            let ry = next() * 1.0 + 1e-7;
+            let rz = next() * 2.0 + 1e-7;
+            let query = Aabb {
+                min: [cx - rx, cy - ry, cz - rz],
+                max: [cx + rx, cy + ry, cz + rz],
+            };
+            let mut exact = Vec::new();
+            mesh.query_node_exact(0, query, &mut exact);
+            let mut fast = Vec::new();
+            mesh.query(query, &mut fast);
+            let exact_ids: Vec<u32> = exact.iter().map(|t| t.feature).collect();
+            let fast_ids: Vec<u32> = fast.iter().map(|t| t.feature).collect();
+            assert_eq!(fast_ids, exact_ids);
+        }
     }
 }

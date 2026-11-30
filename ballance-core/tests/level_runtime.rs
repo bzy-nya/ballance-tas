@@ -10,7 +10,7 @@ fn main_path_loads_only_the_requested_entry_resource_without_selecting_a_level()
     });
     let simulation = Simulation::new(assets.clone(), SimulationConfig::default()).unwrap();
     assert_eq!(simulation.identity().assets.len(), 52);
-    let scene = simulation.session().scene();
+    let scene = simulation.runtime_state().scene();
     assert_eq!(scene.borrow().resources.len(), 1);
     assert!(scene.borrow().resources.contains_key("base"));
     assert_eq!(simulation.physics_world().bodies().count(), 0);
@@ -53,7 +53,7 @@ fn explicit_lifecycle_separates_level_instancing_from_body_and_mechanism_activat
         delta: DeltaTime::from_millis(20.).unwrap(),
         state: Default::default(),
     };
-    assert!(sim.session().scene().borrow().resources.is_empty());
+    assert!(sim.runtime_state().scene().borrow().resources.is_empty());
     assert!(sim.instantiate_resource("missing", "level", None).is_err());
     sim.instantiate_resource("Level_04", "level", None).unwrap();
     assert!(sim.instantiate_resource("Level_04", "level", None).is_err());
@@ -64,7 +64,7 @@ fn explicit_lifecycle_separates_level_instancing_from_body_and_mechanism_activat
     sim.step(&input).unwrap();
     assert_eq!(sim.physics_world().bodies().count(), 0);
 
-    let scene = sim.session().scene();
+    let scene = sim.runtime_state().scene();
     scene
         .borrow_mut()
         .set_matrix(
@@ -114,7 +114,7 @@ fn explicit_lifecycle_separates_level_instancing_from_body_and_mechanism_activat
     sim.step(&input).unwrap();
     assert!(sim.physics_world().has_constraint(constraint));
     assert_eq!(sim.physics_world().bodies().count(), 2);
-    let matrix = scene.borrow().matrix(b).unwrap();
+    let matrix = sim.runtime_state().scene().borrow().matrix(b).unwrap();
     let scale_squared: f32 = matrix[0][..3].iter().map(|x| x * x).sum();
     assert!((scale_squared - 4.).abs() < 1e-5);
     sim.deactivate_body(b).unwrap();
@@ -128,8 +128,8 @@ fn explicit_activation_reaches_the_core_hook_before_builtin_dispatch() {
     use ballance_core::{
         Error, Result, input::InputFrame, physics::DeltaTime, simulation::SimulationHooks,
     };
-    use virtools_runtime::{
-        behavior::{BlockContext, BlockResult},
+    use ballance_host::{
+        action::{BlockContext, BlockResult},
         host::RuntimeContext,
     };
 
@@ -141,11 +141,7 @@ fn explicit_activation_reaches_the_core_hook_before_builtin_dispatch() {
             r: &RuntimeContext<'_>,
         ) -> Result<Option<BlockResult>> {
             if r.resource == "manual"
-                && r.scene.borrow().resources[r.resource]
-                    .source
-                    .document
-                    .objects[c.node as usize]
-                    .name
+                && r.scene.borrow().resources[r.resource].source.objects[c.node as usize].name
                     == b"Set Background Color"
             {
                 return Err(Error("intercepted background node".into()));
@@ -173,7 +169,7 @@ fn explicit_activation_reaches_the_core_hook_before_builtin_dispatch() {
     sim.instantiate_resource("base", "manual", None).unwrap();
     sim.step(&input).unwrap();
     let script = sim.instance_entity("manual", entry).unwrap();
-    assert!(!sim.session().is_active(script));
+    assert!(!sim.runtime_state().is_active(script));
     sim.set_script_active(script, true, true).unwrap();
     assert!(
         sim.step(&input)
@@ -187,11 +183,11 @@ fn explicit_activation_reaches_the_core_hook_before_builtin_dispatch() {
 fn play_minion_preparation_removes_graph_objects_and_preserves_existing_order() {
     use ballance_core::tas_support::{BmlCompatibility, PlayMinionMode, sr_timer::SrTimerVersion};
     use std::collections::BTreeSet;
-    use virtools_runtime::media::PLAY_MINION;
+    use virtools_runtime::assets::effect_contract::PLAY_MINION;
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
     let assets = ResourcePack::load(&root).unwrap();
-    let sound = assets.resource("Sound").unwrap();
+    let sound = assets.original_resource("Sound").unwrap();
     let minions: BTreeSet<_> = sound
         .graph
         .behaviors
@@ -209,9 +205,13 @@ fn play_minion_preparation_removes_graph_objects_and_preserves_existing_order() 
     let mut sim = Simulation::with_hooks(assets, config, mode).unwrap();
     assert_eq!(sim.hooks().rewritten_play_minion_nodes(), 20);
     sim.instantiate_resource("Sound", "sound", None).unwrap();
-    let scene = sim.session().scene();
-    let scene = scene.borrow();
-    let prepared = &scene.resources["sound"].source.graph;
+    let prepared = sim
+        .runtime_state()
+        .virtools()
+        .unwrap()
+        .executor("sound")
+        .unwrap()
+        .graph();
     for &node in &minions {
         assert!(!prepared.behaviors.contains_key(&node));
         assert!(sim.instance_entity("sound", node).is_err());

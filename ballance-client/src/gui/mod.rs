@@ -45,6 +45,7 @@ use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass};
 pub use devices::DeviceInput;
 use scene::{SceneView, VisualObject};
 use std::{
+    num::NonZero,
     path::{Path, PathBuf},
     sync::mpsc,
     time::Duration,
@@ -141,6 +142,8 @@ fn create_app<R: ReplaySource>(
     let renderer = options.renderer;
     let mut gui = Gui::<R>::empty(options);
     gui.fit_guest_viewport = window.fit_guest_viewport;
+    let initial_present_mode = target_present_mode(gui.sync_to_screen);
+    let initial_frame_latency = Some(target_frame_latency(gui.sync_to_screen));
     let mut app = App::new();
     attach_frontend(&mut app, gui, frontend);
     // Keep Bevy's default renderer configuration. The CPU mesh instance
@@ -155,6 +158,8 @@ fn create_app<R: ReplaySource>(
                     primary_window: Some(Window {
                         title: window.title.into(),
                         resolution: (1440, 900).into(),
+                        present_mode: initial_present_mode,
+                        desired_maximum_frame_latency: initial_frame_latency,
                         ..default()
                     }),
                     ..default()
@@ -201,6 +206,8 @@ fn create_app<R: ReplaySource>(
     fixed::install(&mut app);
     if renderer == Renderer::Metal {
         app.add_plugins(GamePass);
+        #[cfg(target_os = "macos")]
+        install_metal_drawable_sync(&mut app);
     }
     if let Some(path) = profile {
         if let Err(error) = trace::install::<R>(&mut app, &path) {
@@ -336,12 +343,7 @@ struct SceneObjects {
     skies: Vec<u32>,
 }
 impl SceneObjects {
-    fn refresh(
-        &mut self,
-        scene: &virtools_runtime::context::SceneContext,
-        revision: u64,
-        level: u8,
-    ) {
+    fn refresh(&mut self, scene: &ballance_host::scene::SceneContext, revision: u64, level: u8) {
         self.skies.clear();
         let stamp = (revision, scene.data_array_binding_revision(), level);
         if self.stamp == Some(stamp) {
@@ -356,7 +358,6 @@ impl SceneObjects {
         self.runtime = scene.resources.iter().any(|(key, r)| {
             key.to_ascii_lowercase().contains(&lower)
                 || r.source
-                    .document
                     .objects
                     .iter()
                     .any(|o| o.name.eq_ignore_ascii_case(level_name.as_bytes()))
@@ -523,7 +524,7 @@ impl<R: ReplaySource> Gui<R> {
         self.revision += 1;
     }
 
-    pub fn update_guest_size(&mut self, system: &virtools_runtime::system::VirtualSystem) {
+    pub fn update_guest_size(&mut self, system: &ballance_host::scene::system::VirtualSystem) {
         if let Some(mode) = system
             .drivers
             .get(system.current_driver as usize)
@@ -665,18 +666,8 @@ impl<R: ReplaySource> Gui<R> {
             && !matches!(action, PlaybackAction::Home)
             && let Some(p) = &mut self.player
         {
-            if p.mode == Mode::Replay {
+            if p.fixture.mode == Mode::Replay {
                 return Err(Error("No replay worker is configured".into()));
-            }
-            #[cfg(test)]
-            if p.mode == Mode::Replay
-                && p.movie.is_none()
-                && matches!(
-                    action,
-                    PlaybackAction::Start | PlaybackAction::Step | PlaybackAction::Restart
-                )
-            {
-                return Err(Error("Open a recording first".into()));
             }
             match action {
                 PlaybackAction::Level(level) => {
@@ -686,7 +677,7 @@ impl<R: ReplaySource> Gui<R> {
                     self.home();
                 }
                 PlaybackAction::Start => {
-                    if p.simulation.is_none() || p.ended() || p.error.is_some() {
+                    if p.fixture.simulation.is_none() || p.ended() || p.error.is_some() {
                         p.restart(true)?;
                         self.revision += 1;
                     } else {
@@ -894,6 +885,167 @@ fn tick<R: ReplaySource>(
     }
 }
 
+fn target_present_mode(sync_to_screen: bool) -> PresentMode {
+    if sync_to_screen {
+        PresentMode::Fifo
+    } else {
+        PresentMode::AutoNoVsync
+    }
+}
+
+fn target_frame_latency(sync_to_screen: bool) -> NonZero<u32> {
+    if sync_to_screen {
+        // Triple buffering keeps VSync steady across occasional frame spikes.
+        NonZero::new(2).unwrap()
+    } else {
+        // Double buffering avoids macOS WindowServer 3-drawable stalls in
+        // Immediate mode and trims one frame of input-to-display latency.
+        NonZero::new(1).unwrap()
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MetalDrawableTracker {
+    present_mode: PresentMode,
+    width: u32,
+    height: u32,
+    desired_drawables: usize,
+    reapply_next_frame: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl MetalDrawableTracker {
+    fn new(present_mode: PresentMode, width: u32, height: u32, desired_drawables: usize) -> Self {
+        Self {
+            present_mode,
+            width,
+            height,
+            desired_drawables,
+            reapply_next_frame: false,
+        }
+    }
+
+    /// Returns `Some(count)` when `CAMetalLayer.maximumDrawableCount` should be
+    /// updated on the main thread before this frame's `prepare_windows` runs.
+    ///
+    /// Bevy 0.19 reconfigures `wgpu::Surface` whenever `present_mode` or size
+    /// changes without updating `configuration.desired_maximum_frame_latency`,
+    /// which resets `maximumDrawableCount` to the initial surface setting.
+    /// Re-applying on the following `ExtractSchedule` (main thread, render
+    /// thread idle) restores the requested drawable count without recreating
+    /// the Metal sublayer.
+    fn step(
+        &mut self,
+        present_mode: PresentMode,
+        width: u32,
+        height: u32,
+        desired_drawables: usize,
+    ) -> Option<usize> {
+        let reconfigured =
+            self.present_mode != present_mode || self.width != width || self.height != height;
+        let latency_changed = self.desired_drawables != desired_drawables;
+        let apply_now = self.reapply_next_frame || (latency_changed && !reconfigured);
+
+        self.present_mode = present_mode;
+        self.width = width;
+        self.height = height;
+        self.desired_drawables = desired_drawables;
+        self.reapply_next_frame = reconfigured;
+
+        apply_now.then_some(desired_drawables)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn install_metal_drawable_sync(app: &mut App) {
+    use bevy::render::{ExtractSchedule, RenderApp};
+    if let Some(render) = app.get_sub_app_mut(RenderApp) {
+        render.add_systems(ExtractSchedule, sync_metal_drawable_count);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn sync_metal_drawable_count(
+    windows: bevy::render::Extract<Query<(Entity, &Window, &bevy::window::RawHandleWrapper)>>,
+    mut trackers: Local<std::collections::HashMap<Entity, MetalDrawableTracker>>,
+) {
+    for (entity, window, handle) in &windows {
+        let width = window.resolution.physical_width().max(1);
+        let height = window.resolution.physical_height().max(1);
+        let desired_drawables = window
+            .desired_maximum_frame_latency
+            .map(|latency| (latency.get() as usize + 1).clamp(2, 3))
+            .unwrap_or(3);
+        if let Some(tracker) = trackers.get_mut(&entity) {
+            if let Some(count) = tracker.step(window.present_mode, width, height, desired_drawables)
+            {
+                set_metal_drawable_count(handle, count);
+            }
+        } else {
+            trackers.insert(
+                entity,
+                MetalDrawableTracker::new(window.present_mode, width, height, desired_drawables),
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn set_metal_drawable_count(handle: &bevy::window::RawHandleWrapper, desired_drawables: usize) {
+    use objc2::{
+        MainThreadMarker, msg_send,
+        rc::Retained,
+        runtime::{AnyClass, AnyObject},
+    };
+    let Some(_mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let wgpu::rwh::RawWindowHandle::AppKit(appkit) = handle.get_window_handle() else {
+        return;
+    };
+    let Some(metal_cls) = AnyClass::get(c"CAMetalLayer") else {
+        return;
+    };
+    let count = desired_drawables.clamp(2, 3);
+    // SAFETY: `ExtractSchedule` runs on the main thread while the render thread
+    // is idle; `appkit.ns_view` is a live `NSView` owned by `RawHandleWrapper`.
+    unsafe {
+        let ns_view: &AnyObject = appkit.ns_view.cast().as_ref();
+        let root_layer: Option<Retained<AnyObject>> = msg_send![ns_view, layer];
+        if let Some(root_layer) = root_layer {
+            apply_drawable_count_recursive(&root_layer, metal_cls, count);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn apply_drawable_count_recursive(
+    layer: &objc2::runtime::AnyObject,
+    metal_cls: &objc2::runtime::AnyClass,
+    count: usize,
+) {
+    use objc2::{msg_send, rc::Retained, runtime::AnyObject};
+    let is_metal: bool = unsafe { msg_send![layer, isKindOfClass: metal_cls] };
+    if is_metal {
+        let current: usize = unsafe { msg_send![layer, maximumDrawableCount] };
+        if current != count {
+            let _: () = unsafe { msg_send![layer, setMaximumDrawableCount: count] };
+        }
+        return;
+    }
+    let sublayers: Option<Retained<AnyObject>> = unsafe { msg_send![layer, sublayers] };
+    if let Some(sublayers) = sublayers {
+        let len: usize = unsafe { msg_send![&*sublayers, count] };
+        for i in 0..len {
+            let child: *const AnyObject = unsafe { msg_send![&*sublayers, objectAtIndex: i] };
+            if let Some(child) = unsafe { child.as_ref() } {
+                unsafe { apply_drawable_count_recursive(child, metal_cls, count) };
+            }
+        }
+    }
+}
+
 fn update_window<R: ReplaySource>(
     g: NonSend<Gui<R>>,
     mut window: Query<(&mut Window, &mut CursorOptions), With<PrimaryWindow>>,
@@ -906,13 +1058,13 @@ fn update_window<R: ReplaySource>(
         if options.visible != g.cursor_visible {
             options.visible = g.cursor_visible;
         }
-        let present_mode = if g.sync_to_screen {
-            PresentMode::Fifo
-        } else {
-            PresentMode::AutoNoVsync
-        };
+        let present_mode = target_present_mode(g.sync_to_screen);
         if window.present_mode != present_mode {
             window.present_mode = present_mode;
+        }
+        let frame_latency = Some(target_frame_latency(g.sync_to_screen));
+        if window.desired_maximum_frame_latency != frame_latency {
+            window.desired_maximum_frame_latency = frame_latency;
         }
     }
 }
@@ -1234,10 +1386,7 @@ fn camera<R: ReplaySource>(
 }
 fn authored_view<R: ReplaySource>(
     g: &Gui<R>,
-) -> Option<(
-    Transform,
-    Option<virtools_runtime::assets::appearance::Camera>,
-)> {
+) -> Option<(Transform, Option<ballance_host::assets::appearance::Camera>)> {
     if !g.game_camera || !g.live_view {
         return None;
     }
@@ -1289,1079 +1438,4 @@ fn target_view(mut view: Transform, target: Vec3) -> Transform {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_recording::TestRecording as Recording;
-    type Gui = super::Gui<Recording>;
-    type Player = crate::player::Player<Recording>;
-
-    fn idle_player() -> Player {
-        let pack = ResourcePack::decode([(
-            "test.nmo".into(),
-            include_bytes!("../../../fixtures/assets/two-nodes.nmo").to_vec(),
-        )])
-        .unwrap();
-        Player::new(
-            pack,
-            SimulationConfig {
-                entry_resource: "test".into(),
-                ..Default::default()
-            },
-        )
-    }
-
-    #[test]
-    fn replay_at_16x_keeps_rendering_and_handling_input_while_physics_is_blocked() {
-        use ballance_core::{
-            Simulation,
-            physics::{
-                DeltaTime,
-                world::{DriverOutput, PhysicsDriver, WorldCommand},
-            },
-            tas_support::{BmlCompatibility, sr_timer::SrTimerVersion},
-        };
-        use std::sync::Mutex;
-
-        struct SlowStep {
-            steps: usize,
-            entered: mpsc::Sender<()>,
-            release: Mutex<mpsc::Receiver<()>>,
-        }
-        impl PhysicsDriver for SlowStep {
-            fn name(&self) -> &str {
-                "stalled test solver"
-            }
-            fn advance(
-                &mut self,
-                _: &[WorldCommand],
-                _: f32,
-            ) -> ballance_core::physics::Result<DriverOutput> {
-                self.steps += 1;
-                if self.steps == 40 {
-                    self.entered.send(()).unwrap();
-                    self.release
-                        .get_mut()
-                        .unwrap()
-                        .recv_timeout(Duration::from_secs(3))
-                        .unwrap();
-                }
-                Ok(DriverOutput::default())
-            }
-        }
-
-        struct TestStudio;
-        impl Frontend<Recording> for TestStudio {
-            fn draw(&mut self, ui: &mut egui::Ui, g: &mut Gui, _: Option<&RenderAdapterInfo>) {
-                ui.label(format!("Input {}", g.player.as_ref().unwrap().cursor));
-            }
-            fn tick(&mut self, g: &mut Gui, input: DeviceInput<'_>) -> Result<()> {
-                if input.focused && input.keys.just_pressed(KeyCode::F6) {
-                    g.playback(PlaybackAction::Pause)?;
-                }
-                Ok(())
-            }
-            fn confirm_close(&mut self, _: &mut Gui) -> Result<bool> {
-                Ok(true)
-            }
-        }
-
-        let (entered, blocked) = mpsc::channel();
-        let (release, resume) = mpsc::channel();
-        let movie = Recording::new(
-            (0..120)
-                .map(|i| {
-                    (
-                        DeltaTime::from_millis(if i % 2 == 0 { 12. } else { 20. }).unwrap(),
-                        1 << (i % 4),
-                    )
-                })
-                .collect(),
-        )
-        .unwrap();
-        let mut player = idle_player();
-        player.movie = Some(movie.clone());
-        let mut g = Gui::empty(Options::default());
-        let worker = replay::Worker::spawn_fixture(move || {
-            let mut player = idle_player();
-            let hooks = BmlCompatibility::with_tas_startup(SrTimerVersion::BmlPlus034, 1).unwrap();
-            player.simulation = Some(
-                Simulation::with_physics_driver(
-                    player.pack.clone(),
-                    SimulationConfig {
-                        entry_resource: "test".into(),
-                        ..Default::default()
-                    },
-                    hooks,
-                    Box::new(SlowStep {
-                        steps: 0,
-                        entered,
-                        release: Mutex::new(resume),
-                    }),
-                )
-                .unwrap(),
-            );
-            player.movie = Some(movie);
-            player
-        })
-        .unwrap();
-        g.replay = Some(worker);
-        g.player = Some(player);
-        g.game_camera = false;
-        g.follow = false;
-        g.replay_speed(16.).unwrap();
-        g.playback(PlaybackAction::Start).unwrap();
-
-        let mut app = App::new();
-        app.insert_non_send(g)
-            .insert_non_send(AppFrontend::<Recording>(Box::new(TestStudio)))
-            .init_resource::<Time>()
-            .init_resource::<WinitSettings>()
-            .init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<ButtonInput<MouseButton>>()
-            .init_resource::<AccumulatedMouseMotion>()
-            .init_resource::<AccumulatedMouseScroll>()
-            .init_resource::<Assets<Image>>()
-            .init_resource::<Assets<Mesh>>()
-            .init_resource::<Assets<fixed::FixedMaterial>>()
-            .init_resource::<bevy_egui::EguiUserTextures>()
-            .add_systems(
-                Update,
-                (
-                    tick::<Recording>,
-                    render_scene::<Recording>,
-                    camera::<Recording>,
-                    ui::draw::<Recording>,
-                )
-                    .chain(),
-            )
-            .add_systems(Last, update_pacing::<Recording>);
-        let mut window = Window {
-            focused: true,
-            ..Default::default()
-        };
-        window.set_cursor_position(Some(Vec2::new(100., 100.)));
-        app.world_mut().spawn((window, PrimaryWindow));
-        let camera = app
-            .world_mut()
-            .spawn((ViewCamera, Transform::default(), Projection::default()))
-            .id();
-        let context = app.world_mut().spawn(bevy_egui::PrimaryEguiContext).id();
-        let ctx = app
-            .world_mut()
-            .get_mut::<bevy_egui::EguiContext>(context)
-            .unwrap()
-            .get_mut()
-            .clone();
-        let draw = |app: &mut App| {
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(640., 480.),
-                    )),
-                    ..Default::default()
-                },
-                |_| app.update(),
-            );
-            output.textures_delta.clear();
-            output.shapes.len()
-        };
-        blocked.recv_timeout(Duration::from_secs(3)).unwrap();
-        draw(&mut app);
-        let frozen_at = app
-            .world()
-            .non_send::<Gui>()
-            .player
-            .as_ref()
-            .unwrap()
-            .cursor;
-        assert!((1..40).contains(&frozen_at));
-        let old_camera = *app.world().get::<Transform>(camera).unwrap();
-        let begin = Instant::now();
-        let mut slowest_ui_frame = Duration::ZERO;
-        for frame in 1..=12 {
-            let deadline = begin + Duration::from_secs_f64(frame as f64 / 120.);
-            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-            app.world_mut()
-                .resource_mut::<AccumulatedMouseScroll>()
-                .delta = Vec2::Y;
-            let draw_begin = Instant::now();
-            assert!(draw(&mut app) > 0);
-            slowest_ui_frame = slowest_ui_frame.max(draw_begin.elapsed());
-            assert_eq!(
-                app.world().resource::<WinitSettings>().focused_mode,
-                UpdateMode::Continuous
-            );
-            assert_eq!(
-                app.world()
-                    .non_send::<Gui>()
-                    .player
-                    .as_ref()
-                    .unwrap()
-                    .cursor,
-                frozen_at
-            );
-        }
-        assert_ne!(*app.world().get::<Transform>(camera).unwrap(), old_camera);
-        app.world_mut()
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .press(KeyCode::F6);
-        draw(&mut app);
-        assert!(
-            app.world()
-                .non_send::<Gui>()
-                .player
-                .as_ref()
-                .unwrap()
-                .transport_pending
-        );
-        assert!(
-            begin.elapsed() < Duration::from_secs(1),
-            "GUI waited for the solver"
-        );
-        eprintln!(
-            "12 GUI updates while the solver was blocked for {:.1} ms, slowest update {:.2} ms",
-            begin.elapsed().as_secs_f64() * 1000.,
-            slowest_ui_frame.as_secs_f64() * 1000.
-        );
-
-        release.send(()).unwrap();
-        app.world_mut()
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .reset_all();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline {
-            draw(&mut app);
-            let g = app.world().non_send::<Gui>();
-            let p = g.player.as_ref().unwrap();
-            assert!(p.error.is_none(), "{:?}", p.error);
-            if !p.transport_pending {
-                assert!(p.cursor >= 40);
-                assert!(!p.playing);
-                assert!(p.simulation.is_none());
-                let observed = p.observation().unwrap();
-                let expected = p.movie.as_ref().unwrap().input_at(p.cursor - 1).unwrap();
-                assert_eq!(observed.delta, expected.delta);
-                assert_eq!(observed.input.as_ref(), Some(&expected.state));
-                return;
-            }
-            std::thread::yield_now();
-        }
-        panic!("worker never applied the queued pause");
-    }
-
-    fn pacing_app() -> App {
-        let mut g = Gui::empty(Options::default());
-        g.player = Some(idle_player());
-        let mut app = App::new();
-        app.insert_non_send(g)
-            .init_resource::<WinitSettings>()
-            .add_systems(Last, update_pacing::<Recording>);
-        app
-    }
-
-    #[test]
-    fn left_drag_pans_only_when_the_gesture_starts_in_the_viewport() {
-        let mut g = Gui::empty(Options::default());
-        g.viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640., 480.));
-        let mut app = App::new();
-        app.insert_non_send(g)
-            .init_resource::<Assets<Image>>()
-            .init_resource::<ButtonInput<MouseButton>>()
-            .init_resource::<AccumulatedMouseMotion>()
-            .init_resource::<AccumulatedMouseScroll>()
-            .add_systems(Update, camera::<Recording>);
-        let mut window = Window::default();
-        window.set_cursor_position(Some(Vec2::new(200., 100.)));
-        let window = app.world_mut().spawn((window, PrimaryWindow)).id();
-        app.world_mut().spawn((
-            ViewCamera,
-            Transform::from_xyz(60., 80., 110.).looking_at(Vec3::ZERO, Vec3::Y),
-            Projection::default(),
-        ));
-        app.world_mut()
-            .resource_mut::<AccumulatedMouseMotion>()
-            .delta = Vec2::new(20., 0.);
-        app.world_mut()
-            .resource_mut::<ButtonInput<MouseButton>>()
-            .press(MouseButton::Left);
-        app.update();
-        assert!(
-            app.world().non_send::<Gui>().game_camera,
-            "a plain click keeps the game camera"
-        );
-        app.world_mut()
-            .resource_mut::<ButtonInput<MouseButton>>()
-            .clear();
-        app.world_mut()
-            .resource_mut::<AccumulatedMouseMotion>()
-            .delta = Vec2::new(12., -4.);
-        app.world_mut()
-            .get_mut::<Window>(window)
-            .unwrap()
-            .set_cursor_position(Some(Vec2::new(212., 96.)));
-        app.update();
-        let g = app.world().non_send::<Gui>();
-        assert!(!g.game_camera && !g.follow);
-        assert_ne!(g.center, Vec3::ZERO);
-
-        app.world_mut()
-            .resource_mut::<ButtonInput<MouseButton>>()
-            .reset_all();
-        app.update();
-        app.world_mut().non_send_mut::<Gui>().center = Vec3::ZERO;
-        app.world_mut()
-            .get_mut::<Window>(window)
-            .unwrap()
-            .set_cursor_position(Some(Vec2::new(700., 100.)));
-        app.world_mut()
-            .resource_mut::<ButtonInput<MouseButton>>()
-            .press(MouseButton::Left);
-        app.update();
-        app.world_mut()
-            .resource_mut::<ButtonInput<MouseButton>>()
-            .clear();
-        app.world_mut()
-            .get_mut::<Window>(window)
-            .unwrap()
-            .set_cursor_position(Some(Vec2::new(200., 100.)));
-        app.update();
-        assert_eq!(
-            app.world().non_send::<Gui>().center,
-            Vec3::ZERO,
-            "a panel drag entering the scene must not pan"
-        );
-    }
-
-    fn assert_idle(app: &mut App) {
-        app.update();
-        for focused in [true, false] {
-            let UpdateMode::Reactive {
-                wait,
-                react_to_device_events,
-                react_to_window_events,
-                react_to_user_events,
-            } = app.world().resource::<WinitSettings>().update_mode(focused)
-            else {
-                panic!("idle GUI must wait for events");
-            };
-            assert!(wait >= Duration::from_secs(5));
-            assert!(!react_to_device_events);
-            assert!(react_to_window_events && react_to_user_events);
-        }
-    }
-
-    fn assert_active(app: &mut App) {
-        app.update();
-        for focused in [true, false] {
-            assert_eq!(
-                app.world().resource::<WinitSettings>().update_mode(focused),
-                UpdateMode::Continuous
-            );
-        }
-    }
-
-    #[test]
-    fn idle_and_paused_playback_sleep_but_transport_work_keeps_ticking() {
-        let mut app = pacing_app();
-        assert_idle(&mut app);
-        app.world_mut()
-            .non_send_mut::<Gui>()
-            .player
-            .as_mut()
-            .unwrap()
-            .restart(false)
-            .unwrap();
-        assert_active(&mut app); // startup without autoplay
-        {
-            let mut g = app.world_mut().non_send_mut::<Gui>();
-            let p = g.player.as_mut().unwrap();
-            p.starting = false;
-            p.mode = Mode::Game;
-            p.playing = true;
-        }
-        assert_active(&mut app);
-        app.world_mut()
-            .non_send_mut::<Gui>()
-            .playback(PlaybackAction::Pause)
-            .unwrap();
-        assert_idle(&mut app);
-        app.world_mut()
-            .non_send_mut::<Gui>()
-            .playback(PlaybackAction::Step)
-            .unwrap();
-        assert_active(&mut app); // paused single step
-        {
-            let mut g = app.world_mut().non_send_mut::<Gui>();
-            let p = g.player.as_mut().unwrap();
-            p.update(16., &Default::default(), Duration::from_secs(1));
-            assert_eq!(p.cursor, 1);
-        }
-        assert_idle(&mut app);
-        app.world_mut()
-            .non_send_mut::<Gui>()
-            .player
-            .as_mut()
-            .unwrap()
-            .seek_target = Some(2);
-        assert_active(&mut app);
-        app.world_mut()
-            .non_send_mut::<Gui>()
-            .playback(PlaybackAction::Level(1))
-            .unwrap();
-        assert_idle(&mut app);
-    }
-
-    #[test]
-    fn loading_polls_its_channel_and_screenshots_stay_awake_through_readback() {
-        let mut app = pacing_app();
-        let (_tx, rx) = mpsc::channel();
-        app.world_mut().non_send_mut::<Gui>().loader = Some(rx);
-        app.update();
-        assert!(matches!(
-            app.world().resource::<WinitSettings>().focused_mode,
-            UpdateMode::Reactive { wait, .. } if wait <= Duration::from_millis(50)
-        ));
-        {
-            let mut g = app.world_mut().non_send_mut::<Gui>();
-            g.loader = None;
-            g.options.screenshot = Some("unused.png".into());
-        }
-        assert_active(&mut app);
-        app.world_mut().non_send_mut::<Gui>().screenshot_done = true;
-        let request = app.world_mut().spawn(Screenshot::primary_window()).id();
-        assert_active(&mut app);
-        app.world_mut().despawn(request);
-        assert_idle(&mut app);
-    }
-
-    #[test]
-    fn window_switches_presentation_mode_when_screen_sync_changes() {
-        let mut app = App::new();
-        app.insert_non_send(super::Gui::<NoReplay>::empty(Options::default()))
-            .add_systems(Update, update_window::<NoReplay>);
-        let window = app
-            .world_mut()
-            .spawn((Window::default(), PrimaryWindow))
-            .id();
-        let present_mode = |app: &App| app.world().get::<Window>(window).unwrap().present_mode;
-        for (sync, expected) in [(false, PresentMode::AutoNoVsync), (true, PresentMode::Fifo)] {
-            app.world_mut()
-                .non_send_mut::<super::Gui<NoReplay>>()
-                .sync_to_screen = sync;
-            app.update();
-            assert_eq!(present_mode(&app), expected);
-        }
-    }
-
-    #[test]
-    fn resuming_after_idle_does_not_consume_the_paused_wall_time() {
-        let mut app = pacing_app();
-        app.init_resource::<Time>()
-            .init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<ButtonInput<MouseButton>>()
-            .init_resource::<AccumulatedMouseMotion>()
-            .init_resource::<AccumulatedMouseScroll>()
-            .add_systems(Update, tick::<Recording>);
-        app.world_mut().spawn((Window::default(), PrimaryWindow));
-        {
-            let mut g = app.world_mut().non_send_mut::<Gui>();
-            let p = g.player.as_mut().unwrap();
-            p.restart(false).unwrap();
-            p.starting = false;
-            p.mode = Mode::Game;
-        }
-        assert_idle(&mut app);
-        app.world_mut()
-            .resource_mut::<Time>()
-            .advance_by(Duration::from_secs(5));
-        app.world_mut()
-            .non_send_mut::<Gui>()
-            .playback(PlaybackAction::Start)
-            .unwrap();
-        app.update();
-        assert_eq!(
-            app.world()
-                .non_send::<Gui>()
-                .player
-                .as_ref()
-                .unwrap()
-                .cursor,
-            0
-        );
-        app.world_mut()
-            .resource_mut::<Time>()
-            .advance_by(Duration::from_millis(17));
-        app.update();
-        assert_eq!(
-            app.world()
-                .non_send::<Gui>()
-                .player
-                .as_ref()
-                .unwrap()
-                .cursor,
-            2
-        );
-    }
-
-    #[test]
-    fn animated_lighting_updates_one_shared_buffer_without_material_uploads() {
-        use bevy::{asset::AssetApp, render::storage::ShaderBuffer};
-        let mut g = Gui::empty(Options::default());
-        let mut player = idle_player();
-        player.pack = ResourcePack::decode([(
-            "base.nmo".into(),
-            include_bytes!("../../../fixtures/assets/two-nodes.nmo").to_vec(),
-        )])
-        .unwrap();
-        g.player = Some(player);
-        let mut app = App::new();
-        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
-            .init_asset::<fixed::FixedMaterial>()
-            .init_asset::<ShaderBuffer>()
-            .insert_non_send(g)
-            .add_systems(Update, lighting::sync::<Recording>);
-        let materials = (0..429)
-            .map(|_| {
-                app.world_mut()
-                    .resource_mut::<Assets<fixed::FixedMaterial>>()
-                    .add(fixed::FixedMaterial::default())
-            })
-            .collect::<Vec<_>>();
-        app.update();
-        app.world_mut()
-            .resource_mut::<Messages<AssetEvent<ShaderBuffer>>>()
-            .drain()
-            .for_each(drop);
-        app.world_mut()
-            .resource_mut::<Messages<AssetEvent<fixed::FixedMaterial>>>()
-            .drain()
-            .for_each(drop);
-        for step in 1..=32 {
-            let color = 0xff000000 | (step << 16);
-            app.world_mut()
-                .non_send_mut::<Gui>()
-                .player
-                .as_mut()
-                .unwrap()
-                .pack
-                .prepare("base", "animate ambient light", |source| {
-                    let mut settings = [0; 9];
-                    settings[1] = color;
-                    source.lifecycle.settings = Some(settings);
-                    Ok(())
-                })
-                .unwrap();
-            for expected_uploads in [1, 0] {
-                app.update();
-                let uploads = app
-                    .world_mut()
-                    .resource_mut::<Messages<AssetEvent<fixed::FixedMaterial>>>()
-                    .drain()
-                    .filter(|e| matches!(e, AssetEvent::Modified { .. }))
-                    .count();
-                assert_eq!(
-                    uploads, 0,
-                    "light animation must not rebuild material bindings"
-                );
-                let uploads = app
-                    .world_mut()
-                    .resource_mut::<Messages<AssetEvent<ShaderBuffer>>>()
-                    .drain()
-                    .filter(|e| matches!(e, AssetEvent::Modified { .. }))
-                    .count();
-                assert_eq!(uploads, expected_uploads);
-                let buffers = app.world().resource::<Assets<ShaderBuffer>>();
-                assert_eq!(buffers.len(), 1);
-                let expected = ShaderBuffer::from(fixed::Lighting {
-                    ambient: Vec4::from_array(virtools_runtime::assets::appearance::rgba(color)),
-                    ..default()
-                });
-                assert_eq!(
-                    buffers.get(fixed::LIGHTING_BUFFER.id()).unwrap().data,
-                    expected.data
-                );
-                let assets = app.world().resource::<Assets<fixed::FixedMaterial>>();
-                assert_eq!(assets.len(), materials.len());
-                assert!(
-                    materials
-                        .iter()
-                        .all(|m| assets.get(m).unwrap().lighting == fixed::LIGHTING_BUFFER)
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn idle_egui_integration_stops_requesting_redraws() {
-        use bevy::asset::AssetApp;
-        let mut g = Gui::empty(Options::default());
-        g.player = Some(idle_player());
-        let mut app = App::new();
-        app.add_plugins((
-            MinimalPlugins,
-            bevy::input::InputPlugin,
-            AssetPlugin::default(),
-            WindowPlugin::default(),
-        ))
-        .init_asset::<Image>()
-        .init_asset::<bevy::shader::Shader>()
-        .add_plugins(EguiPlugin::default())
-        .insert_non_send(g)
-        .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
-            Duration::from_secs_f64(1. / 60.),
-        ));
-        ui::install::<Recording>(&mut app);
-        app.world_mut()
-            .resource_mut::<bevy_egui::EguiGlobalSettings>()
-            .auto_create_primary_context = false;
-        let entity = app
-            .world_mut()
-            .spawn((Camera2d, bevy_egui::PrimaryEguiContext))
-            .id();
-        app.finish();
-        app.cleanup();
-        for frame in 0..30 {
-            app.update();
-            let ctx = app
-                .world_mut()
-                .get_mut::<bevy_egui::EguiContext>(entity)
-                .unwrap()
-                .get_mut()
-                .clone();
-            if frame >= 25 {
-                assert!(
-                    !ctx.has_requested_repaint(),
-                    "idle frame {frame}: {:?}",
-                    ctx.repaint_causes()
-                );
-                assert_eq!(
-                    app.world_mut()
-                        .resource_mut::<Messages<bevy::window::RequestRedraw>>()
-                        .drain()
-                        .count(),
-                    0,
-                    "idle GUI must not keep waking the window loop"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn idle_ui_stops_requesting_repaints_without_input() {
-        let mut g = Gui::empty(Options::default());
-        g.player = Some(idle_player());
-        g.target_id = Some(egui::TextureId::User(1));
-        let mut app = App::new();
-        app.insert_non_send(g)
-            .init_resource::<bevy_egui::EguiUserTextures>()
-            .add_systems(Update, ui::draw::<Recording>);
-        let entity = app.world_mut().spawn(bevy_egui::PrimaryEguiContext).id();
-        let ctx = app
-            .world_mut()
-            .get_mut::<bevy_egui::EguiContext>(entity)
-            .unwrap()
-            .get_mut()
-            .clone();
-        for frame in 0..30 {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1440., 900.),
-                )),
-                time: Some(frame as f64 / 60.),
-                ..default()
-            };
-            ctx.run_ui(input, |_| app.update()).textures_delta.clear();
-            if frame >= 25 {
-                assert!(
-                    !ctx.has_requested_repaint(),
-                    "idle frame {frame}: {:?}",
-                    ctx.repaint_causes()
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn authored_camera_does_not_require_an_observation_or_a_ball() {
-        let pack = ResourcePack::decode([(
-            "test.nmo".into(),
-            include_bytes!("../../../fixtures/assets/two-nodes.nmo").to_vec(),
-        )])
-        .unwrap();
-        let mut player = Player::new(
-            pack,
-            SimulationConfig {
-                entry_resource: "test".into(),
-                ..Default::default()
-            },
-        );
-        player.restart(false).unwrap();
-        assert!(player.observation().is_none());
-        {
-            let shared = player.simulation.as_ref().unwrap().session().scene();
-            let mut scene = shared.borrow_mut();
-            let camera = scene.create(34, b"camera".to_vec(), "test", true).unwrap();
-            scene.environment.insert(
-                "active_camera".into(),
-                virtools_runtime::assets::parameter::Value::object([0, 0], Some(camera)),
-            );
-        }
-        let mut gui = Gui::empty(Options::default());
-        gui.player = Some(player);
-        gui.live_view = true;
-        assert!(
-            authored_view(&gui).is_some(),
-            "camera must remain available without ball observations"
-        );
-    }
-
-    #[test]
-    fn target_camera_follows_a_quarter_turn_instead_of_retaining_saved_orientation() {
-        let saved = Transform::from_xyz(0., 10., 10.).looking_at(Vec3::ZERO, Vec3::Y);
-        let turned = target_view(
-            Transform {
-                translation: Vec3::new(10., 10., 0.),
-                ..saved
-            },
-            Vec3::ZERO,
-        );
-        assert!(turned.forward().dot((-turned.translation).normalize()) > 0.99999);
-        let horizontal = |t: Transform| Vec2::new(t.forward().x, t.forward().z).normalize();
-        assert!(horizontal(saved).dot(horizontal(turned)).abs() < 0.00001);
-        assert_eq!(turned.translation, Vec3::new(10., 10., 0.));
-    }
-    #[test]
-    fn target_camera_stays_upright_through_a_full_turn_with_a_stale_saved_basis() {
-        let saved = Transform::from_xyz(0., 35., 22.).looking_at(Vec3::ZERO, Vec3::Y);
-        for degrees in 0..=360 {
-            let angle = (degrees as f32).to_radians();
-            let view = target_view(
-                Transform {
-                    translation: Vec3::new(angle.sin() * 22., 35., angle.cos() * 22.),
-                    ..saved
-                },
-                Vec3::ZERO,
-            );
-            assert!(view.up().y > 0., "camera inverted at {degrees} degrees");
-            assert!(
-                view.right().y.abs() < 0.00001,
-                "camera rolled at {degrees} degrees"
-            );
-            assert!(view.forward().dot((-view.translation).normalize()) > 0.99999);
-        }
-    }
-    #[test]
-    fn recorded_game_camera_rotates_four_quarters_without_inverting() {
-        use ballance_core::runtime::GameplayRuntime;
-        for runtime in [GameplayRuntime::Virtools, GameplayRuntime::Rules] {
-            check_recorded_game_camera(runtime);
-        }
-    }
-
-    fn check_recorded_game_camera(runtime: ballance_core::runtime::GameplayRuntime) {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
-        let (pack, config) =
-            ballance_core::resources::load_for_runtime(&root, b"..", 1, runtime).unwrap();
-        let mut p = Player::new(pack, config).with_gameplay_runtime(runtime);
-        p.movie = Some(
-            Recording::decode(
-                &std::fs::read(root.join("../fixtures/tas/HS01_37c3b04d633b.tas")).unwrap(),
-            )
-            .unwrap(),
-        );
-        p.seek(900).unwrap();
-        while p.starting || p.seek_target.is_some() {
-            p.update(16., &Default::default(), Duration::from_secs(1));
-            assert!(p.error.is_none(), "{:?}", p.error);
-        }
-        p.mode = Mode::Game;
-        p.playing = true;
-        let mut g = Gui::empty(Options::default());
-        g.player = Some(p);
-        g.live_view = true;
-        let horizontal =
-            |view: Transform| Vec2::new(view.forward().x, view.forward().z).normalize();
-        let start = authored_view(&g).unwrap().0;
-        let ball = g
-            .player
-            .as_ref()
-            .unwrap()
-            .observation()
-            .unwrap()
-            .ball
-            .as_ref()
-            .unwrap();
-        assert!(
-            start
-                .forward()
-                .dot((scene::position(ball.position) - start.translation).normalize())
-                > 0.995,
-            "{runtime:?} camera must keep the ball in view after the recorded turn",
-        );
-        let initial = horizontal(start);
-        for quarter in 1..=4 {
-            for frame in 0..120 {
-                let mut input = InputState::default();
-                input.keyboard.set(0x2a, true, false);
-                input.keyboard.set(0xcd, frame < 8, frame == 8);
-                let p = g.player.as_mut().unwrap();
-                p.update(1000. / 120., &input, Duration::from_secs(1));
-                assert!(p.error.is_none(), "{:?}", p.error);
-                let view = authored_view(&g).unwrap().0;
-                assert!(view.up().y > 0., "quarter {quarter}, frame {frame}");
-                assert!(view.right().y.abs() < 0.00001);
-            }
-            let alignment = initial.dot(horizontal(authored_view(&g).unwrap().0));
-            match quarter {
-                1 | 3 => assert!(alignment.abs() < 0.02, "quarter {quarter}: {alignment}"),
-                2 => assert!(alignment < -0.99, "half turn: {alignment}"),
-                4 => assert!(alignment > 0.99, "full turn: {alignment}"),
-                _ => unreachable!(),
-            }
-        }
-        let before = authored_view(&g).unwrap().0;
-        g.game_camera = false;
-        assert!(authored_view(&g).is_none());
-        g.game_camera = true;
-        assert_eq!(authored_view(&g).unwrap().0, before);
-    }
-
-    #[test]
-    fn render_index_tracks_created_and_deleted_scene_objects() {
-        let mut scene = virtools_runtime::context::SceneContext::default();
-        let mut index = SceneObjects::default();
-        index.refresh(&scene, 0, 1);
-        let sprite = scene.create(37, b"sprite".to_vec(), "test", true).unwrap();
-        index.refresh(&scene, 0, 1);
-        assert_eq!(index.sprites, [sprite]);
-        let stamp = index.stamp;
-        scene
-            .set_matrix(sprite, virtools_runtime::context::identity(), false)
-            .unwrap();
-        scene.object_mut(sprite).unwrap().hidden = true;
-        index.refresh(&scene, 0, 1);
-        assert_eq!(index.stamp, stamp);
-        scene.delete(&std::collections::BTreeSet::from([sprite]));
-        index.refresh(&scene, 0, 1);
-        assert!(index.sprites.is_empty() && index.entities.is_empty());
-    }
-
-    #[test]
-    fn live_scene_submits_ball_reward_sprites_and_particle_modes() {
-        use ballance_core::runtime::GameplayRuntime;
-        for runtime in [GameplayRuntime::Virtools, GameplayRuntime::Rules] {
-            check_live_scene_submits_ball_reward_sprites(runtime);
-        }
-    }
-
-    fn check_live_scene_submits_ball_reward_sprites(
-        runtime: ballance_core::runtime::GameplayRuntime,
-    ) {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
-        let (pack, config) =
-            ballance_core::resources::load_for_runtime(&root, b"..", 1, runtime).unwrap();
-        let mut player = Player::new(pack, config)
-            .with_gameplay_runtime(runtime)
-            .with_replay_skip_opening()
-            .unwrap();
-        player.movie = Some(
-            Recording::decode(
-                &std::fs::read(root.join("../fixtures/tas/HS01_37c3b04d633b.tas")).unwrap(),
-            )
-            .unwrap(),
-        );
-        player.seek(900).unwrap();
-        for _ in 0..1000 {
-            player.update(1000. / 60., &Default::default(), Duration::from_millis(100));
-            assert!(player.error.is_none(), "{:?}", player.error);
-            if !player.starting && player.seek_target.is_none() {
-                break;
-            }
-        }
-        assert_eq!(player.cursor, 900);
-        let ball = player.observation().unwrap().ball.as_ref().unwrap();
-        let position = scene::position(ball.position);
-        let shared = player.simulation.as_ref().unwrap().session().scene();
-        {
-            let scene = shared.borrow();
-            let id = player
-                .observation()
-                .unwrap()
-                .world
-                .as_ref()
-                .unwrap()
-                .level
-                .as_ref()
-                .unwrap()
-                .ball_entity
-                .unwrap();
-            let object = scene.object(id).unwrap();
-            assert!(scene.object(object.parent.unwrap()).unwrap().hidden);
-            assert!(!object.hidden);
-            assert!(object.current_mesh.is_some());
-        }
-        let mut g = Gui::empty(Options {
-            assets: root.clone(),
-            ..Default::default()
-        });
-        g.player = Some(player);
-        g.view = SceneView::new(&root).unwrap();
-        let mut app = App::new();
-        app.insert_non_send(g)
-            .init_resource::<Assets<Mesh>>()
-            .init_resource::<Assets<fixed::FixedMaterial>>()
-            .init_resource::<Assets<bevy::render::storage::ShaderBuffer>>()
-            .init_resource::<Assets<Image>>()
-            .add_systems(
-                Update,
-                (
-                    render_scene::<Recording>,
-                    sprites::render::<Recording>,
-                    background::sync::<Recording>,
-                    particles::render::<Recording>,
-                )
-                    .chain(),
-            );
-        app.world_mut().spawn((ViewCamera, Transform::IDENTITY));
-        app.update();
-        let expected = authored_view(app.world().non_send::<Gui>()).unwrap().0;
-        assert!(
-            expected
-                .forward()
-                .dot((position - expected.translation).normalize())
-                > 0.995,
-            "the real TAS camera must keep the ball in view after its recorded camera turn"
-        );
-        let mut g = app.world_mut().non_send_mut::<Gui>();
-
-        g.playback(PlaybackAction::Home).unwrap();
-        assert!(!g.follow && !g.game_camera);
-        assert!(authored_view(&g).is_none());
-        let world = app.world_mut();
-        let mut sky = world.query_filtered::<(&Mesh3d, &MeshMaterial3d<fixed::FixedMaterial>), With<bevy::camera::visibility::RenderLayers>>();
-        let faces: Vec<_> = sky.iter(world).collect();
-        assert_eq!(
-            faces.len(),
-            5,
-            "the live sky must render all four sides and its bottom"
-        );
-        assert_eq!(
-            faces
-                .iter()
-                .filter(|(mesh, _)| world
-                    .resource::<Assets<Mesh>>()
-                    .get(&mesh.0)
-                    .unwrap()
-                    .indices()
-                    .unwrap()
-                    .len()
-                    == 12)
-                .count(),
-            1,
-            "the bottom fan must contain four triangles"
-        );
-        let mut query =
-            world.query_filtered::<(&Transform, &Visibility, &Mesh3d), With<scene::GameMesh>>();
-        let models = query
-            .iter(world)
-            .filter(|(t, v, _)| {
-                t.translation.distance(position) < 0.001 && **v == Visibility::Visible
-            })
-            .collect::<Vec<_>>();
-        assert!(
-            !models.is_empty(),
-            "live ball must reach the renderer at the simulated position"
-        );
-        let meshes = world.resource::<Assets<Mesh>>();
-        assert!(
-            models
-                .iter()
-                .any(|(_, _, m)| meshes.get(&m.0).unwrap().count_vertices() > 100)
-        );
-        let materials = world.resource::<Assets<fixed::FixedMaterial>>();
-        assert!(
-            materials
-                .iter()
-                .any(|(_, m)| m.blend == Some([2, 2]) && !m.depth_write),
-            "the authored cloud layer must use One/One blending without depth writes"
-        );
-        let mut sprites = world
-            .query_filtered::<&MeshMaterial3d<fixed::FixedMaterial>, With<sprites::GameSprite>>();
-        assert!(
-            sprites.iter(world).count() >= 21,
-            "the three point rewards need their seven sprites each"
-        );
-        assert!(
-            sprites
-                .iter(world)
-                .filter(|m| world
-                    .resource::<Assets<fixed::FixedMaterial>>()
-                    .get(&m.0)
-                    .unwrap()
-                    .surface
-                    .alpha_test
-                    .x
-                    == 5)
-                .count()
-                >= 21,
-            "the reward texture's black color key must be cut out even on an opaque material"
-        );
-        // Live material changes must reach both mesh and sprite consumers,
-        // while the resource's saved material remains untouched.
-        let color = [0.2, 0.4, 0.6, 0.3];
-        let mut changed = Vec::new();
-        {
-            let mut scene = shared.borrow_mut();
-            for object in scene.objects().filter(|o| {
-                o.class == 30
-                    && (o.name == b"P_Extra_Point_SilverBall" || o.name == b"ShadowPolyBig")
-            }) {
-                changed.push(object.id);
-            }
-            assert!(!changed.is_empty());
-            for id in changed {
-                scene.object_mut(id).unwrap().properties.insert(
-                    "diffuse".into(),
-                    virtools_runtime::assets::parameter::Value::floats(
-                        virtools_runtime::assets::parameter::COLOR,
-                        color,
-                    ),
-                );
-            }
-        }
-        app.world_mut().clear_trackers();
-        app.update();
-        let world = app.world_mut();
-        let mut unchanged_meshes =
-            world.query_filtered::<Entity, (With<scene::GameMesh>, Changed<Transform>)>();
-        assert_eq!(
-            unchanged_meshes.iter(world).count(),
-            0,
-            "material edits must not rewrite every stationary mesh transform"
-        );
-        let mut changed_sprites = world
-            .query_filtered::<&MeshMaterial3d<fixed::FixedMaterial>, With<sprites::GameSprite>>();
-        assert!(changed_sprites.iter(world).any(|m| {
-            world
-                .resource::<Assets<fixed::FixedMaterial>>()
-                .get(&m.0)
-                .unwrap()
-                .surface
-                .diffuse
-                == Vec4::from_array(color)
-        }));
-        let mut changed_meshes =
-            world.query_filtered::<&MeshMaterial3d<fixed::FixedMaterial>, With<scene::GameMesh>>();
-        assert!(changed_meshes.iter(world).any(|m| {
-            world
-                .resource::<Assets<fixed::FixedMaterial>>()
-                .get(&m.0)
-                .unwrap()
-                .surface
-                .diffuse
-                == Vec4::from_array(color)
-        }));
-    }
-}
+mod tests;

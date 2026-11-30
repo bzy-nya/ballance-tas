@@ -5,10 +5,10 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use virtools_runtime::assets::{
-    nmo::Document,
     parameter::{Parameter, Parameters, StoredValue},
     scene::SceneResource,
 };
+#[cfg(feature = "virtools")]
 use virtools_runtime::behavior::Executor;
 
 fn root() -> PathBuf {
@@ -19,7 +19,7 @@ fn resources() -> &'static ResourcePack {
     RESOURCES.get_or_init(|| ResourcePack::load(&root()).unwrap())
 }
 fn resource(file: &str) -> Arc<SceneResource> {
-    resources().resource(file).unwrap()
+    resources().original_resource(file).unwrap()
 }
 
 #[derive(Deserialize)]
@@ -55,8 +55,9 @@ fn all_bundled_resources_match_the_manifest_and_have_valid_scene_references() {
         );
         if asset.kind == "scene" {
             scene_count += 1;
-            let scene = resource(&asset.file);
-            Executor::new(&scene, 80_000).unwrap_or_else(|e| panic!("{}: {e}", asset.file));
+            #[cfg(feature = "virtools")]
+            Executor::new(&resource(&asset.file), 80_000)
+                .unwrap_or_else(|e| panic!("{}: {e}", asset.file));
         }
     }
     assert_eq!(scene_count, 52);
@@ -67,7 +68,7 @@ fn original_level_one_tables_and_markers_are_loaded_without_guessing_physics() {
     let level = resource("3D Entities/Level/Level_01.NMO");
     let init = resource("3D Entities/Levelinit.nmo");
     let balls = resource("3D Entities/Balls.nmo");
-    assert_eq!(level.document.objects.len(), 356);
+    assert_eq!(level.objects.len(), 356);
     assert_eq!(level.meshes.len(), 128);
     assert_eq!(level.entities.len(), 128);
     assert_eq!(
@@ -96,7 +97,7 @@ fn original_level_one_tables_and_markers_are_loaded_without_guessing_physics() {
     assert_eq!(data.endings.len(), 1);
     for marker in &data.reset_points {
         assert_eq!(
-            level.document.objects[marker.entity as usize].name,
+            level.objects[marker.entity as usize].name,
             marker.name.as_bytes()
         );
     }
@@ -108,7 +109,7 @@ fn original_level_one_tables_and_markers_are_loaded_without_guessing_physics() {
     // struct/zlib. These assert authored parameters, not simulated trajectories.
     let wood = data.players.iter().find(|p| p.name == "Ball_Wood").unwrap();
     assert_eq!(
-        balls.document.objects[wood.entity as usize].name,
+        balls.objects[wood.entity as usize].name,
         wood.name.as_bytes()
     );
     for (actual, expected) in [
@@ -218,8 +219,10 @@ fn saved_parameter_channels_preserve_manager_ids_nulls_and_owner_bindings() {
     parameters.entries.insert(0, input(1));
     parameters.entries.insert(1, input(0));
     assert!(parameters.value(0).unwrap_err().0.contains("cyclic"));
-    let mut document =
-        Document::decode(&std::fs::read(root().join("3D Entities/Balls.nmo")).unwrap()).unwrap();
+    let mut document = virtools_runtime::assets::nmo::Document::decode(
+        &std::fs::read(root().join("3D Entities/Balls.nmo")).unwrap(),
+    )
+    .unwrap();
     document.objects[0].class_id = 2; // Wrong class must not reuse its unrelated sections.
-    assert!(Parameters::decode(&document).is_err());
+    assert!(virtools_runtime::assets::parameter::decode(&document).is_err());
 }

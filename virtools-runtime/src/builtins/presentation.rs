@@ -1,22 +1,22 @@
 //! Observable presentation state; drawing belongs to the application.
 //! Contracts follow CKBuildingBlocks at the commit in third-party/README.md.
-use crate::behavior::Dispatch;
 use crate::{
     Error, Result,
     assets::parameter::Value,
     behavior::{BlockContext, BlockResult},
     host::RuntimeContext,
 };
-use ballance_runtime::effect::Effect;
 pub(super) fn execute(
     c: &mut BlockContext<'_>,
     r: &RuntimeContext<'_>,
 ) -> Result<Option<BlockResult>> {
-    let guid = c.behavior.prototype.unwrap();
-    let version = c.behavior.version.unwrap_or(0);
-    match c.dispatch() {
-        Dispatch::Native(Effect::FlushTextures | Effect::PreloadTextures)
-        | Dispatch::Legacy([0x734f73b4, 0x01fc79ac] | [0x416b4f0e, 0x192d339a], 0x10000) => {
+    let guid = c.prototype().unwrap();
+    let version = c.version().unwrap_or(0);
+    match (
+        c.prototype().unwrap_or_default(),
+        c.version().unwrap_or_default(),
+    ) {
+        ([0x734f73b4, 0x01fc79ac] | [0x416b4f0e, 0x192d339a], 0x10000) => {
             // The virtual render manager records residency without drawing.
             // Both original operations complete in the current behavior pass.
             let upload = guid[0] == 0x416b4f0e;
@@ -41,8 +41,7 @@ pub(super) fn execute(
                 c.set_output(0, Value::integer(count))?;
             }
         }
-        Dispatch::Native(Effect::ReflectionMapping)
-        | Dispatch::Legacy([0x7e212b2f, 0x24db67c6], 0x10000) => {
+        ([0x7e212b2f, 0x24db67c6], 0x10000) => {
             if c.input_active(1)? {
                 c.consume_input(1)?;
                 c.activate_output(1)?;
@@ -98,8 +97,7 @@ pub(super) fn execute(
             }
             return Ok(Some(BlockResult::ActivateNextFrame));
         }
-        Dispatch::Native(Effect::SetBlendModes)
-        | Dispatch::Legacy([0x2f572a66, 0x6a9a0088], 0x10000) => {
+        ([0x2f572a66, 0x6a9a0088], 0x10000) => {
             let Some(target) = r.target(c)? else {
                 return Ok(Some(BlockResult::Fault {
                     error: crate::behavior::BehaviorError::Owner,
@@ -124,8 +122,7 @@ pub(super) fn execute(
                 }
             }
         }
-        Dispatch::Native(Effect::SetAlphaTest)
-        | Dispatch::Legacy([0x1cb5661e, 0x5b5d3fda], 0x10000) => {
+        ([0x1cb5661e, 0x5b5d3fda], 0x10000) => {
             c.consume_input(0)?;
             c.activate_output(0)?;
             let Some(target) = r.target(c)? else {
@@ -148,8 +145,7 @@ pub(super) fn execute(
             }
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::SetMaterialBuffer)
-        | Dispatch::Legacy([0x1144022f, 0x68fd055c], 0x10000) => {
+        ([0x1144022f, 0x68fd055c], 0x10000) => {
             c.consume_input(0)?;
             c.activate_output(0)?;
             let Some(target) = r.target(c)? else {
@@ -170,8 +166,7 @@ pub(super) fn execute(
             properties.insert("z_function".into(), function);
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::SetPrelitColor)
-        | Dispatch::Legacy([0x60415d44, 0x0d0174ea], 0x10000) => {
+        ([0x60415d44, 0x0d0174ea], 0x10000) => {
             let Some(target) = r.target(c)? else {
                 return Ok(Some(BlockResult::Fault {
                     error: crate::behavior::BehaviorError::Owner,
@@ -222,8 +217,7 @@ pub(super) fn execute(
             c.activate_output(0)?;
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::TextureScroller)
-        | Dispatch::Legacy([0xf11d010a, 0xfb1d010a], 0x10000) => {
+        ([0xf11d010a, 0xfb1d010a], 0x10000) => {
             c.consume_input(0)?;
             c.activate_output(0)?;
             let Some(target) = r.target(c)? else {
@@ -265,8 +259,7 @@ pub(super) fn execute(
             }
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::SimpleShadow)
-        | Dispatch::Legacy([0x7f0517c2, 0x52cc76bb], 0x10000) => {
+        ([0x7f0517c2, 0x52cc76bb], 0x10000) => {
             let Some(target) = r.target(c)? else {
                 return Ok(Some(BlockResult::Fault {
                     error: crate::behavior::BehaviorError::Owner,
@@ -325,6 +318,7 @@ pub(super) fn execute(
                     .collect::<Result<Vec<_>>>()
             };
             let binding = crate::context::RenderBinding {
+                proportional_text: None,
                 target,
                 inputs: map(&c.behavior.input_parameters)?,
                 outputs: map(&c.behavior.output_parameters)?,
@@ -337,8 +331,7 @@ pub(super) fn execute(
                 .insert((r.resource.into(), c.node), binding);
             return Ok(Some(BlockResult::ActivateNextFrame));
         }
-        Dispatch::Native(Effect::PlanarFilter)
-        | Dispatch::Legacy([0x00cd320b, 0x32ed010b], 0x10000) => {
+        ([0x00cd320b, 0x32ed010b], 0x10000) => {
             if c.input_active(1)? {
                 c.consume_input(1)?;
                 c.activate_output(1)?;
@@ -357,6 +350,7 @@ pub(super) fn execute(
                         .collect::<Result<Vec<_>>>()
                 };
                 let binding = crate::context::RenderBinding {
+                    proportional_text: None,
                     target: r.owner(c.node)?,
                     inputs: map(&c.behavior.input_parameters)?,
                     outputs: map(&c.behavior.output_parameters)?,
@@ -370,8 +364,7 @@ pub(super) fn execute(
             }
             return Ok(Some(BlockResult::ActivateNextFrame));
         }
-        Dispatch::Native(Effect::ConvertPixelHomogen)
-        | Dispatch::Legacy([0x18f96977, 0x18e20f83], 0x10000) => {
+        ([0x18f96977, 0x18e20f83], 0x10000) => {
             c.consume_input(0)?;
             c.activate_output(0)?;
             let position = c.input_value(0)?.float_values()?;
@@ -416,8 +409,7 @@ pub(super) fn execute(
             }
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::TextureSine)
-        | Dispatch::Legacy([0x009c1208, 0x3a8d779e], 0x10000) => {
+        ([0x009c1208, 0x3a8d779e], 0x10000) => {
             let Some(target) = r.target(c)? else {
                 return Ok(Some(BlockResult::Fault {
                     error: crate::behavior::BehaviorError::Owner,
@@ -462,10 +454,11 @@ pub(super) fn execute(
             }
             for (i, uv) in mesh.uvs.iter_mut().enumerate() {
                 let phase = (i as f32 / count as f32 - 0.5) * 4.0 + time * velocity;
-                *uv = [
-                    saved[i * 2] + (0.5 - saved[i * 2]) * xamp * phase.cos(),
-                    saved[i * 2 + 1] + (0.5 - saved[i * 2 + 1]) * yamp * phase.sin(),
-                ];
+                *uv = ballance_host::assets::geometry::wave_uv(
+                    [saved[i * 2], saved[i * 2 + 1]],
+                    [xamp, yamp],
+                    phase,
+                );
             }
             time += c.input.delta_millis() * 0.001;
             if velocity != 0.0 && f64::from((time * velocity).abs()) > std::f64::consts::TAU {
@@ -476,8 +469,7 @@ pub(super) fn execute(
             c.activate_output(0)?;
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::SetAsActiveCamera)
-        | Dispatch::Legacy([0x368f0ab1, 0x2d8957e4], 0x10000) => {
+        ([0x368f0ab1, 0x2d8957e4], 0x10000) => {
             let target = r
                 .target(c)?
                 .ok_or_else(|| Error("null active camera".into()))?;
@@ -486,8 +478,7 @@ pub(super) fn execute(
                 Value::object(crate::assets::parameter::ENTITY_3D, Some(target)),
             );
         }
-        Dispatch::Native(Effect::SetClippingPlanes)
-        | Dispatch::Legacy([0x652316a2, 0x01aa09a9], 0x10000) => {
+        ([0x652316a2, 0x01aa09a9], 0x10000) => {
             let Some(target) = r.target(c)? else {
                 return Ok(Some(BlockResult::Fault {
                     error: crate::behavior::BehaviorError::Owner,
@@ -511,11 +502,10 @@ pub(super) fn execute(
                 Value::real(crate::assets::parameter::FLOAT, far),
             );
         }
-        Dispatch::Native(Effect::Sky) | Dispatch::Legacy([0x36691920, 0x3b261630], 0x10000) => {
+        ([0x36691920, 0x3b261630], 0x10000) => {
             return super::sky::execute(c, r).map(Some);
         }
-        Dispatch::Native(Effect::SetLightColor)
-        | Dispatch::Legacy([0x32115590, 0x78951230], 0x10000) => {
+        ([0x32115590, 0x78951230], 0x10000) => {
             let target = r
                 .target(c)?
                 .ok_or_else(|| Error("null color light".into()))?;
@@ -526,8 +516,7 @@ pub(super) fn execute(
                 .properties
                 .insert("light_color".into(), color);
         }
-        Dispatch::Native(Effect::ChangeTextureVideoFormat)
-        | Dispatch::Legacy([0xf56d92ef, 0x41eb20c1], 0x10000) => {
+        ([0xf56d92ef, 0x41eb20c1], 0x10000) => {
             let target = r
                 .target(c)?
                 .ok_or_else(|| Error("null video-format texture".into()))?;
@@ -560,8 +549,7 @@ pub(super) fn execute(
             c.activate_output(usize::from(!supported))?;
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::SetTexture)
-        | Dispatch::Legacy([0xeb123eb5, 0x5be321be], 0x10000) => {
+        ([0xeb123eb5, 0x5be321be], 0x10000) => {
             let target = r
                 .target(c)?
                 .ok_or_else(|| Error("null texture material".into()))?;
@@ -579,8 +567,7 @@ pub(super) fn execute(
                 }
             }
         }
-        Dispatch::Native(Effect::Set2dSprite)
-        | Dispatch::Legacy([0x3c392558, 0x419d2680], 0x10000) => {
+        ([0x3c392558, 0x419d2680], 0x10000) => {
             let target = r.target(c)?.ok_or_else(|| Error("null 2D sprite".into()))?;
             let mask = c
                 .optional_local_value(0)?
@@ -605,8 +592,7 @@ pub(super) fn execute(
                 .properties
                 .insert("homogeneous_coordinates".into(), Value::truth(true));
         }
-        Dispatch::Native(Effect::SetEmissive)
-        | Dispatch::Legacy([0xd1d1d1d1, 0x30303030], 0x10000) => {
+        ([0xd1d1d1d1, 0x30303030], 0x10000) => {
             let Some(target) = r.target(c)? else {
                 c.consume_input(0)?;
                 c.activate_output(0)?;
@@ -625,8 +611,7 @@ pub(super) fn execute(
                 .properties
                 .insert("emissive".into(), color);
         }
-        Dispatch::Native(Effect::SetDiffuse)
-        | Dispatch::Legacy([0xe1e1e1e1, 0x1e1e1e1e], 0x10000 | 0x20000) => {
+        ([0xe1e1e1e1, 0x1e1e1e1e], 0x10000 | 0x20000) => {
             let target = r
                 .target(c)?
                 .ok_or_else(|| Error("null diffuse material".into()))?;
@@ -650,7 +635,7 @@ pub(super) fn execute(
                 } else {
                     let material = scene.resources[&object.resource]
                         .source
-                        .material(object.local)?
+                        .material(object.local)
                         .ok_or_else(|| Error("diffuse target is not material".into()))?;
                     Value::floats(crate::assets::parameter::COLOR, material.diffuse)
                 }
@@ -672,9 +657,8 @@ pub(super) fn execute(
                 Value::bytes(crate::assets::parameter::COLOR, color),
             );
         }
-        Dispatch::Native(Effect::Ui2TextV1 | Effect::Ui2TextV2)
-        | Dispatch::Legacy([0x055b29fe, 0x662d5ca0], 0x10000 | 0x20000) => {
-            let bind_hud = r.scene.borrow().hud_render_bindings;
+        ([0x055b29fe, 0x662d5ca0], 0x10000 | 0x20000) => {
+            let bind_hud = r.scene.borrow().hud_render_bindings();
             if c.input_active(1)? {
                 c.consume_input(1)?;
                 c.activate_output(1)?;
@@ -701,6 +685,7 @@ pub(super) fn execute(
                         .collect::<Result<Vec<_>>>()
                 };
                 let binding = crate::context::RenderBinding {
+                    proportional_text: Some(version >= 0x20000),
                     target,
                     inputs: map(&c.behavior.input_parameters)?,
                     outputs: map(&c.behavior.output_parameters)?,
@@ -718,16 +703,14 @@ pub(super) fn execute(
                 BlockResult::ActivateNextFrame
             }));
         }
-        Dispatch::Native(Effect::SetBackgroundColor)
-        | Dispatch::Legacy([0xf5faaaaa, 0xfdd5bd00], 0x10000) => {
+        ([0xf5faaaaa, 0xfdd5bd00], 0x10000) => {
             let color = c.input_value(0)?;
             r.scene
                 .borrow_mut()
                 .environment
                 .insert("background_color".into(), color);
         }
-        Dispatch::Native(Effect::Hide | Effect::Show)
-        | Dispatch::Legacy([0xa85a213a, 0xef78d52a] | [0x31d97d82, 0x78d54d98], 0x10000) => {
+        ([0xa85a213a, 0xef78d52a] | [0x31d97d82, 0x78d54d98], 0x10000) => {
             let Some(target) = r.target(c)? else {
                 c.consume_input(0)?;
                 c.activate_output(0)?;
@@ -743,8 +726,7 @@ pub(super) fn execute(
                 .borrow_mut()
                 .set_visibility(target, guid[0] != 0x31d97d82, hierarchy)?;
         }
-        Dispatch::Native(Effect::PlayerActive)
-        | Dispatch::Legacy([0x0694658d, 0x7ffd236f], 0x10000) => {
+        ([0x0694658d, 0x7ffd236f], 0x10000) => {
             let interface = r
                 .scene
                 .borrow()
@@ -754,15 +736,14 @@ pub(super) fn execute(
             c.activate_output(usize::from(interface))?;
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::ShowMouseCursor)
-        | Dispatch::Legacy([0x16f6368f, 0x506b60fc], 0x10000) => {
+        ([0x16f6368f, 0x506b60fc], 0x10000) => {
             let show = c.input_value(0)?;
             r.scene
                 .borrow_mut()
                 .environment
                 .insert("cursor_visible".into(), show);
         }
-        Dispatch::Native(Effect::SetFog) | Dispatch::Legacy([0x151aaaaa, 0xffd5bdbc], 0x20000) => {
+        ([0x151aaaaa, 0xffd5bdbc], 0x20000) => {
             let values = (0..5)
                 .map(|i| c.input_value(i))
                 .collect::<Result<Vec<_>>>()?;
@@ -779,8 +760,7 @@ pub(super) fn execute(
                 r.scene.borrow_mut().environment.insert(key.into(), value);
             }
         }
-        Dispatch::Native(Effect::CreateSystemFont)
-        | Dispatch::Legacy([0x936334fc, 0xf243684f], 0x10000) => {
+        ([0x936334fc, 0xf243684f], 0x10000) => {
             let name = c.input_value(0)?.string()?.to_vec();
             let system = c.input_value(1)?.as_int()?;
             if system < 0 {
@@ -832,8 +812,7 @@ pub(super) fn execute(
                 c.set_output(1, Value::object(c.output_value(1)?.guid, Some(texture)))?;
             }
         }
-        Dispatch::Native(Effect::CreateFontEx)
-        | Dispatch::Legacy([0x260e4eb0, 0x0e256b90], 0x10000) => {
+        ([0x260e4eb0, 0x0e256b90], 0x10000) => {
             let name = c.input_value(0)?.string()?.to_vec();
             let texture = c
                 .input_value(1)?
@@ -869,8 +848,7 @@ pub(super) fn execute(
             drop(scene);
             c.set_output(0, Value::word(c.output_value(0)?.guid, index as u32))?;
         }
-        Dispatch::Native(Effect::SetFontProperties)
-        | Dispatch::Legacy([0xdacfbd61, 0x7a6e65e7], 0x10000) => {
+        ([0xdacfbd61, 0x7a6e65e7], 0x10000) => {
             let index = c.input_value(0)?.as_int()?;
             let mut properties = std::collections::BTreeMap::new();
             for (key, slot) in [
@@ -899,8 +877,7 @@ pub(super) fn execute(
                 let _ = font;
             }
         }
-        Dispatch::Native(Effect::Set2Material)
-        | Dispatch::Legacy([0x3f7e5bff, 0x02326a71], 0x10000) => {
+        ([0x3f7e5bff, 0x02326a71], 0x10000) => {
             let target = r.target(c)?.ok_or_else(|| Error("null 2D entity".into()))?;
             let material = c.input_value(0)?;
             r.scene

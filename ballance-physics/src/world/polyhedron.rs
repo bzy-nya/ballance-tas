@@ -32,6 +32,7 @@ impl RasterPoses<'_> {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Queue {
     stamp: Option<PairStamp>,
     revival: Option<f64>,
@@ -42,6 +43,7 @@ pub(super) struct Queue {
     events:Vec<(f64,ScheduledEvent)>,
     rechecks:std::collections::BTreeMap<u64,bool>,
 }
+#[derive(Clone)]
 enum LedgeLifecycle {
     Surface(super::mindist::Lifecycle),
     Terminal(super::mindist::Lifecycle<()>),
@@ -68,6 +70,7 @@ pub(super) struct Tracked {pub handles:[super::poly_query::Handle;2],pub serial:
 #[derive(Clone,Copy,PartialEq,Eq,PartialOrd,Ord,Hash)]
 pub(super) struct LedgePair { bodies:[u32;2], ledges:[usize;2] }
 impl LedgePair {
+    #[cfg(test)]
     pub(super) fn new(a: &Body, b: &Body) -> Self {
         Self::from_leaves([a.id, b.id], [&a.shape, &b.shape])
     }
@@ -79,7 +82,14 @@ impl LedgePair {
         };
         Self { bodies, ledges: leaves.map(address) }
     }
+    pub(super) fn from_meshes(bodies: [u32; 2], meshes: [Option<&CollisionMesh>; 2]) -> Self {
+        Self {
+            bodies,
+            ledges: meshes.map(|mesh| mesh.map_or(0, |m| m as *const CollisionMesh as usize)),
+        }
+    }
     pub fn contains(self,id:u32)->bool {self.bodies.contains(&id)}
+    pub(super) fn has_bodies(self, a: u32, b: u32) -> bool { self.bodies == [a, b] }
     pub(super) fn ledges_for(a: u32, b: u32) -> std::ops::RangeInclusive<Self> {
         let bodies = [a, b];
         Self { bodies, ledges: [0; 2] }..=Self { bodies, ledges: [usize::MAX; 2] }
@@ -92,7 +102,7 @@ pub(super) fn sphere_convex(
     hull: &CollisionMesh,
     publish: bool,
 ) -> Option<super::poly_query::Handle> {
-    let key = (LedgePair::new(sphere, body), 0);
+    let key = (LedgePair::from_meshes([sphere.id, body.id], [None, Some(hull)]), 0);
     let previous = world.poly_features.lock().unwrap().get(&key).copied();
     let (_, handles) = super::poly_query::point_convex(
         sphere,
@@ -111,14 +121,14 @@ pub(super) fn sphere_convex(
     Some(handles[1])
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct SphereCompound {
     stamp: Option<PairStamp>,
     parent: super::mindist::Lifecycle<()>,
     children: std::collections::BTreeMap<usize, SphereConvexChild>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct SphereConvexChild {
     recheck: bool,
     lifecycle: super::mindist::Lifecycle<()>,
@@ -274,7 +284,7 @@ pub(super) fn rechecked_compound_sphere_impact(
     })
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct ConvexCompound {
     watcher: super::mindist::Lifecycle<()>,
     pub(super) pairs: std::collections::BTreeSet<LedgePair>,
@@ -347,7 +357,7 @@ pub(super) fn sphere_point_event(
     )?;
     let feature = (handle.edge / 3) as u32;
     Some(ScheduledEvent {
-        poly_query: Some((LedgePair::new(sphere, body), feature)),
+        poly_query: Some((LedgePair::from_meshes([sphere.id, body.id], [None, Some(mesh)]), feature)),
         elapsed,
         queued: ((world.clock.time_seconds + elapsed) - world.clock.last_psi_seconds) as f32,
         updated: base,
@@ -362,7 +372,7 @@ pub(super) fn sphere_point_event(
     })
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct PairStamp {
     last_psi: u64,
     next_psi: u64,
@@ -673,17 +683,17 @@ fn point_event_sample_stays_signed_after_crossing_the_initial_plane() {
         assert_eq!(store_double(value).to_bits(), 0xbfbe_b852_0000_0000);
     }
 }
-pub(super) fn forget(world:&PhysicsWorld,a:&Body,b:&Body,feature:u32) {
-    world.poly_features.lock().unwrap().remove(&(LedgePair::new(a,b),feature));
+pub(super) fn forget(world:&PhysicsWorld,a:&Body,hull:&CollisionMesh,b:&Body,surface:&CollisionMesh,feature:u32) {
+    world.poly_features.lock().unwrap().remove(&(LedgePair::from_meshes([a.id, b.id], [Some(hull), Some(surface)]),feature));
 }
-pub(super) fn closest(world:&PhysicsWorld,a:&Body,hull:&CollisionMesh,b:&Body,triangle:&Triangle,cache_result:bool)->Option<Closest> {
-    query_surface(world, a, hull, b, triangle, cache_result, false).ok()
+pub(super) fn closest(world:&PhysicsWorld,a:&Body,hull:&CollisionMesh,b:&Body,surface:&CollisionMesh,triangle:&Triangle,cache_result:bool)->Option<Closest> {
+    query_surface(world, a, hull, b, surface, triangle, cache_result, false).ok()
 }
-pub(super) fn query_surface(world:&PhysicsWorld,a:&Body,hull:&CollisionMesh,b:&Body,triangle:&Triangle,cache_result:bool,invalid:bool)->Result<Closest,super::poly_query::QueryFailure> {
-    let key=(LedgePair::new(a,b),triangle.feature);
+pub(super) fn query_surface(world:&PhysicsWorld,a:&Body,hull:&CollisionMesh,b:&Body,surface:&CollisionMesh,triangle:&Triangle,cache_result:bool,invalid:bool)->Result<Closest,super::poly_query::QueryFailure> {
+    let key=(LedgePair::from_meshes([a.id, b.id], [Some(hull), Some(surface)]),triangle.feature);
     let tracked=world.poly_features.lock().unwrap().get(&key).copied();
     let previous=tracked.map(|p|p.handles);
-    let result=super::poly_query::query(a,hull,b,triangle,previous,world.clock.time_seconds,cache_result,invalid);
+    let result=super::poly_query::query(a,hull,b,surface,triangle,previous,world.clock.time_seconds,cache_result,invalid);
     let handles = match result {
         Ok((_, handles)) => Some(handles),
         Err(super::poly_query::QueryFailure::Intrusion(handles)) => handles,
@@ -704,7 +714,7 @@ pub(super) fn query_surface(world:&PhysicsWorld,a:&Body,hull:&CollisionMesh,b:&B
             world.clock.time_seconds,triangle.feature,triangle.vertices,previous.map(handles).map(|v|v.to_vec()).unwrap_or_default(),handles(state),a.query_pose(world.clock.time_seconds, false).0,a.query_pose(world.clock.time_seconds, false).1,query.distance);
     }
     if super::trace::settings().query.is_some_and(|t|world.clock.time_seconds>=t&&world.clock.time_seconds<t+0.00001) {
-        eprintln!("QUERY now={} a={} b={} triangle={triangle:?} old={previous:?} next={state:?} fresh={:?}",world.clock.time_seconds,a.id,b.id,super::poly_query::query(a,hull,b,triangle,None,world.clock.time_seconds,false,false));
+        eprintln!("QUERY now={} a={} b={} triangle={triangle:?} old={previous:?} next={state:?} fresh={:?}",world.clock.time_seconds,a.id,b.id,super::poly_query::query(a,hull,b,surface,triangle,None,world.clock.time_seconds,false,false));
         eprintln!("QUERY_POSE a={} position={:?} rotation={:?}",a.id,a.origin(),crate::rotation::matrix(a.orientation));
     }
     Ok(query)
@@ -715,7 +725,7 @@ pub(super) fn closest_convex(world:&PhysicsWorld,pair:LedgePair,a:&Body,hull_a:&
 
 type ConvexWalkResult = Result<(Closest, [super::poly_query::Handle; 2]), QueryFailure>;
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct ConvexWalkInput {
     poses: [([u64; 3], [[u64; 3]; 3]); 2],
     previous: Option<[super::poly_query::Handle; 2]>,
@@ -723,7 +733,7 @@ struct ConvexWalkInput {
     invalid: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct ConvexWalks {
     time: u64,
     entries: std::collections::HashMap<LedgePair, (ConvexWalkInput, ConvexWalkResult)>,
@@ -1046,11 +1056,11 @@ pub(super) fn recheck_invalid_convex(world: &mut PhysicsWorld, pair: LedgePair) 
 }
 
 pub(super) fn sweep_convex(world:&PhysicsWorld,a:&Body,hull_a:&CollisionMesh,b:&Body,hull_b:&CollisionMesh,limit:f64)->Option<ScheduledEvent> {
-    let pair = LedgePair::new(a, b);
+    let pair = LedgePair::from_meshes([a.id, b.id], [Some(hull_a), Some(hull_b)]);
     terminal_sweep(world, a, b, pair, limit, || query_convex(world, pair, a, hull_a, b, hull_b, true, false), |features, small| {
         let tracked = world.poly_features.lock().unwrap()[&(pair, 0)];
         let hulls = [hull_a, hull_b];
-        predict_one(world, [a, b], hulls.map(CollisionMesh::triangles), features, 0, tracked.serial, small,
+        predict_one(world, pair, [a, b], hulls.map(CollisionMesh::triangles), features, 0, tracked.serial, small,
             || std::array::from_fn(|side| (hulls[side].topology(), tracked.handles[side].edge)))
     })
 }
@@ -1058,7 +1068,7 @@ pub(super) fn sweep_convex(world:&PhysicsWorld,a:&Body,hull_a:&CollisionMesh,b:&
 pub(super) fn sweep_spheres(world: &PhysicsWorld, a: &Body, b: &Body, radius: f32, limit: f64) -> Option<ScheduledEvent> {
     // IVP_ST_BALL pairs use the same terminal mindist lifecycle as other
     // ledges. The event dispatch table selects next_event_BB (0x1002d8cb).
-    let pair = LedgePair::new(a, b);
+    let pair = LedgePair::from_meshes([a.id, b.id], [None, None]);
     let key = ContactKey { a: a.id, b: b.id, feature: 0, region: ContactRegion::Face };
     let (first, second) = if a.entity_address >= b.entity_address { (a, b) } else { (b, a) };
     terminal_sweep(world, first, second, pair, limit, || {
@@ -1155,8 +1165,9 @@ fn terminal_event_in_window(queue: &Queue, now: f64, limit: f64) -> Option<Sched
 }
 pub(super) fn sweep(world:&PhysicsWorld,a:&Body,hull:&CollisionMesh,b:&Body,surface:&CollisionMesh,limit:f64,rescues:&mut Vec<(u32,[f32;3])>)->Option<ScheduledEvent> {
     let stamp=stamp(world,a,b);
+    let pair = LedgePair::from_meshes([a.id, b.id], [Some(hull), Some(surface)]);
     let mut queues=world.poly_queue.lock().unwrap();
-    let queue = queues.entry(LedgePair::new(a, b))
+    let queue = queues.entry(pair)
         .or_insert_with(|| Queue::new(LedgeLifecycle::Surface(Default::default())));
     let LedgeLifecycle::Surface(lifecycle) = &mut queue.lifecycle else { unreachable!() };
     let revival = world.broadphase.pair_revived_at(a.id, b.id);
@@ -1213,15 +1224,16 @@ fn predictions(world:&PhysicsWorld,a:&Body,hull:&CollisionMesh,b:&Body,surface:&
     let speed=store_double(wide_add(wide_add(load(f64::from(sb.0)), load(f64::from(sa.0))), wide_add(load(f64::from(sa.2)), load(f64::from(sb.2)))));
     if speed<=0. {return vec![];}
     let mut events=Vec::new();
+    let pair = LedgePair::from_meshes([a.id, b.id], [Some(hull), Some(surface)]);
     for (triangle,features,priority) in lifecycle.update(world,a,hull,b,surface,only,rescues) {
         let reverse=Triangle {vertices:[triangle.vertices[1],triangle.vertices[0],triangle.vertices[2]],feature:triangle.feature};
         let feature_topologies = || {
-            let key = (LedgePair::new(a, b), triangle.feature);
+            let key = (pair, triangle.feature);
             let [a, b] = world.poly_features.lock().unwrap()[&key].handles;
             let terminal = TopologyView::terminal(&triangle, surface.terminal_geometry(&triangle));
             [(hull.topology(), a.edge), (terminal, b.edge)]
         };
-        if let Some(event) = predict_one(world, [a, b], [hull.triangles(), &[triangle, reverse]],
+        if let Some(event) = predict_one(world, pair, [a, b], [hull.triangles(), &[triangle, reverse]],
             features, triangle.feature, priority, small_delay, feature_topologies) {
             events.push(event);
         }
@@ -1235,6 +1247,7 @@ fn predictions(world:&PhysicsWorld,a:&Body,hull:&CollisionMesh,b:&Body,surface:&
 }
 fn predict_one<'a>(
     world: &PhysicsWorld,
+    pair: LedgePair,
     [a, b]: [&Body; 2],
     [faces_a, faces_b]: [&[Triangle]; 2],
     features: Closest,
@@ -1376,7 +1389,7 @@ fn predict_one<'a>(
             let elapsed=time-start;
             if elapsed>0. && elapsed<=limit {
                 return Some(ScheduledEvent {
-                    poly_query:Some((LedgePair::new(a,b),feature)),
+                    poly_query:Some((pair,feature)),
                     elapsed,queued:((start+elapsed)-world.clock.last_psi_seconds) as f32,
                     updated:world.clock.time_seconds,priority,
                     collision:is_collision,key:ContactKey {a:a.id.min(b.id),b:a.id.max(b.id),feature:u64::from(feature),region:ContactRegion::Face},

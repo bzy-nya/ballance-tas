@@ -9,8 +9,8 @@ use ballance_core::{
     resources::ResourcePack,
     simulation::{FrameContext, SimulationHooks},
 };
+use ballance_host::{assets::parameter::Value, host::RuntimeContext};
 use std::{cell::Cell, ops::ControlFlow, sync::Arc};
-use virtools_runtime::{assets::parameter::Value, host::RuntimeContext};
 
 fn resources() -> ResourcePack {
     ResourcePack::decode([(
@@ -51,22 +51,25 @@ impl SimulationHooks for Probe {
         if self.body.is_none() {
             let mut scene = frame.scene.borrow_mut();
             let id = scene.create(41, b"probe".to_vec(), "test", true)?;
-            frame.physics.insert(BodyDefinition {
-                id,
-                body: BodyParameters {
-                    velocity: [1.0, 0.0, 0.0],
-                    ..Default::default()
-                },
-                shape: Shape::Sphere(0.5),
-                material: Material {
-                    friction: 0.0,
-                    elasticity: 0.0,
-                },
-                fixed: false,
-                frozen: false,
-                collision_enabled: true,
-                group: String::new(),
-            }).map_err(|error| ballance_core::Error(error.0))?;
+            frame
+                .physics
+                .insert(BodyDefinition {
+                    id,
+                    body: BodyParameters {
+                        velocity: [1.0, 0.0, 0.0],
+                        ..Default::default()
+                    },
+                    shape: Shape::Sphere(0.5),
+                    material: Material {
+                        friction: 0.0,
+                        elasticity: 0.0,
+                    },
+                    fixed: false,
+                    frozen: false,
+                    collision_enabled: true,
+                    group: String::new(),
+                })
+                .map_err(|error| ballance_core::Error(error.0))?;
             self.body = Some(id);
             let parameter = scene.create(3, b"variable".to_vec(), "test", true)?;
             frame.parameters.insert(parameter, Value::integer(0))?;
@@ -141,7 +144,10 @@ fn batch_matches_individual_steps_with_variable_and_zero_dt() {
         })
         .unwrap();
     assert_eq!(actual, expected);
-    assert_eq!(batch.physics_world().progress(), single.physics_world().progress());
+    assert_eq!(
+        batch.physics_world().progress(),
+        single.physics_world().progress()
+    );
     assert_eq!(report.processed_frames, inputs.len() as u64);
     assert_eq!(
         report.simulation_ms,
@@ -187,13 +193,13 @@ fn shared_resources_have_independent_variables_objects_physics_and_clocks() {
     let mut b = Simulation::with_hooks(pack, config(), Probe::default()).unwrap();
     assert!(Arc::ptr_eq(
         &source,
-        &a.session().scene().borrow().resources["test"].source
+        &a.runtime_state().scene().borrow().resources["test"].source
     ));
     a.step(&input(16.0)).unwrap();
     assert_eq!(b.next_frame(), 0);
     assert_eq!(b.physics_world().progress().time_seconds, 0.0);
     assert!(
-        b.session()
+        b.runtime_state()
             .scene()
             .borrow()
             .objects()
@@ -201,12 +207,12 @@ fn shared_resources_have_independent_variables_objects_physics_and_clocks() {
     );
     b.step(&input(4.0)).unwrap();
     let p = a.hooks().parameter.unwrap();
-    a.session()
+    a.runtime_state()
         .parameters()
         .write(p, Value::integer(99))
         .unwrap();
     assert_eq!(
-        b.session()
+        b.runtime_state()
             .parameter(b.hooks().parameter.unwrap())
             .unwrap()
             .as_int()
@@ -214,7 +220,7 @@ fn shared_resources_have_independent_variables_objects_physics_and_clocks() {
         1
     );
     assert_ne!(a.physics_world().progress(), b.physics_world().progress());
-    assert_eq!(source.document.objects.len(), 4);
+    assert_eq!(source.objects.len(), 4);
 }
 #[test]
 fn batch_failure_reports_completed_prefix_and_execution_failure_invalidates_instance() {

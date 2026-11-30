@@ -47,6 +47,13 @@ impl SimulationHooks for Hooks {
     fn after_load(&mut self, r: &RuntimeContext<'_>) -> Result<()> {
         self.plugin.after_load(r)
     }
+    fn level_event(
+        &mut self,
+        event: ballance_host::host::LevelEvent,
+        r: &RuntimeContext<'_>,
+    ) -> Result<()> {
+        self.plugin.level_event(event, r)
+    }
     fn flow(&mut self, p: FlowPoint, r: &RuntimeContext<'_>) -> Result<()> {
         self.plugin.flow(p, r)
     }
@@ -111,7 +118,10 @@ fn component_summary(
             times.sort_unstable_by(f64::total_cmp);
             let median_ms = (times[(times.len() - 1) / 2] + times[times.len() / 2]) / 2.;
             let calls_per_run: Vec<_> = runs.iter().map(|run| run[name].calls).collect();
-            (name, serde_json::json!({"median_total_ms": median_ms, "calls_per_run": calls_per_run}))
+            (
+                name,
+                serde_json::json!({"median_total_ms": median_ms, "calls_per_run": calls_per_run}),
+            )
         })
         .collect()
 }
@@ -201,7 +211,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             use ballance_core::physics::world::Shape;
             let kind=match &b.shape {Shape::Sphere(_)=>"sphere",Shape::TriangleMesh(_)=>"mesh",Shape::Convex(_)=>"convex",Shape::Compound(_)=>"compound"};
             let triangles=match &b.shape {Shape::TriangleMesh(m)|Shape::Convex(m)=>m.triangle_count(),_=>0};
-            (b.id,serde_json::json!({"kind":kind,"triangles":triangles,"fixed":b.fixed,"sleeping":b.sleeping,"position":b.position,"name":simulation.session().scene().borrow().object(b.id).map(|o|o.name.clone()).unwrap_or_default(),"vertices":match &b.shape {Shape::TriangleMesh(m)|Shape::Convex(m)=>m.vertices.len(),_=>0}}))
+            (b.id,serde_json::json!({"kind":kind,"triangles":triangles,"fixed":b.fixed,"sleeping":b.sleeping,"position":b.position,"name":simulation.runtime_state().scene().borrow().object(b.id).map(|o|o.name.clone()).unwrap_or_default(),"vertices":match &b.shape {Shape::TriangleMesh(m)|Shape::Convex(m)=>m.vertices.len(),_=>0}}))
         }).collect::<BTreeMap<_,_>>();
         let initial_contacts = simulation
             .physics_world()

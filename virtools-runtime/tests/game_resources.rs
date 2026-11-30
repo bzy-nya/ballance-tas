@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use virtools_runtime::{assets::scene::SceneResource, session::Session};
+use virtools_runtime::session::Session;
 
 fn resources(directory: &Path, files: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(directory).unwrap() {
@@ -29,10 +29,17 @@ fn original_resources_load_into_a_shared_namespace_with_all_graphs_and_lazy_oper
     let mut session = Session::default();
     let mut objects = 0;
     let mut operations = 0;
+    let mut members = 0;
     for path in files {
         let key = path.strip_prefix(&root).unwrap().to_str().unwrap();
-        let resource = SceneResource::decode(&std::fs::read(&path).unwrap()).unwrap();
-        objects += resource.document.objects.len();
+        let resource =
+            virtools_runtime::assets::scene::decode(&std::fs::read(&path).unwrap()).unwrap();
+        objects += resource.objects.len();
+        members += resource
+            .structures
+            .values()
+            .map(|s| s.members.len())
+            .sum::<usize>();
         operations += resource.operations.len();
         session
             .load(key, Arc::new(resource), None)
@@ -41,13 +48,28 @@ fn original_resources_load_into_a_shared_namespace_with_all_graphs_and_lazy_oper
     let scene = session.scene();
     let scene = scene.borrow();
     let ids: BTreeSet<_> = scene.objects().map(|o| o.id).collect();
-    assert_eq!(ids.len(), objects);
+    let file_slots: BTreeSet<_> = scene
+        .resources
+        .values()
+        .flat_map(|r| r.mapping.iter().copied())
+        .collect();
+    assert_eq!(file_slots.len(), objects);
+    let mut expected = file_slots.clone();
+    scene.include_structured_members(&mut expected);
+    assert!(members > 0);
+    assert_eq!(expected.len(), objects + members);
+    assert_eq!(ids, expected);
     assert!(operations > 10);
     for object in scene.objects() {
-        assert_eq!(
-            scene.resolve(&object.resource, object.local).unwrap(),
-            object.id
-        );
+        if file_slots.contains(&object.id) {
+            assert_eq!(
+                scene.resolve(&object.resource, object.local).unwrap(),
+                object.id
+            );
+        } else {
+            assert_eq!(object.class, 3);
+            assert!(session.parameters().contains(object.id));
+        }
         for script in &object.scripts {
             assert_eq!(scene.script_owner(*script), Some(object.id));
         }

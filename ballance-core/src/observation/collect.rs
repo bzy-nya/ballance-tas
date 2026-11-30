@@ -1,19 +1,19 @@
 //! Reusable frame-end observations with lifecycle-bound data-array queries.
 use std::{collections::BTreeMap, fmt::Write};
 
-use super::{BallState, BodyState, LevelState, Observation, ObservationMode, SamplePhase, WorldState};
+use super::{
+    BallState, BodyState, LevelState, Observation, ObservationMode, SamplePhase, WorldState,
+};
 use crate::{Error, Result, input::InputFrame, physics::world::PhysicsWorld};
-use virtools_runtime::{
+use ballance_host::{
     assets::{
         parameter::Value,
         table::{Column, Table},
     },
-    context::SceneContext,
-    parameters::ParameterContext,
-    session::Session,
+    scene::{SceneContext, parameters::ParameterGraph},
 };
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct TableBinding {
     id: Option<u32>,
     schema: Vec<Column>,
@@ -40,7 +40,7 @@ impl TableBinding {
         &mut self,
         table: &Table,
         name: &'static [u8],
-        parameters: &ParameterContext,
+        parameters: &ParameterGraph,
     ) -> Result<Value> {
         let column = if let Some(&column) = self.columns.get(name) {
             column
@@ -66,7 +66,7 @@ impl TableBinding {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ObservationCache {
     revision: Option<u64>,
     current: TableBinding,
@@ -77,6 +77,23 @@ pub(crate) struct ObservationCache {
     value: Option<Observation>,
 }
 impl ObservationCache {
+    #[cfg(feature = "ballance-runtime")]
+    pub fn restore_from(&mut self, source: &Self) {
+        if self.revision != source.revision || self.revision.is_none() {
+            self.revision = source.revision;
+            self.current.clone_from(&source.current);
+            self.energy.clone_from(&source.energy);
+            self.ingame.clone_from(&source.ingame);
+        }
+        self.level_number = source.level_number;
+        if self.level_name != source.level_name {
+            self.level_name.clone_from(&source.level_name);
+        }
+        if self.value.is_some() || source.value.is_some() {
+            self.value.clone_from(&source.value);
+        }
+    }
+
     pub fn get(&self) -> Option<&Observation> {
         self.value.as_ref()
     }
@@ -84,6 +101,9 @@ impl ObservationCache {
         self.value
             .as_mut()
             .expect("observation refreshed before hooks")
+    }
+    pub fn clear(&mut self) {
+        self.value = None;
     }
     fn bind(&mut self, scene: &SceneContext) -> Result<()> {
         if self.revision == Some(scene.data_array_binding_revision()) {
@@ -113,29 +133,89 @@ impl ObservationCache {
         self.revision = Some(scene.data_array_binding_revision());
         Ok(())
     }
-    pub fn refresh(
+    #[cfg(feature = "ballance-runtime")]
+    pub fn refresh_native(
         &mut self,
-        session: &Session,
+        progress: &ballance_runtime::LevelProgress,
+        scene: &SceneContext,
         physics: &PhysicsWorld,
         frame: u64,
         input: &InputFrame,
         mode: ObservationMode,
     ) -> Result<()> {
-        let shared = session.scene();
-        let scene = shared.borrow();
-        self.bind(&scene)?;
+        let ball_entity = progress.active_ball;
+        let level_values = progress
+            .ready
+            .then_some((progress.level_id, progress.sector, progress.score, progress.lives));
+        self.populate(
+            scene,
+            physics,
+            frame,
+            input,
+            mode,
+            ball_entity,
+            level_values,
+        )
+    }
+
+    pub fn refresh(
+        &mut self,
+        scene: &SceneContext,
+        parameters: &ParameterGraph,
+        physics: &PhysicsWorld,
+        frame: u64,
+        input: &InputFrame,
+        mode: ObservationMode,
+    ) -> Result<()> {
+        self.bind(scene)?;
         // Validate and bind each schema once, even if multiple fields use it.
-        let current = self.current.table(&scene)?;
-        let energy = self.energy.table(&scene)?;
-        let ingame = self.ingame.table(&scene)?;
-        let parameters = session.parameters();
+        let current = self.current.table(scene)?;
+        let energy = self.energy.table(scene)?;
+        let ingame = self.ingame.table(scene)?;
         let ball_entity = if let Some(table) = current {
             self.current
-                .read(table, b"ActiveBall", &parameters)?
+                .read(table, b"ActiveBall", parameters)?
                 .object_id()?
         } else {
             None
         };
+        let level_values =
+            if let (Some(current), Some(energy), Some(ingame)) = (current, energy, ingame) {
+                Some((
+                    self.current
+                        .read(current, b"Level ID", parameters)?
+                        .as_int()?,
+                    self.ingame
+                        .read(ingame, b"Activate Sector", parameters)?
+                        .as_int()?,
+                    self.energy.read(energy, b"Points", parameters)?.as_int()?,
+                    self.energy.read(energy, b"Lifes", parameters)?.as_int()?,
+                ))
+            } else {
+                None
+            };
+        self.populate(
+            scene,
+            physics,
+            frame,
+            input,
+            mode,
+            ball_entity,
+            level_values,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn populate(
+        &mut self,
+        scene: &SceneContext,
+        physics: &PhysicsWorld,
+        frame: u64,
+        input: &InputFrame,
+        mode: ObservationMode,
+        ball_entity: Option<u32>,
+        level_values: Option<(i32, i32, i32, i32)>,
+    ) -> Result<()> {
         let ball = ball_entity
             .and_then(|id| physics.body(id).ok())
             .map(|body| BallState {
@@ -143,21 +223,6 @@ impl ObservationCache {
                 velocity: body.observed_velocity(),
                 angular_velocity: Some(body.angular_velocity),
             });
-        let level_values =
-            if let (Some(current), Some(energy), Some(ingame)) = (current, energy, ingame) {
-                Some((
-                    self.current
-                        .read(current, b"Level ID", &parameters)?
-                        .as_int()?,
-                    self.ingame
-                        .read(ingame, b"Activate Sector", &parameters)?
-                        .as_int()?,
-                    self.energy.read(energy, b"Points", &parameters)?.as_int()?,
-                    self.energy.read(energy, b"Lifes", &parameters)?.as_int()?,
-                ))
-            } else {
-                None
-            };
         if let Some((number, ..)) = level_values
             && self.level_number != Some(number)
         {
@@ -254,10 +319,26 @@ impl ObservationCache {
 }
 
 #[cfg(test)]
+#[derive(Default)]
+struct TestScene {
+    scene: ballance_host::scene::SharedScene,
+    parameters: ballance_host::scene::parameters::ParameterContext,
+}
+#[cfg(test)]
+impl TestScene {
+    fn scene(&self) -> ballance_host::scene::SharedScene {
+        self.scene.clone()
+    }
+    fn parameters(&self) -> ballance_host::scene::parameters::ParameterContext {
+        self.parameters.clone()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::error::physics_error;
-    use virtools_runtime::assets::table::{Cell, ColumnType};
+    use ballance_host::assets::table::{Cell, ColumnType};
 
     fn table(scene: &mut SceneContext, name: &[u8], columns: &[&[u8]], row: Vec<Cell>) -> u32 {
         let id = scene.create(52, name.to_vec(), "test", true).unwrap();
@@ -272,7 +353,7 @@ mod tests {
         table.rows.push(row);
         id
     }
-    fn populated(session: &Session) -> (u32, u32) {
+    fn populated(session: &TestScene) -> (u32, u32) {
         let shared = session.scene();
         let mut scene = shared.borrow_mut();
         let current = table(
@@ -295,9 +376,10 @@ mod tests {
         );
         (current, energy)
     }
-    fn refresh(cache: &mut ObservationCache, session: &Session, frame: u64) -> Result<()> {
+    fn refresh(cache: &mut ObservationCache, session: &TestScene, frame: u64) -> Result<()> {
         cache.refresh(
-            session,
+            &session.scene().borrow(),
+            &session.parameters(),
             &PhysicsWorld::new(Default::default()).map_err(physics_error)?,
             frame,
             &InputFrame {
@@ -309,7 +391,7 @@ mod tests {
     }
     #[test]
     fn bindings_follow_lifecycle_names_and_same_size_schema_edits() {
-        let session = Session::default();
+        let session = TestScene::default();
         let mut cache = ObservationCache::default();
         refresh(&mut cache, &session, 0).unwrap();
         assert!(cache.get().unwrap().world.as_ref().unwrap().level.is_none());
@@ -406,7 +488,7 @@ mod tests {
     }
     #[test]
     fn parameter_cells_remain_live_and_new_ambiguities_or_missing_tables_fail() {
-        let session = Session::default();
+        let session = TestScene::default();
         let mut cache = ObservationCache::default();
         let (_, energy) = populated(&session);
         let parameter = session
@@ -497,14 +579,14 @@ mod lifecycle_tests {
         BodyParameters,
         world::{BodyDefinition, Material, Shape},
     };
-    use virtools_runtime::assets::{
-        lifecycle::Dependencies,
-        table::{Cell, Column, ColumnType},
-    };
+    #[cfg(feature = "virtools")]
+    use ballance_host::assets::lifecycle::Dependencies;
+    use ballance_host::assets::table::{Cell, Column, ColumnType};
 
+    #[cfg(feature = "virtools")]
     #[test]
     fn loaded_copied_and_restored_tables_invalidate_cached_bindings() {
-        let session = Session::default();
+        let session = TestScene::default();
         let pack = crate::resources::ResourcePack::decode([(
             "test.nmo".into(),
             include_bytes!("../../../fixtures/assets/two-nodes.nmo").to_vec(),
@@ -553,7 +635,7 @@ mod lifecycle_tests {
 
     #[test]
     fn changed_scene_transforms_and_removed_bodies_do_not_leave_stale_slots() {
-        let session = Session::default();
+        let session = TestScene::default();
         let shared = session.scene();
         let mut physics = PhysicsWorld::new(Default::default()).unwrap();
         let mut ids = Vec::new();
@@ -598,20 +680,41 @@ mod lifecycle_tests {
         };
         let mut cache = ObservationCache::default();
         cache
-            .refresh(&session, &physics, 0, &input, ObservationMode::Full)
+            .refresh(
+                &session.scene().borrow(),
+                &session.parameters(),
+                &physics,
+                0,
+                &input,
+                ObservationMode::Full,
+            )
             .unwrap();
         assert!(cache.get().unwrap().ball.is_some());
         let full = cache.get().unwrap().clone();
         let storage = cache.get().unwrap().world.as_ref().unwrap().bodies.as_ptr();
         cache
-            .refresh(&session, &physics, 0, &input, ObservationMode::Gameplay)
+            .refresh(
+                &session.scene().borrow(),
+                &session.parameters(),
+                &physics,
+                0,
+                &input,
+                ObservationMode::Gameplay,
+            )
             .unwrap();
         let mut gameplay = full.clone();
         gameplay.input = None;
         gameplay.world.as_mut().unwrap().bodies.clear();
         assert_eq!(cache.get(), Some(&gameplay));
         cache
-            .refresh(&session, &physics, 0, &input, ObservationMode::Full)
+            .refresh(
+                &session.scene().borrow(),
+                &session.parameters(),
+                &physics,
+                0,
+                &input,
+                ObservationMode::Full,
+            )
             .unwrap();
         assert_eq!(cache.get(), Some(&full));
         let mut matrix = shared.borrow().matrix(ids[1]).unwrap();
@@ -622,7 +725,14 @@ mod lifecycle_tests {
             .unwrap();
         physics.remove(ids[0]).unwrap();
         cache
-            .refresh(&session, &physics, 1, &input, ObservationMode::Full)
+            .refresh(
+                &session.scene().borrow(),
+                &session.parameters(),
+                &physics,
+                1,
+                &input,
+                ObservationMode::Full,
+            )
             .unwrap();
         let observation = cache.get().unwrap();
         let bodies = &observation.world.as_ref().unwrap().bodies;
@@ -633,7 +743,14 @@ mod lifecycle_tests {
         assert_eq!(bodies[0].world_matrix[12], 12.);
         physics.remove(ids[1]).unwrap();
         cache
-            .refresh(&session, &physics, 2, &input, ObservationMode::Full)
+            .refresh(
+                &session.scene().borrow(),
+                &session.parameters(),
+                &physics,
+                2,
+                &input,
+                ObservationMode::Full,
+            )
             .unwrap();
         assert!(
             cache

@@ -85,7 +85,7 @@ fn profile_presentation() {
         .map(|s| s.parse().unwrap())
         .unwrap_or(if game { 0 } else { 900 });
     if game {
-        p.mode = Mode::Game;
+        p.fixture.mode = Mode::Game;
         p.restart(false).unwrap();
     } else {
         p.movie = Some(Recording::decode(&std::fs::read(&movie).unwrap()).unwrap());

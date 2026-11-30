@@ -52,7 +52,7 @@ impl ActiveSet {
     fn restart(
         &mut self,
         basis: &mut Basis,
-        matrix: &[Vec<f64>],
+        matrix: &super::FlatMatrix,
         desired: &[f64],
         x: &mut [f64],
         residual: &mut [f64],
@@ -129,7 +129,7 @@ impl ActiveSet {
         }
     }
 
-    fn is_stable(&self, matrix: &[Vec<f64>], desired: &[f64], x: &[f64], residual: &[f64]) -> bool {
+    fn is_stable(&self, matrix: &super::FlatMatrix, desired: &[f64], x: &[f64], residual: &[f64]) -> bool {
         // The stability check accumulates from the last column and stores
         // the residual after FSUB (0x10034340–0x10034385). The subsequent
         // comparison of inactive residuals keeps its subtraction in x87.
@@ -150,7 +150,7 @@ impl ActiveSet {
 }
 
 fn setup_residuals(
-    matrix: &[Vec<f64>],
+    matrix: &super::FlatMatrix,
     desired: &[f64],
     x: &[f64],
     residual: &mut [f64],
@@ -205,7 +205,7 @@ impl Basis {
         }
     }
 
-    fn rebuild(&mut self, matrix: &[Vec<f64>], active: &[usize]) -> bool {
+    fn rebuild(&mut self, matrix: &super::FlatMatrix, active: &[usize]) -> bool {
         self.size = active.len();
         for (i, &row) in active.iter().enumerate() {
             for (j, &col) in active.iter().enumerate() {
@@ -268,7 +268,7 @@ impl Basis {
         subtract_row(&mut self.left, from, to, 0, self.size, factor);
     }
 
-    fn add(&mut self, matrix: &[Vec<f64>], active: &[usize]) -> bool {
+    fn add(&mut self, matrix: &super::FlatMatrix, active: &[usize]) -> bool {
         let row = self.size;
         let index = active[row];
         for (i, &other) in active[..row].iter().enumerate() {
@@ -363,7 +363,7 @@ pub(in crate::world) struct Scratch {
 }
 
 pub(super) fn solve<'a>(
-    matrix: &[Vec<f64>],
+    matrix: &super::FlatMatrix,
     desired: &[f64],
     prior: &[usize],
     scratch: &'a mut Scratch,
@@ -476,7 +476,7 @@ pub(super) fn solve<'a>(
                 }
                 basis.solve(rhs, direction);
             } else {
-                for (value, row) in rhs.iter_mut().zip(matrix) {
+                for (value, row) in rhs.iter_mut().zip(matrix.rows()) {
                     *value = -row[current];
                 }
                 let Some(result) = super::eliminate(matrix, rhs, &set.order[..set.active], EPS)

@@ -6,12 +6,13 @@ description = "Shared Ballance client, scene renderer, and playback transport"
 publish = false
 
 [features]
-default = []
+default = ["virtools"]
+virtools = ["ballance-core/virtools"]
 gui = ["dep:bevy", "dep:bevy_egui", "dep:image", "dep:wgpu", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:winit"]
 
 [dependencies]
-ballance-core = { path = "../ballance-core" }
-virtools-runtime = { path = "../virtools-runtime" }
+ballance-core = { path = "../ballance-core", default-features = false }
+ballance-host = { path = "../ballance-core/host" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
 bevy = { version = "0.19.1", optional = true, default-features = false, features = ["std", "async_executor", "multi_threaded", "bevy_asset", "bevy_log", "bevy_winit", "bevy_render", "bevy_core_pipeline", "bevy_pbr", "bevy_light", "bevy_mesh", "bevy_image", "bevy_camera", "bevy_shader", "bevy_color", "bevy_window", "bevy_audio", "wav", "x11", "wayland"] }
@@ -28,6 +29,7 @@ objc2-foundation = { version = "0.3", optional = true, default-features = false,
 winit = { version = "0.30", optional = true, default-features = false }
 
 [dev-dependencies]
+ballance-core = { path = "../ballance-core", features = ["ballance-runtime"] }
 flate2 = "1.1"
 sha2 = "0.10"
 tempfile = "3"

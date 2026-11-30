@@ -8,8 +8,61 @@ pub(super) use incremental::Scratch as IncrementalPressureScratch;
 // (0x100362f0 and 0x10034104–0x1003410a).
 const MATRIX_EPS: f64 = 1e-9;
 
+/// Contiguous row-major square scratch matrix (zero nested row allocations).
+#[derive(Default, Debug)]
+pub(super) struct FlatMatrix {
+    data: Vec<f64>,
+    stride: usize,
+}
+
+impl FlatMatrix {
+    pub(super) fn resize_zero(&mut self, n: usize) {
+        self.stride = n;
+        self.data.clear();
+        self.data.resize(n * n, 0.0);
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_rows(rows: &[Vec<f64>]) -> Self {
+        let n = rows.len();
+        let mut data = Vec::with_capacity(n * n);
+        for row in rows {
+            data.extend_from_slice(&row[..n]);
+        }
+        Self { data, stride: n }
+    }
+
+    #[inline]
+    pub(super) fn rows(&self) -> std::slice::ChunksExact<'_, f64> {
+        self.data.chunks_exact(self.stride.max(1))
+    }
+
+    #[inline]
+    pub(super) fn as_mut_slice(&mut self) -> &mut [f64] {
+        &mut self.data
+    }
+}
+
+impl std::ops::Index<usize> for FlatMatrix {
+    type Output = [f64];
+
+    #[inline]
+    fn index(&self, row: usize) -> &[f64] {
+        let start = row * self.stride;
+        &self.data[start..start + self.stride]
+    }
+}
+
+impl std::ops::IndexMut<usize> for FlatMatrix {
+    #[inline]
+    fn index_mut(&mut self, row: usize) -> &mut [f64] {
+        let start = row * self.stride;
+        &mut self.data[start..start + self.stride]
+    }
+}
+
 pub(super) fn incremental_pressures<'a>(
-    a: &[Vec<f64>],
+    a: &FlatMatrix,
     b: &[f64],
     active: &[usize],
     scratch: &'a mut IncrementalPressureScratch,
@@ -28,13 +81,13 @@ pub(super) fn solve_joint_equalities(matrix: &mut [[f64; 6]], desired: &mut [f64
 
 #[derive(Default)]
 pub(super) struct WarmPressureScratch {
-    matrix: Vec<Vec<f64>>,
+    matrix: Vec<f64>,
     rhs: Vec<f64>,
     result: Vec<f64>,
 }
 
 pub(super) fn warm_pressures<'a>(
-    a: &[Vec<f64>],
+    a: &FlatMatrix,
     b: &[f64],
     active: &[usize],
     inverse_mass: impl Fn(usize) -> f32,
@@ -59,7 +112,7 @@ pub(super) fn warm_pressures<'a>(
     }
     // The native warm solve tolerates an inactive row's residual in
     // proportion to its requested velocity (0x10033d80).
-    for (index, row) in a.iter().enumerate() {
+    for (index, row) in a.rows().enumerate().take(b.len()) {
         if active.binary_search(&index).is_ok() {
             continue;
         }
@@ -75,7 +128,7 @@ pub(super) fn warm_pressures<'a>(
 }
 
 fn eliminate(
-    a: &[Vec<f64>],
+    a: &FlatMatrix,
     b: &[f64],
     active: &[usize],
     constraint_epsilon: f64,
@@ -87,25 +140,83 @@ fn eliminate(
 }
 
 fn eliminate_active<'a>(
-    a: &[Vec<f64>],
+    a: &FlatMatrix,
     b: &[f64],
     active: &[usize],
     constraint_epsilon: f64,
-    matrix: &mut Vec<Vec<f64>>,
+    matrix: &mut Vec<f64>,
     rhs: &'a mut Vec<f64>,
 ) -> Option<&'a [f64]> {
     let n = active.len();
-    if matrix.len() < n {
-        matrix.resize_with(n, Vec::new);
-    }
+    matrix.clear();
+    matrix.reserve(n * n);
     rhs.clear();
     rhs.extend(active.iter().map(|&i| b[i]));
-    for (row, &i) in matrix.iter_mut().zip(active) {
-        row.clear();
-        row.extend(active.iter().map(|&j| a[i][j]));
+    for &i in active {
+        let row = &a[i];
+        matrix.extend(active.iter().map(|&j| row[j]));
     }
-    eliminate_in_place(&mut matrix[..n], rhs, constraint_epsilon)?;
+    eliminate_in_place_flat(matrix, n, rhs, constraint_epsilon)?;
     Some(rhs)
+}
+
+fn eliminate_in_place_flat(
+    m: &mut [f64],
+    n: usize,
+    x: &mut [f64],
+    constraint_epsilon: f64,
+) -> Option<()> {
+    for p in 0..n {
+        let best = (p + 1..n).rev().fold(p, |best, i| {
+            if m[i * n + p].abs() > m[best * n + p].abs() {
+                i
+            } else {
+                best
+            }
+        });
+        if best != p {
+            let (lo, hi) = m.split_at_mut(best * n);
+            lo[p * n..(p + 1) * n].swap_with_slice(&mut hi[..n]);
+            x.swap(p, best);
+        }
+        let diagonal = m[p * n + p];
+        if diagonal.abs() < constraint_epsilon {
+            continue;
+        }
+        let inv = load(store_double(load(-1.) / load(diagonal)));
+        let (processed, remaining) = m.split_at_mut((p + 1) * n);
+        let pivot = &processed[p * n + p + 1..(p + 1) * n];
+        let desired_pivot = x[p];
+        for (row, desired) in remaining.chunks_exact_mut(n).zip(&mut x[p + 1..]) {
+            if row[p].abs() <= constraint_epsilon {
+                continue;
+            }
+            let factor = store_double(mul(load(row[p]), inv));
+            let wide_factor = load(factor);
+            for (&source, target) in pivot.iter().zip(&mut row[p + 1..n]) {
+                *target = scaled_entry::<false>(*target, source, factor, wide_factor);
+            }
+            *desired = scaled_entry::<false>(*desired, desired_pivot, factor, wide_factor);
+        }
+    }
+    for i in (0..n).rev() {
+        let row = &m[i * n..(i + 1) * n];
+        let mut rhs = load(x[i]);
+        for j in (i + 1..n).rev() {
+            rhs = wide_sub(rhs, mul(load(x[j]), load(row[j])));
+        }
+        if row[i].abs() < constraint_epsilon {
+            let residual_limit = mul(load(constraint_epsilon), load(1000.));
+            if rhs.abs() < residual_limit {
+                x[i] = 0.;
+            } else {
+                return None;
+            }
+        } else {
+            x[i] = store_double(rhs / load(row[i]));
+        }
+    }
+    Some(())
 }
 
 fn eliminate_in_place<Row: AsRef<[f64]> + AsMut<[f64]>>(
@@ -264,7 +375,7 @@ mod tests {
     fn warm_pressure_and_joint_thresholds_follow_their_original_callers() {
         let widened_single = f64::from(1e-9_f32);
         let solve = |pivot| warm_pressures(
-            &[vec![pivot]], &[2. * pivot], &[0], |_| 1., 1., 0., &mut WarmPressureScratch::default(),
+            &FlatMatrix::from_rows(&[vec![pivot]]), &[2. * pivot], &[0], |_| 1., 1., 0., &mut WarmPressureScratch::default(),
         ).map(<[f64]>::to_vec);
         assert_eq!(solve(widened_single), Some(vec![0.]));
         assert_eq!(solve(MATRIX_EPS), Some(vec![2.]));
@@ -304,7 +415,7 @@ mod tests {
         let cross = f64::from_bits(0x3fe7_ffff_ffff_ffff);
         let pressure = f64::from_bits(0x3e74_21f5_f7ff_ffff);
         let mut scratch = IncrementalPressureScratch::default();
-        let matrix = [vec![1., 0., cross], vec![0., 1., 0.5], vec![cross, 0.5, 1.]];
+        let matrix = FlatMatrix::from_rows(&[vec![1., 0., cross], vec![0., 1., 0.5], vec![cross, 0.5, 1.]]);
         let result = incremental_pressures(&matrix, &[pressure, 1e-8, 2e-7], &[0, 1], &mut scratch)
             .unwrap();
         // Physics_RT init_and_solve_lc at 0x100346e0.
@@ -312,7 +423,7 @@ mod tests {
 
         // The same ratio activates a previously separating row when it is
         // strictly below the current step minus epsilon.
-        let matrix = [vec![1., -cross], vec![-cross, 1.]];
+        let matrix = FlatMatrix::from_rows(&[vec![1., -cross], vec![-cross, 1.]]);
         let desired = [-pressure, 2. * incremental::EPS];
         let result = incremental_pressures(&matrix, &desired, &[], &mut scratch).unwrap();
         assert_eq!(
@@ -326,11 +437,11 @@ mod tests {
 
     #[test]
     fn incremental_pressure_restarts_an_overlong_step_with_native_gaussian_setup() {
-        let matrix = [
+        let matrix = FlatMatrix::from_rows(&[
             vec![1.00000001, -1., 0.5],
             vec![-1., 1.00000001, -0.5],
             vec![0.5, -0.5, 0.25000001],
-        ];
+        ]);
         let mut scratch = IncrementalPressureScratch::default();
         let result = incremental_pressures(&matrix, &[1., -0.9999, 0.5001], &[0, 1], &mut scratch)
             .unwrap();
@@ -362,6 +473,7 @@ mod tests {
             0.499984999999999,
             -0.24998499999999998,
         ];
+        let matrix = FlatMatrix::from_rows(&matrix);
         let mut scratch = IncrementalPressureScratch::default();
         let result = incremental_pressures(&matrix, &desired, &[0, 1, 2, 3], &mut scratch)
             .unwrap();
@@ -441,6 +553,7 @@ mod tests {
             -0.6381931579940295,
             -0.3105623769334597,
         ];
+        let a = FlatMatrix::from_rows(&a);
         let mut scratch = IncrementalPressureScratch::default();
         let pressure = incremental_pressures(&a, &b, &[], &mut scratch).unwrap();
         // Physics_RT init_and_solve_lc at 0x100346e0.
@@ -460,7 +573,8 @@ mod tests {
         let matrix = [vec![1., 0.], vec![0., 1.]];
         let mut scratch = WarmPressureScratch::default();
         let mut solve = |active: &[usize], desired: &[f64]| {
-            warm_pressures(&matrix[..desired.len()], desired, active, |_| 1., 1., 0., &mut scratch)
+            let flat = FlatMatrix::from_rows(&matrix[..desired.len()]);
+            warm_pressures(&flat, desired, active, |_| 1., 1., 0., &mut scratch)
                 .map(<[f64]>::to_vec)
         };
         assert_eq!(solve(&[0, 1], &[2., 3.]), Some(vec![2., 3.]));

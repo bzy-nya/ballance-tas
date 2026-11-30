@@ -1,31 +1,31 @@
 //! Physics_RT manager. Converts scene operations into physics calls and publishes the results.
-use ballance_runtime::effect::Effect;
-use virtools_runtime::behavior::Dispatch;
+use ballance_host::binding::Effect;
+mod callback;
 mod collision;
 mod constraints;
 mod physicalize;
-#[cfg(test)]
+#[cfg(all(test, feature = "virtools"))]
 mod tests;
-use super::live::LiveBlock;
 #[cfg(feature = "physics-profile")]
 use crate::physics::world::profiling;
 use crate::physics::{
     DeltaTime, ForceController,
     world::{ConstraintId, PhysicsWorld, Shape, WorldConfig},
 };
+#[cfg(feature = "ballance-runtime")]
 use crate::resources::native::surfaces::SurfaceCache;
 use crate::{Error, Result, error::physics_error};
-use ballance_physics::compatibility::*;
-use std::collections::BTreeMap;
-use virtools_runtime::{
+use ballance_host::{
     FrameInput,
-    assets::parameter::{FLOAT, Guid, Value},
-    behavior::{BlockContext, BlockResult},
-    context::{SceneContext, point, vector},
-    host::{Host, Lifecycle, RejectHost, RuntimeContext},
-    parameters::ParameterContext,
-    session::SharedScene,
+    action::{BlockContext, BlockResult},
+    assets::parameter::{FLOAT, Value},
+    host::{Host, Lifecycle, Movement, RejectHost, RuntimeContext, Services},
+    scene::{SceneContext, parameters::ParameterGraph, point, vector},
 };
+use std::cell::RefCell;
+use ballance_physics::compatibility::*;
+use callback::CallbackBinding;
+use std::collections::BTreeMap;
 #[derive(Debug, Clone, Copy)]
 enum CallbackKind {
     Force,
@@ -41,7 +41,27 @@ enum CallbackKind {
 #[derive(Debug, Clone)]
 struct Callback {
     kind: CallbackKind,
-    block: LiveBlock,
+    block: CallbackBinding,
+}
+#[derive(Debug, Clone)]
+enum Pending {
+    Script(Callback),
+    Movement(Movement),
+    Impact {
+        handle: u32,
+        body: u32,
+        filter: ballance_host::rigid_body::ImpactFilter,
+    },
+}
+
+impl Pending {
+    fn id(&self) -> u32 {
+        match self {
+            Self::Script(callback) => callback.block.id,
+            Self::Movement(command) => command.handle(),
+            Self::Impact { handle, .. } => *handle,
+        }
+    }
 }
 #[derive(Debug, Clone, Copy)]
 enum Handle {
@@ -50,7 +70,7 @@ enum Handle {
     Collision,
     Contact,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct PhysicsProfiler {
     lookups: i32,
     physicalizations: i32,
@@ -61,27 +81,156 @@ struct PhysicsProfiler {
 pub(crate) struct LevelHost {
     pub world: PhysicsWorld,
     pub(crate) sphere_addresses: BTreeMap<Vec<u8>, u32>,
-    pending: Vec<Callback>,
+    pending: Vec<Pending>,
     handles: BTreeMap<u32, Handle>,
-    surfaces: BTreeMap<Vec<u8>, Shape>,
+    surfaces: std::sync::Arc<BTreeMap<Vec<u8>, Shape>>,
+    #[cfg(feature = "ballance-runtime")]
     pub(crate) surface_cache: Option<std::sync::Arc<SurfaceCache>>,
     listeners: BTreeMap<u32, collision::Listener>,
     continuous: BTreeMap<u32, collision::Continuous>,
-    commands: Vec<virtools_runtime::host::Command>,
+    contact_attrs: (u64, std::collections::HashMap<u32, (Option<u32>, Option<u32>)>),
+    commands: Vec<ballance_host::host::Command>,
     profiler: PhysicsProfiler,
 }
+#[cfg(feature = "ballance-runtime")]
+pub(crate) struct LevelHostSnapshot {
+    world: crate::physics::world::PhysicsCheckpoint,
+    sphere_addresses: BTreeMap<Vec<u8>, u32>,
+    pending: Vec<Pending>,
+    handles: BTreeMap<u32, Handle>,
+    surfaces: std::sync::Arc<BTreeMap<Vec<u8>, Shape>>,
+    surface_cache: Option<std::sync::Arc<SurfaceCache>>,
+    listeners: BTreeMap<u32, collision::Listener>,
+    continuous: BTreeMap<u32, collision::Continuous>,
+    commands: Vec<ballance_host::host::Command>,
+    profiler: PhysicsProfiler,
+}
+
+#[cfg(feature = "ballance-runtime")]
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<LevelHostSnapshot>();
+};
+
+#[cfg(feature = "ballance-runtime")]
+impl LevelHostSnapshot {
+    pub(crate) fn into_host(self) -> LevelHost {
+        LevelHost {
+            world: self.world.into_world(),
+            sphere_addresses: self.sphere_addresses,
+            pending: self.pending,
+            handles: self.handles,
+            surfaces: self.surfaces,
+            surface_cache: self.surface_cache,
+            listeners: self.listeners,
+            continuous: self.continuous,
+            contact_attrs: (u64::MAX, std::collections::HashMap::new()),
+            commands: self.commands,
+            profiler: self.profiler,
+        }
+    }
+
+    pub(crate) fn to_host(&self) -> Result<LevelHost> {
+        Ok(LevelHost {
+            world: self.world.clone_world().map_err(physics_error)?,
+            sphere_addresses: self.sphere_addresses.clone(),
+            pending: self.pending.clone(),
+            handles: self.handles.clone(),
+            surfaces: self.surfaces.clone(),
+            surface_cache: self.surface_cache.clone(),
+            listeners: self.listeners.clone(),
+            continuous: self.continuous.clone(),
+            contact_attrs: (u64::MAX, std::collections::HashMap::new()),
+            commands: self.commands.clone(),
+            profiler: self.profiler.clone(),
+        })
+    }
+
+    pub(crate) fn try_clone(&self) -> Result<Self> {
+        Ok(Self {
+            world: self.world.try_clone().map_err(physics_error)?,
+            sphere_addresses: self.sphere_addresses.clone(),
+            pending: self.pending.clone(),
+            handles: self.handles.clone(),
+            surfaces: self.surfaces.clone(),
+            surface_cache: self.surface_cache.clone(),
+            listeners: self.listeners.clone(),
+            continuous: self.continuous.clone(),
+            commands: self.commands.clone(),
+            profiler: self.profiler.clone(),
+        })
+    }
+}
+
 impl LevelHost {
-    #[cfg(test)]
+    #[cfg(feature = "ballance-runtime")]
+    pub(crate) fn snapshot(&self) -> Result<LevelHostSnapshot> {
+        Ok(LevelHostSnapshot {
+            world: self.world.checkpoint().map_err(physics_error)?,
+            sphere_addresses: self.sphere_addresses.clone(),
+            pending: self.pending.clone(),
+            handles: self.handles.clone(),
+            surfaces: self.surfaces.clone(),
+            surface_cache: self.surface_cache.clone(),
+            listeners: self.listeners.clone(),
+            continuous: self.continuous.clone(),
+            commands: self.commands.clone(),
+            profiler: self.profiler.clone(),
+        })
+    }
+
+    #[cfg(feature = "ballance-runtime")]
+    pub(crate) fn restore_snapshot(&mut self, snapshot: &LevelHostSnapshot) -> Result<()> {
+        self.world
+            .restore_checkpoint(&snapshot.world)
+            .map_err(physics_error)?;
+        if !self.sphere_addresses.is_empty() || !snapshot.sphere_addresses.is_empty() {
+            self.sphere_addresses.clone_from(&snapshot.sphere_addresses);
+        }
+        if !self.pending.is_empty() || !snapshot.pending.is_empty() {
+            self.pending.clone_from(&snapshot.pending);
+        }
+        if !self.handles.is_empty() || !snapshot.handles.is_empty() {
+            self.handles.clone_from(&snapshot.handles);
+        }
+        if !std::sync::Arc::ptr_eq(&self.surfaces, &snapshot.surfaces) {
+            self.surfaces = snapshot.surfaces.clone();
+        }
+        match (&self.surface_cache, &snapshot.surface_cache) {
+            (Some(a), Some(b)) if std::sync::Arc::ptr_eq(a, b) => {}
+            (None, None) => {}
+            _ => self.surface_cache = snapshot.surface_cache.clone(),
+        }
+        if !self.listeners.is_empty() || !snapshot.listeners.is_empty() {
+            self.listeners.clone_from(&snapshot.listeners);
+        }
+        if !self.continuous.is_empty() || !snapshot.continuous.is_empty() {
+            self.continuous.clone_from(&snapshot.continuous);
+        }
+        self.contact_attrs.0 = u64::MAX;
+        if !self.contact_attrs.1.is_empty() {
+            self.contact_attrs.1.clear();
+        }
+        if !self.commands.is_empty() || !snapshot.commands.is_empty() {
+            self.commands.clone_from(&snapshot.commands);
+        }
+        self.profiler.clone_from(&snapshot.profiler);
+        Ok(())
+    }
+
+    #[cfg(all(test, feature = "virtools"))]
     pub fn new(config: WorldConfig) -> Result<Self> {
         Ok(Self {
             world: PhysicsWorld::new(config).map_err(physics_error)?,
             sphere_addresses: BTreeMap::new(),
             pending: vec![],
             handles: BTreeMap::new(),
-            surfaces: BTreeMap::new(),
+            surfaces: std::sync::Arc::default(),
+            #[cfg(feature = "ballance-runtime")]
             surface_cache: None,
             listeners: BTreeMap::new(),
             continuous: BTreeMap::new(),
+            contact_attrs: (u64::MAX, std::collections::HashMap::new()),
             commands: Vec::new(),
             profiler: PhysicsProfiler::default(),
         })
@@ -92,16 +241,18 @@ impl LevelHost {
             sphere_addresses: BTreeMap::new(),
             pending: vec![],
             handles: BTreeMap::new(),
-            surfaces: BTreeMap::new(),
+            surfaces: std::sync::Arc::default(),
+            #[cfg(feature = "ballance-runtime")]
             surface_cache: None,
             listeners: BTreeMap::new(),
             continuous: BTreeMap::new(),
+            contact_attrs: (u64::MAX, std::collections::HashMap::new()),
             commands: vec![],
             profiler: PhysicsProfiler::default(),
         }
     }
     fn clear(&mut self, behavior: u32) -> Result<()> {
-        self.pending.retain(|c| c.block.id != behavior);
+        self.pending.retain(|c| c.id() != behavior);
         if let Some(handle) = self.handles.remove(&behavior) {
             match handle {
                 Handle::Force(body) => {
@@ -139,7 +290,7 @@ impl LevelHost {
         &mut self,
         callback: &Callback,
         scene: &SceneContext,
-        p: &ParameterContext,
+        p: &ParameterGraph,
     ) -> Result<bool> {
         let b = &callback.block;
         if scene.object(b.id).is_err() {
@@ -149,7 +300,7 @@ impl LevelHost {
             if self.world.bodies().next().is_some() {
                 return Ok(false);
             }
-            self.surfaces.clear();
+            std::sync::Arc::make_mut(&mut self.surfaces).clear();
             return Ok(true);
         }
         let Some(target) = b.target(p)? else {
@@ -160,7 +311,9 @@ impl LevelHost {
                 if self.world.body(target).is_err() {
                     return Ok(false);
                 }
-                self.world.ensure_in_simulation(target).map_err(physics_error)?;
+                self.world
+                    .ensure_in_simulation(target)
+                    .map_err(physics_error)?;
             }
             CallbackKind::ContinuousContact => {
                 if self.world.body(target).is_err() {
@@ -182,6 +335,7 @@ impl LevelHost {
                         end: b.input(p, 1)?.float()?,
                         groups: (0..count).map(|_| Default::default()).collect(),
                         counts: vec![0; count],
+                        sound_changes: None,
                     },
                 );
                 self.handles.insert(b.id, Handle::Contact);
@@ -193,7 +347,7 @@ impl LevelHost {
                 self.listeners.insert(
                     b.id,
                     collision::Listener {
-                        block: b.clone(),
+                        receiver: collision::Receiver::Script(b.clone()),
                         target,
                         min: b.input(p, 0)?.float()?,
                         max: b.input(p, 1)?.float()?,
@@ -241,13 +395,85 @@ impl LevelHost {
         &mut self,
         callback: Callback,
         scene: &SceneContext,
-        p: &ParameterContext,
+        p: &ParameterGraph,
     ) -> Result<()> {
         if !self.process(&callback, scene, p)? {
-            self.pending.push(callback);
+            self.pending.push(Pending::Script(callback));
         }
         Ok(())
     }
+    fn arm_impacts(
+        &mut self,
+        handle: u32,
+        body: u32,
+        filter: ballance_host::rigid_body::ImpactFilter,
+    ) -> bool {
+        if self.world.body(body).is_err() {
+            return false;
+        }
+        self.listeners.insert(
+            handle,
+            collision::Listener {
+                receiver: collision::Receiver::Sound { filter_material: filter.material.is_some(), hit: None },
+                target: body,
+                min: filter.min_speed,
+                max: filter.max_speed,
+                sleep: filter.cooldown_seconds,
+                collision_id: filter.material.unwrap_or(-1),
+                time: 0.,
+            },
+        );
+        self.handles.insert(handle, Handle::Collision);
+        true
+    }
+    fn process_movement(
+        &mut self,
+        command: Movement,
+        scene: &SceneContext,
+        parameters: &ParameterGraph,
+    ) -> Result<bool> {
+        let handle = command.handle();
+        if scene.object(handle).is_err() {
+            return Ok(true);
+        }
+        let ball = match command {
+            Movement::Wake { ball, .. } | Movement::Push { ball, .. } => ball,
+            Movement::Release { .. } => {
+                self.clear(handle)?;
+                return Ok(true);
+            }
+        };
+        let ball = parameters
+            .read(ball)?
+            .object_id()?
+            .ok_or_else(|| Error("null navigation ball".into()))?;
+        if self.world.body(ball).is_err() {
+            return Ok(false);
+        }
+        if let Movement::Push {
+            camera,
+            direction,
+            strength,
+            ..
+        } = command
+        {
+            let heading = match parameters.read(camera)?.object_id()? {
+                Some(id) => vector(scene.matrix(id)?, direction),
+                None => direction,
+            };
+            let magnitude = parameters.read(strength)?.float()?;
+            let force = ForceController::from_direction(handle, [0.; 3], heading, magnitude)
+                .map_err(physics_error)?;
+            self.world.force(ball, force).map_err(physics_error)?;
+            self.handles.insert(handle, Handle::Force(ball));
+        } else {
+            self.world
+                .ensure_in_simulation(ball)
+                .map_err(physics_error)?;
+        }
+        Ok(true)
+    }
+
     fn impulse(&mut self, c: &mut BlockContext<'_>, r: &RuntimeContext<'_>) -> Result<BlockResult> {
         let id = r
             .target(c)?
@@ -275,10 +501,7 @@ impl LevelHost {
         } else {
             direction_ref.map_or(Ok(direction), |id| Ok(vector(scene.matrix(id)?, direction)))?
         };
-        let impulse = ForceController::from_direction(0, [0.0; 3], direction, magnitude).map_err(physics_error)?
-            .impulse_ws
-            .map(f64::from);
-        self.world.impulse(id, position.map(f64::from), impulse).map_err(physics_error)?;
+        ballance_host::host::Services::impulse_at(self, id, position, direction, magnitude)?;
         c.consume_input(0)?;
         c.activate_output(0)?;
         Ok(BlockResult::Done)
@@ -302,6 +525,7 @@ impl LevelHost {
         }
         self.listeners.retain(|_, listener| listener.target != id);
         self.continuous.retain(|_, listener| listener.target != id);
+        self.contact_attrs.1.remove(&id);
         // Constraints referring to the deleted body were removed by the world.
         let ids: Vec<_> = self.handles.keys().copied().collect();
         for id in ids {
@@ -310,186 +534,190 @@ impl LevelHost {
         Ok(())
     }
 }
-impl Host for LevelHost {
-    fn execute(&mut self, c: &mut BlockContext<'_>, r: &RuntimeContext<'_>) -> Result<BlockResult> {
-        match c.dispatch() {
-            Dispatch::Native(Effect::GetProfilerValues)
-            | Dispatch::Legacy([0x1c8e61d1, 0x32723c6f], 0x10000) => {
-                if c.input_active(1)? {
-                    self.profiler = PhysicsProfiler::default();
-                    c.consume_input(1)?;
-                    c.activate_output(1)?;
-                } else {
-                    c.set_output(0, Value::integer(self.profiler.lookups))?;
-                    c.set_output(1, Value::integer(self.profiler.physicalizations))?;
-                    c.set_output(2, Value::integer(self.profiler.dephysicalizations))?;
-                    c.set_output(
-                        3,
-                        Value::word(FLOAT, self.profiler.longest_lookup_ms.to_bits()),
-                    )?;
-                    c.set_output(
-                        4,
-                        Value::word(FLOAT, self.profiler.last_lookup_ms.to_bits()),
-                    )?;
-                    c.consume_input(0)?;
-                    c.activate_output(0)?;
-                }
-            }
-            Dispatch::Native(Effect::Physicalize)
-            | Dispatch::Legacy([0x7522370e, 0x37ec15ec], 0x10000) => return self.physicalize(c, r),
-            Dispatch::Native(Effect::PhysicsImpulse)
-            | Dispatch::Legacy([0x0c7e39bb, 0x16db20d5], 0x10000) => return self.impulse(c, r),
-            Dispatch::Native(Effect::PhysicsWakeUp)
-            | Dispatch::Legacy([0x38b851b5, 0x72ca74ac], 0x10000) => {
-                let block = LiveBlock::bind(c, r)?;
-                if block.target(r.parameters)?.is_none() {
-                    return Err(Error("null wake target".into()));
-                }
-                self.process_or_queue(
-                    Callback {
-                        kind: CallbackKind::WakeUp,
-                        block,
-                    },
-                    &r.scene.borrow(),
-                    r.parameters,
-                )?;
-                c.consume_input(0)?;
-                c.activate_output(0)?;
-            }
-            Dispatch::Native(Effect::SetPhysicsGlobals)
-            | Dispatch::Legacy([0x72af347c, 0x03da71e1], 0x10000) => {
-                let gravity = c.input_value(0)?.vector()?;
-                let factor = c.input_value(1)?.float()?;
-                if c.input_active(0)? {
-                    c.consume_input(0)?;
-                    self.world.set_globals(gravity, factor).map_err(physics_error)?;
-                }
-                if c.input_active(1)? {
-                    c.consume_input(1)?;
-                    self.world.reset(WorldConfig::default()).map_err(physics_error)?;
-                    self.pending.clear();
-                    self.listeners.clear();
-                    self.continuous.clear();
-                    self.commands.clear();
-                    self.handles.clear();
-                    self.surfaces.clear();
-                }
-                c.activate_output(0)?;
-            }
-            Dispatch::Native(Effect::PhysicsCollDetection | Effect::PhysicsContinuousContact)
-            | Dispatch::Legacy([0x7435488d, 0x201d1188] | [0x199e4cf1, 0x545a78fe], 0x10001) => {
-                let start = c.input_active(0)?;
-                if !start && !c.input_active(1)? {
-                    return Ok(BlockResult::ActivateNextFrame);
-                }
-                let guid = c.behavior.prototype.unwrap();
-                let block = LiveBlock::bind(c, r)?;
-                self.pending.retain(|p| p.block.id != block.id);
-                if start {
-                    if !self.has_handle(block.id) {
-                        self.process_or_queue(
-                            Callback {
-                                kind: if guid == [0x7435488d, 0x201d1188] {
-                                    CallbackKind::Collision
-                                } else {
-                                    CallbackKind::ContinuousContact
-                                },
-                                block,
-                            },
-                            &r.scene.borrow(),
-                            r.parameters,
-                        )?;
-                    }
-                    c.consume_input(0)?;
-                    return Ok(BlockResult::ActivateNextFrame);
-                }
-                self.clear(block.id)?;
-                c.consume_input(1)?;
-                return Ok(BlockResult::Done);
-            }
-            Dispatch::Native(Effect::DeleteCollisionSurfaces)
-            | Dispatch::Legacy([0x53bf75aa, 0x770c7021], 0x10000) => {
-                let block = LiveBlock::bind(c, r)?;
-                self.clear(block.id)?;
-                self.process_or_queue(
-                    Callback {
-                        kind: CallbackKind::DeleteSurfaces,
-                        block,
-                    },
-                    &r.scene.borrow(),
-                    r.parameters,
-                )?;
-                c.consume_input(0)?;
-                c.activate_output(0)?;
-            }
-            _ => {
-                let Some(kind) = (match c.dispatch() {
-                    Dispatch::Native(Effect::SetPhysicsForce) => Some(CallbackKind::Force),
-                    Dispatch::Native(Effect::SetPhysicsBallJoint) => Some(CallbackKind::Ball),
-                    Dispatch::Native(Effect::SetPhysicsHinge) => Some(CallbackKind::Hinge),
-                    Dispatch::Native(Effect::SetPhysicsSlider) => Some(CallbackKind::Slider),
-                    Dispatch::Native(Effect::SetPhysicsSpring) => Some(CallbackKind::Spring),
-                    Dispatch::Native(_) => None,
-                    Dispatch::Legacy(guid, version) => callback_kind(guid, version),
-                }) else {
-                    return RejectHost.execute(c, r);
-                };
-                let block = LiveBlock::bind(c, r)?;
-                if c.input_active(0)? || c.input_active(1)? {
-                    self.pending.retain(|p| p.block.id != block.id);
-                }
-                if c.input_active(0)? {
-                    if matches!(kind, CallbackKind::Hinge) {
-                        self.clear(block.id)?;
-                    }
-                    if !self.has_handle(block.id) {
-                        if block.target(r.parameters)?.is_none() {
-                            return Err(Error("null physics callback target".into()));
-                        }
-                        self.process_or_queue(
-                            Callback { kind, block },
-                            &r.scene.borrow(),
-                            r.parameters,
-                        )?;
-                    }
-                    c.consume_input(0)?;
-                    c.activate_output(0)?;
-                } else {
-                    self.clear(block.id)?;
-                    c.consume_input(1)?;
-                    c.activate_output(1)?;
-                }
-            }
-        }
-        Ok(BlockResult::Done)
-    }
-    fn commands(&mut self) -> Vec<virtools_runtime::host::Command> {
-        std::mem::take(&mut self.commands)
-    }
-    fn lifecycle(
+impl ballance_host::host::Services for LevelHost {
+    fn listen_impacts(
         &mut self,
-        event: Lifecycle,
-        c: &mut BlockContext<'_>,
-        r: &RuntimeContext<'_>,
+        handle: u32,
+        body: Option<(u32, ballance_host::rigid_body::ImpactFilter)>,
     ) -> Result<()> {
-        if matches!(
-            event,
-            Lifecycle::Load | Lifecycle::Attach | Lifecycle::Reset | Lifecycle::Delete
-        ) && callback_kind(
-            c.behavior.prototype.unwrap_or([0; 2]),
-            c.behavior.version.unwrap_or(0),
-        )
-        .is_some()
-        {
-            self.clear(r.global(c.node)?)?;
+        let Some((body, filter)) = body else {
+            return self.clear(handle);
+        };
+        self.pending.retain(|c| c.id() != handle);
+        if !self.has_handle(handle) && !self.arm_impacts(handle, body, filter) {
+            self.pending.push(Pending::Impact {
+                handle,
+                body,
+                filter,
+            });
         }
         Ok(())
+    }
+    fn listen_roll_contacts(&mut self, handle: u32, target: Option<u32>, delays: [f32; 2]) -> Result<()> {
+        let Some(target)=target else {return self.clear(handle)};
+        if self.world.body(target).is_ok() && !self.has_handle(handle)
+            && !self.continuous.values().any(|c| c.target==target) {
+            self.continuous.insert(handle,collision::Continuous{
+                target,start:delays[0],end:delays[1], groups:vec![Default::default();3],counts:vec![0;3],
+                sound_changes:Some(Vec::new()),
+            });
+            self.handles.insert(handle, Handle::Contact);
+        }
+        Ok(())
+    }
+    fn take_roll_contacts(&mut self, handle:u32) -> Vec<(usize,bool)> {
+        self.continuous.get_mut(&handle).and_then(|c| c.sound_changes.as_mut()).map(std::mem::take).unwrap_or_default()
+    }
+    fn take_impact(&mut self, handle: u32) -> Option<(usize, f32)> {
+        match &mut self.listeners.get_mut(&handle)?.receiver {
+            collision::Receiver::Sound { hit, .. } => hit.take(),
+            collision::Receiver::Script(_) => None,
+        }
+    }
+    fn impulse_at(
+        &mut self,
+        id: u32,
+        position: [f32; 3],
+        direction: [f32; 3],
+        magnitude: f32,
+    ) -> Result<()> {
+        let impulse = ForceController::from_direction(0, [0.0; 3], direction, magnitude)
+            .map_err(physics_error)?
+            .impulse_ws
+            .map(f64::from);
+        self.world
+            .impulse(id, position.map(f64::from), impulse)
+            .map_err(physics_error)
+    }
+    fn set_physics_globals(&mut self, gravity: [f32;3], time_factor:f32) -> Result<()> {
+        self.world.set_globals(gravity,time_factor).map_err(physics_error)
+    }
+    fn mechanism_body(
+        &mut self,
+        id: u32,
+        body: Option<&ballance_host::rigid_body::RigidBody>,
+        r: &RuntimeContext<'_>,
+    ) -> Result<()> {
+        if self.prepare_body(id, body.is_some())?
+            && let Some(body) = body
+        {
+            self.install_body(id, body, &r.scene.borrow(), |slot| {
+                r.parameters.read(r.global(slot)?)?.object_id()
+            })?;
+        }
+        Ok(())
+    }
+
+    fn mechanism_force(
+        &mut self,
+        force: ballance_host::rigid_body::AppliedForce,
+        enabled: bool,
+        r: &RuntimeContext<'_>,
+    ) -> Result<()> {
+        let id = r.global(force.handle)?;
+        if !enabled {
+            return self.clear(id);
+        }
+        self.pending.retain(|pending| pending.id() != id);
+        if self.has_handle(id) {
+            return Ok(());
+        }
+        let block = CallbackBinding {
+            id,
+            target: Some(r.global(force.target)?),
+            owner: 0,
+            inputs: [
+                force.position,
+                force.position_frame,
+                force.direction,
+                force.direction_frame,
+                force.magnitude,
+            ]
+            .into_iter()
+            .map(|slot| r.global(slot))
+            .collect::<Result<_>>()?,
+            outputs: Vec::new(),
+            output_count: 0,
+            locals: Vec::new(),
+        };
+        self.process_or_queue(
+            Callback {
+                kind: CallbackKind::Force,
+                block,
+            },
+            &r.scene.borrow(),
+            r.parameters,
+        )
+    }
+    fn mechanism_joint(
+        &mut self,
+        handle: u32,
+        target: u32,
+        joint: Option<ballance_host::rigid_body::Joint>,
+        r: &RuntimeContext<'_>,
+    ) -> Result<()> {
+        use ballance_host::rigid_body::Joint;
+        let id = r.global(handle)?;
+        let Some(joint) = joint else {
+            return self.clear(id);
+        };
+        self.pending.retain(|p| p.id() != id);
+        let kind = match joint {
+            Joint::Ball { .. } => CallbackKind::Ball,
+            Joint::Hinge { .. } => {
+                self.clear(id)?;
+                CallbackKind::Hinge
+            }
+            Joint::Slider { .. } => CallbackKind::Slider,
+            Joint::Spring { .. } => CallbackKind::Spring,
+        };
+        if self.has_handle(id) {
+            return Ok(());
+        }
+        let block = CallbackBinding {
+            id,
+            target: Some(r.global(target)?),
+            owner: 0,
+            inputs: joint
+                .channels()
+                .into_iter()
+                .map(|slot| r.global(slot))
+                .collect::<Result<_>>()?,
+            outputs: Vec::new(),
+            output_count: 0,
+            locals: Vec::new(),
+        };
+        if block.target(r.parameters)?.is_none() {
+            return Err(Error("null mechanism joint target".into()));
+        }
+        self.process_or_queue(Callback { kind, block }, &r.scene.borrow(), r.parameters)
+    }
+    fn movement(
+        &mut self,
+        command: Movement,
+        scene: &RefCell<SceneContext>,
+        parameters: &ParameterGraph,
+    ) -> Result<()> {
+        if let Movement::Push { handle, .. } = command {
+            self.pending.retain(|c| c.id() != handle);
+            if self.has_handle(handle) {
+                return Ok(());
+            }
+        }
+        if !self.process_movement(command, &scene.borrow(), parameters)? {
+            self.pending.push(Pending::Movement(command));
+        }
+        Ok(())
+    }
+
+    fn commands(&mut self) -> Vec<ballance_host::host::Command> {
+        std::mem::take(&mut self.commands)
     }
     fn postprocess(
         &mut self,
         input: &dyn FrameInput,
-        scene: &SharedScene,
-        p: &ParameterContext,
+        scene: &RefCell<SceneContext>,
+        p: &ParameterGraph,
     ) -> Result<()> {
         #[cfg(feature = "physics-profile")]
         let _span = profiling::span(profiling::Component::Manager);
@@ -497,7 +725,18 @@ impl Host for LevelHost {
         // retaining failures at the front preserves that order on later ticks.
         let mut pending = std::mem::take(&mut self.pending);
         while let Some(callback) = pending.pop() {
-            if !self.process(&callback, &scene.borrow(), p)? {
+            let done = match &callback {
+                Pending::Impact {
+                    handle,
+                    body,
+                    filter,
+                } => self.arm_impacts(*handle, *body, *filter),
+                Pending::Script(callback) => self.process(callback, &scene.borrow(), p)?,
+                Pending::Movement(command) => {
+                    self.process_movement(*command, &scene.borrow(), p)?
+                }
+            };
+            if !done {
                 self.pending.insert(0, callback);
             }
         }
@@ -529,7 +768,7 @@ impl Host for LevelHost {
         }
         Ok(())
     }
-    fn destroyed(&mut self, objects: &[u32], _: &SharedScene, _: &ParameterContext) -> Result<()> {
+    fn destroyed(&mut self, objects: &[u32], _: &RefCell<SceneContext>, _: &ParameterGraph) -> Result<()> {
         for &id in objects {
             self.clear(id)?;
             self.remove_body(id)?;
@@ -537,15 +776,174 @@ impl Host for LevelHost {
         Ok(())
     }
 }
-fn callback_kind(g: Guid, v: u32) -> Option<CallbackKind> {
-    match (g, v) {
-        ([0x56e20c57, 0x0b926068], 0x10000) => Some(CallbackKind::Force),
-        ([0x7435488d, 0x201d1188], 0x10001) => Some(CallbackKind::Collision),
-        ([0x199e4cf1, 0x545a78fe], 0x10001) => Some(CallbackKind::ContinuousContact),
-        ([0x5e624f0a, 0x35160450], 0x10001) => Some(CallbackKind::Ball),
-        ([0x41cd3653, 0x0de60c1d], 0x10001) => Some(CallbackKind::Hinge),
-        ([0x2973360e, 0x23d31aa7], 0x10001) => Some(CallbackKind::Slider),
-        ([0x24a06a3a, 0x07100fce], 0x10001) => Some(CallbackKind::Spring),
-        _ => None,
+impl Host for LevelHost {
+    fn execute(&mut self, c: &mut BlockContext<'_>, r: &RuntimeContext<'_>) -> Result<BlockResult> {
+        let effect = c.effect();
+        match effect {
+            Some(Effect::GetProfilerValues) => {
+                if c.input_active(1)? {
+                    self.profiler = PhysicsProfiler::default();
+                    c.consume_input(1)?;
+                    c.activate_output(1)?;
+                } else {
+                    c.set_output(0, Value::integer(self.profiler.lookups))?;
+                    c.set_output(1, Value::integer(self.profiler.physicalizations))?;
+                    c.set_output(2, Value::integer(self.profiler.dephysicalizations))?;
+                    c.set_output(
+                        3,
+                        Value::word(FLOAT, self.profiler.longest_lookup_ms.to_bits()),
+                    )?;
+                    c.set_output(
+                        4,
+                        Value::word(FLOAT, self.profiler.last_lookup_ms.to_bits()),
+                    )?;
+                    c.consume_input(0)?;
+                    c.activate_output(0)?;
+                }
+            }
+            Some(Effect::Physicalize) => return self.physicalize(c, r),
+            Some(Effect::PhysicsImpulse) => return self.impulse(c, r),
+            Some(Effect::PhysicsWakeUp) => {
+                let block = CallbackBinding::bind(c, r)?;
+                if block.target(r.parameters)?.is_none() {
+                    return Err(Error("null wake target".into()));
+                }
+                self.process_or_queue(
+                    Callback {
+                        kind: CallbackKind::WakeUp,
+                        block,
+                    },
+                    &r.scene.borrow(),
+                    r.parameters,
+                )?;
+                c.consume_input(0)?;
+                c.activate_output(0)?;
+            }
+            Some(Effect::SetPhysicsGlobals) => {
+                let gravity = c.input_value(0)?.vector()?;
+                let factor = c.input_value(1)?.float()?;
+                if c.input_active(0)? {
+                    c.consume_input(0)?;
+                    self.set_physics_globals(gravity, factor)?;
+                }
+                if c.input_active(1)? {
+                    c.consume_input(1)?;
+                    self.world
+                        .reset(WorldConfig::default())
+                        .map_err(physics_error)?;
+                    self.pending.clear();
+                    self.listeners.clear();
+                    self.continuous.clear();
+                    self.contact_attrs.0 = u64::MAX;
+                    self.contact_attrs.1.clear();
+                    self.commands.clear();
+                    self.handles.clear();
+                    std::sync::Arc::make_mut(&mut self.surfaces).clear();
+                }
+                c.activate_output(0)?;
+            }
+            Some(Effect::PhysicsCollDetection | Effect::PhysicsContinuousContact) => {
+                let start = c.input_active(0)?;
+                if !start && !c.input_active(1)? {
+                    return Ok(BlockResult::ActivateNextFrame);
+                }
+                let detects_collision = matches!(effect, Some(Effect::PhysicsCollDetection));
+                let block = CallbackBinding::bind(c, r)?;
+                self.pending.retain(|p| p.id() != block.id);
+                if start {
+                    if !self.has_handle(block.id) {
+                        self.process_or_queue(
+                            Callback {
+                                kind: if detects_collision {
+                                    CallbackKind::Collision
+                                } else {
+                                    CallbackKind::ContinuousContact
+                                },
+                                block,
+                            },
+                            &r.scene.borrow(),
+                            r.parameters,
+                        )?;
+                    }
+                    c.consume_input(0)?;
+                    return Ok(BlockResult::ActivateNextFrame);
+                }
+                self.clear(block.id)?;
+                c.consume_input(1)?;
+                return Ok(BlockResult::Done);
+            }
+            Some(Effect::DeleteCollisionSurfaces) => {
+                let block = CallbackBinding::bind(c, r)?;
+                self.clear(block.id)?;
+                self.process_or_queue(
+                    Callback {
+                        kind: CallbackKind::DeleteSurfaces,
+                        block,
+                    },
+                    &r.scene.borrow(),
+                    r.parameters,
+                )?;
+                c.consume_input(0)?;
+                c.activate_output(0)?;
+            }
+            _ => {
+                let Some(kind) = callback_for(effect) else {
+                    return RejectHost.execute(c, r);
+                };
+                let block = CallbackBinding::bind(c, r)?;
+                if c.input_active(0)? || c.input_active(1)? {
+                    self.pending.retain(|p| p.id() != block.id);
+                }
+                if c.input_active(0)? {
+                    if matches!(kind, CallbackKind::Hinge) {
+                        self.clear(block.id)?;
+                    }
+                    if !self.has_handle(block.id) {
+                        if block.target(r.parameters)?.is_none() {
+                            return Err(Error("null physics callback target".into()));
+                        }
+                        self.process_or_queue(
+                            Callback { kind, block },
+                            &r.scene.borrow(),
+                            r.parameters,
+                        )?;
+                    }
+                    c.consume_input(0)?;
+                    c.activate_output(0)?;
+                } else {
+                    self.clear(block.id)?;
+                    c.consume_input(1)?;
+                    c.activate_output(1)?;
+                }
+            }
+        }
+        Ok(BlockResult::Done)
     }
+    fn lifecycle(
+        &mut self,
+        event: Lifecycle,
+        c: &mut BlockContext<'_>,
+        r: &RuntimeContext<'_>,
+    ) -> Result<()> {
+        if matches!(
+            event,
+            Lifecycle::Load | Lifecycle::Attach | Lifecycle::Reset | Lifecycle::Delete
+        ) && callback_for(c.effect()).is_some()
+        {
+            self.clear(r.global(c.node)?)?;
+        }
+        Ok(())
+    }
+}
+fn callback_for(effect: Option<Effect>) -> Option<CallbackKind> {
+    Some(match effect? {
+        Effect::SetPhysicsForce => CallbackKind::Force,
+        Effect::SetPhysicsBallJoint => CallbackKind::Ball,
+        Effect::SetPhysicsHinge => CallbackKind::Hinge,
+        Effect::SetPhysicsSlider => CallbackKind::Slider,
+        Effect::SetPhysicsSpring => CallbackKind::Spring,
+        Effect::PhysicsCollDetection => CallbackKind::Collision,
+        Effect::PhysicsContinuousContact => CallbackKind::ContinuousContact,
+        _ => return None,
+    })
 }

@@ -1,4 +1,4 @@
-//! Resolve loaded graph handles by authored structure, never resource revisions.
+//! Resolve authored graph handles by hierarchy, prototype and control flow.
 use crate::{
     Error, Result,
     assets::{
@@ -7,48 +7,30 @@ use crate::{
         scene::SceneResource,
     },
 };
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, ops::Deref};
 pub struct Query<'a> {
-    pub resource: &'a SceneResource,
+    scene: &'a SceneResource,
+    objects: ballance_host::assets::query::Query<'a>,
+}
+impl<'a> Deref for Query<'a> {
+    type Target = ballance_host::assets::query::Query<'a>;
+    fn deref(&self) -> &Self::Target {
+        &self.objects
+    }
 }
 impl<'a> Query<'a> {
     pub fn new(resource: &'a SceneResource) -> Self {
-        Self { resource }
-    }
-    pub fn name(&self, id: u32) -> Result<&[u8]> {
-        self.resource
-            .document
-            .objects
-            .get(id as usize)
-            .map(|o| o.name.as_slice())
-            .ok_or_else(|| Error("query object outside resource".into()))
+        Self {
+            scene: resource,
+            objects: ballance_host::assets::query::Query::new(resource),
+        }
     }
     pub fn behavior(&self, id: u32) -> Result<&'a Behavior> {
-        self.resource
+        self.scene
             .graph
             .behaviors
             .get(&id)
             .ok_or_else(|| Error("query target is not a behavior".into()))
-    }
-    pub fn unique(&self, ids: impl IntoIterator<Item = u32>, description: &str) -> Result<u32> {
-        let ids: BTreeSet<_> = ids.into_iter().collect();
-        if ids.len() != 1 {
-            return Err(Error(format!(
-                "expected one {description}, found {}",
-                ids.len()
-            )));
-        }
-        Ok(*ids.first().unwrap())
-    }
-    pub fn script(&self, name: &[u8]) -> Result<u32> {
-        self.unique(
-            self.resource
-                .owners
-                .values()
-                .flat_map(|o| o.scripts.iter().copied())
-                .filter(|&id| self.name(id).is_ok_and(|n| n == name)),
-            &format!("attached script {}", String::from_utf8_lossy(name)),
-        )
     }
     pub fn descendants(&self, root: u32) -> Result<Vec<u32>> {
         let mut result = vec![];
@@ -81,25 +63,24 @@ impl<'a> Query<'a> {
             .filter(|&id| self.behavior(id).unwrap().prototype == Some(guid))
             .collect())
     }
-    /// One authored edge leaving the selected control port.
     pub fn leaving(&self, graph: u32, port: u32) -> Result<u32> {
         self.unique(
             self.behavior(graph)?
                 .links
                 .iter()
                 .copied()
-                .filter(|id| self.resource.graph.links[id].source_port == Some(port)),
+                .filter(|id| self.scene.graph.links[id].source_port == Some(port)),
             "outgoing control link",
         )
     }
     pub fn next(&self, graph: u32, port: u32) -> Result<u32> {
         let link = self.leaving(graph, port)?;
-        let destination = self.resource.graph.links[&link]
+        let destination = self.scene.graph.links[&link]
             .destination_port
             .ok_or_else(|| Error("control link has no destination".into()))?;
         self.unique(
             self.behavior(graph)?.children.iter().copied().filter(|id| {
-                self.resource.graph.behaviors[id]
+                self.scene.graph.behaviors[id]
                     .input_ports
                     .contains(&destination)
             }),
@@ -110,7 +91,7 @@ impl<'a> Query<'a> {
         let inputs = &self.behavior(node)?.input_ports;
         self.unique(
             self.behavior(graph)?.links.iter().copied().filter(|id| {
-                let link = &self.resource.graph.links[id];
+                let link = &self.scene.graph.links[id];
                 link.source_port == Some(port)
                     && link.destination_port.is_some_and(|p| inputs.contains(&p))
             }),
@@ -125,8 +106,6 @@ impl<'a> Query<'a> {
             "named successor behavior",
         )
     }
-    /// Follow a non-branching authored path to its terminal output. Like the
-    /// BML Behavior After contract, stop before a graph boundary is activated.
     pub fn complete_path(
         &self,
         graph: u32,
@@ -148,13 +127,13 @@ impl<'a> Query<'a> {
                 .links
                 .iter()
                 .copied()
-                .filter(|id| self.resource.graph.links[id].source_port == Some(port))
+                .filter(|id| self.scene.graph.links[id].source_port == Some(port))
                 .collect();
             if links.is_empty() {
                 return Ok(crate::behavior::FlowPoint::Output { node, slot });
             }
             let link = self.unique(links, "non-branching path link")?;
-            let destination = self.resource.graph.links[&link]
+            let destination = self.scene.graph.links[&link]
                 .destination_port
                 .ok_or_else(|| Error("path link has no destination".into()))?;
             if self.behavior(graph)?.output_ports.contains(&destination) {
@@ -166,30 +145,6 @@ impl<'a> Query<'a> {
             }
             slot = 0;
         }
-    }
-    pub fn source(&self, mut id: u32) -> Result<u32> {
-        let mut seen = BTreeSet::new();
-        loop {
-            if !seen.insert(id) {
-                return Err(Error("query encountered cyclic parameter source".into()));
-            }
-            match self.resource.parameters.entries.get(&id) {
-                Some(Parameter::Input {
-                    source: Some(s), ..
-                }) => id = *s,
-                Some(Parameter::Data { .. }) | Some(Parameter::Owner) => return Ok(id),
-                _ => return Err(Error(format!("parameter {id} has no real source"))),
-            }
-        }
-    }
-    pub fn input_source(&self, node: u32, slot: usize) -> Result<u32> {
-        self.source(
-            *self
-                .behavior(node)?
-                .input_parameters
-                .get(slot)
-                .ok_or_else(|| Error("query input slot outside behavior".into()))?,
-        )
     }
     pub fn data(&self, root: u32, name: &[u8], guid: Guid) -> Result<u32> {
         let mut ids = BTreeSet::new();
@@ -205,7 +160,7 @@ impl<'a> Query<'a> {
                 if let Ok(source) = self.source(*id)
                     && self.name(source)? == name
                     && let Some(Parameter::Data { value, .. }) =
-                        self.resource.parameters.entries.get(&source)
+                        self.scene.parameters.entries.get(&source)
                     && value.guid == guid
                 {
                     ids.insert(source);
@@ -220,8 +175,6 @@ impl<'a> Query<'a> {
             ),
         )
     }
-    /// Follow behavior links inside one graph, stopping at matching primitives.
-    /// Multiple matches are returned so callers must explicitly reject ambiguity.
     pub fn downstream(&self, root: u32, source_port: u32, guid: Guid) -> Result<Vec<u32>> {
         let graph = self.behavior(root)?;
         let mut pending = vec![source_port];
@@ -232,7 +185,7 @@ impl<'a> Query<'a> {
                 continue;
             }
             for id in &graph.links {
-                let link = &self.resource.graph.links[id];
+                let link = &self.scene.graph.links[id];
                 if link.source_port != Some(port) {
                     continue;
                 }

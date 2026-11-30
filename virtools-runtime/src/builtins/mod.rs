@@ -14,26 +14,27 @@ mod text;
 mod transform;
 use crate::{
     Result,
-    behavior::{BlockContext, BlockResult, Dispatch},
+    behavior::{BlockContext, BlockResult},
     host::RuntimeContext,
 };
-use ballance_runtime::effect::Effect;
 
 pub(crate) fn execute(
     c: &mut BlockContext<'_>,
     r: &RuntimeContext<'_>,
     destroy: &mut Vec<u32>,
+    calculators: &mut calculator::Cache,
 ) -> Result<Option<BlockResult>> {
-    match c.dispatch() {
-        Dispatch::Native(Effect::ScaleableProximity)
-        | Dispatch::Legacy([0x2a2a63ca, 0x00826175], 0x10000) => {
+    match (
+        c.prototype().unwrap_or_default(),
+        c.version().unwrap_or_default(),
+    ) {
+        ([0x2a2a63ca, 0x00826175], 0x10000) => {
             return proximity::execute(c, r).map(Some);
         }
-        Dispatch::Native(Effect::Calculator)
-        | Dispatch::Legacy([0x4bc209b8, 0x5b3679b0], 0x10000 | 0x20000) => {
-            return calculator::execute(c, r).map(Some);
+        ([0x4bc209b8, 0x5b3679b0], 0x10000 | 0x20000) => {
+            return calculator::execute(c, r, calculators).map(Some);
         }
-        Dispatch::Native(Effect::TextDisplay) | Dispatch::Legacy(text::GUID, 0x10000 | 0x20000) => {
+        (text::GUID, 0x10000 | 0x20000) => {
             return text::execute(c, r).map(Some);
         }
         _ => {}
@@ -41,16 +42,7 @@ pub(crate) fn execute(
     if let Some(result) = input::execute(c, r)? {
         return Ok(Some(result));
     }
-    let particle_effect = match c.dispatch() {
-        Dispatch::Native(
-            Effect::PlanarParticleSystem
-            | Effect::PointParticleSystem
-            | Effect::SphericalParticleSystem
-            | Effect::TimedependentPointParticlesystem,
-        ) => true,
-        Dispatch::Legacy(guid, 0x10000) => particle(Some(guid)),
-        _ => false,
-    };
+    let particle_effect = c.version() == Some(0x10000) && particle(c.prototype());
     if particle_effect {
         return particles::execute(c, r).map(Some);
     }
@@ -80,7 +72,7 @@ pub(crate) fn lifecycle(
     c: &mut BlockContext<'_>,
     r: &RuntimeContext<'_>,
 ) -> Result<()> {
-    if c.behavior.prototype == Some([0x1f0b52bf, 0x4c3342dd])
+    if c.prototype() == Some([0x1f0b52bf, 0x4c3342dd])
         && matches!(
             event,
             crate::host::Lifecycle::Load | crate::host::Lifecycle::Reset
@@ -90,7 +82,7 @@ pub(crate) fn lifecycle(
         c.set_local(0, crate::assets::parameter::Value::integer(0))?;
     }
     use crate::host::Lifecycle;
-    if particle(c.behavior.prototype) {
+    if particle(c.prototype()) {
         let id = r.global(c.node)?;
         if matches!(
             event,
@@ -99,7 +91,7 @@ pub(crate) fn lifecycle(
             r.scene.borrow_mut().emitters.remove(&id);
         }
         if matches!(event, Lifecycle::Load | Lifecycle::Attach) {
-            match c.behavior.prototype {
+            match c.prototype() {
                 Some(particles::POINT_SYSTEM) => {
                     particles::create_point_mesh(&mut r.scene.borrow_mut(), r.resource)?;
                 }
@@ -132,7 +124,7 @@ pub(crate) fn lifecycle(
     if matches!(
         event,
         Lifecycle::Load | Lifecycle::Attach | Lifecycle::Reset | Lifecycle::Delete
-    ) && c.behavior.prototype == Some([0x36691920, 0x3b261630])
+    ) && c.prototype() == Some([0x36691920, 0x3b261630])
     {
         sky::reset(c, r)?;
     }
@@ -144,7 +136,7 @@ pub(crate) fn lifecycle(
             .borrow_mut()
             .render_bindings
             .remove(&(r.resource.into(), c.node));
-        if c.behavior.prototype == Some([0x7f0517c2, 0x52cc76bb]) {
+        if c.prototype() == Some([0x7f0517c2, 0x52cc76bb]) {
             let key = format!("simple_shadow:{}", r.global(c.node)?);
             let value = r.scene.borrow_mut().environment.remove(&key);
             if let Some(value) = value
@@ -154,7 +146,7 @@ pub(crate) fn lifecycle(
             }
         }
     }
-    if c.behavior.prototype == Some(text::GUID) {
+    if c.prototype() == Some(text::GUID) {
         text::lifecycle(event, c, r)?;
     }
     Ok(())

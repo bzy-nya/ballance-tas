@@ -10,7 +10,10 @@ pub(super) const POINT_SYSTEM: Guid = [0x506b40f7, 0x30852e46];
 pub(super) const PLANAR_SYSTEM: Guid = [0x49957bfe, 0x0ff27ffc];
 pub(super) const SPHERICAL_SYSTEM: Guid = [0x67c88f47, 0x8880721e];
 
-pub(super) fn create_point_mesh(scene: &mut crate::context::SceneContext, resource: &str) -> Result<()> {
+pub(super) fn create_point_mesh(
+    scene: &mut crate::context::SceneContext,
+    resource: &str,
+) -> Result<()> {
     // ParticleManager::CreateNewEmitter calls CreatePointMesh during Load
     // and Attach. The manager retains the first mesh (0x2508cf56–0x2508cf90).
     if scene.point_emitter_mesh.is_some() {
@@ -129,7 +132,7 @@ fn color(c: &BlockContext<'_>, slot: usize) -> Result<[f32; 4]> {
     })
 }
 pub(super) fn execute(c: &mut BlockContext<'_>, r: &RuntimeContext<'_>) -> Result<BlockResult> {
-    let mode = r.scene.borrow().particle_mode;
+    let mode = r.scene.borrow().particle_mode();
     if mode == ParticleMode::Skip {
         for slot in 0..c.behavior.input_ports.len() {
             if c.input_active(slot)? {
@@ -138,7 +141,7 @@ pub(super) fn execute(c: &mut BlockContext<'_>, r: &RuntimeContext<'_>) -> Resul
         }
         return Ok(BlockResult::Done);
     }
-    let time_point = c.behavior.prototype == Some([0x569d2cc2, 0x3bcb01b9]);
+    let time_point = c.prototype() == Some([0x569d2cc2, 0x3bcb01b9]);
     if mode == ParticleMode::Headless {
         execute_mode::<false>(c, r, time_point)
     } else {
@@ -299,7 +302,7 @@ fn execute_mode<const VISUAL: bool>(
                         if emitter.particle_count() >= maximum {
                             break;
                         }
-                        let shape = c.behavior.prototype.unwrap();
+                        let shape = c.prototype().unwrap();
                         let radial =
                             matches!(shape, [0x67c88f47, 0x8880721e] | [0x67c90f47, 0x1480721e]);
                         let mut local_position = match shape {
@@ -516,12 +519,7 @@ fn execute_mode<const VISUAL: bool>(
                 }
             } else if emitter.advance_headless_particles(dt) {
                 // These reads can evaluate and propagate lazy parameter operations.
-                for _ in emitter
-                    .headless_particles
-                    .iter()
-                    .rev()
-                    .filter(|particle| particle.animated_texture)
-                {
+                for _ in 0..emitter.animated_headless_particle_count() {
                     integer(c, 32)?;
                     integer(c, 33)?;
                 }

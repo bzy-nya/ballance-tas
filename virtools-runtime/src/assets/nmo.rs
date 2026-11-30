@@ -1,30 +1,6 @@
-//! Checked reader for Virtools v8 containers and v6/v7 state chunks. The CK2
-//! CKFile/CKStateChunk serialization code is the format reference. This module
-//! preserves unknown classes and identifiers; decoding a file does not execute it.
-
-use std::collections::BTreeSet;
-use std::io::Read;
-
+//! Decode original NMO and CMO container headers, object tables and compressed sections.
 use crate::{Error, Result};
-
 const MAX_BLOCK: usize = 256 * 1024 * 1024;
-
-#[derive(Debug, Clone)]
-pub struct Document {
-    pub engine_version: u32,
-    pub product_version: u32,
-    pub product_build: u32,
-    pub objects: Vec<Object>,
-    pub managers: Vec<Manager>,
-    pub dependencies: Vec<PluginDependency>,
-    pub attachments: Vec<Attachment>,
-}
-
-#[derive(Debug, Clone)]
-pub struct Attachment {
-    pub name: Vec<u8>,
-    pub bytes: Vec<u8>,
-}
 
 #[derive(Debug, Clone)]
 pub struct Object {
@@ -34,18 +10,6 @@ pub struct Object {
     /// Original bytes, without assuming UTF-8 for the legacy game encoding.
     pub name: Vec<u8>,
     pub chunk: Option<StateChunk>,
-}
-
-#[derive(Debug, Clone)]
-pub struct Manager {
-    pub guid: [u32; 2],
-    pub chunk: Option<StateChunk>,
-}
-
-#[derive(Debug, Clone)]
-pub struct PluginDependency {
-    pub category: u32,
-    pub guids: Vec<[u32; 2]>,
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +28,189 @@ pub struct StateChunk {
 pub struct Section<'a> {
     pub identifier: u32,
     pub data: &'a [u8],
+}
+
+impl StateChunk {
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut cursor = Cursor::new(bytes);
+        let packed = cursor.word()?;
+        let chunk_version = (packed >> 16) as u8;
+        if chunk_version != 6 && chunk_version != 7 {
+            return invalid("unsupported state chunk version");
+        }
+        let options = (packed >> 24) as u8;
+        if options & 0xe0 != 0 {
+            return invalid("unsupported state chunk options");
+        }
+        let words = cursor.count(4)?;
+        let data = cursor.take(words * 4)?.to_vec();
+        let object_id_locations = cursor.list(options & 1 != 0)?;
+        let subchunk_locations = cursor.list(options & 4 != 0)?;
+        let manager_locations = cursor.list(options & 2 != 0)?;
+        cursor.finish()?;
+        Ok(Self {
+            class_id: (packed >> 8) as u8,
+            data_version: packed as u8,
+            chunk_version,
+            options,
+            data,
+            object_id_locations,
+            subchunk_locations,
+            manager_locations,
+        })
+    }
+
+    /// Ordered identifier blocks. Rejects loops, backward links, truncated words
+    /// and overlapping blocks rather than guessing an object's layout.
+    pub fn sections(&self) -> Result<Vec<Section<'_>>> {
+        if self.data.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut result = Vec::new();
+        let mut position = 0;
+        loop {
+            let mut cursor = Cursor::new(&self.data[position..]);
+            let identifier = cursor.word()?;
+            let next = cursor
+                .size()?
+                .checked_mul(4)
+                .ok_or_else(|| Error("NMO section overflow".into()))?;
+            let end = if next == 0 { self.data.len() } else { next };
+            if end < position + 8 || end > self.data.len() {
+                return invalid("state chunk identifier link");
+            }
+            result.push(Section {
+                identifier,
+                data: &self.data[position + 8..end],
+            });
+            if next == 0 {
+                break;
+            }
+            position = next;
+        }
+        Ok(result)
+    }
+
+    pub fn section(&self, identifier: u32) -> Result<Option<&[u8]>> {
+        Ok(self
+            .sections()?
+            .into_iter()
+            .find(|s| s.identifier == identifier)
+            .map(|s| s.data))
+    }
+}
+
+pub struct Cursor<'a> {
+    pub(super) bytes: &'a [u8],
+    pub(super) position: usize,
+}
+
+impl<'a> Cursor<'a> {
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, position: 0 }
+    }
+    pub fn take(&mut self, size: usize) -> Result<&'a [u8]> {
+        let end = self
+            .position
+            .checked_add(size)
+            .ok_or_else(|| Error("NMO size overflow".into()))?;
+        let result = self
+            .bytes
+            .get(self.position..end)
+            .ok_or_else(|| Error(format!("truncated NMO block at byte {}", self.position)))?;
+        self.position = end;
+        Ok(result)
+    }
+    pub fn word(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(
+            self.take(4)?.try_into().expect("four bytes"),
+        ))
+    }
+    pub fn size(&mut self) -> Result<usize> {
+        let value = self.word()? as usize;
+        if value > MAX_BLOCK {
+            return invalid("block exceeds 256 MiB limit");
+        }
+        Ok(value)
+    }
+    pub fn count(&mut self, stride: usize) -> Result<usize> {
+        let count = self.size()?;
+        if count > MAX_BLOCK / stride {
+            return invalid("item count limit");
+        }
+        Ok(count)
+    }
+    pub fn list(&mut self, present: bool) -> Result<Vec<u32>> {
+        if !present {
+            return Ok(Vec::new());
+        }
+        let count = self.count(4)?;
+        let raw = self.take(count * 4)?;
+        Ok(raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| u32::from_le_bytes(*b))
+            .collect())
+    }
+    /// CK writes a byte length followed by DWORD-aligned data. Padding bytes
+    /// are uninitialized in some original files and must not be interpreted.
+    pub fn buffer(&mut self) -> Result<Vec<u8>> {
+        let length = self.size()?;
+        let bytes = self.take(length)?.to_vec();
+        self.take((4 - length % 4) % 4)?;
+        Ok(bytes)
+    }
+    pub fn string(&mut self) -> Result<Vec<u8>> {
+        let mut bytes = self.buffer()?;
+        if !bytes.is_empty() {
+            let end = bytes
+                .iter()
+                .position(|&b| b == 0)
+                .ok_or_else(|| Error("NMO string without terminator".into()))?;
+            bytes.truncate(end);
+        }
+        Ok(bytes)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.position == self.bytes.len()
+    }
+    pub fn finish(&self) -> Result<()> {
+        if self.position == self.bytes.len() {
+            Ok(())
+        } else {
+            invalid("unexpected trailing bytes")
+        }
+    }
+}
+use std::{collections::BTreeSet, io::Read};
+#[derive(Debug, Clone)]
+pub struct Document {
+    pub engine_version: u32,
+    pub product_version: u32,
+    pub product_build: u32,
+    pub objects: Vec<Object>,
+    pub managers: Vec<Manager>,
+    pub dependencies: Vec<PluginDependency>,
+    pub attachments: Vec<Attachment>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Attachment {
+    pub name: Vec<u8>,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Manager {
+    pub guid: [u32; 2],
+    pub chunk: Option<StateChunk>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PluginDependency {
+    pub category: u32,
+    pub guids: Vec<[u32; 2]>,
 }
 
 impl Document {
@@ -149,15 +296,15 @@ impl Document {
         let mut managers = Vec::new();
         for _ in 0..manager_count {
             let guid = [data.word()?, data.word()?];
-            let chunk = data.chunk()?;
+            let chunk = read_chunk(&mut data)?;
             managers.push(Manager { guid, chunk });
         }
         for object in &mut objects {
-            object.chunk = data.chunk()?;
+            object.chunk = read_chunk(&mut data)?;
         }
         data.finish()?;
         let mut attachments = Vec::new();
-        while input.position < input.bytes.len() {
+        while !input.is_empty() {
             let name_length = input.size()?;
             let name = input.take(name_length)?.to_vec();
             let size = input.size()?;
@@ -176,165 +323,6 @@ impl Document {
             dependencies,
             attachments,
         })
-    }
-}
-
-impl StateChunk {
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut cursor = Cursor::new(bytes);
-        let packed = cursor.word()?;
-        let chunk_version = (packed >> 16) as u8;
-        if chunk_version != 6 && chunk_version != 7 {
-            return invalid("unsupported state chunk version");
-        }
-        let options = (packed >> 24) as u8;
-        if options & 0xe0 != 0 {
-            return invalid("unsupported state chunk options");
-        }
-        let words = cursor.count(4)?;
-        let data = cursor.take(words * 4)?.to_vec();
-        let object_id_locations = cursor.list(options & 1 != 0)?;
-        let subchunk_locations = cursor.list(options & 4 != 0)?;
-        let manager_locations = cursor.list(options & 2 != 0)?;
-        cursor.finish()?;
-        Ok(Self {
-            class_id: (packed >> 8) as u8,
-            data_version: packed as u8,
-            chunk_version,
-            options,
-            data,
-            object_id_locations,
-            subchunk_locations,
-            manager_locations,
-        })
-    }
-
-    /// Ordered identifier blocks. Rejects loops, backward links, truncated words
-    /// and overlapping blocks rather than guessing an object's layout.
-    pub fn sections(&self) -> Result<Vec<Section<'_>>> {
-        if self.data.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut result = Vec::new();
-        let mut position = 0;
-        loop {
-            let mut cursor = Cursor::new(&self.data[position..]);
-            let identifier = cursor.word()?;
-            let next = cursor
-                .size()?
-                .checked_mul(4)
-                .ok_or_else(|| Error("NMO section overflow".into()))?;
-            let end = if next == 0 { self.data.len() } else { next };
-            if end < position + 8 || end > self.data.len() {
-                return invalid("state chunk identifier link");
-            }
-            result.push(Section {
-                identifier,
-                data: &self.data[position + 8..end],
-            });
-            if next == 0 {
-                break;
-            }
-            position = next;
-        }
-        Ok(result)
-    }
-
-    pub fn section(&self, identifier: u32) -> Result<Option<&[u8]>> {
-        Ok(self
-            .sections()?
-            .into_iter()
-            .find(|s| s.identifier == identifier)
-            .map(|s| s.data))
-    }
-}
-
-pub(super) struct Cursor<'a> {
-    pub(super) bytes: &'a [u8],
-    pub(super) position: usize,
-}
-
-impl<'a> Cursor<'a> {
-    pub(super) fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, position: 0 }
-    }
-    pub(super) fn take(&mut self, size: usize) -> Result<&'a [u8]> {
-        let end = self
-            .position
-            .checked_add(size)
-            .ok_or_else(|| Error("NMO size overflow".into()))?;
-        let result = self
-            .bytes
-            .get(self.position..end)
-            .ok_or_else(|| Error(format!("truncated NMO block at byte {}", self.position)))?;
-        self.position = end;
-        Ok(result)
-    }
-    pub(super) fn word(&mut self) -> Result<u32> {
-        Ok(u32::from_le_bytes(
-            self.take(4)?.try_into().expect("four bytes"),
-        ))
-    }
-    pub(super) fn size(&mut self) -> Result<usize> {
-        let value = self.word()? as usize;
-        if value > MAX_BLOCK {
-            return invalid("block exceeds 256 MiB limit");
-        }
-        Ok(value)
-    }
-    pub(super) fn count(&mut self, stride: usize) -> Result<usize> {
-        let count = self.size()?;
-        if count > MAX_BLOCK / stride {
-            return invalid("item count limit");
-        }
-        Ok(count)
-    }
-    pub(super) fn list(&mut self, present: bool) -> Result<Vec<u32>> {
-        if !present {
-            return Ok(Vec::new());
-        }
-        let count = self.count(4)?;
-        let raw = self.take(count * 4)?;
-        Ok(raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| u32::from_le_bytes(*b))
-            .collect())
-    }
-    /// CK writes a byte length followed by DWORD-aligned data. Padding bytes
-    /// are uninitialized in some original files and must not be interpreted.
-    pub(super) fn buffer(&mut self) -> Result<Vec<u8>> {
-        let length = self.size()?;
-        let bytes = self.take(length)?.to_vec();
-        self.take((4 - length % 4) % 4)?;
-        Ok(bytes)
-    }
-    pub(super) fn string(&mut self) -> Result<Vec<u8>> {
-        let mut bytes = self.buffer()?;
-        if !bytes.is_empty() {
-            let end = bytes
-                .iter()
-                .position(|&b| b == 0)
-                .ok_or_else(|| Error("NMO string without terminator".into()))?;
-            bytes.truncate(end);
-        }
-        Ok(bytes)
-    }
-    fn chunk(&mut self) -> Result<Option<StateChunk>> {
-        let size = self.size()?;
-        if size == 0 {
-            Ok(None)
-        } else {
-            StateChunk::decode(self.take(size)?).map(Some)
-        }
-    }
-    pub(super) fn finish(&self) -> Result<()> {
-        if self.position == self.bytes.len() {
-            Ok(())
-        } else {
-            invalid("unexpected trailing bytes")
-        }
     }
 }
 
@@ -375,4 +363,13 @@ fn adler(previous: u32, bytes: &[u8]) -> u32 {
 
 fn invalid<T>(reason: &str) -> Result<T> {
     Err(Error(format!("invalid NMO: {reason}")))
+}
+
+fn read_chunk(data: &mut Cursor<'_>) -> Result<Option<StateChunk>> {
+    let size = data.size()?;
+    if size == 0 {
+        Ok(None)
+    } else {
+        StateChunk::decode(data.take(size)?).map(Some)
+    }
 }

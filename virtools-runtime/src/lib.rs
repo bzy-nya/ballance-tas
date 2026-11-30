@@ -1,73 +1,55 @@
-//! Headless, host-independent execution of authored Virtools resources.
-//!
-//! The host supplies input, physical simulation and unsupported building
-//! blocks. This crate contains no Ballance/TAS, renderer or physical solver.
-//! The current executor is a supported subset, not a complete Virtools engine.
-
+//! Original Virtools behavior graph runtime.
 pub mod assets;
 pub mod behavior;
 mod builtins;
-pub mod context;
-pub mod database;
 pub mod host;
-pub mod media;
-pub mod operation;
-pub mod parameters;
-pub mod particles;
-#[cfg(feature = "runtime-profile")]
-pub mod profiling;
 pub mod query;
 pub mod session;
-mod slots;
-pub mod system;
-pub mod table;
-pub mod timing;
-pub mod value;
 
-use std::fmt;
+#[cfg(feature = "runtime-profile")]
+pub use ballance_host::profiling;
+pub use ballance_host::{
+    Error, FrameInput, Result,
+    scene::{
+        self as context, database, media, parameters, particles, system, table, timing, value,
+    },
+};
+use ballance_host::binding as effect;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Error(pub String);
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for Error {}
-
-pub type Result<T> = std::result::Result<T, Error>;
-
-/// Input sampled once before a graph frame. The host preserves its native
-/// frame duration and keyboard semantics; this trait does not synthesize edges.
-pub trait FrameInput {
-    fn delta_millis(&self) -> f32;
-    fn key_held(&self, scan_code: u8) -> bool;
-    fn held_keys(&self) -> [u64; 4] {
-        let mut held = [0; 4];
-        for code in 0..=u8::MAX {
-            if self.key_held(code) {
-                held[usize::from(code / 64)] |= 1 << (code % 64);
-            }
+/// Original operation IDs can be evaluated against the same live scene as building blocks.
+pub mod operation {
+    use super::{
+        Result,
+        assets::parameter::{Guid, Value},
+    };
+    pub use ballance_host::scene::operation::{
+        Calculation, Expression, Operator, evaluate_operator,
+    };
+    pub trait Environment: ballance_host::scene::operation::Environment {
+        fn operation(
+            &self,
+            guid: Guid,
+            a: &Value,
+            b: &Value,
+            target: Guid,
+        ) -> Result<Option<Value>> {
+            self.evaluate_operator(crate::assets::operation::operator(guid), a, b, target)
         }
-        held
     }
-    fn mouse_button(&self, _button: usize) -> bool {
-        false
-    }
-    fn mouse_absolute(&self) -> Option<[f32; 2]> {
-        None
-    }
-    fn mouse_relative(&self) -> [f32; 3] {
-        [0.0; 3]
-    }
-
-    fn validate(&self) -> Result<()> {
-        let dt = self.delta_millis();
-        if !dt.is_finite() || dt < 0.0 {
-            return Err(Error("invalid graph frame duration".into()));
-        }
-        Ok(())
+    impl<T: ballance_host::scene::operation::Environment + ?Sized> Environment for T {}
+    pub fn evaluate(
+        guid: Guid,
+        a: &Value,
+        b: &Value,
+        target: Guid,
+        environment: Option<&dyn ballance_host::scene::operation::Environment>,
+    ) -> Result<Option<Value>> {
+        evaluate_operator(
+            crate::assets::operation::operator(guid),
+            a,
+            b,
+            target,
+            environment,
+        )
     }
 }

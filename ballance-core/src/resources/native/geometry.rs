@@ -1,7 +1,7 @@
 //! Lossless fixed-width geometry records for native packs.
 use crate::{Error, Result};
+use ballance_host::assets::geometry::Mesh;
 use std::io::Write;
-use virtools_runtime::assets::geometry::Mesh;
 
 pub(crate) struct Writer<W>(pub W);
 

@@ -1,17 +1,18 @@
-use crate::behavior::Dispatch;
 use crate::{
     Error, Result,
     assets::parameter::*,
     behavior::{BlockContext, BlockResult},
     host::RuntimeContext,
 };
-use ballance_runtime::effect::Effect;
 pub(super) fn execute(
     c: &mut BlockContext<'_>,
     r: &RuntimeContext<'_>,
 ) -> Result<Option<BlockResult>> {
-    match c.dispatch() {
-        Dispatch::Native(Effect::Counter) | Dispatch::Legacy([0x750f20fc, 0x3741186d], 0x10000) => {
+    match (
+        c.prototype().unwrap_or_default(),
+        c.version().unwrap_or_default(),
+    ) {
+        ([0x750f20fc, 0x3741186d], 0x10000) => {
             let mut start = c.input_value(0)?.as_int()?;
             let min = c.input_value(1)?.as_int()?;
             let max = c.input_value(2)?.as_int()?;
@@ -51,8 +52,7 @@ pub(super) fn execute(
             c.set_local(0, Value::integer(count))?;
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::LoadString)
-        | Dispatch::Legacy([0x391555d6, 0x42f2500e], 0x10000) => {
+        ([0x391555d6, 0x42f2500e], 0x10000) => {
             c.consume_input(0)?;
             let file = c.input_value(0)?.string()?.to_vec();
             let bytes = r.scene.borrow().system.file(&file);
@@ -75,8 +75,7 @@ pub(super) fn execute(
             }
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::PerSecond)
-        | Dispatch::Legacy([0x448e54ce, 0x75a655c5], 0x10000) => {
+        ([0x448e54ce, 0x75a655c5], 0x10000) => {
             let delta = c.input.delta_millis() * 0.001;
             for slot in 0..c.behavior.output_parameters.len() {
                 if let Some(input) = c.optional_input_value(slot)? {
@@ -96,8 +95,7 @@ pub(super) fn execute(
         }
         // TT_SplitString uses the same nonempty substring walk as Split String
         // (retail TT_Toolbox_RT 0x10012220); its GUID is a separate prototype.
-        Dispatch::Native(Effect::ScanString | Effect::SplitString)
-        | Dispatch::Legacy([0x4afa2f11, 0x034872e2] | [0x5ae74e2f, 0x799c49b5], 0x10000) => {
+        ([0x4afa2f11, 0x034872e2] | [0x5ae74e2f, 0x799c49b5], 0x10000) => {
             c.consume_input(0)?;
             c.activate_output(0)?;
             let Some(text) = c.optional_input_value(0)? else {
@@ -144,8 +142,7 @@ pub(super) fn execute(
             c.set_output(0, Value::word(c.output_value(0)?.guid, elements as u32))?;
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::ObjectsWithAttributeIterator)
-        | Dispatch::Legacy([0x6bc1494c, 0x0c816ad3], 0x10000) => {
+        ([0x6bc1494c, 0x0c816ad3], 0x10000) => {
             let value = c.input_value(0)?;
             let index = match value.stored {
                 StoredValue::Manager { index, .. } => index,
@@ -198,7 +195,7 @@ pub(super) fn execute(
             }
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::Timer) | Dispatch::Legacy([0x6ac67901, 0x7d2a6059], 0x10000) => {
+        ([0x6ac67901, 0x7d2a6059], 0x10000) => {
             let mut scene = r.scene.borrow_mut();
             let timer = &mut scene.toolbox_timer;
             if c.input_active(0)? {
@@ -231,9 +228,8 @@ pub(super) fn execute(
             c.set_output(0, Value::real(c.output_value(0)?.guid, elapsed))?;
             return Ok(Some(BlockResult::ActivateNextFrame));
         }
-        Dispatch::Native(Effect::StreamingEvent)
-        | Dispatch::Legacy([0x1f0b52bf, 0x4c3342dd], 0x10000 | 0x20000) => {
-            let modern = c.behavior.version == Some(0x20000);
+        ([0x1f0b52bf, 0x4c3342dd], 0x10000 | 0x20000) => {
+            let modern = c.version() == Some(0x20000);
             let mut previous = if modern {
                 c.local_value(0)?.as_word()?
             } else {
@@ -268,10 +264,9 @@ pub(super) fn execute(
             }
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::TimerA2A5)
-        | Dispatch::Legacy([0xa2a5a63a, 0xe4e7e8e5], 0x10000..=0x10005) => {
+        ([0xa2a5a63a, 0xe4e7e8e5], 0x10000..=0x10005) => {
             let duration = c.input_value(0)?;
-            let old = c.behavior.version.unwrap_or(0) < 0x10005 && duration.guid == INT;
+            let old = c.version().unwrap_or(0) < 0x10005 && duration.guid == INT;
             let reset = c.input_active(0)?;
             c.consume_input(if reset { 0 } else { 1 })?;
             let (elapsed, delta, done) = if old {
@@ -306,8 +301,7 @@ pub(super) fn execute(
             c.activate_output(usize::from(!done))?;
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::RandomSwitch)
-        | Dispatch::Legacy([0x79d72fde, 0x2e9d0912], 0x10000) => {
+        ([0x79d72fde, 0x2e9d0912], 0x10000) => {
             c.consume_input(0)?;
             let forbid = c
                 .optional_local_value(0)?
@@ -350,8 +344,7 @@ pub(super) fn execute(
             }
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::HasAttribute)
-        | Dispatch::Legacy([0x25b54079, 0x6ff90545], 0x10000) => {
+        ([0x25b54079, 0x6ff90545], 0x10000) => {
             c.consume_input(0)?;
             let target = r.target(c)?;
             let value = c.input_value(0)?;
@@ -391,10 +384,7 @@ pub(super) fn execute(
             }
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::SetAttribute)
-        | Dispatch::Native(Effect::RemoveAttribute)
-        | Dispatch::Legacy([0x6b6340c4, 0x61e94a41], 0x10000)
-        | Dispatch::Legacy([0x373040f2, 0x05e01b34], 0x10000) => {
+        ([0x6b6340c4, 0x61e94a41], 0x10000) | ([0x373040f2, 0x05e01b34], 0x10000) => {
             c.consume_input(0)?;
             c.activate_output(0)?;
             let Some(target) = r.target(c)? else {
@@ -416,9 +406,11 @@ pub(super) fn execute(
                 .flatten();
             if let Some(kind) = kind {
                 if matches!(
-                    c.dispatch(),
-                    Dispatch::Native(Effect::RemoveAttribute)
-                        | Dispatch::Legacy([0x6b6340c4, 0x61e94a41], 0x10000)
+                    (
+                        c.prototype().unwrap_or_default(),
+                        c.version().unwrap_or_default()
+                    ),
+                    ([0x6b6340c4, 0x61e94a41], 0x10000)
                 ) {
                     r.scene
                         .borrow_mut()
@@ -461,8 +453,7 @@ pub(super) fn execute(
             }
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::SetComponent)
-        | Dispatch::Legacy([0x6e800755, 0x57b64acb], 0x10000 | 0x20000) => {
+        ([0x6e800755, 0x57b64acb], 0x10000 | 0x20000) => {
             for output in 0..c.behavior.output_parameters.len() {
                 let guid = c.output_value(output)?.guid;
                 let value = if matches!(guid, VECTOR | VECTOR2 | COLOR | EULER) {
@@ -514,7 +505,7 @@ pub(super) fn execute(
             c.activate_output(0)?;
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::Random) | Dispatch::Legacy([0x0c622386, 0x1c3054f7], 0x10000) => {
+        ([0x0c622386, 0x1c3054f7], 0x10000) => {
             c.consume_input(0)?;
             c.activate_output(0)?;
             let guid = c.output_value(0)?.guid;
@@ -560,9 +551,8 @@ pub(super) fn execute(
             c.set_output(0, value)?;
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::CreateString)
-        | Dispatch::Legacy([0x4bcd2f9d, 0x382652e2], 0x10000 | 0x20000) => {
-            if c.behavior.version == Some(0x10000) {
+        ([0x4bcd2f9d, 0x382652e2], 0x10000 | 0x20000) => {
+            if c.version() == Some(0x10000) {
                 c.activate_output(0)?;
             }
             if c.input_active(2)? {
@@ -622,14 +612,10 @@ pub(super) fn execute(
             c.set_output(0, Value::text(buffer))?;
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::BezierProgression | Effect::LinearProgression)
-        | Dispatch::Legacy(
-            [0xfff45680, 0xaa512a39] | [0x6bb8699a, 0x29fb6a4b],
-            0x10000..=0x10005,
-        ) => {
-            let guid = c.behavior.prototype.unwrap();
+        ([0xfff45680, 0xaa512a39] | [0x6bb8699a, 0x29fb6a4b], 0x10000..=0x10005) => {
+            let guid = c.prototype().unwrap();
             let curve = if guid[0] == 0x6bb8699a {
-                Some(crate::assets::curve::Curve::decode(&c.input_value(3)?)?)
+                Some(c.input_value(3)?.into_curve()?)
             } else {
                 None
             };
@@ -694,8 +680,7 @@ pub(super) fn execute(
             c.activate_output(usize::from(current <= maximum))?;
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::Interpolator)
-        | Dispatch::Legacy([0x35503950, 0x2dde7a65], 0x10000) => {
+        ([0x35503950, 0x2dde7a65], 0x10000) => {
             let a = c.input_value(0)?;
             let b = c.input_value(1)?;
             let t = f32::from_bits(c.input_value(2)?.as_word()?);
@@ -739,9 +724,8 @@ pub(super) fn execute(
             };
             c.set_output(0, value)?;
         }
-        Dispatch::Native(Effect::CollectionIterator | Effect::GroupIterator)
-        | Dispatch::Legacy([0x6050252f, 0x3aa82d40] | [0x419602ec, 0x7822779e], 0x10000) => {
-            let guid = c.behavior.prototype.unwrap();
+        ([0x6050252f, 0x3aa82d40] | [0x419602ec, 0x7822779e], 0x10000) => {
+            let guid = c.prototype().unwrap();
             let Some(value) = c.optional_input_value(0)? else {
                 c.activate_output(0)?;
                 return Ok(Some(BlockResult::Done));
@@ -796,8 +780,7 @@ pub(super) fn execute(
             }
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::GetSubString)
-        | Dispatch::Legacy([0x10b16051, 0x26173b39], 0x10000) => {
+        ([0x10b16051, 0x26173b39], 0x10000) => {
             c.consume_input(0)?;
             c.activate_output(0)?;
             if let Some(value) = c.optional_input_value(0)? {
@@ -823,13 +806,13 @@ pub(super) fn execute(
             }
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::DebugOn) | Dispatch::Legacy([0x3d00718f, 0x2c8b33a2], 0x10000) => {
+        ([0x3d00718f, 0x2c8b33a2], 0x10000) => {
             r.scene
                 .borrow_mut()
                 .environment
                 .insert("debug_enabled".into(), Value::truth(true));
         }
-        Dispatch::Native(Effect::Debug) | Dispatch::Legacy([0x4a446c43, 0x66fa2375], 0x10000) => {
+        ([0x4a446c43, 0x66fa2375], 0x10000) => {
             let enabled = c.input_value(3)?.as_word()? != 0;
             let debug = r
                 .scene
@@ -852,8 +835,7 @@ pub(super) fn execute(
             c.activate_output(0)?;
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::SwitchOnParameter)
-        | Dispatch::Legacy([0x4c42aace, 0x1da45635], 0x10000) => {
+        ([0x4c42aace, 0x1da45635], 0x10000) => {
             let value = c.input_value(0)?;
             let epsilon = c
                 .optional_local_value(0)?
@@ -888,8 +870,7 @@ pub(super) fn execute(
             c.activate_output(out)?;
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::AddToGroup)
-        | Dispatch::Legacy([0x00024125, 0x785420ab], 0x10000) => {
+        ([0x00024125, 0x785420ab], 0x10000) => {
             let target = r.target(c)?;
             let group = c
                 .input_value(0)?
@@ -899,8 +880,7 @@ pub(super) fn execute(
                 r.scene.borrow_mut().insert_group_member(group, target)?;
             }
         }
-        Dispatch::Native(Effect::FillGroupByClass)
-        | Dispatch::Legacy([0x4445257b, 0x70016c57], 0x10000) => {
+        ([0x4445257b, 0x70016c57], 0x10000) => {
             let group = r
                 .target(c)?
                 .ok_or_else(|| Error("null Fill Group target".into()))?;

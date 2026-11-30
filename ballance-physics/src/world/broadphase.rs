@@ -1,5 +1,5 @@
 //! Persistent object spheres used by the long-range collision delegator.
-use super::{Body, math::*, mindist::HullClock};
+use super::{Body, BodyMap, FastMap, math::*, mindist::HullClock};
 use crate::numerics::{add as wide_add, mul, sub as wide_sub, load, store_double, store_single};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,7 +14,7 @@ struct Proxy {
     key: f32,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct ProxyStamp {
     time: u64,
     position: [u64; 3],
@@ -25,7 +25,7 @@ struct ProxyStamp {
 }
 #[derive(Default)]
 pub(super) struct Broadphase {
-    proxies: BTreeMap<u32, Proxy>,
+    proxies: FastMap<u32, Proxy>,
     pairs: BTreeMap<(u32, u32), Pair>,
     neighbors: BTreeMap<u32, BTreeSet<u32>>,
     spheres: BTreeSet<u32>,
@@ -36,6 +36,7 @@ pub(super) struct Broadphase {
     revivals: Vec<u32>,
     removed_overlaps: Vec<(u32, u32)>,
 }
+#[derive(Clone)]
 struct Pair {
     owner: u32,
     revived_at: Option<f64>,
@@ -78,6 +79,69 @@ fn range(body: &Body, psi: f64, speed: f64) -> f64 {
     store_double(distance)
 }
 impl Broadphase {
+    pub(super) fn restore_from(&mut self, source: &Self) {
+        let same_len = self.proxies.len() == source.proxies.len();
+        let mut matched = 0usize;
+        if !same_len {
+            self.proxies.retain(|id, _| source.proxies.contains_key(id));
+        }
+        for (&id, src) in &source.proxies {
+            if let Some(dst) = self.proxies.get_mut(&id) {
+                matched += 1;
+                let src_hull = src.hull_event.load(Ordering::Relaxed);
+                let dst_hull = dst.hull_event.get_mut();
+                dst.clock = src.clock.clone();
+                *dst_hull = src_hull;
+                if dst.stamp != src.stamp {
+                    dst.stamp = src.stamp.clone();
+                }
+                dst.sleeping = src.sleeping;
+                dst.center = src.center;
+                dst.radius = src.radius;
+                dst.key = src.key;
+            } else {
+                self.proxies.insert(id, src.clone());
+            }
+        }
+        if same_len && matched != source.proxies.len() {
+            self.proxies.retain(|id, _| source.proxies.contains_key(id));
+        }
+        if !self.pairs.is_empty() || !source.pairs.is_empty() {
+            self.pairs.clone_from(&source.pairs);
+        }
+        if !self.neighbors.is_empty() || !source.neighbors.is_empty() {
+            self.neighbors.retain(|id, _| source.neighbors.contains_key(id));
+            for (&id, src_set) in &source.neighbors {
+                if let Some(dst_set) = self.neighbors.get_mut(&id) {
+                    if dst_set != src_set {
+                        dst_set.clone_from(src_set);
+                    }
+                } else {
+                    self.neighbors.insert(id, src_set.clone());
+                }
+            }
+        }
+        if (!self.spheres.is_empty() || !source.spheres.is_empty())
+            && self.spheres != source.spheres
+        {
+            self.spheres.clone_from(&source.spheres);
+        }
+        if self.active_pairs != source.active_pairs {
+            self.active_pairs.clone_from(&source.active_pairs);
+        }
+        self.pairs_changed = source.pairs_changed;
+        *self.hull_events.get_mut() = source.hull_events.load(Ordering::Relaxed);
+        if !self.pending_enable.is_empty() || !source.pending_enable.is_empty() {
+            self.pending_enable.clone_from(&source.pending_enable);
+        }
+        if !self.revivals.is_empty() || !source.revivals.is_empty() {
+            self.revivals.clone_from(&source.revivals);
+        }
+        if !self.removed_overlaps.is_empty() || !source.removed_overlaps.is_empty() {
+            self.removed_overlaps.clone_from(&source.removed_overlaps);
+        }
+    }
+
     pub fn pairs(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
         self.pairs.keys().copied()
     }
@@ -144,7 +208,7 @@ impl Broadphase {
     pub fn queue_enable(&mut self, id: u32) {
         self.pending_enable.insert(id);
     }
-    fn recheck(&mut self, id: u32, bodies: &BTreeMap<u32, Body>, psi: f64, speed: f64, revived_at: Option<f64>) {
+    fn recheck(&mut self, id: u32, bodies: &BodyMap, psi: f64, speed: f64, revived_at: Option<f64>) {
         let body = &bodies[&id];
         let proxy = self.proxies.get_mut(&id).unwrap();
         let distance = range(body, psi, speed);
@@ -196,7 +260,7 @@ impl Broadphase {
             self.neighbors.insert(id, overlaps);
         }
     }
-    pub fn prepare(&mut self, bodies: &BTreeMap<u32, Body>, now: f64, psi: f64, horizon: f64) {
+    pub fn prepare(&mut self, bodies: &BodyMap, now: f64, psi: f64, horizon: f64) {
         let revivals = std::mem::take(&mut self.revivals);
         for id in std::mem::take(&mut self.pending_enable) {
             let b = &bodies[&id];
@@ -364,5 +428,36 @@ mod tests {
         broadphase.finish(first_dispatch);
         assert_eq!(broadphase.proxies[&1].clock.progress(), 0.);
         assert_eq!(broadphase.proxies[&1].key, 1. - before);
+    }
+}
+
+impl Clone for Proxy {
+    fn clone(&self) -> Self {
+        Self {
+            clock: self.clock.clone(),
+            hull_event: AtomicBool::new(self.hull_event.load(Ordering::Relaxed)),
+            stamp: self.stamp.clone(),
+            sleeping: self.sleeping,
+            center: self.center,
+            radius: self.radius,
+            key: self.key,
+        }
+    }
+}
+
+impl Clone for Broadphase {
+    fn clone(&self) -> Self {
+        Self {
+            proxies: self.proxies.clone(),
+            pairs: self.pairs.clone(),
+            neighbors: self.neighbors.clone(),
+            spheres: self.spheres.clone(),
+            active_pairs: self.active_pairs.clone(),
+            pairs_changed: self.pairs_changed,
+            hull_events: AtomicBool::new(self.hull_events.load(Ordering::Relaxed)),
+            pending_enable: self.pending_enable.clone(),
+            revivals: self.revivals.clone(),
+            removed_overlaps: self.removed_overlaps.clone(),
+        }
     }
 }

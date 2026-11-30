@@ -1,5 +1,5 @@
-//! Legacy block contracts for the shared scene host.
-use ballance_runtime::effect::Effect;
+//! Original prototype and version pairs for host calls and offline compilation.
+use crate::effect::Effect;
 
 macro_rules! contracts {
     ($($name:ident => ($first:expr, $second:expr, $version:expr),)+) => {
@@ -7,7 +7,14 @@ macro_rules! contracts {
             $((Effect::$name, [$first, $second], $version),)+
         ];
 
-        pub(super) fn contract(effect: Effect) -> ([u32; 2], u32) {
+        pub fn identify(guid: [u32; 2], version: u32) -> Option<Effect> {
+            match (guid, version) {
+                $(([$first, $second], $version) => Some(Effect::$name),)+
+                _ => None,
+            }
+        }
+
+        pub const fn contract(effect: Effect) -> ([u32; 2], u32) {
             match effect {
                 $(Effect::$name => ([$first, $second], $version),)+
             }
@@ -206,3 +213,5 @@ contracts! {
     WaitMessage => (0x4587ffee, 0x4587ffdd, 0x10000),
     WavePlayer => (0x5bde0e45, 0x2e2107d5, 0x10000),
 }
+
+pub const PLAY_MINION: ([u32; 2], u32) = contract(Effect::PlaySoundInstance);

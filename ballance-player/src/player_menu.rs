@@ -19,7 +19,7 @@ pub trait PlayerMenu {
     fn reopen(&mut self);
 }
 
-#[cfg_attr(not(any(feature = "ballance-runtime", test)), allow(dead_code))]
+#[cfg_attr(not(feature = "ballance-runtime"), allow(dead_code))]
 pub enum PlayerMenuClick {
     Forward,
     Consume,
@@ -36,7 +36,7 @@ impl PlayerApp {
             return false;
         };
         let action = {
-            let shared = game.simulation.session().scene();
+            let shared = game.simulation.runtime_state().scene();
             let scene = shared.borrow();
             let Some(object) = scene
                 .pick_2d(point)
@@ -107,7 +107,7 @@ impl PlayerApp {
     fn restore_desktop_picker(&mut self, g: &mut Gui) {
         let Some(game) = &mut self.game else { return };
         let sim = &mut game.simulation;
-        let scene = sim.session().scene();
+        let scene = sim.runtime_state().scene();
         let script = scene.borrow().find("Menu", b"Menu_Start", 8);
         if let Err(error) = script.and_then(|script| sim.set_script_active(script, true, true)) {
             g.error = Some(error.to_string());
@@ -128,12 +128,12 @@ mod tests {
         egui,
     };
     use ballance_client::player::{NoReplay, Player};
-    use ballance_core::{Result, resources::ResourcePack, runtime::GameplayRuntime};
-    use std::{
-        cell::{Cell, RefCell},
-        fs,
-        rc::Rc,
-        thread,
+    use ballance_core::{Result, runtime::GameplayRuntime};
+    use std::{cell::RefCell, rc::Rc, thread};
+    #[cfg(feature = "ballance-runtime")]
+    use {
+        ballance_core::resources::ResourcePack,
+        std::{cell::Cell, fs},
     };
 
     struct TestFrontend(Rc<RefCell<PlayerApp>>);
@@ -152,8 +152,10 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ballance-runtime")]
     struct TestMenu(Rc<Cell<&'static str>>);
 
+    #[cfg(feature = "ballance-runtime")]
     impl PlayerMenu for TestMenu {
         fn scene_ready(&mut self) {
             if self.0.get() == "opening" {
@@ -170,7 +172,7 @@ mod tests {
                     self.0.set("select");
                     PlayerMenuClick::Forward
                 }
-                b"M_Start_But_01" if ResourcePack::has_rule_assets(assets, 1) => {
+                b"M_Start_But_01" if ResourcePack::has_native_level(assets, 1) => {
                     PlayerMenuClick::Forward
                 }
                 b"M_Start_But_01" => PlayerMenuClick::MissingLevel(1),
@@ -179,7 +181,7 @@ mod tests {
         }
 
         fn select_level(&mut self, level: u8, assets: &Path) -> PlayerMenuClick {
-            if ResourcePack::has_rule_assets(assets, level) {
+            if ResourcePack::has_native_level(assets, level) {
                 self.0.set("loading");
                 PlayerMenuClick::LoadLevel(level)
             } else {
@@ -341,6 +343,7 @@ mod tests {
 
     #[test]
     fn graphics_sync_changes_the_desktop_on_ok_and_fills_the_selected_button() {
+        #[cfg(feature = "virtools")]
         check_graphics_sync(GameplayRuntime::Virtools, None);
         #[cfg(feature = "ballance-runtime")]
         check_graphics_sync(
@@ -484,6 +487,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "virtools")]
     #[test]
     fn virtools_desktop_starts_a_level_and_samples_live_input() {
         let (mut app, frontend) = desktop_app(Options::default(), GameplayRuntime::Virtools, None);
@@ -510,6 +514,7 @@ mod tests {
         assert_live_keyboard(&mut app);
     }
 
+    #[cfg(feature = "ballance-runtime")]
     #[test]
     fn rules_desktop_starts_a_level_and_samples_live_input() {
         let status = Rc::new(Cell::new("opening"));
@@ -530,6 +535,7 @@ mod tests {
         assert_live_keyboard(&mut app);
     }
 
+    #[cfg(feature = "ballance-runtime")]
     #[test]
     fn authored_menu_opens_without_any_level_package_and_loads_level_one_only_after_selection() {
         let workspace = Options::default().assets;
@@ -562,7 +568,7 @@ mod tests {
             assert!(game.pack.resource("Level_01").is_err());
             assert!(
                 game.simulation
-                    .session()
+                    .runtime_state()
                     .scene()
                     .borrow()
                     .resources
@@ -597,14 +603,12 @@ mod tests {
         });
 
         fs::create_dir(root.join("runtime")).unwrap();
-        for entry in fs::read_dir(workspace.join("runtime")).unwrap() {
-            let entry = entry.unwrap();
-            let path = entry.path();
-            if path.extension().is_some_and(|ext| ext == "pack")
-                || entry.file_name() == "Level_01.rules.json"
-            {
-                fs::copy(&path, root.join("runtime").join(entry.file_name())).unwrap();
-            }
+        for name in ["Level_01.pack", "shared.pack"] {
+            fs::copy(
+                workspace.join("runtime").join(name),
+                root.join("runtime").join(name),
+            )
+            .unwrap();
         }
         assert!(frontend.borrow().game.as_ref().unwrap().entry == Entry::Menu);
         click_window(&mut app, b"M_Start_But_01");
@@ -612,10 +616,15 @@ mod tests {
         until(&mut app, "Rules level gameplay", |_| status.get() == "game");
         let state = frontend.borrow();
         let game = state.game.as_ref().unwrap();
-        let scene = game.simulation.session().scene();
+        let scene = game.simulation.runtime_state().scene();
         let scene = scene.borrow();
         assert!(scene.resources.contains_key("Level_01"));
         assert!(!scene.resources.contains_key("Intro"));
         assert!(!scene.resources.contains_key("MenuLevel"));
+
+        // Another load must check this installation even while the first game owns the catalog.
+        fs::write(root.join("runtime/shared.pack"), b"different catalog").unwrap();
+        let error = ResourcePack::load_native_level(root, 1).err().unwrap();
+        assert!(error.0.contains("hash does not match") && error.0.contains("shared.pack"));
     }
 }

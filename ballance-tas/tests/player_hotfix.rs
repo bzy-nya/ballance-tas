@@ -8,9 +8,9 @@ fn player_skip_opening_changes_only_the_two_authored_destinations() {
     let original =
         ResourcePack::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets")).unwrap();
     let mut prepared = original.clone();
-    let before = original.resource("base").unwrap();
+    let before = original.original_resource("base").unwrap();
     skip_opening(&mut prepared).unwrap();
-    let after = prepared.resource("base").unwrap();
+    let after = prepared.original_resource("base").unwrap();
     let q = Query::new(&after);
     let root = q.script(b"Default Level").unwrap();
     let node = |name: &[u8]| {
@@ -54,5 +54,8 @@ fn player_skip_opening_changes_only_the_two_authored_destinations() {
         assert_eq!(link.current_delay, next.current_delay);
     }
     assert_eq!(before.graph.behaviors, after.graph.behaviors);
-    assert_eq!(before.graph, original.resource("base").unwrap().graph);
+    assert_eq!(
+        before.graph,
+        original.original_resource("base").unwrap().graph
+    );
 }

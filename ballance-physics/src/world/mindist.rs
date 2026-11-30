@@ -134,6 +134,7 @@ impl PartialEq for HullListener {
 }
 impl Eq for HullListener {}
 
+#[derive(Clone)]
 pub(super) struct Lifecycle<T = Triangle> {
     clocks: [HullClock; 2],
     parent: Option<[f32; 2]>,
@@ -162,6 +163,7 @@ impl<T> Default for Lifecycle<T> {
         }
     }
 }
+#[derive(Clone)]
 struct Entry<T> {
     geometry: T,
     hull: Option<[f32; 2]>,
@@ -171,6 +173,7 @@ struct Entry<T> {
     invalid_at: Option<f64>,
 }
 
+#[derive(Clone)]
 struct ExactRefresh {
     triangle: Triangle,
     order: u64,
@@ -205,6 +208,7 @@ impl QueryOrigin {
         matches!(self, Self::New | Self::Revival)
     }
 }
+#[derive(Clone)]
 struct Halfspace {
     normal: V,
     projection: f32,
@@ -643,9 +647,9 @@ impl Lifecycle<Triangle> {
             Some(&world.broadphase),
             |triangle, origin| {
                 if origin.is_new() {
-                    polyhedron::forget(world, a, b, triangle.feature);
+                    polyhedron::forget(world, a, hull, b, surface, triangle.feature);
                 }
-                match polyhedron::query_surface(world, a, hull, b, triangle, true, origin == QueryOrigin::Invalid) {
+                match polyhedron::query_surface(world, a, hull, b, surface, triangle, true, origin == QueryOrigin::Invalid) {
                     Err(super::poly_query::QueryFailure::Intrusion(_)) if !a.fixed && !a.sleeping && b.fixed => {
                         // get_all_near_mindists temporarily sets the waking
                         // core to GET_MINDIST. inter_penetration applies
@@ -834,53 +838,53 @@ impl Lifecycle<Triangle> {
                             let center = inverse(matrix, sub(b.position, origin));
                             hull.compact_bounds_intersect(center, b.radius() + scan)
                         });
-                        let triangles = if hull_admitted {
-                            surface.query_terminal_sphere(center, a.radius() + scan)
-                        } else {
-                            Vec::new()
-                        };
-                        // create_exact_mindists (0x10016c44) deletes old children
-                        // absent from the new query before attaching new ones.
-                        self.entries
-                            .retain(|f, _| triangles.iter().any(|t| t.feature == *f));
-                        active.retain(|(feature, _, _)| self.entries.contains_key(feature));
-                        // The compact tree visits its leaves in rank order.
-                        for triangle in triangles.into_iter().rev() {
-                            if self.entries.contains_key(&triangle.feature) {
-                                continue;
+                        super::with_triangle_scratch(|triangles| {
+                            if hull_admitted {
+                                surface.query_terminal_sphere_into(center, a.radius() + scan, triangles);
                             }
-                            let origin = if quiet { QueryOrigin::Revival } else { QueryOrigin::New };
-                            let (distance, normal, value) = match query(&triangle, origin) {
-                                QueryUpdate::Closest(distance, normal, value) => (distance, normal, value),
-                                QueryUpdate::Intrusion => {
-                                    self.mark_invalid(triangle, now);
+                            // create_exact_mindists (0x10016c44) deletes old children
+                            // absent from the new query before attaching new ones.
+                            self.entries
+                                .retain(|f, _| triangles.iter().any(|t| t.feature == *f));
+                            active.retain(|(feature, _, _)| self.entries.contains_key(feature));
+                            // The compact tree visits its leaves in rank order.
+                            for &triangle in triangles.iter().rev() {
+                                if self.entries.contains_key(&triangle.feature) {
                                     continue;
                                 }
-                                QueryUpdate::Unavailable => continue,
-                            };
-                            self.entries.insert(
-                                triangle.feature,
-                                Entry {
-                                    geometry: triangle,
-                                    hull: None,
-                                    order: 0,
-                                    halfspace: None,
-                                    held_for_revival: hold_for_revival,
-                                    invalid_at: None,
-                                },
-                            );
-                            self.remember(triangle.feature, distance, normal);
-                            if initial || hold_for_revival {
-                                self.serial += 1;
-                                self.entries.get_mut(&triangle.feature).unwrap().order =
-                                    self.serial;
-                            } else {
-                                self.admit(triangle.feature, distance, threshold, a, b, &halfspace_origin);
+                                let origin = if quiet { QueryOrigin::Revival } else { QueryOrigin::New };
+                                let (distance, normal, value) = match query(&triangle, origin) {
+                                    QueryUpdate::Closest(distance, normal, value) => (distance, normal, value),
+                                    QueryUpdate::Intrusion => {
+                                        self.mark_invalid(triangle, now);
+                                        continue;
+                                    }
+                                    QueryUpdate::Unavailable => continue,
+                                };
+                                self.entries.insert(
+                                    triangle.feature,
+                                    Entry {
+                                        geometry: triangle,
+                                        hull: None,
+                                        order: 0,
+                                        halfspace: None,
+                                        held_for_revival: hold_for_revival,
+                                        invalid_at: None,
+                                    },
+                                );
+                                self.remember(triangle.feature, distance, normal);
+                                if initial || hold_for_revival {
+                                    self.serial += 1;
+                                    self.entries.get_mut(&triangle.feature).unwrap().order =
+                                        self.serial;
+                                } else {
+                                    self.admit(triangle.feature, distance, threshold, a, b, &halfspace_origin);
+                                }
+                                if self.is_exact(triangle.feature) {
+                                    active.push((triangle.feature, distance, value));
+                                }
                             }
-                            if self.is_exact(triangle.feature) {
-                                active.push((triangle.feature, distance, value));
-                            }
-                        }
+                        });
                         // insert_and_recalc_exact_mindist with a core in
                         // IVP_MT_GET_MINDIST passes false for hull conversion
                         // (0x1001706a–0x10017082). Keep the freshly revived

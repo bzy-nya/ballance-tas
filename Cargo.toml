@@ -1,9 +1,12 @@
 [workspace]
-members = ["ballance-core", "ballance-physics", "ballance-runtime", "ballance-client", "virtools-runtime", "ballance-tas", "ballance-player", "tools/transfer"]
+members = ["ballance-core", "ballance-core/host", "ballance-physics", "ballance-runtime", "ballance-client", "virtools-runtime", "ballance-tas", "ballance-player", "tools/transfer"]
 resolver = "3"
 
 # Keep interactive builds responsive while retaining debug information.
 [profile.dev.package.ballance-core]
+opt-level = 2
+
+[profile.dev.package.ballance-host]
 opt-level = 2
 
 [profile.dev.package.ballance-physics]
@@ -25,8 +28,25 @@ opt-level = 2
 opt-level = 2
 
 # Optimize collision queries and solver kernels together in release builds.
+[profile.release]
+lto = "thin"
+
 [profile.release.package.ballance-physics]
 codegen-units = 1
 
 [profile.release.package.ballance-core]
 codegen-units = 1
+
+[profile.release.package.ballance-host]
+codegen-units = 1
+
+[profile.release.package.ballance-runtime]
+codegen-units = 1
+
+# Maximum-throughput profile for TAS search workers and benchmarks.
+# Pair with `RUSTFLAGS="-C target-cpu=native"` or `tools/build_pgo.sh`.
+[profile.perf]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+panic = "abort"

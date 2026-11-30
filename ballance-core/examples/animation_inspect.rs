@@ -1,9 +1,7 @@
-use virtools_runtime::assets::scene::SceneResource;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     for path in std::env::args().skip(1) {
-        let resource = SceneResource::decode(&std::fs::read(&path)?)?;
+        let resource = virtools_runtime::assets::nmo::Document::decode(&std::fs::read(&path)?)?;
         for (id, o) in resource
-            .document
             .objects
             .iter()
             .enumerate()

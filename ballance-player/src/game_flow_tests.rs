@@ -43,7 +43,7 @@ fn authored_credits_open_and_return_to_main_menu() {
     for frame in 0..2400 {
         input.state.mouse.buttons = 0;
         if frame >= ready_at {
-            let shared = simulation.session().scene();
+            let shared = simulation.runtime_state().scene();
             let scene = shared.borrow();
             if let Some(id) = scene.find_global(buttons[next], 27) {
                 let [l, t, r, b] = scene.rect_2d(id).unwrap();
@@ -109,7 +109,7 @@ fn assert_authored_menu_loads_level(button: &[u8], level: &str) {
         if input.state.mouse.buttons != 0 {
             input.state.mouse.buttons = 0;
         } else if let Some(name) = next {
-            let shared = simulation.session().scene();
+            let shared = simulation.runtime_state().scene();
             let scene = shared.borrow();
             if let Some(id) = scene.find_global(name, 27) {
                 let [left, top, right, bottom] = scene.rect_2d(id).unwrap();
@@ -130,7 +130,7 @@ fn assert_authored_menu_loads_level(button: &[u8], level: &str) {
                 }
             }
         } else if level == "Level_13" && !clicked_portal {
-            let shared = simulation.session().scene();
+            let shared = simulation.runtime_state().scene();
             let scene = shared.borrow();
             if let Some(portal) = scene.find_global(b"I_Zone_SuDu_Pick", 33)
                 && let Some([width, height]) = scene.display_size()
@@ -162,7 +162,7 @@ fn assert_authored_menu_loads_level(button: &[u8], level: &str) {
             assert!(next.is_none(), "level loaded without menu selection");
             assert!(
                 simulation
-                    .session()
+                    .runtime_state()
                     .scene()
                     .borrow()
                     .resources
@@ -213,8 +213,10 @@ fn authored_exit_game_cleans_up_and_stops_the_player() {
             .iter()
             .any(|event| event.name == "OnPostStartMenu")
     );
-    let scene = player.simulation.session().scene();
-    let dynamic = scene
+    let dynamic = player
+        .simulation
+        .runtime_state()
+        .scene()
         .borrow_mut()
         .create(27, b"exit cleanup test".to_vec(), "base", true)
         .unwrap();
@@ -222,7 +224,7 @@ fn authored_exit_game_cleans_up_and_stops_the_player() {
         let mut clicked = false;
         for _ in 0..120 {
             let point = {
-                let scene = scene.borrow();
+                let scene = player.simulation.runtime_state().scene().borrow();
                 scene.find_global(name, 27).and_then(|id| {
                     let [l, t, r, b] = scene.rect_2d(id).ok()?;
                     let point = [(l + r) * 0.5, (t + b) * 0.5];
@@ -272,8 +274,16 @@ fn authored_exit_game_cleans_up_and_stops_the_player() {
             .iter()
             .any(|event| event.name == "OnExitGame")
     );
-    assert!(scene.borrow().exit_requested());
-    assert!(scene.borrow().object(dynamic).is_err());
+    assert!(player.simulation.runtime_state().scene().borrow().exit_requested());
+    assert!(
+        player
+            .simulation
+            .runtime_state()
+            .scene()
+            .borrow()
+            .object(dynamic)
+            .is_err()
+    );
     let cursor = player.cursor;
     player.update(Duration::from_secs(1), &input, budget);
     assert_eq!(player.cursor, cursor);
@@ -355,7 +365,7 @@ fn physics_callbacks_resume_the_authored_collision_sound_graph_in_simulation() {
         let observation = simulation.step(&input).unwrap();
         if observation.ball.is_some() {
             heard_impact = simulation
-                .session()
+                .runtime_state()
                 .scene()
                 .borrow()
                 .sound_instances

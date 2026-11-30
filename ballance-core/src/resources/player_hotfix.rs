@@ -1,15 +1,13 @@
 //! Explicit Player compatibility transformations, applied before simulation.
 use crate::{
     Error, Result,
-    resources::{ResourcePack, native::Preparation::SkipOpening},
+    resources::{Preparation::SkipOpening, ResourcePack},
 };
-use virtools_runtime::{
-    assets::{
-        parameter::{Parameter, StoredValue},
-        scene::SceneResource,
-        table::Cell,
-    },
+use ballance_host::assets::{
+    parameter::{Parameter, StoredValue},
     query::Query,
+    scene::SceneResource,
+    table::Cell,
 };
 
 /// Keep the authored gameplay initialization, but hand it the desktop
@@ -17,8 +15,12 @@ use virtools_runtime::{
 pub(crate) fn start_selected_level(pack: &mut ResourcePack, level: u8) -> Result<()> {
     skip_opening(pack)?;
     pack.prepare("base", "Desktop player level entry", |scene| {
-        let node = message_node(scene, b"Default Level", b"Start Menu")?;
-        replace_message(scene, node, b"Load Level")
+        if let Some(parameter) = scene.game_bindings().startup_message {
+            set_message_parameter(scene,parameter,b"Load Level")
+        } else {
+            let node = message_node(scene, b"Default Level", b"Start Menu")?;
+            replace_message(scene, node, b"Load Level")
+        }
     })?;
     pack.prepare("Gameplay", "Desktop player level selection", |scene| {
         let query = Query::new(scene);
@@ -48,15 +50,14 @@ pub(crate) fn start_selected_level(pack: &mut ResourcePack, level: u8) -> Result
 const CHOOSE_LEVEL: &[u8] = b"Load Level";
 const LEVEL_PICKERS: [&[u8]; 2] = [b"Menu_Start", b"Menu_Zone"];
 
-#[doc(hidden)]
-pub fn desktop_level_selection(
+pub(crate) fn desktop_level_selection(
     scene: &SceneResource,
-) -> Result<Vec<virtools_runtime::behavior::FlowPoint>> {
+) -> Result<Vec<ballance_host::action::FlowPoint>> {
     LEVEL_PICKERS
         .into_iter()
         .map(|script| {
-            let node = message_node(scene, script, CHOOSE_LEVEL)?;
-            Ok(virtools_runtime::behavior::FlowPoint::Output { node, slot: 0 })
+            let node = message_node(scene, script, b"Desktop Select Level")?;
+            Ok(ballance_host::action::FlowPoint::Output { node, slot: 0 })
         })
         .collect()
 }
@@ -74,23 +75,29 @@ pub(crate) fn redirect_menu_selection(pack: &mut ResourcePack) -> Result<()> {
 fn message_node(scene: &SceneResource, script: &[u8], message: &[u8]) -> Result<u32> {
     let query = Query::new(scene);
     let root = query.script(script)?;
+    let has_message = |node| {
+        matches!(
+            query.input_source(node, 0)
+                .and_then(|id| scene.parameters.value(id))
+                .map(|value| &value.stored),
+            Ok(StoredValue::Manager { index, .. }) if
+                scene.messages.get(*index as usize).is_some_and(|name| name == message)
+        )
+    };
     query.unique(
-        query.descendants(root)?.into_iter().filter(|&node| {
-            query.name(node).is_ok_and(|name| name == b"Send Message")
-                && matches!(
-                    query.input_source(node, 0)
-                        .and_then(|id| scene.parameters.value(id))
-                        .map(|value| &value.stored),
-                    Ok(StoredValue::Manager { index, .. }) if
-                        scene.messages.get(*index as usize).is_some_and(|name| name == message)
-                )
-        }),
-        "desktop entry or selection message",
+        scene
+            .actions(ballance_host::binding::Effect::SendMessage, Some(root))
+            .map(|(node, _)| node)
+            .filter(|&node| has_message(node)),
+        "desktop message",
     )
 }
 
 fn replace_message(scene: &mut SceneResource, node: u32, to: &[u8]) -> Result<()> {
     let parameter = Query::new(scene).input_source(node, 0)?;
+    set_message_parameter(scene,parameter,to)
+}
+fn set_message_parameter(scene: &mut SceneResource, parameter:u32,to:&[u8])->Result<()> {
     let target = scene
         .messages
         .iter()
@@ -115,15 +122,19 @@ fn replace_message(scene: &mut SceneResource, node: u32, to: &[u8]) -> Result<()
 /// hierarchy and ports; no saved node numbers or resource revisions are used.
 /// Audited against the archived Env_A Player executable (SkipOpening enabled).
 pub fn skip_opening(pack: &mut ResourcePack) -> Result<()> {
+    #[cfg(feature = "ballance-runtime")]
     if pack.use_native_preparation(SkipOpening)?.is_some() {
-        Ok(())
-    } else {
-        pack.prepare("base", SkipOpening.description(), prepare_skip_opening)
+        return Ok(());
     }
+    #[cfg(feature = "virtools")]
+    return pack.prepare_original("base", SkipOpening.description(), prepare_skip_opening);
+    #[cfg(not(feature = "virtools"))]
+    Err(Error("missing native opening configuration".into()))
 }
 
-fn prepare_skip_opening(scene: &mut SceneResource) -> Result<()> {
-    let q = Query::new(scene);
+#[cfg(feature = "virtools")]
+fn prepare_skip_opening(scene: &mut virtools_runtime::assets::scene::SceneResource) -> Result<()> {
+    let q = virtools_runtime::query::Query::new(scene);
     let root = q.script(b"Default Level")?;
     let child = |name: &[u8]| {
         q.unique(

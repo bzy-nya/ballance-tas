@@ -49,7 +49,7 @@ impl InputState {
     }
 }
 
-impl virtools_runtime::FrameInput for InputFrame {
+impl ballance_host::FrameInput for InputFrame {
     fn delta_millis(&self) -> f32 {
         self.delta.millis()
     }

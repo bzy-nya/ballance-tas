@@ -63,7 +63,7 @@ impl PlayerMenu for Menu {
             && let Ok(level) = number.parse::<u8>()
             && (1..=self.layout.level_count).contains(&level)
         {
-            if !ResourcePack::has_rule_assets(assets, level) {
+            if !ResourcePack::has_native_level(assets, level) {
                 return PlayerMenuClick::MissingLevel(level);
             }
         }
@@ -75,7 +75,7 @@ impl PlayerMenu for Menu {
             return PlayerMenuClick::Consume;
         }
         if !(1..=self.layout.level_count).contains(&level)
-            || !ResourcePack::has_rule_assets(assets, level)
+            || !ResourcePack::has_native_level(assets, level)
         {
             self.screen = Screen::Levels;
             return PlayerMenuClick::MissingLevel(level);
@@ -136,17 +136,16 @@ mod tests {
         let assets = tempfile::tempdir().unwrap();
         let runtime = assets.path().join("runtime");
         fs::create_dir(&runtime).unwrap();
-        for file in ["Level_02.scene.json.gz", "Level_02.rules.json"] {
-            fs::write(
-                runtime.join(file),
-                b"the menu only checks installation metadata",
-            )
-            .unwrap();
-        }
+        fs::write(runtime.join("Level_02.pack"), b"installation metadata").unwrap();
 
         let mut menu = Menu::new(assets.path());
         menu.scene_ready();
         menu.click(b"M_Main_But_1", assets.path());
+        assert!(matches!(
+            menu.select_level(2, assets.path()),
+            PlayerMenuClick::MissingLevel(2)
+        ));
+        fs::write(runtime.join("shared.pack"), b"shared catalog").unwrap();
         assert!(matches!(
             menu.click(b"M_Start_But_01", assets.path()),
             PlayerMenuClick::MissingLevel(1)

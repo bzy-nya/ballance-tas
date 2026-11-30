@@ -1,10 +1,10 @@
-//! V2 packs separate the shared scene catalog from per-level data.
+//! Binary format for the shared scene catalog and individual maps.
 use super::{
-    Archive, AssemblyImage, InertiaCache, InertiaImage, MAX_SCENE_JSON, Resource, ResourcePack,
-    SceneEntry, SurfaceCache, SurfaceImage, assembly_for, bind_entries, geometry,
-    variants::Variant,
+    Archive, InertiaCache, InertiaImage, MAX_SCENE_JSON, Resource, ResourcePack, SceneEntry,
+    SurfaceCache, SurfaceImage, bind_entries, geometry,
 };
-use crate::{Error, Result, error::physics_error, tas_support::events::EventImage};
+use crate::{Error, Result, error::physics_error};
+use ballance_host::assets::scene::ObjectSlot;
 use flate2::{Compression, bufread::GzDecoder, write::GzEncoder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -15,93 +15,49 @@ use std::{
     path::Path,
     sync::{Arc, Mutex, OnceLock, Weak},
 };
-use virtools_runtime::assets::frozen::{ObjectSlot, Scene, ScheduleSpec};
 
 type Catalog = BTreeMap<String, Resource>;
 static CATALOGS: OnceLock<Mutex<BTreeMap<[u8; 32], Weak<Catalog>>>> = OnceLock::new();
-const MAGIC: &[u8; 8] = b"BLNCPK2\0";
+pub(super) const SHARED_FILENAME: &str = "shared.pack";
+const MAGIC: &[u8; 8] = b"BLNCPK7\0";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Directory {
     level: u8,
     shared: Option<[u8; 32]>,
-    scenes: Vec<Entry>,
+    scenes: Vec<SceneEntry>,
     inertia: InertiaImage,
-    assembly: Option<AssemblyImage>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Entry {
-    namespace: String,
-    source: String,
-    source_sha256: String,
-    scene: Scene<ScheduleSpec>,
-    events: EventImage,
-    variants: BTreeMap<u8, Variant>,
-}
-
-impl Entry {
-    fn from_scene(entry: SceneEntry) -> Self {
-        let scene = entry.scene.map_schedule(ScheduleSpec::from_schedule);
-        let variants = entry
-            .variants
-            .into_iter()
-            .map(|(mask, prepared)| (mask, Variant::new(&scene.schedule, prepared)))
-            .collect();
-        Self {
-            namespace: entry.namespace,
-            source: entry.source,
-            source_sha256: entry.source_sha256,
-            scene,
-            events: entry.events,
-            variants,
-        }
-    }
-
-    fn expand(self) -> Result<SceneEntry> {
-        let slots = self.scene.slots.len();
-        let variants = self
-            .variants
-            .into_iter()
-            .map(|(mask, variant)| Ok((mask, variant.expand(&self.scene.schedule, slots)?)))
-            .collect::<Result<_>>()?;
-        let scene = self.scene.try_map_schedule(|spec| {
-            spec.expand(
-                slots,
-                self.events
-                    .signals
-                    .iter()
-                    .map(|(event, _)| *event)
-                    .collect(),
-            )
-        })?;
-        Ok(SceneEntry {
-            namespace: self.namespace,
-            source: self.source,
-            source_sha256: self.source_sha256,
-            scene,
-            events: self.events,
-            variants,
-        })
-    }
 }
 
 pub(super) fn filename(level: u8) -> String {
     format!("Level_{level:02}.pack")
 }
-fn shared_filename(digest: &[u8; 32]) -> String {
-    let hash: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    format!("Shared_{hash}.pack")
+fn validate_map(entry: &SceneEntry) -> Result<()> {
+    if entry.scene.layout.is_none() {
+        return Err(Error(format!(
+            "{} has no sector and respawn layout",
+            entry.namespace
+        )));
+    }
+    if !entry.scene.gameplay.is_empty()
+        || entry
+            .scene
+            .slots
+            .iter()
+            .any(|o| matches!(o.class, 6 | 8 | 9))
+        || !entry.variants.is_empty()
+    {
+        return Err(Error(format!(
+            "{} contains executable scripts or startup overrides in its map data",
+            entry.namespace
+        )));
+    }
+    Ok(())
 }
 
 /// Emit the shared catalog first and publish the level only after its dependency exists.
-pub fn write_bundle(
-    destination: &Path,
-    archive: Archive,
-    assembly: Option<AssemblyImage>,
-) -> Result<()> {
+pub fn write_bundle(destination: &Path, archive: Archive) -> Result<()> {
     let level = archive.level;
     if level == 0 {
         return Err(Error("gameplay packs require a level".into()));
@@ -116,31 +72,28 @@ pub fn write_bundle(
             "native bundle requires a map and shared resources".into(),
         ));
     }
+    validate_map(&layout[0])?;
     fs::create_dir_all(destination).map_err(io_error)?;
     let common = Directory {
         level: 0,
         shared: None,
-        scenes: shared.into_iter().map(Entry::from_scene).collect(),
+        scenes: shared,
         inertia: InertiaImage::default(),
-        assembly: None,
     };
     let common = encode(common, &SurfaceImage::default())?;
     let digest: [u8; 32] = Sha256::digest(&common).into();
-    let common_path = destination.join(shared_filename(&digest));
-    if !fs::read(&common_path).is_ok_and(|existing| existing == common) {
-        publish(&common_path, &common)?;
-    }
     let level_file = Directory {
         level,
         shared: Some(digest),
-        scenes: layout.into_iter().map(Entry::from_scene).collect(),
+        scenes: layout,
         inertia: archive.inertia,
-        assembly,
     };
-    publish(
-        &destination.join(filename(level)),
-        &encode(level_file, &archive.surfaces)?,
-    )
+    let map = encode(level_file, &archive.surfaces)?;
+    let common_path = destination.join(SHARED_FILENAME);
+    if !fs::read(&common_path).is_ok_and(|existing| existing == common) {
+        publish(&common_path, &common)?;
+    }
+    publish(&destination.join(filename(level)), &map)
 }
 
 fn io_error(error: std::io::Error) -> Error {
@@ -148,21 +101,28 @@ fn io_error(error: std::io::Error) -> Error {
 }
 
 fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::ErrorKind;
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let temporary = path.with_extension(format!(
-        "{}.{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let result = (|| {
-        fs::OpenOptions::new()
+    let (temporary, mut file) = loop {
+        let temporary = path.with_extension(format!(
+            "{}.{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match fs::OpenOptions::new()
             .create_new(true)
             .write(true)
-            .open(&temporary)?
-            .write_all(bytes)?;
-        fs::rename(&temporary, path)
-    })();
+            .open(&temporary)
+        {
+            Ok(file) => break (temporary, file),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(io_error(e)),
+        }
+    };
+    let written = file.write_all(bytes);
+    drop(file);
+    let result = written.and_then(|()| fs::rename(&temporary, path));
     if result.is_err() {
         let _ = fs::remove_file(temporary);
     }
@@ -245,7 +205,7 @@ fn decode(bytes: &[u8]) -> Result<(Directory, SurfaceImage)> {
     Ok((directory, surfaces))
 }
 
-fn write_slots(writer: &mut geometry::Writer<impl Write>, scenes: &mut [Entry]) -> Result<()> {
+fn write_slots(writer: &mut geometry::Writer<impl Write>, scenes: &mut [SceneEntry]) -> Result<()> {
     let slot_names: BTreeSet<_> = scenes
         .iter()
         .flat_map(|entry| &entry.scene.slots)
@@ -262,7 +222,6 @@ fn write_slots(writer: &mut geometry::Writer<impl Write>, scenes: &mut [Entry]) 
     for entry in scenes {
         let slots = std::mem::take(&mut entry.scene.slots);
         writer.list(&slots, |writer, slot| {
-            writer.u32(slot.original_id)?;
             writer.u32(slot.class)?;
             writer.count(indexed[&slot.name])
         })?;
@@ -270,7 +229,7 @@ fn write_slots(writer: &mut geometry::Writer<impl Write>, scenes: &mut [Entry]) 
     Ok(())
 }
 
-fn read_slots(bytes: &[u8], scenes: &mut [Entry]) -> Result<()> {
+fn read_slots(bytes: &[u8], scenes: &mut [SceneEntry]) -> Result<()> {
     let mut reader = geometry::Reader(bytes);
     let names = reader.list(4, |r| {
         let len = r.count(1)?;
@@ -285,18 +244,13 @@ fn read_slots(bytes: &[u8], scenes: &mut [Entry]) -> Result<()> {
         if !entry.scene.slots.is_empty() {
             return Err(Error("inline object slots in native pack".into()));
         }
-        entry.scene.slots = reader.list(12, |reader| {
-            let original_id = reader.u32()?;
+        entry.scene.slots = reader.list(8, |reader| {
             let class = reader.u32()?;
             let name = names
                 .get(reader.u32()? as usize)
                 .ok_or_else(|| Error("invalid native object name index".into()))?
                 .to_vec();
-            Ok(ObjectSlot {
-                original_id,
-                class,
-                name,
-            })
+            Ok(ObjectSlot { class, name })
         })?;
     }
     reader.finish()
@@ -313,23 +267,22 @@ fn read_section(pack: &mut geometry::Reader<'_>) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-fn common(destination: &Path, key: [u8; 32]) -> Result<Arc<Catalog>> {
+fn common(directory: &Path, key: [u8; 32]) -> Result<Arc<Catalog>> {
+    let path = directory.join(SHARED_FILENAME);
+    let bytes = fs::read(&path).map_err(|error| Error(format!("{}: {error}", path.display())))?;
+    if <[u8; 32]>::from(Sha256::digest(&bytes)) != key {
+        return Err(Error(format!(
+            "{}: shared catalog hash does not match the map",
+            path.display()
+        )));
+    }
     let catalogs = CATALOGS.get_or_init(Mutex::default);
     if let Some(catalog) = catalogs.lock().unwrap().get(&key).and_then(Weak::upgrade) {
         return Ok(catalog);
     }
-    let path = destination.join("runtime").join(shared_filename(&key));
-    let bytes = fs::read(&path).map_err(|error| Error(format!("{}: {error}", path.display())))?;
-    if <[u8; 32]>::from(Sha256::digest(&bytes)) != key {
-        return Err(Error(format!(
-            "shared catalog hash does not match {}",
-            path.display()
-        )));
-    }
     let (directory, surfaces) = decode(&bytes)?;
     if directory.level != 0
         || directory.shared.is_some()
-        || directory.assembly.is_some()
         || !surfaces.is_empty()
         || !directory.inertia.is_empty()
         || directory.scenes.is_empty()
@@ -340,21 +293,8 @@ fn common(destination: &Path, key: [u8; 32]) -> Result<Arc<Catalog>> {
     {
         return Err(Error("invalid shared catalog".into()));
     }
-    let entries = directory
-        .scenes
-        .into_iter()
-        .map(Entry::expand)
-        .collect::<Result<Vec<_>>>()?;
-    let needs_local_sprites = entries.iter().any(|entry| {
-        entry.scene.presentation.sprites_3d.is_none()
-            && entry.scene.slots.iter().any(|slot| slot.class == 37)
-    });
-    let loaded = Arc::new(bind_entries(destination, entries)?);
-    if needs_local_sprites {
-        // Legacy Sprite3D recovery depends on the source files in this
-        // installation. A pack-only install may have the same digest.
-        return Ok(loaded);
-    }
+    let entries = directory.scenes;
+    let loaded = Arc::new(bind_entries(entries)?);
     let mut catalogs = catalogs.lock().unwrap();
     catalogs.retain(|_, entry| entry.strong_count() != 0);
     if let Some(other) = catalogs.get(&key).and_then(Weak::upgrade) {
@@ -364,8 +304,9 @@ fn common(destination: &Path, key: [u8; 32]) -> Result<Arc<Catalog>> {
     Ok(loaded)
 }
 
-pub(super) fn load(root: &Path, path: &Path, level: u8) -> Result<ResourcePack> {
-    let bytes = fs::read(path).map_err(|error| Error(format!("{}: {error}", path.display())))?;
+pub(super) fn load(runtime: &Path, level: u8) -> Result<ResourcePack> {
+    let path = runtime.join(filename(level));
+    let bytes = fs::read(&path).map_err(|error| Error(format!("{}: {error}", path.display())))?;
     let (directory, surfaces) =
         decode(&bytes).map_err(|error| Error(format!("{}: {error}", path.display())))?;
     if directory.level != level
@@ -379,35 +320,18 @@ pub(super) fn load(root: &Path, path: &Path, level: u8) -> Result<ResourcePack> 
     let key = directory
         .shared
         .ok_or_else(|| Error("missing shared catalog digest".into()))?;
-    let common = common(root, key)?;
-    let map = directory
-        .scenes
-        .into_iter()
-        .map(Entry::expand)
-        .collect::<Result<Vec<_>>>()?;
-    let sources = common
-        .values()
-        .map(|entry| (&entry.namespace, &entry.sha256))
-        .chain(
-            map.iter()
-                .map(|entry| (&entry.namespace, &entry.source_sha256)),
-        )
-        .collect();
-    let assembly = assembly_for(directory.assembly, level, &sources)?;
+    validate_map(&directory.scenes[0])?;
+    let common = common(runtime, key)?;
+    let map = directory.scenes;
     let mut resources = (*common).clone();
-    if let Some(assembly) = assembly {
-        let init = resources
-            .get_mut("levelinit")
-            .ok_or_else(|| Error("assembly requires Levelinit".into()))?;
-        super::bind_assembly(init, assembly)?;
-    }
-    resources.extend(bind_entries(root, map)?);
+    resources.extend(bind_entries(map)?);
     Ok(ResourcePack {
         resources,
-        root: Some(root.to_owned()),
         native_sha256: Some(format!("{:x}", Sha256::digest(&bytes))),
         native_preparations: 0,
-        inertia_cache: Arc::new(InertiaCache::from_image(directory.inertia).map_err(physics_error)?),
+        inertia_cache: Arc::new(
+            InertiaCache::from_image(directory.inertia).map_err(physics_error)?,
+        ),
         surface_cache: SurfaceCache::load(surfaces)?,
         _shared_catalog: Some(common),
     })
@@ -420,8 +344,8 @@ mod tests {
     #[test]
     fn native_pack_reuses_bound_shared_resources() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
-        let first = ResourcePack::load_rule_assets(&root, 1).unwrap();
-        let second = ResourcePack::load_rule_assets(&root, 1).unwrap();
+        let first = ResourcePack::load_native_level(&root, 1).unwrap();
+        let second = ResourcePack::load_native_level(&root, 1).unwrap();
         assert!(Arc::ptr_eq(
             &first.resource("Gameplay").unwrap(),
             &second.resource("Gameplay").unwrap()
@@ -433,30 +357,235 @@ mod tests {
         let camera = second.resource("Camera").unwrap();
         let lens = camera.find(b"InGameCam", 35).unwrap();
         assert_eq!(
-            camera.camera_target(lens).unwrap(),
+            camera.camera_target(lens),
             Some(camera.find(b"Cam_Target", 33).unwrap())
         );
     }
 
     #[test]
-    fn legacy_reward_sprites_are_restored_from_matching_nmos() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
-        let runtime = root.join("runtime");
-        let (level, _) = decode(&fs::read(runtime.join(filename(1))).unwrap()).unwrap();
-        let shared = fs::read(runtime.join(shared_filename(&level.shared.unwrap()))).unwrap();
-        let (directory, _) = decode(&shared).unwrap();
-        for entry in directory
+    fn stock_maps_fixtures_and_particle_sources_use_native_gameplay() {
+        use ballance_runtime::level::checks::Condition;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/runtime");
+        let (map, _) = decode(&std::fs::read(root.join(filename(1))).unwrap()).unwrap();
+        let shared = fs::read(root.join(SHARED_FILENAME)).unwrap();
+        let (catalog, _) = decode(&shared).unwrap();
+        assert_eq!(map.shared, Some(Sha256::digest(&shared).into()));
+        for entry in &catalog.scenes {
+            assert!(
+                entry
+                    .scene
+                    .slots
+                    .iter()
+                    .all(|slot| !matches!(slot.class, 6 | 9))
+            );
+            if matches!(entry.namespace.as_str(), "base" | "Levelinit" | "Gameplay") {
+                use ballance_host::assets::parameter::Parameter;
+                assert!(entry.scene.slots.iter().all(|slot| slot.class != 2));
+                assert!(entry.scene.parameters.entries.values().all(|p|
+                    matches!(p, Parameter::Data { destinations, .. } if destinations.is_empty())
+                ), "unexpected parameter wiring in {}", entry.namespace);
+            }
+            for gameplay in std::iter::once(&entry.scene.gameplay)
+                .chain(entry.variants.values().map(|v| &v.gameplay))
+            {
+                let object = serde_json::to_value(gameplay).unwrap();
+                assert!(object.get("schedule").is_none(), "{}", entry.namespace);
+            }
+        }
+        for name in [
+            "PC_TwoFlames",
+            "PS_FourFlames",
+            "PE_Balloon",
+            "P_Extra_Point",
+            "P_Extra_Life",
+            "AnimTrafo",
+            "P_Modul_01",
+            "P_Modul_03",
+            "P_Modul_08",
+            "P_Modul_17",
+            "P_Modul_18",
+            "P_Modul_19",
+            "P_Modul_25",
+            "P_Modul_26",
+            "P_Modul_29",
+            "P_Modul_30",
+            "P_Modul_34",
+            "P_Modul_37",
+            "P_Modul_41",
+        ] {
+            let scene = &catalog
+                .scenes
+                .iter()
+                .find(|e| e.namespace == name)
+                .unwrap()
+                .scene;
+            assert!(scene.gameplay.mechanism.is_some());
+        }
+        let opening = &catalog
+            .scenes
+            .iter()
+            .find(|e| e.namespace == "Intro")
+            .unwrap()
+            .scene
+            .gameplay;
+        assert!(opening.opening.is_some());
+        let background = &catalog
+            .scenes
+            .iter()
+            .find(|e| e.namespace == "MenuLevel")
+            .unwrap()
+            .scene
+            .gameplay;
+        assert!(background.menu_background.is_some());
+        let balls = catalog
+            .scenes
+            .iter()
+            .find(|e| e.namespace == "Balls")
+            .unwrap();
+        for gameplay in std::iter::once(&balls.scene.gameplay)
+            .chain(balls.variants.values().map(|v| &v.gameplay))
+        {
+            let def = gameplay.ball.as_ref().expect("native player ball");
+            assert_eq!(def.fragments.wind_forces.len(), 18);
+            assert_eq!(def.impacts.sets.len(), 2);
+        }
+        for (resource, controller) in [
+            ("Sound", b"Sound_Init".as_slice()),
+            ("Gameplay", b"Gameplay_Init"),
+        ] {
+            let scene = &catalog
+                .scenes
+                .iter()
+                .find(|s| s.namespace == resource)
+                .unwrap()
+                .scene;
+            let slot = scene
+                .slots
+                .iter()
+                .position(|o| o.class == 8 && o.name == controller)
+                .unwrap() as u32;
+            assert!(scene.gameplay.references[&slot].startup.is_some());
+        }
+        let sound = catalog
+            .scenes
+            .iter()
+            .find(|e| e.namespace == "Sound")
+            .unwrap();
+        for gameplay in std::iter::once(&sound.scene.gameplay)
+            .chain(sound.variants.values().map(|v| &v.gameplay))
+        {
+            assert_eq!(gameplay.sound.as_ref().unwrap().impacts.len(), 4);
+            let music = gameplay.music.as_ref().unwrap();
+            assert_eq!(music.theme_delay_ms, 7000.);
+            assert!(
+                music
+                    .ambient
+                    .tracks
+                    .iter()
+                    .all(|id| !music.theme.tracks.contains(id))
+            );
+        }
+        for level in 1..=13 {
+            let (level_map, _) = decode(&fs::read(root.join(filename(level))).unwrap()).unwrap();
+            assert_eq!(level_map.shared, map.shared, "catalog for level {level}");
+            assert_eq!(level_map.scenes.len(), 1);
+            let entry = &level_map.scenes[0];
+            validate_map(entry).unwrap();
+            let layout = entry.scene.layout.as_ref().unwrap();
+            assert!(!layout.sectors.is_empty() && !layout.respawns.is_empty());
+            assert!(entry.scene.gameplay.is_empty());
+            let serialized = serde_json::to_value(entry).unwrap();
+            assert!(serialized.get("events").is_none() && serialized.get("variants").is_none());
+            assert!(serialized["scene"].get("gameplay").is_none());
+        }
+        for name in ["Gameplay", "base", "Menu"] {
+            let entry = catalog.scenes.iter().find(|e| e.namespace == name).unwrap();
+            for gameplay in std::iter::once(&entry.scene.gameplay)
+                .chain(entry.variants.values().map(|v| &v.gameplay))
+            {
+                let controllers = if name == "Gameplay" {
+                    let def = gameplay.level_gameplay.as_ref().unwrap();
+                    assert!(matches!(
+                        def.ingame.fall.condition,
+                        Condition::BelowDepth { .. }
+                    ));
+                    assert!(matches!(
+                        def.ingame.ball_loss.condition,
+                        Condition::BallIntersection { .. }
+                    ));
+                    assert_eq!(def.ingame.movement.drives.len(), 5);
+                    assert_ne!(def.tutorial.controller, def.ingame.controller);
+                    def.controllers().to_vec()
+                } else if name == "Menu" {
+                    let menu = gameplay.menu.as_ref().unwrap();
+                    assert_eq!(menu.setup.labels.labels.len(), 52);
+                    assert_eq!(menu.setup.fonts.len(), 7);
+                    menu.controllers().to_vec()
+                } else {
+                    gameplay.base.as_ref().unwrap().controllers().to_vec()
+                };
+                assert!(controllers.iter().all(|slot| {
+                    entry
+                        .scene
+                        .owners
+                        .values()
+                        .any(|o| o.scripts.contains(slot))
+                }));
+            }
+        }
+        let init = catalog
+            .scenes
+            .iter()
+            .find(|s| s.namespace == "Levelinit")
+            .unwrap();
+        for gameplay in
+            std::iter::once(&init.scene.gameplay).chain(init.variants.values().map(|v| &v.gameplay))
+        {
+            let setup = gameplay.setup.as_ref().unwrap();
+            assert!(!setup.terrain.floors.is_empty());
+            assert_ne!(setup.respawns.table, setup.placements.table);
+        }
+    }
+
+    #[test]
+    fn map_pack_requires_a_layout_and_rejects_executable_data() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/runtime");
+        let (mut map, _) = decode(&fs::read(root.join(filename(1))).unwrap()).unwrap();
+        let (catalog, _) = decode(&fs::read(root.join(SHARED_FILENAME)).unwrap()).unwrap();
+        let mut entry = map.scenes.pop().unwrap();
+        validate_map(&entry).unwrap();
+        let layout = entry.scene.layout.take();
+        assert!(validate_map(&entry).is_err());
+        entry.scene.layout = layout;
+        entry.scene.gameplay.level_gameplay = catalog
             .scenes
             .into_iter()
-            .filter(|entry| matches!(entry.namespace.as_str(), "P_Extra_Life" | "P_Extra_Point"))
-        {
-            let mut entry = entry.expand().unwrap();
-            let authored = entry.scene.presentation.sprites_3d.take().unwrap();
-            assert!(!authored.is_empty());
-            entry.restore_presentation(&runtime).unwrap();
-            assert!(entry.scene.presentation.sprites_3d.is_none());
-            entry.restore_presentation(&root).unwrap();
-            assert_eq!(entry.scene.presentation.sprites_3d, Some(authored));
+            .find_map(|e| e.scene.gameplay.level_gameplay);
+        assert!(validate_map(&entry).is_err());
+        entry.scene.gameplay.level_gameplay = None;
+        entry.scene.layout.as_mut().unwrap().fixtures[0].markers[0].1 = u32::MAX;
+        assert!(entry.scene.load().unwrap_err().0.contains("map sector"));
+    }
+
+    #[test]
+    fn native_packages_bind_scene_objects_and_presentation() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
+        let pack = ResourcePack::load_native_level(&root, 1).unwrap();
+        for entry in pack.entries() {
+            let scene = entry.scene();
+            assert!(entry.native().is_ok());
+            #[cfg(feature = "virtools")]
+            assert!(entry.original().is_err());
+            assert!(
+                scene
+                    .objects
+                    .iter()
+                    .all(|object| !matches!(object.class, 6 | 9))
+            );
+        }
+        for name in ["P_Extra_Life", "P_Extra_Point"] {
+            let scene = pack.resource(name).unwrap();
+            assert!(!scene.presentation.sprites_3d.is_empty());
         }
     }
 }

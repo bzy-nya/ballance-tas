@@ -1,67 +1,45 @@
 //! Exercise authored Session graphs through the real level physics host.
 use super::*;
-use std::sync::Arc;
-use virtools_runtime::assets::{
-    behavior::{Behavior, Graph, Link, Port},
+use ballance_host::assets::{
     geometry::Entity,
-    nmo::{Document, Object},
-    parameter::{ENTITY_3D, FLOAT, Parameter, Parameters, VECTOR, Value},
-    scene::{BehaviorOwner, SceneResource},
+    parameter::{ENTITY_3D, FLOAT, Guid, Parameter, VECTOR, Value},
+    scene::BehaviorOwner,
 };
-use virtools_runtime::session::Session;
+use ballance_host::host::Services;
+use std::sync::Arc;
+use virtools_runtime::{
+    assets::{
+        behavior::{Behavior, Link, Port},
+        scene::SceneResource,
+    },
+    session::Session,
+};
 struct Build(SceneResource);
 impl Build {
     fn new(padding: usize) -> Self {
-        let mut b = Self(SceneResource {
-            document: Document {
-                engine_version: 0,
-                product_version: 0,
-                product_build: 0,
-                objects: vec![],
-                managers: vec![],
-                dependencies: vec![],
-                attachments: vec![],
-            },
-            meshes: Default::default(),
-            entities: Default::default(),
-            groups: Default::default(),
-            tables: Default::default(),
-            parameters: Parameters {
-                entries: Default::default(),
-            },
-            graph: Graph {
-                prepared_child_order: Default::default(),
-                behaviors: Default::default(),
-                links: Default::default(),
-                ports: Default::default(),
-            },
-            operations: Default::default(),
-            lifecycle: Default::default(),
-            owners: Default::default(),
-            attribute_types: vec![],
-            messages: vec![],
-            frozen: None,
-            execution: None,
-        });
+        let mut b = Self(SceneResource::default());
         for _ in 0..padding {
             b.object(1);
         }
         b
     }
+    fn finish(mut self) -> Arc<SceneResource> {
+        self.0.bind().unwrap();
+        Arc::new(self.0)
+    }
     fn object(&mut self, class_id: u32) -> u32 {
-        let id = self.0.document.objects.len() as u32;
-        self.0.document.objects.push(Object {
-            saved_id: id + 1,
-            class_id,
-            file_offset: 0,
-            name: format!("test-{id}").into_bytes(),
-            chunk: None,
-        });
+        let id = self.0.objects.len() as u32;
+        self.0
+            .objects
+            .push(ballance_host::assets::scene::ObjectSlot {
+                class: class_id,
+                name: format!("test-{id}").into_bytes(),
+            });
         id
     }
     fn entity(&mut self, x: f32) -> u32 {
         let id = self.object(41);
-        let mut matrix = virtools_runtime::context::identity();
+        let mut matrix = ballance_host::scene::identity();
         matrix[3][0] = x;
         self.0.entities.insert(
             id,
@@ -96,15 +74,17 @@ impl Build {
                 version: guid.map(|_| version),
                 priority: 0,
                 compatible_class: 19,
-                target: None,
                 children: vec![],
                 links: vec![],
                 operations: vec![],
-                input_parameters: vec![],
-                output_parameters: vec![],
-                local_parameters: vec![],
-                input_ports,
-                output_ports,
+                operands: ballance_host::binding::Operands {
+                    target: None,
+                    input_parameters: vec![],
+                    output_parameters: vec![],
+                    local_parameters: vec![],
+                    input_ports,
+                    output_ports,
+                },
             },
         );
         id
@@ -144,7 +124,7 @@ impl Build {
     }
     fn local(&mut self, node: u32, value: Value) {
         let id = self.value(value);
-        self.0.document.objects[id as usize].class_id = 45;
+        self.0.objects[id as usize].class = 45;
         self.0
             .graph
             .behaviors
@@ -243,7 +223,7 @@ fn sleeping_physics_does_not_republish_a_different_core_anchor() {
     let mut b = Build::new(0);
     let local = b.entity(3.0);
     let mut session = Session::default();
-    session.load("test", Arc::new(b.0), None).unwrap();
+    session.load("test", b.finish(), None).unwrap();
     let id = global(&session, local);
     let mut host = LevelHost::new(WorldConfig {
         gravity: [0.; 3],
@@ -307,7 +287,7 @@ fn physicalize_resolves_saved_schema_without_a_ball_count_channel() {
         b.local(node, value);
     }
     let mut session = Session::default();
-    session.load("test", Arc::new(b.0), None).unwrap();
+    session.load("test", b.finish(), None).unwrap();
     let mut host = LevelHost::new(WorldConfig::default()).unwrap();
     session
         .activate(global(&session, root), true, true, true)
@@ -321,7 +301,7 @@ fn physicalize_resolves_saved_schema_without_a_ball_count_channel() {
 
 #[test]
 fn physicalize_bakes_local_scale_when_parent_cancels_it_in_world_space() {
-    use virtools_runtime::assets::geometry::Mesh;
+    use ballance_host::assets::geometry::Mesh;
     let mut b = Build::new(17);
     let parent = b.entity(0.);
     b.0.entities.get_mut(&parent).unwrap().world_matrix[0][0] = 2.;
@@ -365,7 +345,7 @@ fn physicalize_bakes_local_scale_when_parent_cancels_it_in_world_space() {
     }
     b.input(node, Value::object([0x24535345, 0x65d15229], Some(mesh)));
     let mut s = Session::default();
-    s.load("test", Arc::new(b.0), None).unwrap();
+    s.load("test", b.finish(), None).unwrap();
     let mut host = LevelHost::new(WorldConfig::default()).unwrap();
     s.activate(global(&s, root), true, true, true).unwrap();
     s.step(&Input, &mut host).unwrap();
@@ -400,7 +380,7 @@ fn session_defers_force_and_reads_live_channels_at_creation() {
         b.local(force, Value::integer(0));
         let physicalize = b.physicalize(entity, false);
         let mut s = Session::default();
-        s.load("test", Arc::new(b.0), None).unwrap();
+        s.load("test", b.finish(), None).unwrap();
         let mut h = LevelHost::new(WorldConfig::default()).unwrap();
         h.world.set_globals([0.0; 3], 1.0).unwrap();
         s.activate(global(&s, root), true, true, true).unwrap();
@@ -441,7 +421,7 @@ fn session_assembles_joint_when_both_bodies_exist_and_cleans_it_up() {
     let pa = b.physicalize(a, true);
     let pb = b.physicalize(other, false);
     let mut s = Session::default();
-    s.load("test", Arc::new(b.0), None).unwrap();
+    s.load("test", b.finish(), None).unwrap();
     let mut h = LevelHost::new(WorldConfig::default()).unwrap();
     s.activate(global(&s, root), true, true, true).unwrap();
     s.step(&Input, &mut h).unwrap();
@@ -498,7 +478,7 @@ fn collision_listener_delivers_real_impacts_and_stop_removes_the_registration() 
         outputs.push(parameter);
     }
     let mut s = Session::default();
-    s.load("test", Arc::new(b.0), None).unwrap();
+    s.load("test", b.finish(), None).unwrap();
     let mut h = LevelHost::new(WorldConfig {
         gravity: [0.0; 3],
         ..Default::default()

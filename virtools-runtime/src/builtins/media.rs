@@ -1,13 +1,11 @@
 //! Media control state without decoding pixels or producing audio.
-use crate::behavior::Dispatch;
+use crate::media::WaveTimeline;
 use crate::{
     Error, Result,
     assets::parameter::*,
     behavior::{BehaviorError, BlockContext, BlockResult},
     host::RuntimeContext,
 };
-use ballance_runtime::wave::WaveTimeline;
-use ballance_runtime::effect::Effect;
 
 fn movie_frames(bytes: &[u8]) -> Option<i32> {
     if bytes.get(..4)? != b"RIFF" || bytes.get(8..12)? != b"AVI " {
@@ -35,13 +33,14 @@ pub(super) fn execute(
     c: &mut BlockContext<'_>,
     r: &RuntimeContext<'_>,
 ) -> Result<Option<BlockResult>> {
-    match c.dispatch() {
-        Dispatch::Native(Effect::PlaySoundInstance)
-        | Dispatch::Legacy([0x00283a35, 0x38ef6b48], 0x10000) => {
-            return crate::media::execute_play_minion(c, r, true).map(Some);
+    match (
+        c.prototype().unwrap_or_default(),
+        c.version().unwrap_or_default(),
+    ) {
+        ([0x00283a35, 0x38ef6b48], 0x10000) => {
+            return ballance_host::action::play_sound_instance(c, r, true).map(Some);
         }
-        Dispatch::Native(Effect::ProximityVolumeControl)
-        | Dispatch::Legacy([0x38571b61, 0x64cd2174], 0x10000) => {
+        ([0x38571b61, 0x64cd2174], 0x10000) => {
             let active = if c.input_active(1)? {
                 c.consume_input(1)?;
                 false
@@ -107,8 +106,7 @@ pub(super) fn execute(
                 BlockResult::Done
             }));
         }
-        Dispatch::Native(Effect::LinearVolume)
-        | Dispatch::Legacy([0x09b335b3, 0x12d17cdc], 0x10000) => {
+        ([0x09b335b3, 0x12d17cdc], 0x10000) => {
             let value = f64::from(
                 c.optional_input_value(0)?
                     .map(|v| v.float())
@@ -126,33 +124,23 @@ pub(super) fn execute(
             c.set_output(0, Value::real(FLOAT, value as f32))?;
             c.activate_output(0)?;
         }
-        Dispatch::Native(Effect::SoundLoad)
-        | Dispatch::Legacy([0x02bc537c, 0x147c22e0], 0x10000) => {
+        ([0x02bc537c, 0x147c22e0], 0x10000) => {
             c.consume_input(0)?;
             let target = r.target(c)?;
             let file = c.input_value(0)?.string()?.to_vec();
             let mut scene = r.scene.borrow_mut();
             let bytes = scene.system.file(&file);
             let loaded = if let (Some(target), Some(bytes)) = (target, bytes) {
-                let loaded = scene
+                scene
                     .sounds
                     .get_mut(&target)
-                    .is_some_and(|sound| sound.load_wave(file, &bytes));
-                if loaded && let Some(timeline) = scene.wave_timelines.get_mut(&target) {
-                    let looping = timeline.looping;
-                    *timeline = WaveTimeline {
-                        looping,
-                        ..Default::default()
-                    };
-                }
-                loaded
+                    .is_some_and(|sound| sound.load_wave(file, &bytes))
             } else {
                 false
             };
             c.activate_output(usize::from(!loaded))?;
         }
-        Dispatch::Native(Effect::TextureLoad)
-        | Dispatch::Legacy([0x00e85ab1, 0x312a731c], 0x10000) => {
+        ([0x00e85ab1, 0x312a731c], 0x10000) => {
             c.consume_input(0)?;
             let target = r.target(c)?;
             let file = c.input_value(0)?.string()?.to_vec();
@@ -176,23 +164,17 @@ pub(super) fn execute(
                 c.activate_output(1)?;
             }
         }
-        Dispatch::Legacy([0x5bde0e45, 0x2e2107d5], 0x10000) => {
-            return execute_wave(c, r, false).map(Some);
+        ([0x5bde0e45, 0x2e2107d5], 0x10000) => {
+            return execute_wave(c, r).map(Some);
         }
-        Dispatch::Native(
-            Effect::VolumeControl
-            | Effect::PitchControl
-            | Effect::PanningControl
-            | Effect::GetSoundProperties,
-        )
-        | Dispatch::Legacy(
+        (
             [0x33613f21, 0x776b185b]
             | [0x7b7c731e, 0x175b27a3]
             | [0x6a5f17af, 0x63480864]
             | [0x30fa6a70, 0x3b3f728a],
             0x10000,
         ) => {
-            let guid = c.behavior.prototype.unwrap();
+            let guid = c.prototype().unwrap();
             let query = guid[0] == 0x30fa6a70;
             let old = !query
                 && c.optional_input_value(0)?
@@ -230,8 +212,7 @@ pub(super) fn execute(
             c.consume_input(0)?;
             c.activate_output(0)?;
         }
-        Dispatch::Native(Effect::SetCurrentSlot)
-        | Dispatch::Legacy([0xaaaa213a, 0xeaa8d52a], 0x10000) => {
+        ([0xaaaa213a, 0xeaa8d52a], 0x10000) => {
             c.consume_input(0)?;
             c.activate_output(0)?;
             let Some(target) = r.target(c)? else {
@@ -249,7 +230,7 @@ pub(super) fn execute(
                 let resource = &scene.resources[&object.resource];
                 resource
                     .source
-                    .texture(object.local)?
+                    .texture(object.local)
                     .map_or(0, |texture| texture.files.len() as i32)
             };
             // CKBitmapData rejects out-of-range slots without changing the
@@ -261,8 +242,7 @@ pub(super) fn execute(
                     .insert("current_slot".into(), Value::integer(slot));
             }
         }
-        Dispatch::Native(Effect::MovieLoad)
-        | Dispatch::Legacy([0x798e26a9, 0x34e4169e], 0x10000) => {
+        ([0x798e26a9, 0x34e4169e], 0x10000) => {
             c.consume_input(0)?;
             let target = r.target(c)?;
             let file = c.input_value(0)?.string()?.to_vec();
@@ -292,8 +272,7 @@ pub(super) fn execute(
                 c.activate_output(1)?;
             }
         }
-        Dispatch::Native(Effect::MoviePlayer)
-        | Dispatch::Legacy([0x778d16d4, 0x1dd60060], 0x10000) => {
+        ([0x778d16d4, 0x1dd60060], 0x10000) => {
             if c.input_active(1)? {
                 c.consume_input(1)?;
                 return Ok(Some(BlockResult::Done));
@@ -384,11 +363,7 @@ pub(super) fn execute(
     Ok(Some(BlockResult::Done))
 }
 
-pub(crate) fn execute_wave(
-    c: &mut BlockContext<'_>,
-    r: &RuntimeContext<'_>,
-    native_cue: bool,
-) -> Result<BlockResult> {
+fn execute_wave(c: &mut BlockContext<'_>, r: &RuntimeContext<'_>) -> Result<BlockResult> {
     let old = c
         .optional_input_value(0)?
         .is_some_and(|v| v.guid == [0x4bf74e5e, 0x45f409ef]);
@@ -424,20 +399,10 @@ pub(crate) fn execute_wave(
         return Ok(fault);
     };
     let duration = sound.duration_ms;
-    let visible = !native_cue || scene.wave_audio;
-    let mut legacy_timeline;
-    let timeline = if native_cue {
-        scene
-            .wave_timelines
-            .entry(target)
-            .or_insert_with(|| sound.timeline())
-    } else {
-        legacy_timeline = sound.timeline();
-        &mut legacy_timeline
-    };
+    let mut timeline = sound.timeline();
     let result = if play {
         c.consume_input(0)?;
-        *timeline = WaveTimeline {
+        timeline = WaveTimeline {
             playing: duration > 0.0,
             looping,
             ..Default::default()
@@ -451,11 +416,9 @@ pub(crate) fn execute_wave(
             BlockResult::ActivateNextFrame
         }
     } else {
-        continue_wave(c, timeline, old, pause, stop, fade)?
+        continue_wave(c, &mut timeline, old, pause, stop, fade)?
     };
-    if visible {
-        sound.set_timeline(*timeline);
-    }
+    sound.set_timeline(timeline);
     Ok(result)
 }
 

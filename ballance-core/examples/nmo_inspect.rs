@@ -1,15 +1,12 @@
 //! Inspect actual downloaded resources without executing their behavior graphs.
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use virtools_runtime::assets::{
-    geometry::{Entity, Mesh},
-    scene::SceneResource,
-};
+use virtools_runtime::assets::geometry;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     for path in std::env::args().skip(1) {
-        let resource = SceneResource::decode(&std::fs::read(&path)?)?;
-        let document = &resource.document;
+        let document = virtools_runtime::assets::nmo::Document::decode(&std::fs::read(&path)?)?;
+        let resource = virtools_runtime::assets::scene::from_document(document.clone())?;
         let mut classes = BTreeMap::<u32, usize>::new();
         let mut sections = 0;
         let mut vertices = 0;
@@ -22,7 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 sections += chunk.sections()?.len();
             }
             if object.class_id == 32 {
-                let mesh = Mesh::decode(object)?;
+                let mesh = geometry::mesh(object)?;
                 vertices += mesh.positions.len();
                 triangles += mesh.triangles.len();
                 digest.update(b"M");
@@ -41,7 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             if [33, 41].contains(&object.class_id) {
-                let entity = Entity::decode(object)?;
+                let entity = geometry::entity(object)?;
                 entities += 1;
                 digest.update(b"E");
                 digest.update((index as u32).to_le_bytes());

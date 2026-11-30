@@ -457,6 +457,7 @@ name = "ballance-client"
 version = "0.1.0"
 dependencies = [
  "ballance-core",
+ "ballance-host",
  "bevy",
  "bevy_egui",
  "flate2",
@@ -468,7 +469,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "virtools-runtime",
  "wgpu",
  "winit",
 ]
@@ -477,6 +477,7 @@ dependencies = [
 name = "ballance-core"
 version = "0.1.0"
 dependencies = [
+ "ballance-host",
  "ballance-physics",
  "ballance-runtime",
  "flate2",
@@ -485,6 +486,16 @@ dependencies = [
  "serde_json",
  "sha2",
  "virtools-runtime",
+]
+
+[[package]]
+name = "ballance-host"
+version = "0.1.0"
+dependencies = [
+ "rustc_apfloat",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -505,17 +516,18 @@ version = "0.1.0"
 dependencies = [
  "ballance-client",
  "ballance-core",
+ "ballance-host",
  "rfd",
  "serde",
  "serde_json",
  "tempfile",
- "virtools-runtime",
 ]
 
 [[package]]
 name = "ballance-runtime"
 version = "0.1.0"
 dependencies = [
+ "ballance-host",
  "serde",
 ]
 
@@ -525,6 +537,7 @@ version = "0.1.0"
 dependencies = [
  "ballance-client",
  "ballance-core",
+ "ballance-host",
  "flate2",
  "rayon",
  "rfd",
@@ -540,10 +553,10 @@ name = "ballance-transfer"
 version = "0.1.0"
 dependencies = [
  "ballance-core",
+ "ballance-host",
  "ballance-runtime",
  "flate2",
  "serde_json",
- "sha2",
  "virtools-runtime",
 ]
 
@@ -5051,9 +5064,8 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "virtools-runtime"
 version = "0.1.0"
 dependencies = [
- "ballance-runtime",
+ "ballance-host",
  "flate2",
- "rustc_apfloat",
  "serde",
  "serde_json",
  "sha2",

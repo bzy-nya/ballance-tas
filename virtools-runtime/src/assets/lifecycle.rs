@@ -1,17 +1,12 @@
-//! CKLevel's embedded scene, scene descriptors and initial-state chunks.
 use super::{
     geometry::reference,
     nmo::{Cursor, Document, StateChunk},
 };
 use crate::{Error, Result};
+pub use ballance_host::assets::lifecycle::{
+    ACTIVE, Dependencies, INTERNAL_IC, START_ACTIVATE, START_DEACTIVATE, START_LEAVE, START_RESET,
+};
 use std::collections::BTreeMap;
-
-pub const START_ACTIVATE: u32 = 1;
-pub const ACTIVE: u32 = 8;
-pub const START_DEACTIVATE: u32 = 0x10;
-pub const START_LEAVE: u32 = 0x20;
-pub const START_RESET: u32 = 0x40;
-pub(crate) const INTERNAL_IC: u32 = 0x80;
 #[derive(Debug, Clone)]
 pub struct InitialState {
     pub chunk: StateChunk,
@@ -29,7 +24,7 @@ pub struct SavedScene {
     pub environment: u32,
     pub level: Option<u32>,
 }
-pub(super) fn embedded(cursor: &mut Cursor<'_>) -> Result<Option<InitialState>> {
+pub fn embedded(cursor: &mut Cursor<'_>) -> Result<Option<InitialState>> {
     let size = cursor.count(4)?;
     if size == 0 {
         return Ok(None);
@@ -64,59 +59,7 @@ pub(super) fn embedded(cursor: &mut Cursor<'_>) -> Result<Option<InitialState>> 
         file_relative,
     }))
 }
-pub fn dependency_mode(value: &super::parameter::Value) -> Result<u32> {
-    match Dependencies::decode(value)? {
-        Dependencies::None => Ok(0),
-        Dependencies::Full => Ok(u32::MAX),
-        Dependencies::Custom(_) => Err(Error("custom dependency policy is not implemented".into())),
-    }
-}
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum Dependencies {
-    None,
-    Full,
-    Custom(BTreeMap<u32, u32>),
-}
-impl Dependencies {
-    pub fn decode(value: &super::parameter::Value) -> Result<Self> {
-        if let super::parameter::StoredValue::LoadPolicy(policy) = &value.stored {
-            return Ok(policy.clone());
-        }
-        let super::parameter::StoredValue::Custom(bytes) = &value.stored else {
-            return Err(Error("invalid dependencies parameter".into()));
-        };
-        let saved = embedded(&mut Cursor::new(bytes))?
-            .ok_or_else(|| Error("null dependencies chunk".into()))?;
-        if saved.chunk.section(0x12248766)?.is_some() {
-            return Ok(Self::None);
-        }
-        if saved.chunk.section(0x12248767)?.is_some() {
-            return Ok(Self::Full);
-        }
-        let data = saved
-            .chunk
-            .section(0x12248768)?
-            .ok_or_else(|| Error("invalid dependencies identifier".into()))?;
-        let mut c = Cursor::new(data);
-        let mut entries = BTreeMap::new();
-        while c.position < c.bytes.len() {
-            entries.insert(c.word()?, c.word()?);
-        }
-        Ok(Self::Custom(entries))
-    }
-    pub fn mask(&self, class: u32) -> u32 {
-        match self {
-            Self::None => 0,
-            Self::Full => 0xffff,
-            Self::Custom(entries) => entries.get(&class).copied().unwrap_or(match class {
-                1 | 11 | 19 => 1,
-                33 => 6,
-                27 | 52 => 2,
-                _ => 0,
-            }),
-        }
-    }
-}
+
 pub fn decode(document: &Document) -> Result<SavedScene> {
     let mut scene = SavedScene::default();
     for (index, object) in document.objects.iter().enumerate() {

@@ -1,7 +1,7 @@
 //! Preserve sound starts across several simulation inputs in one display tick.
 //! Transport belongs to the runtime; these are application presentation cues.
+use ballance_host::scene::media::{Sound, SoundInstance};
 use std::collections::BTreeMap;
-use virtools_runtime::media::{Sound, SoundInstance};
 
 #[derive(Default)]
 pub struct AudioCapture {
@@ -34,7 +34,7 @@ impl AudioCapture {
 
     pub fn observe_scene(
         &mut self,
-        scene: &virtools_runtime::context::SceneContext,
+        scene: &ballance_host::scene::SceneContext,
         delta_ms: f32,
         audible: bool,
     ) {

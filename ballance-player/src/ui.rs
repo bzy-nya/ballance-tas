@@ -62,26 +62,26 @@ impl PlayerApp {
         let Some(game) = &self.game else {
             return Vec::new();
         };
-        let shared = game.simulation.session().scene();
+        let shared = game.simulation.runtime_state().scene();
         let scene = shared.borrow();
-        let parameters = game.simulation.session().parameters();
+        let parameters = game.simulation.runtime_state().parameters();
         let settings = self.settings_menu();
         let view = g.scene_view_mut();
         let mut overlays = overlay::collect_with_material_override(
             &scene,
-            &parameters,
+            parameters,
             view,
             images,
             |id| settings.show_entity(id),
             self.graphics_hover_material(&scene),
         );
-        overlays.extend(settings.overlays(&scene, &parameters, view, images, self.settings_hover));
+        overlays.extend(settings.overlays(&scene, parameters, view, images, self.settings_hover));
         if self.preferences.show_timer
             && let Some(millis) = game.timer_millis()
         {
             overlays.extend(level_timer_overlays(
                 &scene,
-                &parameters,
+                parameters,
                 view,
                 images,
                 millis,
@@ -160,8 +160,8 @@ impl PlayerApp {
 }
 
 fn level_timer_overlays(
-    scene: &virtools_runtime::context::SceneContext,
-    parameters: &virtools_runtime::parameters::ParameterContext,
+    scene: &ballance_host::scene::SceneContext,
+    parameters: &ballance_host::scene::parameters::ParameterGraph,
     view: &mut SceneView,
     images: &mut Assets<Image>,
     millis: f64,
@@ -223,7 +223,12 @@ mod tests {
             delta: DeltaTime::from_hz(120.).unwrap(),
             state: Default::default(),
         };
-        for runtime in [GameplayRuntime::Virtools, GameplayRuntime::Rules] {
+        for runtime in [
+            #[cfg(feature = "virtools")]
+            GameplayRuntime::Virtools,
+            #[cfg(feature = "ballance-runtime")]
+            GameplayRuntime::Rules,
+        ] {
             let (pack, config) =
                 ballance_core::resources::load_for_runtime(&assets, b"..", 1, runtime).unwrap();
             let hooks =
@@ -243,7 +248,7 @@ mod tests {
                 Some(LevelPhase::Playing),
                 "{runtime:?}"
             );
-            let shared = simulation.session().scene();
+            let shared = simulation.runtime_state().scene();
             let scene = shared.borrow();
             let font = scene
                 .fonts
@@ -256,7 +261,7 @@ mod tests {
             let mut images = Assets::default();
             let overlays = level_timer_overlays(
                 &scene,
-                &simulation.session().parameters(),
+                simulation.runtime_state().parameters(),
                 &mut view,
                 &mut images,
                 4321.,

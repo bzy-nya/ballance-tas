@@ -3,7 +3,10 @@
 //! Algorithm derived from Ipion's IVP_Impact_Solver (1999–2000), as published
 //! in doyaGu/ivp c13d9697. Original-game samples remain the parity oracle.
 use super::{Body, Contact, math::*};
-use crate::numerics::{add, mul, sub, load, load_single, spill_double, square_root, store_double, store_single};
+use crate::numerics::{
+    add, dot_single_xyz, load, load_single, mul, spill_double, square_root, store_double,
+    store_single, sub, sub_double,
+};
 use crate::numerics::Extended as E;
 
 type F = [f32; 3];
@@ -27,14 +30,16 @@ fn cross(a: F, b: F) -> [E; 3] {
     let mut c = std::array::from_fn(|i| {
         let j = (i + 1) % 3;
         let k = (i + 2) % 3;
-        sub(mul(f(a[j]), f(b[k])), mul(f(b[j]), f(a[k])))
+        sub_double(
+            f64::from(a[j]) * f64::from(b[k]),
+            f64::from(b[j]) * f64::from(a[k]),
+        )
     });
     c[2] = f(store_single(c[2]));
     c
 }
 pub(super) fn norm(a: F) -> F {
-    let p = a.map(f);
-    let square = add(add(mul(p[0], p[0]), mul(p[1], p[1])), mul(p[2], p[2]));
+    let square = dot_single_xyz(a, a);
     // IVP_U_Float_Point::fast_normize and normize (ivu_linear.cxx)
     // both compare against P_DOUBLE_EPS (0x1000e051, constant 0x10063480).
     if square < load(1e-19) {

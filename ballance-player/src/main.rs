@@ -3,7 +3,7 @@ use ballance_core::runtime::GameplayRuntime;
 use std::path::PathBuf;
 
 mod desktop;
-#[cfg(test)]
+#[cfg(all(test, feature = "virtools"))]
 mod game_flow_tests;
 mod gameplay;
 #[cfg(feature = "ballance-runtime")]

@@ -65,21 +65,21 @@ mod tests {
             },
         );
         player.restart(false).unwrap();
-        let shared = player.simulation.as_ref().unwrap().session().scene();
+        let shared = player.presentation_scene().unwrap();
         let owner = shared
             .borrow_mut()
             .create(33, b"emitter".to_vec(), "test", true)
             .unwrap();
         shared.borrow_mut().emitters.insert(
             owner,
-            virtools_runtime::particles::Emitter {
+            ballance_host::scene::particles::Emitter {
                 owner,
                 visible: true,
                 frozen: true,
                 render_mode: 3,
                 source_blend: 5,
                 destination_blend: 2,
-                particles: vec![virtools_runtime::particles::Particle {
+                particles: vec![ballance_host::scene::particles::Particle {
                     position: [10., 20., -30.],
                     velocity: [1., 0., 0.],
                     color: [1.; 4],

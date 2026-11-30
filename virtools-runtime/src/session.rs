@@ -9,11 +9,12 @@ use crate::assets::{
     parameter::*,
     scene::{MESSAGE_MANAGER, SceneResource},
 };
-use crate::behavior::Dispatch;
+
 use crate::behavior::{BasicBlocks, BlockContext, BlockResult, BlockRunner, Executor};
 use crate::context::{Matrix, SceneContext};
 use crate::{Error, FrameInput, Result};
-use ballance_runtime::{assembly::Assembly, effect::Effect, level::Phase};
+#[cfg(feature = "runtime-profile")]
+use ballance_host::frame::Phase;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
@@ -21,13 +22,12 @@ use std::{
     sync::Arc,
 };
 
-mod activity;
-mod energy;
-pub(crate) mod extra;
-mod level_assembly;
-mod music;
-mod scan;
-pub use extra::ExtraRewardMode;
+use ballance_host::activation::PendingActivations;
+mod extra;
+pub use ballance_host::{
+    frame::ExtraRewardMode,
+    scene::{Message, Recipient, SharedScene, operation::ContextEnvironment},
+};
 
 macro_rules! profile_phase {
     ($phase:expr, $operation:expr) => {{
@@ -37,23 +37,9 @@ macro_rules! profile_phase {
     }};
 }
 
-pub type SharedScene = Rc<RefCell<SceneContext>>;
-use crate::host::{GameplayRuntimeStats, Host, Lifecycle, RuntimeContext, execute_mechanism};
+use crate::host::{Host, Lifecycle, RuntimeContext};
 use crate::parameters::ParameterContext;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Recipient {
-    Single(u32),
-    Group(u32),
-    Broadcast(u32),
-}
-#[derive(Debug, Clone, PartialEq)]
-pub struct Message {
-    pub kind: Vec<u8>,
-    pub sender: Option<u32>,
-    pub recipient: Recipient,
-    pub values: Vec<Value>,
-}
 #[derive(Debug, Clone)]
 struct Wait {
     resource: String,
@@ -67,15 +53,14 @@ struct Activation {
     active: bool,
     reset: bool,
 }
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Schedule {
     scripts: BTreeMap<u32, Activation>,
     active: BTreeSet<u32>,
     suppressed: BTreeSet<u32>,
     skipped_bodies: BTreeSet<u32>,
-    objects: activity::Activity,
+    objects: PendingActivations,
     waits: Vec<Wait>,
-    message_watchers: BTreeMap<u32, BTreeSet<(String, u32)>>,
     outgoing: Vec<Message>,
     received: BTreeMap<u32, Vec<Message>>,
     destroy: Vec<u32>,
@@ -122,7 +107,7 @@ impl Schedule {
         Ok(())
     }
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Executors {
     indices: BTreeMap<String, usize>,
     slots: Vec<Option<Box<Executor<'static>>>>,
@@ -157,22 +142,35 @@ impl Executors {
     }
 }
 
+#[derive(Clone)]
 enum ScriptExclusion {
     Remove,
     KeepScheduled,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Resources {
     executors: Executors,
+    definitions: BTreeMap<usize, Arc<SceneResource>>,
     catalog: BTreeMap<String, Arc<SceneResource>>,
     script_exclusions: Vec<(Arc<SceneResource>, u32, ScriptExclusion)>,
     initialize: Vec<String>,
     serial: u64,
-    mechanism_stats: GameplayRuntimeStats,
+    extras: BTreeMap<u32, extra::Extra>,
+    calculators: crate::builtins::calculator::Cache,
+    extra_reward_mode: ExtraRewardMode,
 }
 
 impl Resources {
+    fn definition(
+        &self,
+        scene: &Arc<ballance_host::assets::scene::SceneResource>,
+    ) -> Result<Arc<SceneResource>> {
+        self.definitions
+            .get(&(Arc::as_ptr(scene) as usize))
+            .cloned()
+            .ok_or_else(|| Error("unknown scene definition".into()))
+    }
     fn suppress_loaded_scripts(
         &self,
         scene: &mut SceneContext,
@@ -181,7 +179,7 @@ impl Resources {
     ) -> Result<()> {
         for (source, script, exclusion) in &self.script_exclusions {
             let loaded = &scene.resources[key];
-            if Arc::ptr_eq(source, &loaded.source) {
+            if Arc::ptr_eq(&source.scene, &loaded.source) {
                 let live = loaded.mapping[*script as usize];
                 if live != 0 {
                     match exclusion {
@@ -200,215 +198,17 @@ impl Resources {
     }
 }
 
-/// The live context used by both lazy parameter operations and forced `Op`
-/// building blocks. Object/table queries never use a saved snapshot.
-#[derive(Debug, Clone)]
-pub struct ContextEnvironment {
-    pub scene: SharedScene,
-}
-impl crate::operation::Environment for ContextEnvironment {
-    fn operation(&self, guid: Guid, a: &Value, b: &Value, target: Guid) -> Result<Option<Value>> {
-        let scene = self.scene.borrow();
-        let object = || {
-            a.object_id()
-                .map(|id| id.filter(|id| scene.object(*id).is_ok()))
-        };
-        let result = match guid {
-            [0x35aa0ddb, 0x7a5e3335] => {
-                let Some(id) = object()? else { return Ok(None) };
-                Value::word(target, scene.object(id)?.class)
-            }
-            [0x599203f6, 0x23b06096] => {
-                let class = crate::value::class_for_type(target)
-                    .ok_or_else(|| Error("name lookup result is not an object type".into()))?;
-                Value::object(target, scene.find_global(a.string()?, class))
-            }
-            [0xfb556b23, 0x69b22a75] => Value::integer(
-                object()?
-                    .and_then(|id| scene.tables.get(&id))
-                    .map_or(0, |table| table.rows.len() as i32),
-            ),
-            [0x551c20ba, 0x20da6d50] => Value::integer(
-                object()?.map_or(0, |id| scene.object(id).unwrap().scripts.len() as i32),
-            ),
-            [0x250020d4, 0x10d51b91] => {
-                let id = if let Some(id) = object()? {
-                    let scripts = &scene.object(id)?.scripts;
-                    if b.guid == STRING {
-                        let name = b.string()?;
-                        scripts
-                            .iter()
-                            .find(|&&id| {
-                                scene.object(id).is_ok_and(|o| {
-                                    name.is_empty() || o.name.windows(name.len()).any(|s| s == name)
-                                })
-                            })
-                            .copied()
-                    } else {
-                        usize::try_from(b.as_int()?)
-                            .ok()
-                            .and_then(|i| scripts.get(i))
-                            .copied()
-                    }
-                } else {
-                    None
-                };
-                Value::object(target, id)
-            }
-            [0x5939156e, 0x62ab3472] => {
-                let Some(id) = object()? else { return Ok(None) };
-                Value::text(&scene.object(id)?.name)
-            }
-            [0x44df6f61, 0x5f8f55c8] if a.guid == OBJECT_ARRAY => {
-                Value::integer(a.object_array()?.len() as i32)
-            }
-            [0x44df6f61, 0x5f8f55c8] => Value::integer(
-                object()?.map_or(0, |id| scene.object(id).unwrap().group.len() as i32),
-            ),
-            [0x660f5c52, 0x0adf7be9] if a.guid == OBJECT_ARRAY => Value::object(
-                target,
-                usize::try_from(b.as_int()?)
-                    .ok()
-                    .and_then(|i| a.object_array().ok()?.get(i).copied().flatten()),
-            ),
-            [0x660f5c52, 0x0adf7be9] => {
-                let id = object()?.and_then(|id| {
-                    usize::try_from(b.as_int().ok()?)
-                        .ok()
-                        .and_then(|i| scene.object(id).ok()?.group.get(i).copied())
-                });
-                Value::object(target, id)
-            }
-            [0x6a5c5061, 0x5efe7428] => Value::object(
-                target,
-                object()?.and_then(|id| scene.object(id).unwrap().current_mesh),
-            ),
-            [0x765f7aa3, 0x33d679b2] => {
-                let Some(id) = object()? else { return Ok(None) };
-                let (mesh, mapping) = scene.mesh(id)?;
-                Value::objects(
-                    target,
-                    mesh.materials
-                        .iter()
-                        // Render group zero is the reserved unassigned group;
-                        // CKMesh::GetMaterial(i) addresses group i + 1.
-                        .skip(1)
-                        .map(|id| id.map(|id| mapping[id as usize])),
-                )
-            }
-            guid @ ([0x0f9e20cc, 0x6ea10a47] | [0x13684596, 0x0ab57f34]) => {
-                let Some(id) = object()? else { return Ok(None) };
-                let object = scene.object(id)?;
-                let key = if guid[0] == 0x0f9e20cc {
-                    "diffuse"
-                } else {
-                    "emissive"
-                };
-                if let Some(value) = object.properties.get(key) {
-                    crate::value::convert(value, target)?
-                } else {
-                    let resource = &scene.resources[&object.resource];
-                    let material = resource
-                        .source
-                        .material(object.local)?
-                        .ok_or_else(|| Error("color operation target is not a material".into()))?;
-                    Value::floats(
-                        target,
-                        if key == "diffuse" {
-                            material.diffuse
-                        } else {
-                            material.emissive
-                        },
-                    )
-                }
-            }
-            [0x6b8c78bd, 0x7b846d3c] => {
-                let material = if let Some(id) = object()? {
-                    if let Some(entity) = scene.entities_2d.get(&id) {
-                        return Ok(Some(Value::object(target, entity.material)));
-                    }
-                    let (mesh, map) = scene.mesh(id)?;
-                    usize::try_from(b.as_int()?)
-                        .ok()
-                        .and_then(|i| i.checked_add(1))
-                        .and_then(|i| mesh.materials.get(i).copied().flatten())
-                        .map(|id| map[id as usize])
-                } else {
-                    None
-                };
-                Value::object(target, material)
-            }
-            [0x4bc87aea, 0x6b5b643e] => {
-                let Some(id) = object()? else { return Ok(None) };
-                if let Some(entity) = scene.entities_2d.get(&id) {
-                    let hom = b.guid == BOOL && b.boolean()?;
-                    let o = scene.object(id)?;
-                    if hom {
-                        let homogeneous = o
-                            .properties
-                            .get("homogeneous_coordinates")
-                            .map(|v| v.boolean())
-                            .transpose()?
-                            .unwrap_or(entity.flags & 0x200 != 0);
-                        if !homogeneous {
-                            return Ok(None);
-                        }
-                        if let Some(position) = o.properties.get("position_2d") {
-                            crate::value::convert(position, target)?
-                        } else {
-                            Value::floats(target, entity.rect[..2].iter().copied())
-                        }
-                    } else {
-                        Value::floats(target, scene.rect_2d(id)?[..2].iter().copied())
-                    }
-                } else {
-                    Value::floats(target, scene.matrix(id)?[3][..3].iter().copied())
-                }
-            }
-            [0x389f72bd, 0x7aef3482] => {
-                let Some(id) = object()? else { return Ok(None) };
-                Value::real(target, scene.matrix(id)?[3][1])
-            }
-            [0x472851ba, 0x5ccc2831] => {
-                let Some(id) = object()? else { return Ok(None) };
-                Value::floats(target, scene.matrix(id)?.into_iter().flatten())
-            }
-            [0x31a7649f, 0x305e5164] => {
-                let Some(id) = object()? else { return Ok(None) };
-                Value::floats(target, scene.bounding_box(id, false)?)
-            }
-            _ => {
-                return Err(Error(format!(
-                    "unregistered context operation {guid:08x?}, {:?}, {:?} -> {target:08x?}",
-                    a.guid, b.guid
-                )));
-            }
-        };
-        Ok(Some(result))
-    }
-}
-
-#[path = "session/mechanisms.rs"]
-mod mechanisms;
-
+/// A Virtools session owns the active CK objects, pending scripts and messages.
 pub struct Session {
     scene: SharedScene,
     values: ParameterContext,
     resources: Resources,
     schedule: Schedule,
     scheduled_objects: Vec<u32>,
-    mechanism_frame: Option<mechanisms::Frame>,
     frame: u64,
     valid: bool,
-    assembly_capture: RefCell<Option<AssemblyCapture>>,
 }
 
-struct AssemblyCapture {
-    resource: String,
-    assembly: Assembly,
-    complete: bool,
-    layout: Arc<BTreeSet<u32>>,
-}
 impl Default for Session {
     fn default() -> Self {
         Self {
@@ -417,104 +217,50 @@ impl Default for Session {
             resources: Resources::default(),
             schedule: Schedule::default(),
             scheduled_objects: Vec::new(),
-            mechanism_frame: None,
             frame: 0,
             valid: true,
-            assembly_capture: RefCell::default(),
         }
     }
 }
 impl Session {
-    /// Observe the original construction entry for the offline asset importer.
-    pub fn record_assembly(&self, resource: &str, source: &SceneResource, entry: u32) {
-        *self.assembly_capture.borrow_mut() = Some(AssemblyCapture {
-            resource: resource.into(),
-            assembly: Assembly {
-                entry,
-                frames: Vec::new(),
-                sound_preload: None,
-                layout: Vec::new(),
-            },
-            complete: false,
-            layout: Arc::new(crate::behavior::layout_scope(source)),
-        });
-    }
-
-    pub fn take_assembly(&self) -> Option<Assembly> {
-        let mut capture = self.assembly_capture.borrow_mut();
-        if capture.as_ref().is_some_and(|capture| capture.complete) {
-            capture.take().map(|capture| capture.assembly)
-        } else {
-            None
-        }
-    }
-
-    pub fn mechanisms() -> Self {
-        let mut session = Self::default();
-        session.values = ParameterContext::indexed();
-        session.mechanism_frame = Some(Default::default());
-        session
-    }
-
     pub fn set_particle_mode(&mut self, mode: crate::particles::ParticleMode) -> Result<()> {
-        let mut scene = self.scene.borrow_mut();
-        if mode != scene.particle_mode && !scene.emitters.is_empty() {
-            return Err(Error(
-                "particle mode cannot change with live emitters".into(),
-            ));
-        }
-        scene.particle_mode = mode;
-        Ok(())
+        self.scene.borrow_mut().set_particle_mode(mode)
     }
-
-    /// Configure whether 2D HUD text registers render bindings before loading a scene.
     pub fn set_hud_render_bindings(&mut self, enabled: bool) -> Result<()> {
-        let mut scene = self.scene.borrow_mut();
-        if enabled != scene.hud_render_bindings && !scene.resources.is_empty() {
-            return Err(Error(
-                "HUD render bindings cannot change with loaded scenes".into(),
-            ));
-        }
-        scene.hud_render_bindings = enabled;
-        Ok(())
+        self.scene.borrow_mut().set_hud_render_bindings(enabled)
     }
-
-    /// Emit native wave cues to presentation as well as the frame clock.
     pub fn set_wave_audio(&mut self, enabled: bool) -> Result<()> {
-        let mut scene = self.scene.borrow_mut();
-        if enabled != scene.wave_audio && !scene.resources.is_empty() {
-            return Err(Error("wave audio cannot change with loaded scenes".into()));
-        }
-        scene.wave_audio = enabled;
-        Ok(())
+        self.scene.borrow_mut().set_wave_audio(enabled)
     }
-
     pub fn set_extra_reward_mode(&mut self, mode: ExtraRewardMode) -> Result<()> {
-        let mut scene = self.scene.borrow_mut();
-        if mode != scene.extra_reward_mode && !scene.extras.is_empty() {
+        if mode != self.resources.extra_reward_mode && !self.resources.extras.is_empty() {
             return Err(Error(
                 "extra reward mode cannot change with live rewards".into(),
             ));
         }
-        scene.extra_reward_mode = mode;
+        self.resources.extra_reward_mode = mode;
         Ok(())
+    }
+
+    pub fn set_headless_presentation(&mut self, enabled: bool) -> Result<()> {
+        self.scene.borrow_mut().set_headless_presentation(enabled)
     }
 
     pub fn scene(&self) -> SharedScene {
         self.scene.clone()
     }
+    pub fn scene_ref(&self) -> &RefCell<SceneContext> {
+        &self.scene
+    }
     pub fn parameters(&self) -> ParameterContext {
         self.values.clone()
+    }
+    pub fn parameters_ref(&self) -> &ParameterContext {
+        &self.values
     }
     pub fn frame(&self) -> u64 {
         self.frame
     }
-    pub fn gameplay_runtime_stats(&self) -> Option<&GameplayRuntimeStats> {
-        self.mechanism_frame
-            .as_ref()
-            .map(|_| &self.resources.mechanism_stats)
-    }
-
     pub fn executor(&self, key: &str) -> Result<&Executor<'static>> {
         self.resources
             .executors
@@ -545,13 +291,7 @@ impl Session {
         self.load_instance(key, resource, placement)
     }
     fn validate_resource(&self, resource: &SceneResource) -> Result<()> {
-        match (self.mechanism_frame.is_some(), resource.execution.is_some()) {
-            (true, true) => Ok(()),
-            (false, false) => Executor::new(resource, 80_000).map(|_| ()),
-            _ => Err(Error(
-                "scene resource does not match the session runtime".into(),
-            )),
-        }
+        Executor::new(resource, 80_000).map(|_| ())
     }
 
     fn load_instance(
@@ -562,11 +302,14 @@ impl Session {
     ) -> Result<()> {
         let (mut executor, mapping) = {
             let mut scene = self.scene.borrow_mut();
-            scene.load(key, resource, placement)?;
+            self.resources
+                .definitions
+                .insert(Arc::as_ptr(&resource.scene) as usize, resource.clone());
+            scene.load(key, resource.scene.clone(), placement)?;
             self.resources
                 .suppress_loaded_scripts(&mut scene, key, &mut self.schedule)?;
             let mapping = scene.resources[key].mapping.clone();
-            (scene.executor(key)?, mapping)
+            (Executor::from_scene(&scene, key, resource)?, mapping)
         };
         executor
             .parameters_mut()?
@@ -584,14 +327,12 @@ impl Session {
         Ok(())
     }
     pub fn register(&mut self, key: &str, resource: Arc<SceneResource>) -> Result<()> {
-        if self
-            .resources
-            .catalog
-            .insert(key.to_ascii_lowercase(), resource)
-            .is_some()
-        {
+        let std::collections::btree_map::Entry::Vacant(entry) =
+            self.resources.catalog.entry(key.to_ascii_lowercase())
+        else {
             return Err(Error("duplicate resource catalog key".into()));
-        }
+        };
+        entry.insert(resource);
         Ok(())
     }
     /// Exclude a named attached script in every instance of its registered
@@ -631,7 +372,6 @@ impl Session {
             .flat_map(|owner| owner.scripts.iter().copied())
             .filter(|&script| {
                 source
-                    .document
                     .objects
                     .get(script as usize)
                     .is_some_and(|object| object.name == name)
@@ -764,7 +504,7 @@ impl Session {
             .ok_or_else(|| Error("copy source is not loaded".into()))?
             .source
             .clone();
-        self.load(instance, resource, placement)
+        self.load(instance, self.resources.definition(&resource)?, placement)
     }
     pub fn activate(&mut self, script: u32, active: bool, reset: bool, awake: bool) -> Result<()> {
         self.check()?;
@@ -801,20 +541,14 @@ impl Session {
             let scene = self.scene.borrow();
             let object = scene.object(behavior)?;
             let resource = &scene.resources[&object.resource];
-            let fallback;
-            let roots = if let Some(entries) = resource.source.wake_entries(object.local) {
-                entries
-            } else {
-                fallback = resource
-                    .source
-                    .owners
-                    .values()
-                    .flat_map(|owner| owner.scripts.iter().copied())
-                    .filter(|&entry| descendant(&resource.source, object.local, entry))
-                    .collect::<Vec<_>>();
-                &fallback
-            };
-            let [root] = roots else {
+            let roots = resource
+                .source
+                .owners
+                .values()
+                .flat_map(|owner| owner.scripts.iter().copied())
+                .filter(|&entry| descendant(&resource.source, object.local, entry))
+                .collect::<Vec<_>>();
+            let [root] = roots.as_slice() else {
                 return Err(Error(
                     "manager signal requires one enclosing attached script".into(),
                 ));
@@ -839,9 +573,7 @@ impl Session {
         } else {
             executor.activate(local, slot)?;
         }
-        if self.schedule.active.insert(root) {
-            self.invalidate_mechanism_frame();
-        }
+        self.schedule.active.insert(root);
         if !self.scheduled_objects.contains(&owner) {
             self.schedule.change_owner(&self.scene.borrow(), owner, 1)?;
         }
@@ -867,15 +599,13 @@ impl Session {
     pub fn step(&mut self, input: &dyn FrameInput, host: &mut impl Host) -> Result<()> {
         self.check()?;
         input.validate()?;
-        if self.mechanism_frame.is_some() {
-            return Err(Error("machine session requires a level plan".into()));
-        }
         self.valid = false;
         self.step_inner(input, host)?;
         self.frame += 1;
         self.valid = true;
         Ok(())
     }
+
     fn step_inner(&mut self, input: &dyn FrameInput, host: &mut impl Host) -> Result<()> {
         profile_phase!(Phase::InitializeResources, self.initialize(input, host))?;
         profile_phase!(
@@ -886,7 +616,7 @@ impl Session {
             Phase::ApplyTransitions,
             self.apply_activation_requests(input, host)
         )?;
-        profile_phase!(Phase::RunMechanisms, self.run_legacy_scripts(input, host))?;
+        profile_phase!(Phase::RunGameplay, self.run_scripts(input, host))?;
         profile_phase!(Phase::DeliverMessages, self.post_messages())?;
         profile_phase!(
             Phase::AdvancePhysics,
@@ -896,7 +626,7 @@ impl Session {
         profile_phase!(Phase::RemoveDestroyed, self.remove_destroyed(input, host))
     }
 
-    fn run_legacy_scripts(&mut self, input: &dyn FrameInput, host: &mut impl Host) -> Result<()> {
+    fn run_scripts(&mut self, input: &dyn FrameInput, host: &mut impl Host) -> Result<()> {
         for owner in self.scheduled_objects.clone() {
             let scripts = self.scene.borrow().object(owner)?.scripts.clone();
             let mut executed = false;
@@ -915,96 +645,28 @@ impl Session {
         Ok(())
     }
 
-    /// Run a level frame under the Ballance plan. The session supplies scene
-    /// values, input and effects through the phase and script adapters.
-    pub fn step_mechanisms(
+    fn execute_script(
         &mut self,
-        level: &ballance_runtime::level::FramePlan,
-        start_entry: bool,
+        id: u32,
         input: &dyn FrameInput,
         host: &mut impl Host,
     ) -> Result<()> {
-        self.check()?;
-        input.validate()?;
-        if self.mechanism_frame.is_none() {
-            return Err(Error("mechanism frame requires a machine session".into()));
-        }
-        // Activating saved entry descriptors is an import operation. All
-        // subsequent flow executes under the loaded plan.
-        if start_entry {
-            self.play(input, host)?;
-        }
-        self.valid = false;
-        level.run(|phase| {
-            profile_phase!(
-                phase,
-                match phase {
-                    Phase::InitializeResources => self.initialize(input, host),
-                    Phase::SampleDevicesAndMedia => self.sample_devices(input, host),
-                    Phase::ApplyTransitions => self.apply_activation_requests(input, host),
-                    Phase::RunMechanisms => self.run_mechanisms(input, host),
-                    Phase::DeliverMessages => self.post_messages(),
-                    Phase::AdvancePhysics => host.postprocess(input, &self.scene, &self.values),
-                    Phase::ApplyHostCommands => self.apply_commands(host),
-                    Phase::RemoveDestroyed => self.remove_destroyed(input, host),
-                }
-            )
-        })?;
-        self.frame += 1;
-        self.valid = true;
-        Ok(())
+        let (key, local) = {
+            let scene = self.scene.borrow();
+            let object = scene.object(id)?;
+            (object.resource.clone(), object.local)
+        };
+        let index = self
+            .resources
+            .executors
+            .index(&key)
+            .ok_or_else(|| Error("script resource is not loaded".into()))?;
+        self.advance_bound(id, &key, index, local, input, host)
+            .map(|_| ())
     }
 
     fn sample_devices(&mut self, input: &dyn FrameInput, host: &mut impl Host) -> Result<()> {
-        {
-            let mut scene = self.scene.borrow_mut();
-            let delta = input.delta_millis();
-            scene.mouse_position = input.mouse_absolute().unwrap_or_else(|| {
-                let relative = input.mouse_relative();
-                std::array::from_fn(|i| scene.mouse_position[i] + relative[i])
-            });
-            scene.sample_keyboard(input.held_keys());
-            let scene = &mut *scene;
-            if !scene.wave_audio && !scene.wave_timelines.is_empty() {
-                // Play-finished outputs still use the simulated WavePlayer
-                // clock. Idle sounds and paused cues do not advance.
-                for (&id, timeline) in &mut scene.wave_timelines {
-                    if timeline.playing
-                        && !timeline.paused
-                        && let Some(sound) = scene.sounds.get(&id)
-                    {
-                        timeline.advance(delta, sound.duration_ms, sound.pitch);
-                    }
-                }
-                for (&id, sound) in &mut scene.sounds {
-                    if sound.playing && !sound.paused && !scene.wave_timelines.contains_key(&id) {
-                        sound.advance(delta);
-                    }
-                }
-            } else if scene.wave_timelines.is_empty() {
-                for sound in scene.sounds.values_mut() {
-                    sound.advance(delta);
-                }
-            } else {
-                for (&id, sound) in &mut scene.sounds {
-                    if let Some(timeline) = scene.wave_timelines.get_mut(&id) {
-                        timeline.advance(delta, sound.duration_ms, sound.pitch);
-                        if scene.wave_audio {
-                            sound.set_timeline(*timeline);
-                        }
-                    } else {
-                        sound.advance(delta);
-                    }
-                }
-            }
-            for instance in &mut scene.sound_instances {
-                instance.age_ms += delta;
-                instance.sound.advance(delta);
-            }
-            scene
-                .sound_instances
-                .retain(|instance| instance.sound.playing);
-        }
+        self.scene.borrow_mut().sample_devices_and_media(input);
         host.preprocess(input, &self.scene, &self.values)?;
         Ok(())
     }
@@ -1014,13 +676,10 @@ impl Session {
         input: &dyn FrameInput,
         host: &mut impl Host,
     ) -> Result<()> {
-        let mut changed = false;
         let mut added = false;
         for (id, change) in self.schedule.objects.drain() {
             if change < 0 {
-                let len = self.scheduled_objects.len();
                 self.scheduled_objects.retain(|o| *o != id);
-                changed |= len != self.scheduled_objects.len();
             // The retail branch at 0x2400c84d also adds a net-zero entry.
             } else if !self.scheduled_objects.contains(&id) {
                 self.scheduled_objects.push(id);
@@ -1062,24 +721,10 @@ impl Session {
                 let mut selected = BTreeSet::new();
                 let mut pending = vec![local];
                 {
-                    let scene = self.scene.borrow();
-                    let resource = &scene.resources[&key].source;
-                    if let Some(commands) = resource.reset_commands(local) {
-                        use crate::assets::frozen::Reset;
-                        selected.extend(commands.iter().filter_map(|command| {
-                            if let Reset::Restore(slot) = *command {
-                                Some(slot)
-                            } else {
-                                None
-                            }
-                        }));
-                    } else {
-                        while let Some(node) = pending.pop() {
-                            if selected.insert(node) {
-                                pending.extend(
-                                    resource.graph.behaviors[&node].children.iter().copied(),
-                                );
-                            }
+                    let graph = executor.graph();
+                    while let Some(node) = pending.pop() {
+                        if selected.insert(node) {
+                            pending.extend(graph.behaviors[&node].children.iter().copied());
                         }
                     }
                 }
@@ -1104,9 +749,9 @@ impl Session {
             }
             self.resources.executors.slots[slot] = Some(executor);
             if request.active {
-                changed |= self.schedule.active.insert(id);
+                self.schedule.active.insert(id);
             } else {
-                changed |= self.schedule.active.remove(&id);
+                self.schedule.active.remove(&id);
             }
         }
         // The same CK sort is used for equal-priority owners and graph children.
@@ -1121,30 +766,7 @@ impl Session {
                     .cmp(&0)
             });
         }
-        if changed || added {
-            self.invalidate_mechanism_frame();
-        }
         Ok(())
-    }
-
-    fn execute_script(
-        &mut self,
-        id: u32,
-        input: &dyn FrameInput,
-        host: &mut impl Host,
-    ) -> Result<()> {
-        let (key, local) = {
-            let scene = self.scene.borrow();
-            let object = scene.object(id)?;
-            (object.resource.clone(), object.local)
-        };
-        let index = self
-            .resources
-            .executors
-            .index(&key)
-            .ok_or_else(|| Error("script resource is not loaded".into()))?;
-        self.advance_bound(id, &key, index, local, input, host)
-            .map(|_| ())
     }
 
     fn advance_bound(
@@ -1170,17 +792,6 @@ impl Session {
         let mut executor = self.resources.executors.slots[index]
             .take()
             .ok_or_else(|| Error("script resource is not loaded".into()))?;
-        let mut capture = self.assembly_capture.get_mut().as_mut().filter(|capture| {
-            !capture.complete && capture.resource == key && capture.assembly.entry == local
-        });
-        if let Some(capture) = &capture {
-            executor.assembly_capture = Some(crate::behavior::LayoutCapture {
-                commands: Vec::new(),
-                records: Vec::new(),
-                scope: capture.layout.clone(),
-                offset: capture.assembly.layout.len(),
-            });
-        }
         let mut runner = SessionRunner {
             key,
             scene: &self.scene,
@@ -1189,19 +800,9 @@ impl Session {
             resources: &mut self.resources,
             host,
         };
-        let layout_before = executor.assembled_layout_operations;
         let result = executor
             .execute_frame(local, input, &mut runner)
             .and_then(|()| executor.is_active(local));
-        self.resources.mechanism_stats.level_layout_operations +=
-            executor.assembled_layout_operations - layout_before;
-        if let (Some(capture), Some(operations), Ok(active)) =
-            (capture.take(), executor.assembly_capture.take(), &result)
-        {
-            capture.assembly.frames.push(operations.commands);
-            capture.assembly.layout.extend(operations.records);
-            capture.complete = !*active;
-        }
         self.resources.executors.slots[index] = Some(executor);
         let active = result?;
         if !active {
@@ -1214,8 +815,16 @@ impl Session {
         for command in host.commands() {
             match command {
                 crate::host::Command::Send(message) => self.schedule.outgoing.push(message),
-                crate::host::Command::ActivateInput { behavior, slot } => {
-                    self.signal_inner(behavior, slot, false)?
+                crate::host::Command::CloseMainMenu { menu } => {
+                    let exit = {
+                        let scene=self.scene.borrow();
+                        let obj=scene.object(menu)?;
+                        let resource=&scene.resources[&obj.resource];
+                        let source=self.resources.definition(&resource.source)?;
+                        let id=source.main_menu_exit(obj.local)?;
+                        resource.mapping[id as usize]
+                    };
+                    self.signal_inner(exit, 0, false)?
                 }
                 crate::host::Command::ActivateOutput { behavior, slot } => {
                     self.signal_inner(behavior, slot, true)?
@@ -1242,7 +851,12 @@ impl Session {
             .copied()
             .collect::<BTreeSet<_>>();
         if !destroyed.is_empty() {
-            self.invalidate_mechanism_frame();
+            self.resources
+                .extras
+                .retain(|id, _| !destroyed.contains(id));
+            self.resources
+                .calculators
+                .retain(|id, _| !destroyed.contains(id));
             let mut callbacks = BTreeMap::<String, BTreeSet<u32>>::new();
             {
                 let scene = self.scene.borrow();
@@ -1299,14 +913,10 @@ impl Session {
             self.schedule
                 .waits
                 .retain(|wait| !destroyed.contains(&wait.target));
-            self.schedule
-                .message_watchers
-                .retain(|owner, _| !destroyed.contains(owner));
         }
         Ok(())
     }
     fn post_messages(&mut self) -> Result<()> {
-        let mut activated = false;
         self.schedule.received.clear();
         if self.schedule.outgoing.is_empty() {
             return Ok(());
@@ -1344,22 +954,13 @@ impl Session {
                         .deliver(wait.node, wait.slot)?;
                     // Wake all script ancestors, without executing the wait again.
                     let resource = &scene.resources[&wait.resource];
-                    if let Some(entries) = resource.source.wake_entries(wait.node) {
-                        for &entry in entries {
-                            let live = resource.mapping[entry as usize];
-                            if !self.schedule.suppressed.contains(&live) {
-                                activated |= self.schedule.active.insert(live);
-                            }
-                        }
-                    } else {
-                        for owner in resource.source.owners.values() {
-                            for &root in &owner.scripts {
-                                let live = resource.mapping[root as usize];
-                                if !self.schedule.suppressed.contains(&live)
-                                    && descendant(&resource.source, wait.node, root)
-                                {
-                                    activated |= self.schedule.active.insert(live);
-                                }
+                    for owner in resource.source.owners.values() {
+                        for &root in &owner.scripts {
+                            let live = resource.mapping[root as usize];
+                            if !self.schedule.suppressed.contains(&live)
+                                && descendant(&resource.source, wait.node, root)
+                            {
+                                self.schedule.active.insert(live);
                             }
                         }
                     }
@@ -1369,35 +970,18 @@ impl Session {
             }
             self.schedule.waits = retained;
         }
-        for owner in self.schedule.received.keys() {
-            if let Some(watchers) = self.schedule.message_watchers.get(owner) {
-                for (resource, node) in watchers {
-                    self.resources
-                        .executors
-                        .get_mut(resource)
-                        .ok_or_else(|| Error("message watcher resource was unloaded".into()))?
-                        .wake_message_watcher(*node);
-                }
-            }
-        }
-        if activated {
-            self.invalidate_mechanism_frame();
-        }
         Ok(())
     }
 }
-fn descendant(resource: &SceneResource, node: u32, root: u32) -> bool {
-    if root == node {
-        return true;
-    }
-    if let Some(ancestors) = resource.ancestors(node) {
-        return ancestors.contains(&root);
-    }
-    resource.graph.behaviors.get(&root).is_some_and(|b| {
-        b.children
-            .iter()
-            .any(|&child| descendant(resource, node, child))
-    })
+fn descendant(
+    resource: &ballance_host::assets::scene::SceneResource,
+    node: u32,
+    root: u32,
+) -> bool {
+    root == node
+        || resource
+            .ancestors(node)
+            .is_some_and(|parents| parents.contains(&root))
 }
 
 struct SessionRunner<'a, R> {
@@ -1434,12 +1018,15 @@ impl<R: Host> SessionRunner<'_, R> {
         }
         {
             let mut scene = self.scene.borrow_mut();
-            scene.load_with_policy(&key, source.clone(), None, policy)?;
+            self.resources
+                .definitions
+                .insert(Arc::as_ptr(&source.scene) as usize, source.clone());
+            scene.load_with_policy(&key, source.scene.clone(), None, policy)?;
             self.resources
                 .suppress_loaded_scripts(&mut scene, &key, self.schedule)?;
         }
         let mapping = self.scene.borrow().resources[&key].mapping.clone();
-        let mut executor = self.scene.borrow().executor(&key)?;
+        let mut executor = Executor::from_scene(&self.scene.borrow(), &key, source.clone())?;
         executor
             .parameters_mut()?
             .bind_shared(self.parameters.clone(), mapping.clone())?;
@@ -1478,17 +1065,17 @@ impl<R: Host> SessionRunner<'_, R> {
                 .objects()
                 .flat_map(|o| o.scripts.iter().copied())
                 .collect();
-            for (local, object) in source.document.objects.iter().enumerate() {
+            for (local, object) in source.objects.iter().enumerate() {
                 let id = mapping[local];
                 if id == 0 || scene.object(id)?.resource != key {
                     continue;
                 }
-                if crate::value::is_child_class(object.class_id, 19)
-                    || [15, 16, 18].contains(&object.class_id)
+                if crate::value::is_child_class(object.class, 19)
+                    || [15, 16, 18].contains(&object.class)
                 {
                     loaded.push(id);
                 }
-                if object.class_id == 8 && source.graph.behaviors[&(local as u32)].flags & 2 != 0 {
+                if object.class == 8 && source.graph.behaviors[&(local as u32)].flags & 2 != 0 {
                     loaded.push(id);
                 }
                 // A standalone object's INTERNAL_IC snapshot is taken by
@@ -1496,12 +1083,12 @@ impl<R: Host> SessionRunner<'_, R> {
                 // that snapshot before BML's Object Load callbacks.
                 if add_to_scene
                     && source.lifecycle.level.is_none()
-                    && object.class_id == 52
+                    && object.class == 52
                     && source
                         .lifecycle
                         .descriptors
                         .get(&(local as u32))
-                        .is_some_and(|descriptor| descriptor.flags & RESET_ON_ADD == RESET_ON_ADD)
+                        .is_some_and(|descriptor| *descriptor & RESET_ON_ADD == RESET_ON_ADD)
                 {
                     scene.reset_added_table(
                         id,
@@ -1531,11 +1118,6 @@ impl<R: Host> SessionRunner<'_, R> {
     fn owner(&self, node: u32) -> Result<u32> {
         let scene = self.scene.borrow();
         let resource = &scene.resources[self.key];
-        if let Some(owner) = resource.source.indexed_owner(node) {
-            return owner
-                .map(|id| resource.mapping[id as usize])
-                .ok_or_else(|| Error("building block has no script owner".into()));
-        }
         resource
             .source
             .owners
@@ -1578,24 +1160,6 @@ impl<R: Host> SessionRunner<'_, R> {
     }
 }
 impl<R: Host> BlockRunner for SessionRunner<'_, R> {
-    fn assembly_scene(&self) -> Option<&SharedScene> {
-        Some(self.scene)
-    }
-    fn assemble_scene(
-        &mut self,
-        parameters: &mut crate::parameters::ParameterStore,
-        command: ballance_runtime::assembly::Command,
-    ) -> Result<bool> {
-        if let ballance_runtime::assembly::Command::WaitForScript { script, .. } = command {
-            return Ok(parameters
-                .read_with(script, Value::object_id)?
-                .is_none_or(|id| !self.schedule.active.contains(&id)));
-        }
-        let ready = level_assembly::execute(self.scene, parameters, command)?;
-        self.resources.mechanism_stats.level_assembly_operations += 1;
-        Ok(ready)
-    }
-
     fn fault(&mut self, node: u32, error: crate::behavior::BehaviorError) -> Result<()> {
         self.scene.borrow_mut().diagnostics.push((
             self.key.into(),
@@ -1634,11 +1198,8 @@ impl<R: Host> BlockRunner for SessionRunner<'_, R> {
             self.schedule
                 .waits
                 .retain(|w| w.resource != self.key || w.node != c.node);
-            if c.action() == Some(ballance_runtime::machines::Action::Message) {
-                self.remove_message_watcher(c.node);
-            }
         }
-        if c.behavior.prototype == Some([0x36106bd9, 0x51813906])
+        if c.prototype() == Some([0x36106bd9, 0x51813906])
             && matches!(
                 event,
                 Lifecycle::Load
@@ -1650,7 +1211,7 @@ impl<R: Host> BlockRunner for SessionRunner<'_, R> {
         {
             self.extra_lifecycle(event, c)?;
         }
-        if event == Lifecycle::Reset && c.behavior.prototype == Some([0x7bd977d7, 0x26396c0c]) {
+        if event == Lifecycle::Reset && c.prototype() == Some([0x7bd977d7, 0x26396c0c]) {
             c.set_output(0, Value::objects(OBJECT_ARRAY, []))?;
         }
         crate::builtins::lifecycle(
@@ -1672,111 +1233,22 @@ impl<R: Host> BlockRunner for SessionRunner<'_, R> {
             },
         )
     }
-    fn execute_scan(
-        &mut self,
-        c: &mut BlockContext<'_>,
-        condition: ballance_runtime::scan::Condition,
-    ) -> Result<BlockResult> {
-        use ballance_runtime::scan::{Condition, Outcome};
-        let runtime = RuntimeContext {
-            resource: self.key,
-            scene: self.scene,
-            parameters: self.parameters,
-        };
-        if let Some(result) = self.host.override_block(c, &runtime)? {
-            return Ok(result);
-        }
-        let result = self.scan_group(c, condition)?;
-        let hit = u64::from(result == BlockResult::Scan(Outcome::Hit));
-        let stats = &mut self.resources.mechanism_stats;
-        match condition {
-            Condition::BelowDepth { .. } => {
-                stats.depth_scan_polls += 1;
-                stats.depth_scan_hits += hit;
-            }
-            Condition::BallIntersection { .. } => {
-                stats.ball_scan_polls += 1;
-                stats.ball_scan_hits += hit;
-            }
-        }
-        Ok(result)
-    }
-
-    fn execute_energy(
-        &mut self,
-        context: &mut BlockContext<'_>,
-        binding: ballance_runtime::energy::Binding,
-    ) -> Result<Option<ballance_runtime::energy::Return>> {
-        let outcome = energy::poll(self, context, binding)?;
-        self.resources.mechanism_stats.energy_polls += 1;
-        self.resources.mechanism_stats.energy_deductions +=
-            u64::from(outcome == Some(ballance_runtime::energy::Return::Deducted));
-        Ok(outcome)
-    }
-
-    fn advance_energy_frame(
-        &mut self,
-        parameters: &mut crate::parameters::ParameterStore,
-        binding: ballance_runtime::energy::FrameBinding,
-        delta_ms: f32,
-    ) -> Result<bool> {
-        energy::advance_frame(self, parameters, binding, delta_ms)
-    }
-
-    fn advance_reward_frame(
-        &mut self,
-        context: &mut BlockContext<'_>,
-        step_controller: bool,
-        proximity_delay: Option<u32>,
-    ) -> Result<bool> {
-        self.advance_quiet_reward(context, step_controller, proximity_delay)
-    }
-
     fn execute(&mut self, c: &mut BlockContext<'_>) -> Result<BlockResult> {
         let runtime = RuntimeContext {
             resource: self.key,
             scene: self.scene,
             parameters: self.parameters,
         };
-        if let Some(result) = execute_mechanism(&mut self.resources.mechanism_stats, c, &runtime)? {
-            return Ok(result);
-        }
         let guid = c
-            .behavior
-            .prototype
+            .prototype()
             .ok_or_else(|| Error("missing block prototype".into()))?;
-        let version = c.behavior.version.unwrap_or(0);
+        let version = c.version().unwrap_or(0);
         if let Some(result) = self.host.override_block(c, &runtime)? {
             return Ok(result);
         }
-        use ballance_runtime::machines::Action;
-        match c.action() {
-            Some(Action::Message) => return self.switch_on_message(c, true),
-            Some(Action::Reward) => return self.extra(c),
-            Some(Action::WaveCue) => {
-                return crate::builtins::media::execute_wave(c, &runtime, true);
-            }
-            Some(Action::ToolboxClock) => return energy::clock(c, self.scene),
-            Some(Action::Energy(rule)) => {
-                if let Some(result) =
-                    energy::execute(c, &runtime, rule, &mut self.resources.mechanism_stats)?
-                {
-                    return Ok(result);
-                }
-            }
-            Some(Action::MusicFade { gain })
-                if !self.host.trace_unbound_flow()
-                    && c.input_active(0)?
-                    && !c.input_active(1)? =>
-            {
-                return self.music_fade(c, gain);
-            }
-            _ => {}
-        }
-        match c.dispatch() {
-            Dispatch::Legacy([0x36106bd9, 0x51813906], 0x10000) => return self.extra(c),
-            Dispatch::Native(Effect::SaveIc)
-            | Dispatch::Legacy([0x30362f34, 0x1935316f], 0x10000) => {
+        match (guid, version) {
+            ([0x36106bd9, 0x51813906], 0x10000) => return self.extra(c),
+            ([0x30362f34, 0x1935316f], 0x10000) => {
                 let target = self.target(c)?;
                 self.scene.borrow_mut().save_initial(
                     target,
@@ -1788,37 +1260,24 @@ impl<R: Host> BlockRunner for SessionRunner<'_, R> {
                 c.consume_input(0)?;
                 c.activate_output(0)?;
             }
-            Dispatch::Native(Effect::RestoreIc7E0F)
-            | Dispatch::Legacy([0x7e0f2f58, 0x232d3109], 0x10000) => {
+            ([0x7e0f2f58, 0x232d3109], 0x10000) => {
                 let target = self.target(c)?;
                 let hierarchy = c
                     .optional_input_value(0)?
                     .map(|v| v.boolean())
                     .transpose()?
                     .unwrap_or(false);
-                let mut scene = self.scene.borrow_mut();
-                let children =
-                    if hierarchy && crate::value::is_child_class(scene.object(target)?.class, 33) {
-                        scene.descendants(target)?
-                    } else {
-                        Vec::new()
-                    };
-                scene.restore_initial(target)?;
-                for child in children {
-                    scene.restore_initial(child)?;
-                }
+                self.scene.borrow_mut().restore_initial_hierarchy(target, hierarchy)?;
                 c.consume_input(0)?;
                 c.activate_output(0)?;
             }
-            Dispatch::Native(Effect::RestoreIc)
-            | Dispatch::Legacy([0x766e4e44, 0x4fac6d52], 0x10000) => {
+            ([0x766e4e44, 0x4fac6d52], 0x10000) => {
                 let target = self.target(c)?;
                 self.scene.borrow_mut().restore_initial(target)?;
                 c.consume_input(0)?;
                 c.activate_output(0)?;
             }
-            Dispatch::Native(Effect::ObjectCopyV1 | Effect::ObjectCopyV2)
-            | Dispatch::Legacy([0x3f6b0ac7, 0x47d20f78], 0x10000 | 0x20000) => {
+            ([0x3f6b0ac7, 0x47d20f78], 0x10000 | 0x20000) => {
                 #[cfg(feature = "runtime-profile")]
                 let _span = crate::profiling::component(crate::profiling::Component::ObjectCopy);
                 let policy = crate::assets::lifecycle::Dependencies::decode(&c.input_value(0)?)?;
@@ -1858,7 +1317,7 @@ impl<R: Host> BlockRunner for SessionRunner<'_, R> {
                         let scene = self.scene.borrow();
                         let copy = &scene.resources[key];
                         Executor::for_copied_objects(
-                            copy.source.clone(),
+                            self.resources.definition(&copy.source)?,
                             80_000,
                             self.parameters.clone(),
                             copy.mapping.clone(),
@@ -1913,8 +1372,7 @@ impl<R: Host> BlockRunner for SessionRunner<'_, R> {
                 c.consume_input(0)?;
                 c.activate_output(0)?;
             }
-            Dispatch::Native(Effect::ObjectDelete)
-            | Dispatch::Legacy([0x74120ded, 0x76524673], 0x10000 | 0x20000) => {
+            ([0x74120ded, 0x76524673], 0x10000 | 0x20000) => {
                 let modern = c.behavior.input_parameters.len() > 1;
                 let target = if modern {
                     c.input_value(0)?.object_id()?
@@ -1932,8 +1390,7 @@ impl<R: Host> BlockRunner for SessionRunner<'_, R> {
                 c.consume_input(0)?;
                 c.activate_output(0)?;
             }
-            Dispatch::Native(Effect::ObjectLoad)
-            | Dispatch::Legacy([0x7bd977d7, 0x26396c0c], 0x10000) => {
+            ([0x7bd977d7, 0x26396c0c], 0x10000) => {
                 if c.input_active(0)? {
                     c.consume_input(0)?;
                     let file = c.input_value(0)?.string()?.to_vec();
@@ -1986,7 +1443,7 @@ impl<R: Host> BlockRunner for SessionRunner<'_, R> {
                     c.activate_output(1)?;
                 }
             }
-            Dispatch::Legacy([0x5f003fba, 0x5e574f60], 0x10000) => {
+            ([0x5f003fba, 0x5e574f60], 0x10000) => {
                 if let Some(id) = c.input_value(0)?.object_id()? {
                     let reset = c.input_value(1)?.boolean()?;
                     let activate_all = c.input_value(2)?.boolean()?;
@@ -2015,8 +1472,7 @@ impl<R: Host> BlockRunner for SessionRunner<'_, R> {
                 c.consume_input(0)?;
                 c.activate_output(0)?;
             }
-            Dispatch::Native(Effect::DeactivateObject)
-            | Dispatch::Legacy([0x160f4b7d, 0x67de224e], 0x10000) => {
+            ([0x160f4b7d, 0x67de224e], 0x10000) => {
                 if let Some(id) = c.input_value(0)?.object_id()? {
                     let mut scene = self.scene.borrow_mut();
                     let object = scene.object_mut(id)?;
@@ -2032,15 +1488,14 @@ impl<R: Host> BlockRunner for SessionRunner<'_, R> {
                 c.consume_input(0)?;
                 c.activate_output(0)?;
             }
-            Dispatch::Legacy([0x04ca718cc, 0x03520c5a], 0x10000) => {
+            ([0x04ca718cc, 0x03520c5a], 0x10000) => {
                 let target = self.target(c)?;
                 let name = c.input_value(0)?.string()?.to_vec();
                 self.scene.borrow_mut().set_name(target, name)?;
                 c.consume_input(0)?;
                 c.activate_output(0)?;
             }
-            Dispatch::Native(Effect::ObjectCreate)
-            | Dispatch::Legacy([0x271538e6, 0x2fae49ac], 0x10000) => {
+            ([0x271538e6, 0x2fae49ac], 0x10000) => {
                 let class = c.input_value(0)?.as_word()?;
                 let name = c.input_value(1)?.string()?.to_vec();
                 let dynamic = c.local_value(0)?.boolean()?;
@@ -2052,8 +1507,7 @@ impl<R: Host> BlockRunner for SessionRunner<'_, R> {
                 c.consume_input(0)?;
                 c.activate_output(0)?;
             }
-            Dispatch::Native(Effect::DeleteDynamicObjects)
-            | Dispatch::Legacy([0x0cba3195, 0x53440e4c], 0x10000) => {
+            ([0x0cba3195, 0x53440e4c], 0x10000) => {
                 self.schedule.destroy_dynamic.extend(
                     self.scene
                         .borrow()
@@ -2064,8 +1518,7 @@ impl<R: Host> BlockRunner for SessionRunner<'_, R> {
                 c.consume_input(0)?;
                 c.activate_output(0)?;
             }
-            Dispatch::Native(Effect::ActivateScript)
-            | Dispatch::Legacy([0x4c7e7bc3, 0x0b693155], 0x10000) => {
+            ([0x4c7e7bc3, 0x0b693155], 0x10000) => {
                 let first = c.input_value(0)?;
                 let modern = first.guid == BOOL;
                 let reset = if modern {
@@ -2094,8 +1547,7 @@ impl<R: Host> BlockRunner for SessionRunner<'_, R> {
                 c.consume_input(0)?;
                 c.activate_output(0)?;
             }
-            Dispatch::Native(Effect::DeactivateScript)
-            | Dispatch::Legacy([0x14367c05, 0x635b24f9], 0x10000) => {
+            ([0x14367c05, 0x635b24f9], 0x10000) => {
                 for i in 0..c.behavior.input_parameters.len() {
                     if let Some(id) = c.input_value(i)?.object_id()? {
                         self.request(id, false, false, false)?;
@@ -2104,8 +1556,7 @@ impl<R: Host> BlockRunner for SessionRunner<'_, R> {
                 c.consume_input(0)?;
                 c.activate_output(0)?;
             }
-            Dispatch::Native(Effect::ExecuteScript)
-            | Dispatch::Legacy([0x706c5a40, 0x5bb31a0b], 0x10000) => {
+            ([0x706c5a40, 0x5bb31a0b], 0x10000) => {
                 let Some(id) = c.input_value(1)?.object_id()? else {
                     c.activate_output(0)?;
                     return Ok(BlockResult::Done);
@@ -2127,12 +1578,9 @@ impl<R: Host> BlockRunner for SessionRunner<'_, R> {
                 }
                 return Ok(BlockResult::ActivateNextFrame);
             }
-            Dispatch::Native(
-                Effect::SendMessage | Effect::SendMessageToGroup | Effect::BroadcastMessage,
-            )
-            | Dispatch::Legacy([0xa20e8d5b, 0xdf002150], 0x10000)
-            | Dispatch::Legacy([0x5f906952, 0x6df11649], 0x10000 | 0x20000)
-            | Dispatch::Legacy([0x3d6c4ae1, 0x72ae2cd6], 0x10000 | 0x20000) => {
+            ([0xa20e8d5b, 0xdf002150], 0x10000)
+            | ([0x5f906952, 0x6df11649], 0x10000 | 0x20000)
+            | ([0x3d6c4ae1, 0x72ae2cd6], 0x10000 | 0x20000) => {
                 let kind = self.kind(c.input_value(0)?)?;
                 let sender = Some(self.target(c)?);
                 let (recipient, start) = if guid[0] == 0x3d6c4ae1 {
@@ -2173,8 +1621,7 @@ impl<R: Host> BlockRunner for SessionRunner<'_, R> {
                 c.consume_input(0)?;
                 c.activate_output(0)?;
             }
-            Dispatch::Native(Effect::WaitMessage)
-            | Dispatch::Legacy([0x4587ffee, 0x4587ffdd], 0x10000) => {
+            ([0x4587ffee, 0x4587ffdd], 0x10000) => {
                 let kind = self.kind(c.input_value(0)?)?;
                 let target = self.target(c)?;
                 if c.input_active(0)? {
@@ -2209,34 +1656,19 @@ impl<R: Host> BlockRunner for SessionRunner<'_, R> {
                     return Ok(BlockResult::WaitMessage);
                 }
             }
-            Dispatch::Legacy([0x1bb23f1d, 0x17ff14b9], 0x10000) => {
-                return self.switch_on_message(c, false);
+            ([0x1bb23f1d, 0x17ff14b9], 0x10000) => {
+                return self.switch_on_message(c);
             }
             _ => {
-                if match c.dispatch() {
-                    Dispatch::Native(
-                        Effect::BinaryMemory
-                        | Effect::BinarySwitch
-                        | Effect::CounterV1
-                        | Effect::CounterV2
-                        | Effect::Identity
-                        | Effect::MiniCalculator
-                        | Effect::Nop
-                        | Effect::Op
-                        | Effect::ParameterSelector
-                        | Effect::Sequencer
-                        | Effect::Test
-                        | Effect::Threshold
-                        | Effect::WaitForAll,
-                    ) => true,
-                    Dispatch::Native(_) => false,
-                    Dispatch::Legacy(guid, version) => BasicBlocks::supports(guid, version),
-                } {
+                if BasicBlocks::supports(guid, version) {
                     return BasicBlocks.execute(c);
                 }
-                if let Some(result) =
-                    crate::builtins::execute(c, &runtime, &mut self.schedule.destroy_reusable)?
-                {
+                if let Some(result) = crate::builtins::execute(
+                    c,
+                    &runtime,
+                    &mut self.schedule.destroy_reusable,
+                    &mut self.resources.calculators,
+                )? {
                     return Ok(result);
                 }
                 return self.host.execute(c, &runtime);
@@ -2247,29 +1679,12 @@ impl<R: Host> BlockRunner for SessionRunner<'_, R> {
 }
 
 impl<R: Host> SessionRunner<'_, R> {
-    fn remove_message_watcher(&mut self, node: u32) {
-        self.schedule.message_watchers.retain(|_, watchers| {
-            watchers.retain(|(resource, slot)| resource != self.key || *slot != node);
-            !watchers.is_empty()
-        });
-    }
-
-    fn switch_on_message(&mut self, c: &mut BlockContext<'_>, native: bool) -> Result<BlockResult> {
-        if native {
-            self.resources.mechanism_stats.message_checks += 1;
-        }
+    fn switch_on_message(&mut self, c: &mut BlockContext<'_>) -> Result<BlockResult> {
         if c.input_active(1)? {
-            if native {
-                self.resources.mechanism_stats.message_wakes += 1;
-            }
             c.consume_input(1)?;
-            if native {
-                self.remove_message_watcher(c.node);
-            }
             return Ok(BlockResult::Done);
         }
-        let control = c.input_active(0)?;
-        if control {
+        if c.input_active(0)? {
             c.consume_input(0)?;
         }
         let owner = self.owner(c.node)?;
@@ -2279,47 +1694,6 @@ impl<R: Host> SessionRunner<'_, R> {
             .get(&owner)
             .map_or(&[][..], Vec::as_slice);
         let scene = self.scene.borrow();
-        if native
-            && let Some(kinds) =
-                c.parameters
-                    .bound_messages(c.node, &c.behavior.input_parameters, &scene.messages)
-        {
-            let mut active = if received.is_empty() {
-                0
-            } else {
-                kinds.iter().enumerate().fold(0u64, |mask, (slot, &kind)| {
-                    let matches = scene
-                        .messages
-                        .get(kind as usize)
-                        .is_some_and(|name| received.iter().any(|m| m.kind == *name));
-                    mask | (u64::from(matches) << slot)
-                })
-            };
-            self.resources.mechanism_stats.message_wakes += u64::from(control || active != 0);
-            while active != 0 {
-                c.activate_output(active.trailing_zeros() as usize)?;
-                active &= active - 1;
-            }
-            // A waiting child keeps its enclosing state live. Direct entry
-            // actions and full flow observers retain their tick behavior.
-            if !self.host.trace_unbound_flow()
-                && scene.resources[self.key]
-                    .source
-                    .ancestors(c.node)
-                    .is_some_and(|ancestors| !ancestors.is_empty())
-            {
-                let watchers = self.schedule.message_watchers.entry(owner).or_default();
-                if !watchers
-                    .iter()
-                    .any(|(resource, slot)| resource == self.key && *slot == c.node)
-                {
-                    watchers.insert((self.key.into(), c.node));
-                }
-                return Ok(BlockResult::WaitMessage);
-            }
-            return Ok(BlockResult::ActivateNextFrame);
-        }
-        let mut wake = control;
         for i in 0..c.behavior.input_parameters.len() {
             let index = c.input_with(i, message_index)?;
             let name = scene
@@ -2328,12 +1702,8 @@ impl<R: Host> SessionRunner<'_, R> {
                 .filter(|name| !name.is_empty())
                 .ok_or_else(|| Error("unregistered message slot".into()))?;
             if received.iter().any(|m| m.kind == *name) {
-                wake = true;
                 c.activate_output(i)?;
             }
-        }
-        if native {
-            self.resources.mechanism_stats.message_wakes += u64::from(wake);
         }
         Ok(BlockResult::ActivateNextFrame)
     }

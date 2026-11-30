@@ -4,7 +4,6 @@ use ballance_core::input::{InputFrame, InputState};
 use ballance_core::physics::DeltaTime;
 use virtools_runtime::assets::{
     behavior::{Behavior, Link, Port},
-    nmo::Object,
     parameter::{BOOL, Parameter, StoredValue, Value},
     scene::SceneResource,
 };
@@ -75,23 +74,24 @@ fn frame(dt: f32, held: bool) -> InputFrame {
 struct Builder(SceneResource);
 impl Builder {
     fn new() -> Self {
-        let mut resource =
-            SceneResource::decode(include_bytes!("../../fixtures/assets/two-nodes.nmo")).unwrap();
-        resource.document.objects.clear();
+        let mut resource = virtools_runtime::assets::scene::decode(include_bytes!(
+            "../../fixtures/assets/two-nodes.nmo"
+        ))
+        .unwrap();
+        resource.objects.clear();
         resource.graph.behaviors.clear();
         resource.graph.ports.clear();
         resource.graph.links.clear();
         Self(resource)
     }
     fn object(&mut self, class_id: u32) -> u32 {
-        let id = self.0.document.objects.len() as u32;
-        self.0.document.objects.push(Object {
-            saved_id: id + 1,
-            class_id,
-            file_offset: 0,
-            name: format!("object-{id}").into_bytes(),
-            chunk: None,
-        });
+        let id = self.0.objects.len() as u32;
+        self.0
+            .objects
+            .push(ballance_host::assets::scene::ObjectSlot {
+                class: class_id,
+                name: format!("object-{id}").into_bytes(),
+            });
         id
     }
     fn node(
@@ -122,15 +122,17 @@ impl Builder {
                 version: prototype.map(|p| if p == DELAYER { 0x20000 } else { 0x10000 }),
                 priority,
                 compatible_class: 19,
-                target: None,
                 children: vec![],
                 links: vec![],
                 operations: vec![],
-                input_parameters: vec![],
-                output_parameters: vec![],
-                local_parameters: vec![],
-                input_ports,
-                output_ports,
+                operands: ballance_host::binding::Operands {
+                    target: None,
+                    input_parameters: vec![],
+                    output_parameters: vec![],
+                    local_parameters: vec![],
+                    input_ports,
+                    output_ports,
+                },
             },
         );
         if let Some(parent) = parent {

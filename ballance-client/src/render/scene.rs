@@ -1,6 +1,8 @@
 use super::fixed::{DrawState, FixedMaterial};
 use super::movie::Movie;
 use ballance_core::{Error, Result};
+use ballance_host::assets::scene::SceneResource;
+use ballance_host::scene::SceneContext;
 use bevy::{
     asset::RenderAssetUsages,
     image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor},
@@ -14,8 +16,6 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use virtools_runtime::assets::scene::SceneResource;
-use virtools_runtime::context::SceneContext;
 
 /// CK is left-handed, Y-up, with row vectors. Reflect Z on both sides;
 /// translation stays in native game units and never enters core in this form.
@@ -81,7 +81,7 @@ struct DrawObject {
     frame: u64,
 }
 struct CachedGeneratedMesh {
-    mesh: virtools_runtime::assets::geometry::Mesh,
+    mesh: ballance_host::assets::geometry::Mesh,
     materials: Vec<Option<u32>>,
 }
 struct MovieImage {
@@ -106,7 +106,7 @@ pub struct MaterialBinding {
     pub global: u32,
 }
 pub(crate) struct GeneratedMesh<'a> {
-    pub mesh: &'a virtools_runtime::assets::geometry::Mesh,
+    pub mesh: &'a ballance_host::assets::geometry::Mesh,
     pub materials: Vec<Option<MaterialBinding>>,
 }
 pub(crate) struct VisualObject<'a> {
@@ -171,14 +171,7 @@ impl SceneView {
         images: &mut Assets<Image>,
         address: ImageAddressMode,
     ) -> Option<Handle<Image>> {
-        let texture = match scene.texture(id) {
-            Ok(Some(t)) => t,
-            Ok(None) => return None,
-            Err(e) => {
-                self.warn(e.to_string());
-                return None;
-            }
-        };
+        let texture = scene.texture(id)?;
         self.image_file(
             texture.files.first()?,
             texture.transparent_color,
@@ -220,8 +213,7 @@ impl SceneView {
             .resources
             .get(&object.resource)?
             .source
-            .texture(object.local)
-            .ok()??;
+            .texture(object.local)?;
         let filename = object
             .properties
             .get(&format!("texture_file:{slot}"))
@@ -454,25 +446,21 @@ impl SceneView {
                             .map(|r| (r.source.as_ref(), o.local))
                     })
                     .unwrap_or((material_source, id));
-                match material_source.material(id) {
-                    Ok(Some(m)) => {
-                        material = FixedMaterial::authored(&m, data.flags & 0x80 != 0);
-                        let address = match m.modes >> 28 {
-                            2 => ImageAddressMode::MirrorRepeat,
-                            3 | 4 => ImageAddressMode::ClampToEdge,
-                            _ => ImageAddressMode::Repeat,
-                        };
-                        material.texture = m
-                            .texture
-                            .and_then(|id| self.image(material_source, id, images, address));
-                        material.color_key(
-                            m.texture
-                                .and_then(|id| material_source.texture(id).ok().flatten())
-                                .is_some_and(|t| t.transparent_color.is_some()),
-                        );
-                    }
-                    Ok(None) => {}
-                    Err(e) => self.warn(format!("Material {namespace}:{id}: {e}")),
+                if let Some(m) = material_source.material(id) {
+                    material = FixedMaterial::authored(m, data.flags & 0x80 != 0);
+                    let address = match m.modes >> 28 {
+                        2 => ImageAddressMode::MirrorRepeat,
+                        3 | 4 => ImageAddressMode::ClampToEdge,
+                        _ => ImageAddressMode::Repeat,
+                    };
+                    material.texture = m
+                        .texture
+                        .and_then(|id| self.image(material_source, id, images, address));
+                    material.color_key(
+                        m.texture
+                            .and_then(|id| material_source.texture(id))
+                            .is_some_and(|t| t.transparent_color.is_some()),
+                    );
                 }
             }
             let handle = materials.add(material.clone());
@@ -755,14 +743,17 @@ mod tests {
     use super::*;
     #[test]
     fn fading_state_keeps_draw_entities_and_material_handles_and_reuses_geometry_after_reset() {
+        use ballance_host::assets::parameter::{StoredValue, Value};
         use bevy::ecs::world::CommandQueue;
-        use virtools_runtime::assets::parameter::{StoredValue, Value};
-        let mut source =
-            SceneResource::decode(include_bytes!("../../../fixtures/assets/two-nodes.nmo"))
-                .unwrap();
+        let pack = ballance_core::resources::ResourcePack::decode([(
+            "test.nmo".into(),
+            include_bytes!("../../../fixtures/assets/two-nodes.nmo").to_vec(),
+        )])
+        .unwrap();
+        let mut source = (*pack.resource("test").unwrap()).clone();
         source.meshes.insert(
             0,
-            virtools_runtime::assets::geometry::Mesh {
+            ballance_host::assets::geometry::Mesh {
                 flags: 2,
                 positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
                 normals: vec![[0., 0., 1.]; 3],

@@ -1,233 +1,215 @@
-//! Persistent Level_01 local-search worker. Usage: branch_probe SEED PREFIX
-//! [--instant-extra-rewards]. PREFIX counts inputs already played. After READY,
-//! send one JSON array per line, each entry containing direction overrides
-//! {"ranges":[[first,end,bits]],"limit":exclusive_input_count}. Later edits win.
-//! Optional `omit` intervals remove seed inputs. Edits and limits use original
-//! seed indices, while finish and steps count the actual simulated inputs.
-//! Set stop_at_finish for timing-only trials. Their score is unsettled. Set
-//! relative_to_body to measure the ball's displacement from a body's origin.
-//! Set sample_gates to an ordered list of {axis, sign, value} to capture the
-//! ball state and resources the first time it meets each threshold in order.
-//! Set trace_from to the first seed input to sample on every step. A witness
-//! records the current physics phase, player contacts and any requested bodies.
-//! Send {"advance":N} to cache a longer seed prefix. Optional direction
-//! ranges on that command commit a selected branch to the cached trajectory.
-//! A {prefix, ranges, siblings} command restores a search node once in a
-//! temporary child, then forks every sibling from that exact engine state.
-//! The worker emits one response per entry in submission order.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+//! Persistent Level_01 local-search worker using in-process Rayon parallelism
+//! over `Send + Sync` `SimulationCheckpoint<SearchTracker>` snapshots.
+//!
+//! Usage: branch_probe SEED PREFIX [--instant-extra-rewards] [--threads N].
+//! PREFIX counts inputs already played. After READY, send one JSON command per
+//! stdin line:
+//! - A JSON array of candidates: evaluated in parallel via Rayon and emitted in
+//!   submission order.
+//! - `{"advance": N, "ranges": [...]}`: advances the cached prefix checkpoint.
+//! - `{"prefix": N, "ranges": [...], "siblings": [...]}`: advances once to `N`,
+//!   captures a child checkpoint, and evaluates every sibling in parallel.
 #[path = "support/level01_finish.rs"]
 mod level01_finish;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-mod worker {
-    use super::level01_finish::Level01Finish;
-    use ballance_core::{
-        Simulation, input::InputFrame, observation::ObservationMode, runtime::GameplayRuntime,
-        simulation::ExtraRewardMode,
-    };
-    use ballance_tas::{
-        compat::{BmlCompatibility, player_hotfix, sr_timer::SrTimerVersion},
-        environment, replay,
-        tas::{Buttons, KeyBindings, KeyboardSemantics, Recording},
-    };
-    use serde::Deserialize;
-    use serde_json::{Value, json};
-    use std::{
-        error::Error,
-        io::{self, BufRead, Write},
-        path::Path,
-    };
+use level01_finish::Level01Finish;
+use ballance_core::{
+    Simulation,
+    input::InputFrame,
+    observation::ObservationMode,
+    runtime::GameplayRuntime,
+    simulation::{ExtraRewardMode, SimulationCheckpoint},
+    tas_support::{FrameEventFlags, SearchTracker},
+};
+use ballance_tas::{
+    compat::{BmlCompatibility, player_hotfix, sr_timer::SrTimerVersion},
+    environment, replay,
+    tas::{Buttons, KeyBindings, KeyboardSemantics, Recording},
+};
+use rayon::prelude::*;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    error::Error,
+    io::{self, BufRead, Write},
+    path::Path,
+};
 
-    type Result<T> = std::result::Result<T, Box<dyn Error>>;
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-    unsafe extern "C" {
-        fn fork() -> i32;
-        fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
-        fn _exit(status: i32) -> !;
-        #[cfg(target_os = "macos")]
-        fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut u64, size: i32) -> i32;
-    }
+#[derive(Deserialize)]
+struct Gate {
+    axis: usize,
+    value: f32,
+    sign: i8,
+}
 
-    fn single_threaded() -> io::Result<bool> {
-        #[cfg(target_os = "macos")]
-        {
-            // PROC_PIDLISTTHREADS returns bytes of u64 thread IDs. Two slots
-            // suffice to distinguish one thread from two or more.
-            let mut ids = [0_u64; 2];
-            let bytes =
-                unsafe { proc_pidinfo(std::process::id() as i32, 6, 0, ids.as_mut_ptr(), 16) };
-            Ok(bytes == 8)
-        }
-        #[cfg(target_os = "linux")]
-        {
-            Ok(std::fs::read_dir("/proc/self/task")?.take(2).count() == 1)
-        }
-    }
+#[derive(Deserialize)]
+struct Candidate {
+    ranges: Vec<[usize; 3]>,
+    limit: Option<usize>,
+    #[serde(default)]
+    omit: Vec<[usize; 2]>,
+    #[serde(default)]
+    pose: bool,
+    relative_to_body: Option<u32>,
+    #[serde(default)]
+    stop_at_finish: bool,
+    #[serde(default)]
+    stop_at_checkpoint: bool,
+    gate_after_checkpoint: Option<Gate>,
+    stop_at_gate: Option<Gate>,
+    #[serde(default)]
+    sample_gates: Vec<Gate>,
+    trace_from: Option<usize>,
+    #[serde(default)]
+    witness: bool,
+    #[serde(default)]
+    witness_bodies: Vec<u32>,
+}
 
-    #[derive(Deserialize)]
-    struct Gate {
-        axis: usize,
-        value: f32,
-        sign: i8,
-    }
-
-    #[derive(Deserialize)]
-    struct Candidate {
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Command {
+    Batch(Vec<Candidate>),
+    Siblings {
+        prefix: usize,
         ranges: Vec<[usize; 3]>,
-        limit: Option<usize>,
+        siblings: Vec<Candidate>,
+    },
+    Advance {
+        advance: usize,
         #[serde(default)]
-        omit: Vec<[usize; 2]>,
-        #[serde(default)]
-        pose: bool,
-        relative_to_body: Option<u32>,
-        #[serde(default)]
-        stop_at_finish: bool,
-        #[serde(default)]
-        stop_at_checkpoint: bool,
-        gate_after_checkpoint: Option<Gate>,
-        stop_at_gate: Option<Gate>,
-        #[serde(default)]
-        sample_gates: Vec<Gate>,
-        trace_from: Option<usize>,
-        #[serde(default)]
-        witness: bool,
-        #[serde(default)]
-        witness_bodies: Vec<u32>,
+        ranges: Vec<[usize; 3]>,
+    },
+}
+
+struct SharedPrefix {
+    rewards: ExtraRewardMode,
+    recording: Recording,
+    controls: Vec<InputFrame>,
+}
+
+impl SharedPrefix {
+    fn edited_keys(&self, start: usize, end: usize, ranges: &[[usize; 3]]) -> Result<Vec<u8>> {
+        let frames = self.recording.frames();
+        let mut keys: Vec<_> = frames[start..end].iter().map(|f| f.keys.0 as u8).collect();
+        for &[a, b, bits] in ranges {
+            if a < start || b < a || b > frames.len() || bits > 15 {
+                return Err("invalid direction override".into());
+            }
+            for key in &mut keys[a.min(end) - start..b.min(end) - start] {
+                *key = (*key & 0xf0) | bits as u8;
+            }
+        }
+        Ok(keys)
     }
 
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Command {
-        Batch(Vec<Candidate>),
-        Siblings {
-            prefix: usize,
-            ranges: Vec<[usize; 3]>,
-            siblings: Vec<Candidate>,
-        },
-        Advance {
-            advance: usize,
-            #[serde(default)]
-            ranges: Vec<[usize; 3]>,
-        },
-    }
-
-    struct Prefix {
-        rewards: ExtraRewardMode,
-        sim: Simulation<BmlCompatibility>,
-        recording: Recording,
-        controls: Vec<InputFrame>,
+    fn advance(
+        &self,
+        sim: &mut Simulation<SearchTracker>,
         start: usize,
+        end: usize,
+        ranges: &[[usize; 3]],
+    ) -> Result<()> {
+        if end < start || end >= self.recording.frames().len() {
+            return Err("invalid prefix advance".into());
+        }
+        if ranges.iter().any(|r| r[1] > end) {
+            return Err("committed edit ends beyond the new prefix".into());
+        }
+        let keys = self.edited_keys(start, end, ranges)?;
+        let mut input = self.controls[0].clone();
+        for (frame, bits) in self.recording.frames()[start..end].iter().zip(keys) {
+            input.clone_from(&self.controls[usize::from(bits)]);
+            input.delta = frame.delta;
+            sim.step_headless(&input)?;
+            let events = sim.hooks().frame_events();
+            if events.intersects(FrameEventFlags::FINISH_REACHED.union(FrameEventFlags::GAME_OVER))
+            {
+                return Err("prefix already ended the run".into());
+            }
+        }
+        Ok(())
     }
 
-    impl Prefix {
-        fn edited_keys(&self, end: usize, ranges: &[[usize; 3]]) -> Result<Vec<u8>> {
-            let frames = self.recording.frames();
-            let mut keys: Vec<_> = frames[self.start..end]
-                .iter()
-                .map(|f| f.keys.0 as u8)
-                .collect();
-            for &[a, b, bits] in ranges {
-                if a < self.start || b < a || b > frames.len() || bits > 15 {
-                    return Err("invalid direction override".into());
-                }
-                for key in &mut keys[a.min(end) - self.start..b.min(end) - self.start] {
-                    *key = (*key & 0xf0) | bits as u8;
-                }
-            }
-            Ok(keys)
+    fn evaluate(
+        &self,
+        sim: &mut Simulation<SearchTracker>,
+        start: usize,
+        candidate: Candidate,
+    ) -> Result<Value> {
+        let frames = self.recording.frames();
+        let end = candidate.limit.unwrap_or(frames.len());
+        if !(start..=frames.len()).contains(&end) {
+            return Err("limit outside the replay suffix".into());
         }
-        fn advance(&mut self, end: usize, ranges: &[[usize; 3]]) -> Result<()> {
-            if end < self.start || end >= self.recording.frames().len() {
-                return Err("invalid prefix advance".into());
+        let keys = self.edited_keys(start, end, &candidate.ranges)?;
+
+        let mut previous = start;
+        for &[a, b] in &candidate.omit {
+            if a < previous || a >= b || b > frames.len() {
+                return Err(
+                    "omit intervals must be ordered, disjoint, and inside the suffix".into(),
+                );
             }
-            if ranges.iter().any(|r| r[1] > end) {
-                return Err("committed edit ends beyond the new prefix".into());
-            }
-            let keys = self.edited_keys(end, ranges)?;
-            for (frame, bits) in self.recording.frames()[self.start..end].iter().zip(keys) {
-                let input = &mut self.controls[usize::from(bits)];
-                input.delta = frame.delta;
-                let obs = self
-                    .sim
-                    .step_with_observation(input, ObservationMode::Gameplay)?;
-                if obs
-                    .events
-                    .iter()
-                    .any(|e| matches!(e.name.as_str(), "OnLevelFinish" | "OnGameOver"))
-                {
-                    return Err("prefix already ended the run".into());
-                }
-            }
-            self.start = end;
-            Ok(())
+            previous = b;
+        }
+        let mut omitted = candidate.omit.into_iter().peekable();
+        let mut result_state = Level01Finish::default();
+        let mut steps = 0;
+        let mut checkpoint = None;
+        let mut checkpoint_resources = None;
+        let mut gate_frame = None;
+        let mut samples = Vec::new();
+        let mut trace = Vec::new();
+        if candidate
+            .sample_gates
+            .iter()
+            .any(|g| g.axis > 2 || !matches!(g.sign, -1 | 1))
+        {
+            return Err("invalid sample gate".into());
+        }
+        if candidate
+            .stop_at_gate
+            .as_ref()
+            .is_some_and(|g| g.axis > 2 || !matches!(g.sign, -1 | 1))
+        {
+            return Err("invalid stop gate".into());
+        }
+        if let Some(gate) = &candidate.gate_after_checkpoint
+            && (gate.axis > 2 || !matches!(gate.sign, -1 | 1) || !candidate.stop_at_checkpoint)
+        {
+            return Err("invalid checkpoint gate".into());
         }
 
-        fn evaluate(&mut self, candidate: Candidate) -> Result<Value> {
-            let frames = self.recording.frames();
-            let end = candidate.limit.unwrap_or(frames.len());
-            if !(self.start..=frames.len()).contains(&end) {
-                return Err("limit outside the replay suffix".into());
-            }
-            let keys = self.edited_keys(end, &candidate.ranges)?;
+        let needs_per_frame_observation = candidate.trace_from.is_some()
+            || !candidate.sample_gates.is_empty()
+            || candidate.stop_at_gate.is_some()
+            || candidate.gate_after_checkpoint.is_some();
 
-            let mut previous = self.start;
-            for &[a, b] in &candidate.omit {
-                if a < previous || a >= b || b > frames.len() {
-                    return Err(
-                        "omit intervals must be ordered, disjoint, and inside the suffix".into(),
-                    );
-                }
-                previous = b;
-            }
-            let mut omitted = candidate.omit.into_iter().peekable();
-            let mut result_state = Level01Finish::default();
-            let mut steps = 0;
-            let mut checkpoint = None;
-            let mut checkpoint_resources = None;
-            let mut gate_frame = None;
-            let mut samples = Vec::new();
-            let mut trace = Vec::new();
-            if candidate
-                .sample_gates
-                .iter()
-                .any(|g| g.axis > 2 || !matches!(g.sign, -1 | 1))
-            {
-                return Err("invalid sample gate".into());
-            }
-            if candidate
-                .stop_at_gate
-                .as_ref()
-                .is_some_and(|g| g.axis > 2 || !matches!(g.sign, -1 | 1))
-            {
-                return Err("invalid stop gate".into());
-            }
-            if let Some(gate) = &candidate.gate_after_checkpoint
-                && (gate.axis > 2 || !matches!(gate.sign, -1 | 1) || !candidate.stop_at_checkpoint)
-            {
-                return Err("invalid checkpoint gate".into());
-            }
-            for ((frame, index), bits) in frames[self.start..end]
-                .iter()
-                .zip(self.start..end)
-                .zip(keys)
-            {
-                if let Some(&[a, b]) = omitted.peek() {
-                    if index >= a {
-                        if index + 1 == b {
-                            omitted.next();
-                        }
-                        continue;
+        let mut input = self.controls[0].clone();
+        let mut last_input = input.clone();
+        for ((frame, index), bits) in frames[start..end].iter().zip(start..end).zip(keys) {
+            if let Some(&[a, b]) = omitted.peek() {
+                if index >= a {
+                    if index + 1 == b {
+                        omitted.next();
                     }
+                    continue;
                 }
-                // LegacyHeldOnly consumes eight key bits. The recording's clock
-                // and all four injected non-directional keys survive the edit.
-                let input = &mut self.controls[usize::from(bits)];
-                input.delta = frame.delta;
-                let obs = self
-                    .sim
-                    .step_with_observation(input, ObservationMode::Gameplay)?;
+            }
+            // LegacyHeldOnly consumes eight key bits. The recording's clock
+            // and all four injected non-directional keys survive the edit.
+            input.clone_from(&self.controls[usize::from(bits)]);
+            input.delta = frame.delta;
+            last_input.clone_from(&input);
+
+            if needs_per_frame_observation {
+                sim.step_with_observation(&input, ObservationMode::Gameplay)?;
                 steps += 1;
+                let events = sim.hooks().frame_events();
+                let obs = sim.observation().ok_or("missing observation")?;
                 if candidate.trace_from.is_some_and(|first| index >= first) {
                     let level = obs
                         .world
@@ -252,16 +234,13 @@ mod worker {
                         .as_ref()
                         .and_then(|w| w.level.as_ref())
                         .map(|level| [level.score, level.lives]);
-                    samples.push(json!([self.start + steps - 1, ball, resources]));
+                    samples.push(json!([start + steps - 1, ball, resources]));
                 }
                 if candidate.stop_at_checkpoint
                     && checkpoint.is_none()
-                    && obs
-                        .events
-                        .iter()
-                        .any(|e| e.name == "OnPostCheckpointReached")
+                    && events.contains(FrameEventFlags::POST_CHECKPOINT)
                 {
-                    checkpoint = Some(self.start + steps - 1);
+                    checkpoint = Some(start + steps - 1);
                     checkpoint_resources = obs
                         .world
                         .as_ref()
@@ -277,10 +256,10 @@ mod worker {
                         (ball.position[gate.axis] - gate.value) * f32::from(gate.sign) >= 0.0
                     })
                 {
-                    gate_frame = Some(self.start + steps - 1);
+                    gate_frame = Some(start + steps - 1);
                     break;
                 }
-                if result_state.observe(self.start + steps - 1, &obs.events, self.rewards)
+                if result_state.observe_flags(start + steps - 1, events, self.rewards)
                     || (candidate.stop_at_finish && result_state.finish.is_some())
                 {
                     break;
@@ -290,224 +269,256 @@ mod worker {
                         (ball.position[gate.axis] - gate.value) * f32::from(gate.sign) >= 0.0
                     })
                 {
-                    gate_frame = Some(self.start + steps - 1);
+                    gate_frame = Some(start + steps - 1);
+                    break;
+                }
+            } else {
+                sim.step_headless(&input)?;
+                steps += 1;
+                let events = sim.hooks().frame_events();
+                if candidate.stop_at_checkpoint
+                    && checkpoint.is_none()
+                    && events.contains(FrameEventFlags::POST_CHECKPOINT)
+                {
+                    checkpoint = Some(start + steps - 1);
+                    let obs = sim.sample_gameplay(&last_input)?;
+                    checkpoint_resources = obs
+                        .world
+                        .as_ref()
+                        .and_then(|w| w.level.as_ref())
+                        .map(|l| [l.score, l.lives]);
+                    break;
+                }
+                if result_state.observe_flags(start + steps - 1, events, self.rewards)
+                    || (candidate.stop_at_finish && result_state.finish.is_some())
+                {
                     break;
                 }
             }
-            let obs = self.sim.observation().ok_or("missing observation")?;
-            let level = obs
-                .world
-                .as_ref()
-                .and_then(|w| w.level.as_ref())
-                .ok_or("missing level")?;
-            let mut result = json!({"steps":steps, "finish":result_state.finish, "counter_stop":result_state.counter_stop, "energy":level.score,
-                "lives":level.lives, "score": result_state.score(level.score, level.lives),
-                "sr_ms":self.sim.hooks().timer_state().sr_api_ms});
-            if candidate.pose {
-                result["ball"] = json!(obs.ball);
-                result["sector"] = json!(level.sector);
-            }
-            if candidate.trace_from.is_some() {
-                result["trace"] = json!(trace);
-            }
-            if candidate.witness {
-                let world = self.sim.physics_world();
-                let player = level.ball_entity;
-                let contacts: Vec<_> = world
-                    .contacts()
-                    .filter(|c| Some(c.key.a) == player || Some(c.key.b) == player)
-                    .map(|c| json!([c.key.a, c.key.b, c.point, c.normal, c.normal_impulse]))
-                    .collect();
-                let bodies: Vec<_> = candidate
-                    .witness_bodies
-                    .iter()
-                    .map(|&id| {
-                        json!([
-                            id,
-                            world.body(id).ok().map(|b| json!([
-                                b.origin(),
-                                b.orientation,
-                                b.velocity,
-                                b.angular_velocity,
-                                b.sleeping
-                            ]))
-                        ])
-                    })
-                    .collect();
-                result["witness"] = json!({"psi":world.progress().psi_steps, "kind":level.ball_kind,
-                    "phase":level.phase, "contacts":contacts, "bodies":bodies});
-            }
-            if !candidate.sample_gates.is_empty() {
-                result["samples"] = json!(samples);
-            }
-            if candidate.stop_at_checkpoint {
-                result["checkpoint"] = json!(checkpoint);
-                result["checkpoint_resources"] = json!(checkpoint_resources);
-                result["gate"] = json!(gate_frame);
-            }
-            if candidate.stop_at_gate.is_some() {
-                result["gate"] = json!(gate_frame);
-            }
-            if let Some(id) = candidate.relative_to_body {
-                // The target can be unloaded when the ball falls out of its sector.
-                let body = self.sim.physics_world().body(id).ok();
-                result["relative_position"] =
-                    json!(obs.ball.as_ref().zip(body).map(|(ball, body)| {
-                        let origin = body.origin();
-                        std::array::from_fn::<_, 3, _>(|i| ball.position[i] - origin[i] as f32)
-                    }));
-            }
-            Ok(result)
         }
 
-        fn branch(&mut self, candidate: Candidate) -> Result<()> {
-            Self::fork_run(|| {
-                let result = self
-                    .evaluate(candidate)
-                    .unwrap_or_else(|e| json!({"error":e.to_string()}));
-                let mut output = io::stdout().lock();
-                writeln!(output, "{result}")?;
-                output.flush()?;
-                Ok(())
-            })
+        let obs = match sim.observation() {
+            Some(obs) => obs.clone(),
+            None => sim.sample_gameplay(&last_input)?.clone(),
+        };
+        let level = obs
+            .world
+            .as_ref()
+            .and_then(|w| w.level.as_ref())
+            .ok_or("missing level")?;
+        let mut result = json!({
+            "steps": steps,
+            "finish": result_state.finish,
+            "counter_stop": result_state.counter_stop,
+            "energy": level.score,
+            "lives": level.lives,
+            "score": result_state.score(level.score, level.lives),
+            "sr_ms": sim.hooks().timer_state().sr_api_ms
+        });
+        if candidate.pose {
+            result["ball"] = json!(obs.ball);
+            result["sector"] = json!(level.sector);
         }
-
-        fn fork_run(operation: impl FnOnce() -> Result<()>) -> Result<()> {
-            // This dedicated process has no background threads or pending
-            // output. The child mutates its COW snapshot and exits without
-            // dropping the parent's runtime or re-entering its stdin loop.
-            io::stdout().flush()?;
-            let pid = unsafe { fork() };
-            if pid < 0 {
-                return Err(io::Error::last_os_error().into());
-            }
-            if pid == 0 {
-                let code = match operation() {
-                    Ok(()) => 0,
-                    Err(error) => {
-                        eprintln!("{error}");
-                        1
-                    }
-                };
-                unsafe { _exit(code) }
-            }
-            let mut status = 0;
-            loop {
-                if unsafe { waitpid(pid, &mut status, 0) } == pid {
-                    break;
-                }
-                let error = io::Error::last_os_error();
-                if error.kind() != io::ErrorKind::Interrupted {
-                    return Err(error.into());
-                }
-            }
-            if status != 0 {
-                return Err(format!("branch child failed with wait status {status}").into());
-            }
-            Ok(())
+        if candidate.trace_from.is_some() {
+            result["trace"] = json!(trace);
         }
+        if candidate.witness {
+            let world = sim.physics_world();
+            let player = level.ball_entity;
+            let contacts: Vec<_> = world
+                .contacts()
+                .filter(|c| Some(c.key.a) == player || Some(c.key.b) == player)
+                .map(|c| json!([c.key.a, c.key.b, c.point, c.normal, c.normal_impulse]))
+                .collect();
+            let bodies: Vec<_> = candidate
+                .witness_bodies
+                .iter()
+                .map(|&id| {
+                    json!([
+                        id,
+                        world.body(id).ok().map(|b| json!([
+                            b.origin(),
+                            b.orientation,
+                            b.velocity,
+                            b.angular_velocity,
+                            b.sleeping
+                        ]))
+                    ])
+                })
+                .collect();
+            result["witness"] = json!({
+                "psi": world.progress().psi_steps,
+                "kind": level.ball_kind,
+                "phase": level.phase,
+                "contacts": contacts,
+                "bodies": bodies
+            });
+        }
+        if !candidate.sample_gates.is_empty() {
+            result["samples"] = json!(samples);
+        }
+        if candidate.stop_at_checkpoint {
+            result["checkpoint"] = json!(checkpoint);
+            result["checkpoint_resources"] = json!(checkpoint_resources);
+            result["gate"] = json!(gate_frame);
+        }
+        if candidate.stop_at_gate.is_some() {
+            result["gate"] = json!(gate_frame);
+        }
+        if let Some(id) = candidate.relative_to_body {
+            // The target can be unloaded when the ball falls out of its sector.
+            let body = sim.physics_world().body(id).ok();
+            result["relative_position"] =
+                json!(obs.ball.as_ref().zip(body).map(|(ball, body)| {
+                    let origin = body.origin();
+                    std::array::from_fn::<_, 3, _>(|i| ball.position[i] - origin[i] as f32)
+                }));
+        }
+        Ok(result)
     }
 
-    pub fn run() -> Result<()> {
-        let mut args = std::env::args().skip(1);
-        let recording =
-            Recording::decode(&std::fs::read(args.next().ok_or("missing seed path")?)?)?;
-        let start = args
-            .next()
-            .ok_or("missing prefix length")?
-            .parse::<usize>()?;
-        if start >= recording.frames().len() {
-            return Err("prefix must leave an editable suffix".into());
-        }
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(1)
-            .use_current_thread()
-            .build_global()?;
-        let runtime = GameplayRuntime::Rules;
-        let (mut assets, mut config) =
-            environment::load_for_headless_runtime(Path::new("assets"), b"..", 1, runtime)?;
-        for arg in args {
-            if arg != "--instant-extra-rewards" {
-                return Err(format!("unknown argument {arg}").into());
-            }
-            config.extra_rewards = ExtraRewardMode::Instant;
-        }
-        player_hotfix::skip_opening(&mut assets)?;
-        let hooks = BmlCompatibility::with_tas_startup(SrTimerVersion::BmlPlus034, 1)?
-            .with_gameplay_runtime(runtime)?;
-        let rewards = config.extra_rewards;
-        let mut sim = Simulation::with_hooks(assets, config, hooks)?;
-        for input in replay::startup_inputs().take(20_000) {
-            if sim.hooks().ready() {
-                break;
-            }
-            sim.step_with_observation(&input, ObservationMode::Gameplay)?;
-        }
-        if !sim.hooks().ready() {
-            return Err("startup timed out".into());
-        }
-        let bindings = KeyBindings::default();
-        let semantics = KeyboardSemantics::LegacyHeldOnly;
-        let palette = Recording::new(
-            (0..256)
-                .map(|bits| {
-                    let mut frame = recording.frames()[0];
-                    frame.keys = Buttons(bits);
-                    frame
-                })
-                .collect(),
-        )?;
-        let mut prefix = Prefix {
-            rewards,
-            sim,
-            recording,
-            start: 0,
-            controls: palette.inputs(bindings, semantics).collect(),
-        };
-        prefix.advance(start, &[])?;
-        if !single_threaded()? {
-            return Err("fork requires a single-threaded worker".into());
-        }
-        println!("READY");
-        io::stdout().flush()?;
-        for line in io::stdin().lock().lines() {
-            match serde_json::from_str::<Command>(&line?)? {
-                Command::Batch(batch) => {
-                    for candidate in batch {
-                        prefix.branch(candidate)?;
-                    }
-                }
-                Command::Siblings {
-                    prefix: end,
-                    ranges,
-                    siblings,
-                } => {
-                    Prefix::fork_run(|| {
-                        prefix.advance(end, &ranges)?;
-                        for sibling in siblings {
-                            prefix.branch(sibling)?;
+    fn evaluate_batch(
+        &self,
+        checkpoint: &SimulationCheckpoint<SearchTracker>,
+        start: usize,
+        candidates: Vec<Candidate>,
+    ) -> Vec<Value> {
+        candidates
+            .into_par_iter()
+            .map_init(
+                || checkpoint.clone_simulation().map(|sim| (sim, true)),
+                |worker, candidate| match worker {
+                    Ok((sim, fresh)) => {
+                        if !std::mem::replace(fresh, false)
+                            && let Err(e) = sim.restore_checkpoint(checkpoint)
+                        {
+                            return json!({"error": e.to_string()});
                         }
-                        Ok(())
-                    })?;
-                }
-                Command::Advance { advance, ranges } => {
-                    prefix.advance(advance, &ranges)?;
-                    println!("READY");
-                    io::stdout().flush()?;
-                }
-            }
-        }
-        Ok(())
+                        self.evaluate(sim, start, candidate)
+                            .unwrap_or_else(|e| json!({"error": e.to_string()}))
+                    }
+                    Err(e) => json!({"error": e.to_string()}),
+                },
+            )
+            .collect()
     }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        worker::run()
+fn emit_results(results: &[Value]) -> Result<()> {
+    let mut output = io::stdout().lock();
+    for result in results {
+        writeln!(output, "{result}")?;
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        Err("branch_probe requires macOS or Linux".into())
+    output.flush()?;
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let mut args = std::env::args().skip(1);
+    let recording = Recording::decode(&std::fs::read(args.next().ok_or("missing seed path")?)?)?;
+    let mut start = args
+        .next()
+        .ok_or("missing prefix length")?
+        .parse::<usize>()?;
+    if start >= recording.frames().len() {
+        return Err("prefix must leave an editable suffix".into());
     }
+    let mut instant_rewards = false;
+    let mut threads: Option<usize> = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--instant-extra-rewards" => instant_rewards = true,
+            "--threads" => {
+                let count = args
+                    .next()
+                    .ok_or("missing value for --threads")?
+                    .parse::<usize>()?;
+                if count == 0 {
+                    return Err("--threads must be positive".into());
+                }
+                threads = Some(count);
+            }
+            _ => return Err(format!("unknown argument {arg}").into()),
+        }
+    }
+    if let Some(count) = threads {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(count)
+            .build_global()?;
+    }
+
+    let runtime = GameplayRuntime::Rules;
+    let (mut assets, mut config) =
+        environment::load_for_headless_runtime(Path::new("assets"), b"..", 1, runtime)?;
+    if instant_rewards {
+        config.extra_rewards = ExtraRewardMode::Instant;
+    }
+
+    player_hotfix::skip_opening(&mut assets)?;
+    let hooks =
+        BmlCompatibility::with_tas_startup(SrTimerVersion::BmlPlus034, 1)?.with_gameplay_runtime(
+            runtime,
+        )?;
+    let rewards = config.extra_rewards;
+    let mut bootstrap = Simulation::with_hooks(assets, config, hooks)?;
+    for input in replay::startup_inputs().take(20_000) {
+        if bootstrap.hooks().ready() {
+            break;
+        }
+        bootstrap.step_headless(&input)?;
+    }
+    if !bootstrap.hooks().ready() {
+        return Err("startup timed out".into());
+    }
+    let mut sim = bootstrap.into_search()?;
+
+    let bindings = KeyBindings::default();
+    let semantics = KeyboardSemantics::LegacyHeldOnly;
+    let palette = Recording::new(
+        (0..256)
+            .map(|bits| {
+                let mut frame = recording.frames()[0];
+                frame.keys = Buttons(bits);
+                frame
+            })
+            .collect(),
+    )?;
+    let shared = SharedPrefix {
+        rewards,
+        recording,
+        controls: palette.inputs(bindings, semantics).collect(),
+    };
+    shared.advance(&mut sim, 0, start, &[])?;
+    let mut checkpoint = sim.checkpoint()?;
+
+    println!("READY");
+    io::stdout().flush()?;
+    for line in io::stdin().lock().lines() {
+        match serde_json::from_str::<Command>(&line?)? {
+            Command::Batch(batch) => {
+                let results = shared.evaluate_batch(&checkpoint, start, batch);
+                emit_results(&results)?;
+            }
+            Command::Siblings {
+                prefix: end,
+                ranges,
+                siblings,
+            } => {
+                let mut child = checkpoint.clone_simulation()?;
+                shared.advance(&mut child, start, end, &ranges)?;
+                let child_checkpoint = child.checkpoint()?;
+                let results = shared.evaluate_batch(&child_checkpoint, end, siblings);
+                emit_results(&results)?;
+            }
+            Command::Advance { advance, ranges } => {
+                sim.restore_checkpoint(&checkpoint)?;
+                shared.advance(&mut sim, start, advance, &ranges)?;
+                start = advance;
+                checkpoint = sim.checkpoint()?;
+                println!("READY");
+                io::stdout().flush()?;
+            }
+        }
+    }
+    Ok(())
 }

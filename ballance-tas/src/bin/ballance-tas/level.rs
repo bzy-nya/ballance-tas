@@ -142,7 +142,7 @@ pub(super) fn inspect(
     let balls = assets.resource("Balls")?;
     let data = LevelData::read(&level, &levelinit, &balls, level_file)?;
     Ok(serde_json::json!({
-        "objects":level.document.objects.len(),"meshes":level.meshes.len(),"entities":level.entities.len(),
+        "objects":level.objects.len(),"meshes":level.meshes.len(),"entities":level.entities.len(),
         "vertices":level.meshes.values().map(|m|m.positions.len()).sum::<usize>(),
         "triangles":level.meshes.values().map(|m|m.triangles.len()).sum::<usize>(),
         "level":data,

@@ -9,60 +9,41 @@ use ballance_core::{
     tas_support::{BmlCompatibility, sr_timer::SrTimerVersion},
 };
 use bevy::prelude::{Assets, Handle, Image};
-use virtools_runtime::assets::appearance::{Camera, Material, Texture};
 #[test]
 fn original_render_attributes_and_bindings_decode_across_the_installation() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
     let pack = ResourcePack::load(&root).unwrap();
     let (mut materials, mut textures, mut vertices) = (0, 0, 0);
     for resource in pack.entries() {
-        let source = &resource.scene;
+        let source = resource.scene();
         for mesh in source.meshes.values() {
             assert_eq!(mesh.uvs.len(), mesh.positions.len(), "{}", resource.path);
             assert_eq!(mesh.colors.len(), mesh.positions.len());
             assert!(mesh.normals.is_empty() || mesh.normals.len() == mesh.positions.len());
             vertices += mesh.positions.len();
         }
-        for object in &source.document.objects {
-            if let Some(camera) = Camera::decode(object).unwrap() {
-                assert!(camera.horizontal_fov > 0. && camera.horizontal_fov < std::f32::consts::PI);
-                assert!(camera.far > camera.near);
+        for camera in source.presentation.cameras.values() {
+            assert!(camera.horizontal_fov > 0. && camera.horizontal_fov < std::f32::consts::PI);
+            assert!(camera.far > camera.near);
+        }
+        for (&id, sound) in &source.presentation.sounds {
+            assert!(
+                !sound.file.is_empty(),
+                "{} {}",
+                resource.path,
+                String::from_utf8_lossy(&source.objects[id as usize].name)
+            );
+            assert!(sound.duration_ms >= 0. && sound.gain.is_finite());
+        }
+        for material in source.presentation.materials.values() {
+            materials += 1;
+            if let Some(id) = material.texture {
+                assert_eq!(source.objects[id as usize].class, 31);
             }
-            if let Some(sound) = virtools_runtime::media::Sound::decode(object).unwrap() {
-                assert!(
-                    !sound.file.is_empty(),
-                    "{} {}",
-                    resource.path,
-                    String::from_utf8_lossy(&object.name)
-                );
-                assert!(sound.duration_ms >= 0. && sound.gain.is_finite());
-            }
-            match Material::decode(object) {
-                Ok(Some(m)) => {
-                    materials += 1;
-                    if let Some(id) = m.texture {
-                        assert_eq!(source.document.objects[id as usize].class_id, 31);
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => panic!(
-                    "{} {}: {e}",
-                    resource.path,
-                    String::from_utf8_lossy(&object.name)
-                ),
-            }
-            match Texture::decode(object) {
-                Ok(Some(t)) => {
-                    textures += 1;
-                    assert!(t.files.len() < 256);
-                }
-                Ok(None) => {}
-                Err(e) => panic!(
-                    "{} {}: {e}",
-                    resource.path,
-                    String::from_utf8_lossy(&object.name)
-                ),
-            }
+        }
+        for texture in source.presentation.textures.values() {
+            textures += 1;
+            assert!(texture.files.len() < 256);
         }
     }
     assert!(materials > 100 && textures > 100 && vertices > 100_000);
@@ -101,7 +82,7 @@ fn atari_intro_overlay_displays_movie_frames_and_the_authored_bitmap_fallback() 
                     state: Default::default(),
                 })
                 .unwrap();
-            let scene = simulation.session().scene();
+            let scene = simulation.runtime_state().scene();
             let scene = scene.borrow();
             let Some(id) = scene.find_global(b"Atari-Movie", 27) else {
                 continue;

@@ -41,21 +41,21 @@ fn pack_identity_hashes_supplied_bytes_and_is_independent_of_input_order() {
 fn preparations_are_private_atomic_and_recorded_in_identity() {
     let original = ResourcePack::decode(files(&["base.cmo"])).unwrap();
     let mut prepared = original.clone();
-    let old_name = original.resource("base").unwrap().document.objects[0]
+    let old_name = original.resource("base").unwrap().objects[0]
         .name
         .clone();
     prepared
         .prepare("base", "test host edit", |scene| {
-            scene.document.objects[0].name = b"prepared".to_vec();
+            scene.objects[0].name = b"prepared".to_vec();
             Ok(())
         })
         .unwrap();
     assert_eq!(
-        original.resource("base").unwrap().document.objects[0].name,
+        original.resource("base").unwrap().objects[0].name,
         old_name
     );
     assert_eq!(
-        prepared.resource("base").unwrap().document.objects[0].name,
+        prepared.resource("base").unwrap().objects[0].name,
         b"prepared"
     );
     let before = prepared.identity("fixture", "fixture");
@@ -70,14 +70,14 @@ fn preparations_are_private_atomic_and_recorded_in_identity() {
     assert!(
         prepared
             .prepare("base", "failed edit", |scene| {
-                scene.document.objects[0].name.clear();
+                scene.objects[0].name.clear();
                 Err(ballance_core::Error("test error".into()))
             })
             .is_err()
     );
     assert_eq!(prepared.identity("fixture", "fixture"), before);
     assert_eq!(
-        prepared.resource("base").unwrap().document.objects[0].name,
+        prepared.resource("base").unwrap().objects[0].name,
         b"prepared"
     );
 }

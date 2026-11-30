@@ -108,8 +108,8 @@ impl Tree {
     pub fn ranks(&self) -> &BTreeMap<u32, usize> {
         &self.ranks
     }
-    pub fn query(&self, center: V, radius: f64) -> Vec<Triangle> {
-        let mut out = Vec::new();
+    pub fn query_into(&self, center: V, radius: f64, out: &mut Vec<Triangle>) {
+        out.clear();
         // Nodes are in native depth-first order. A rejected internal
         // node skips its whole subtree without touching its triangles.
         let mut i = 0;
@@ -122,7 +122,6 @@ impl Tree {
                 _ => {}
             }
         }
-        out
     }
 }
 

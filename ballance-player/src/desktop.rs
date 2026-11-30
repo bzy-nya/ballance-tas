@@ -10,11 +10,10 @@ use ballance_client::{
     player::NoReplay,
 };
 use ballance_core::{
-    Result, SimulationConfig,
-    input::MouseState,
-    resources::{ResourcePack, player_hotfix},
-    runtime::GameplayRuntime,
+    Result, input::MouseState, resources::player_hotfix, runtime::GameplayRuntime,
 };
+#[cfg(any(feature = "ballance-runtime", test))]
+use ballance_core::{SimulationConfig, resources::ResourcePack};
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
@@ -84,7 +83,11 @@ impl PlayerApp {
     }
 
     pub(super) fn open_menu(&mut self, g: &mut Gui, skip_opening: bool) {
-        self.load(g, Entry::Menu, skip_opening);
+        let entry = match self.runtime {
+            GameplayRuntime::Virtools => Entry::Original,
+            GameplayRuntime::Rules => Entry::Menu,
+        };
+        self.load(g, entry, skip_opening);
     }
 
     pub(super) fn open_level(&mut self, g: &mut Gui) {
@@ -99,9 +102,14 @@ impl PlayerApp {
         self.settings_pointer = false;
         let keep_scene = entry == Entry::Level;
         let guest = if keep_scene || skip_opening {
-            self.game
-                .as_ref()
-                .map(|game| game.simulation.session().scene().borrow().system.clone())
+            self.game.as_ref().map(|game| {
+                game.simulation
+                    .runtime_state()
+                    .scene()
+                    .borrow()
+                    .system
+                    .clone()
+            })
         } else {
             None
         };
@@ -116,21 +124,23 @@ impl PlayerApp {
         let runtime = self.runtime;
         let language = self.preferences.language;
         g.load_assets_with(keep_scene, move || {
-            let (mut pack, mut config) = if entry == Entry::Menu {
-                let mut pack = ResourcePack::load_menu_assets(&root)?;
-                if skip_opening {
-                    player_hotfix::skip_opening(&mut pack)?;
+            let load = || {
+                #[cfg(feature = "ballance-runtime")]
+                if entry == Entry::Menu {
+                    return Ok((
+                        ResourcePack::load_menu_assets(&root)?,
+                        SimulationConfig {
+                            system: ResourcePack::guest_system(&root, b"..")?,
+                            ..Default::default()
+                        },
+                    ));
                 }
-                (
-                    pack,
-                    SimulationConfig {
-                        system: ResourcePack::guest_system(&root, b"..")?,
-                        ..Default::default()
-                    },
-                )
-            } else {
-                ballance_core::resources::load_for_runtime(&root, b"..", level, runtime)?
+                ballance_core::resources::load_for_runtime(&root, b"..", level, runtime)
             };
+            let (mut pack, mut config) = load()?;
+            if skip_opening {
+                player_hotfix::skip_opening(&mut pack)?;
+            }
             if let Some(mut guest) = guest {
                 // Preserve live guest settings and database values while
                 // mounting newly available files for the next scene.
@@ -152,7 +162,7 @@ impl PlayerApp {
     pub(super) fn settings_menu(&self) -> player_settings::Menu {
         if let Some(game) = self.game.as_ref().filter(|game| game.error.is_none()) {
             return player_settings::Menu::layout(
-                &game.simulation.session().scene().borrow(),
+                &game.simulation.runtime_state().scene().borrow(),
                 self.preferences,
                 self.general_open,
             );
@@ -162,7 +172,7 @@ impl PlayerApp {
 
     pub(super) fn graphics_hover_material(
         &self,
-        scene: &virtools_runtime::context::SceneContext,
+        scene: &ballance_host::scene::SceneContext,
     ) -> Option<(u32, u32)> {
         let Hover::Guest(id) = self.hovered? else {
             return None;
@@ -176,7 +186,7 @@ impl PlayerApp {
         }
         let game = self.game.as_ref()?;
         player_settings::unavailable_level(
-            &game.simulation.session().scene().borrow(),
+            &game.simulation.runtime_state().scene().borrow(),
             &game.pack,
             point,
         )
@@ -187,7 +197,7 @@ impl PlayerApp {
         if Instant::now() >= expires {
             return None;
         }
-        let shared = self.game.as_ref()?.simulation.session().scene();
+        let shared = self.game.as_ref()?.simulation.runtime_state().scene();
         let scene = shared.borrow();
         let back = scene.find_global(b"M_Start_But_Back", 27)?;
         scene
@@ -298,7 +308,7 @@ impl Frontend<NoReplay> for PlayerApp {
 
     fn tick(&mut self, g: &mut Gui, mut input: DeviceInput<'_>) -> Result<()> {
         if let Some(game) = &self.game {
-            g.update_guest_size(&game.simulation.session().scene().borrow().system);
+            g.update_guest_size(&game.simulation.runtime_state().scene().borrow().system);
         }
         self.settings_hover = None;
         let general_open = self.general_open;
@@ -350,29 +360,30 @@ impl Frontend<NoReplay> for PlayerApp {
             };
             game.update(delta, &input.state, Duration::from_millis(7));
             player_settings::arrange_menu_options(
-                &mut game.simulation.session().scene().borrow_mut(),
+                &mut game.simulation.runtime_state().scene().borrow_mut(),
             );
         }
         self.update_player_menu(g);
         if let Some(game) = &mut self.game {
-            let shared = game.simulation.session().scene();
-            let scene = shared.borrow();
-            g.exit_requested = scene.exit_requested();
-            // Menu_Opt_Graphics commits the choice through Time Settings
-            // on OK. The host frame limit is a separate desktop control.
-            g.sync_to_screen =
-                scene.timing.frame_rate == virtools_runtime::timing::FrameRate::Synchronized;
-            let guest_cursor = scene
-                .environment
-                .get("cursor_visible")
-                .and_then(|value| value.boolean().ok())
-                .unwrap_or(true);
-            g.cursor_visible = guest_cursor
-                || !input.window_focused
-                || !input.over_viewport
-                || self.settings_hover.is_some()
-                || self.general_open
-                || game.error.is_some();
+            {
+                let scene = game.simulation.runtime_state().scene().borrow();
+                g.exit_requested = scene.exit_requested();
+                // Menu_Opt_Graphics commits the choice through Time Settings
+                // on OK. The host frame limit is a separate desktop control.
+                g.sync_to_screen = scene.timing.frame_rate
+                    == ballance_host::scene::timing::FrameRate::Synchronized;
+                let guest_cursor = scene
+                    .environment
+                    .get("cursor_visible")
+                    .and_then(|value| value.boolean().ok())
+                    .unwrap_or(true);
+                g.cursor_visible = guest_cursor
+                    || !input.window_focused
+                    || !input.over_viewport
+                    || self.settings_hover.is_some()
+                    || self.general_open
+                    || game.error.is_some();
+            }
             update_hover(
                 &mut self.hovered,
                 game,
@@ -424,7 +435,7 @@ fn update_hover(
             if general_open {
                 return None;
             }
-            let shared = game.simulation.session().scene();
+            let shared = game.simulation.runtime_state().scene();
             hovered_button(&shared.borrow()).map(Hover::Guest)
         })
     } else {
@@ -436,7 +447,7 @@ fn update_hover(
     *previous = hovered;
 }
 
-fn hovered_button(scene: &virtools_runtime::context::SceneContext) -> Option<u32> {
+fn hovered_button(scene: &ballance_host::scene::SceneContext) -> Option<u32> {
     let button = scene.pick_2d(scene.mouse_position).ok()??;
     let object = scene.object(button).ok()?;
     let material = object.properties.get("material")?.object_id().ok()??;
@@ -462,10 +473,10 @@ pub(crate) fn run(options: Options, runtime: GameplayRuntime, menu: Option<Box<d
     ballance_client::gui::run_app(options, WINDOW, frontend);
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "virtools"))]
 mod tests {
     use super::*;
-    use virtools_runtime::assets::parameter::Value;
+    use ballance_host::assets::parameter::Value;
 
     #[test]
     fn player_menu_hover_queues_audio_once_per_entry() {
@@ -480,7 +491,7 @@ mod tests {
         };
         let mut game =
             Gameplay::new(pack, config, GameplayRuntime::Virtools, Entry::Original, 1).unwrap();
-        let shared = game.simulation.session().scene();
+        let shared = game.simulation.runtime_state().scene();
         {
             let mut scene = shared.borrow_mut();
             let button = scene.create(27, b"button".to_vec(), "test", true).unwrap();
@@ -501,7 +512,7 @@ mod tests {
             ([-1., -1.], 0),
             ([0.5, 0.5], 1),
         ] {
-            shared.borrow_mut().mouse_position = position;
+            game.simulation.runtime_state().scene().borrow_mut().mouse_position = position;
             update_hover(&mut hovered, &mut game, None, false);
             let voices = game.audio.take_instances();
             assert_eq!(voices.len(), expected);

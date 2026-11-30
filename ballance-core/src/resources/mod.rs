@@ -3,13 +3,31 @@ use crate::{
     Error, Result, SimulationConfig,
     runtime::{GameplayRuntime, RuntimeIdentity},
 };
+use ballance_host::{assets::scene::SceneResource, scene::system::VirtualSystem};
+#[cfg(feature = "virtools")]
 use sha2::{Digest, Sha256};
-use std::{
-    collections::BTreeMap,
-    path::{Component, Path, PathBuf},
-    sync::Arc,
-};
-use virtools_runtime::{assets::scene::SceneResource, system::VirtualSystem};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub enum Preparation {
+    SkipOpening = 1,
+    TasStartup = 2,
+    RewritePlayMinion = 4,
+}
+
+impl Preparation {
+    pub const ALL: [Self; 3] = [Self::SkipOpening, Self::TasStartup, Self::RewritePlayMinion];
+    pub const MASK: u8 = 7;
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::SkipOpening => "Player 0.3.3 SkipOpening",
+            Self::TasStartup => "TASSupport ball explosion scripts",
+            Self::RewritePlayMinion => "TASSupport PlayMinion graph rewrite",
+        }
+    }
+}
 
 /// Load authored assets and mount the files visible to the game.
 pub fn load(root: &Path, guest_directory: &[u8]) -> Result<(ResourcePack, SimulationConfig)> {
@@ -33,17 +51,27 @@ pub fn load_for_runtime(
     if runtime != GameplayRuntime::Rules {
         return load(root, guest_directory);
     }
-    let (pack, system) = rayon::join(
-        || ResourcePack::load_rule_assets(root, level),
-        || ResourcePack::guest_system(root, guest_directory),
-    );
-    Ok((
-        pack?,
-        SimulationConfig {
-            system: system?,
-            ..Default::default()
-        },
-    ))
+    #[cfg(not(feature = "ballance-runtime"))]
+    {
+        let _ = level;
+        Err(Error(
+            "native assets require the ballance-runtime feature".into(),
+        ))
+    }
+    #[cfg(feature = "ballance-runtime")]
+    {
+        let (pack, system) = rayon::join(
+            || ResourcePack::load_native_level(root, level),
+            || ResourcePack::guest_system(root, guest_directory),
+        );
+        Ok((
+            pack?,
+            SimulationConfig {
+                system: system?,
+                ..Default::default()
+            },
+        ))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -51,24 +79,91 @@ pub struct Resource {
     pub namespace: String,
     pub path: String,
     pub sha256: String,
-    pub scene: Arc<SceneResource>,
-    native_variants: Arc<BTreeMap<u8, native::Prepared>>,
-    pub(crate) native_events: Option<crate::tas_support::events::EventImage>,
+    backend: ResourceBackend,
     /// Explicit caller transformations, in application order. The hash above
     /// continues to identify the original supplied bytes.
     pub preparations: Vec<String>,
 }
 #[derive(Debug, Clone)]
+enum ResourceBackend {
+    #[cfg(feature = "virtools")]
+    Original(Arc<virtools_runtime::assets::scene::SceneResource>),
+    #[cfg(feature = "ballance-runtime")]
+    Native {
+        scene: Arc<ballance_runtime::scene::NativeScene>,
+        variants: Arc<BTreeMap<u8, native::Prepared>>,
+    },
+}
+impl Resource {
+    pub fn scene(&self) -> &Arc<SceneResource> {
+        match &self.backend {
+            #[cfg(feature = "virtools")]
+            ResourceBackend::Original(resource) => &resource.scene,
+            #[cfg(feature = "ballance-runtime")]
+            ResourceBackend::Native { scene, .. } => scene.scene(),
+        }
+    }
+    #[cfg(feature = "virtools")]
+    pub fn original(&self) -> Result<&Arc<virtools_runtime::assets::scene::SceneResource>> {
+        match &self.backend {
+            ResourceBackend::Original(resource) => Ok(resource),
+            #[cfg(feature = "ballance-runtime")]
+            ResourceBackend::Native { .. } => Err(Error(format!(
+                "{} has no original behavior graph",
+                self.namespace
+            ))),
+        }
+    }
+    #[cfg(feature = "ballance-runtime")]
+    pub fn native(&self) -> Result<&Arc<ballance_runtime::scene::NativeScene>> {
+        match &self.backend {
+            ResourceBackend::Native { scene, .. } => Ok(scene),
+            #[cfg(feature = "virtools")]
+            ResourceBackend::Original(_) => {
+                Err(Error(format!("{} has no native scene", self.namespace)))
+            }
+        }
+    }
+    pub(crate) fn event_hooks(&self) -> Result<crate::tas_support::events::EventHooks> {
+        match &self.backend {
+            #[cfg(feature = "virtools")]
+            ResourceBackend::Original(resource) => {
+                crate::tas_support::events::EventHooks::bind(resource)
+            }
+            #[cfg(feature = "ballance-runtime")]
+            ResourceBackend::Native { scene, .. } => Ok(crate::tas_support::events::EventHooks {
+                level_owner_entry: scene.level_event_owner(),
+                // Both the high-score entry and the regular end menu notify BML.
+                score_menu_exits: if scene.level_event_owner().is_some() {
+                    2
+                } else {
+                    0
+                },
+                ..Default::default()
+            }),
+        }
+    }
+}
+#[derive(Debug, Clone)]
 pub struct ResourcePack {
     resources: BTreeMap<String, Resource>,
-    root: Option<PathBuf>,
     native_sha256: Option<String>,
+    #[cfg(feature = "ballance-runtime")]
     native_preparations: u8,
     _shared_catalog: Option<Arc<BTreeMap<String, Resource>>>,
     pub(crate) inertia_cache: Arc<crate::physics::world::InertiaCache>,
+    #[cfg(feature = "ballance-runtime")]
     pub(crate) surface_cache: Option<Arc<native::surfaces::SurfaceCache>>,
 }
 impl ResourcePack {
+    #[cfg(not(feature = "virtools"))]
+    pub fn load(_root: &Path) -> Result<Self> {
+        Err(Error(
+            "original NMO/CMO assets require the virtools feature".into(),
+        ))
+    }
+
+    #[cfg(feature = "virtools")]
     pub fn load(root: &Path) -> Result<Self> {
         fn collect(
             root: &Path,
@@ -106,9 +201,7 @@ impl ResourcePack {
         let mut files = Vec::new();
         collect(root, root, &mut files)?;
         files.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut pack = Self::decode(files)?;
-        pack.root = Some(root.to_owned());
-        Ok(pack)
+        Self::decode(files)
     }
     /// Prepare scene resources and guest file lookups before stepping a simulation.
     pub fn load_with_guest_files(
@@ -180,6 +273,14 @@ impl ResourcePack {
         collect(root, root, guest_directory, &mut system)?;
         Ok(system)
     }
+    #[cfg(not(feature = "virtools"))]
+    pub fn decode(_files: impl IntoIterator<Item = (String, Vec<u8>)>) -> Result<Self> {
+        Err(Error(
+            "original NMO/CMO assets require the virtools feature".into(),
+        ))
+    }
+
+    #[cfg(feature = "virtools")]
     pub fn decode(files: impl IntoIterator<Item = (String, Vec<u8>)>) -> Result<Self> {
         let mut resources = BTreeMap::new();
         let mut paths = std::collections::BTreeSet::new();
@@ -190,7 +291,7 @@ impl ResourcePack {
                 || path.is_absolute()
                 || path
                     .components()
-                    .any(|c| !matches!(c, Component::Normal(_)))
+                    .any(|c| !matches!(c, std::path::Component::Normal(_)))
             {
                 return Err(Error(format!("invalid resource path {file}")));
             }
@@ -205,7 +306,8 @@ impl ResourcePack {
             }
             let sha256 = format!("{:x}", Sha256::digest(&bytes));
             let scene = Arc::new(
-                SceneResource::decode(&bytes).map_err(|error| Error(format!("{file}: {error}")))?,
+                virtools_runtime::assets::scene::decode(&bytes)
+                    .map_err(|error| Error(format!("{file}: {error}")))?,
             );
             resources.insert(
                 key,
@@ -213,9 +315,7 @@ impl ResourcePack {
                     namespace,
                     path: file,
                     sha256,
-                    scene,
-                    native_events: None,
-                    native_variants: Default::default(),
+                    backend: ResourceBackend::Original(scene),
                     preparations: Vec::new(),
                 },
             );
@@ -225,11 +325,12 @@ impl ResourcePack {
         }
         Ok(Self {
             resources,
-            root: None,
             native_sha256: None,
+            #[cfg(feature = "ballance-runtime")]
             native_preparations: 0,
             _shared_catalog: None,
             inertia_cache: Default::default(),
+            #[cfg(feature = "ballance-runtime")]
             surface_cache: None,
         })
     }
@@ -237,7 +338,34 @@ impl ResourcePack {
         self.resources.values()
     }
     pub fn resource(&self, name: &str) -> Result<Arc<SceneResource>> {
-        Ok(self.resolve(name)?.scene.clone())
+        Ok(self.resolve(name)?.scene().clone())
+    }
+    #[cfg(feature = "virtools")]
+    pub fn original_resource(
+        &self,
+        name: &str,
+    ) -> Result<Arc<virtools_runtime::assets::scene::SceneResource>> {
+        Ok(self.resolve(name)?.original()?.clone())
+    }
+    #[cfg(feature = "virtools")]
+    pub fn prepare_original(
+        &mut self,
+        name: &str,
+        description: &str,
+        transform: impl FnOnce(&mut virtools_runtime::assets::scene::SceneResource) -> Result<()>,
+    ) -> Result<()> {
+        if description.is_empty() {
+            return Err(Error("empty resource preparation description".into()));
+        }
+        let entry = self.resolve(name)?;
+        let key = entry.namespace.to_ascii_lowercase();
+        let mut original = (**entry.original()?).clone();
+        transform(&mut original)?;
+        original.bind()?;
+        let entry = self.resources.get_mut(&key).unwrap();
+        entry.backend = ResourceBackend::Original(Arc::new(original));
+        entry.preparations.push(description.into());
+        Ok(())
     }
     fn resolve(&self, name: &str) -> Result<&Resource> {
         let path = name.replace('\\', "/");
@@ -266,25 +394,25 @@ impl ResourcePack {
         if description.is_empty() {
             return Err(Error("empty resource preparation description".into()));
         }
-        let resource = self.resolve(name)?;
-        let key = resource.namespace.to_ascii_lowercase();
-        let mut scene = (*resource.scene).clone();
-        transform(&mut scene)?;
-        if resource.scene.execution.is_some()
-            && (scene.execution.is_none()
-                || scene.document.objects.len() != resource.scene.document.objects.len()
-                || scene.graph != resource.scene.graph
-                || scene.owners != resource.scene.owners)
-        {
-            return Err(Error(
-                "scene topology edits require transfer for native assets".into(),
-            ));
+        let key = self.resolve(name)?.namespace.to_ascii_lowercase();
+        let entry = self.resources.get_mut(&key).unwrap();
+        match &mut entry.backend {
+            #[cfg(feature = "virtools")]
+            ResourceBackend::Original(_) => {
+                self.prepare_original(name, description, |source| transform(source))
+            }
+            #[cfg(feature = "ballance-runtime")]
+            ResourceBackend::Native { scene, .. } => {
+                Arc::make_mut(scene).prepare(transform)?;
+                entry.preparations.push(description.into());
+                Ok(())
+            }
         }
-        let resource = self.resources.get_mut(&key).unwrap();
-        resource.scene = Arc::new(scene);
-        resource.preparations.push(description.into());
-        Ok(())
     }
+    pub fn native_sha256(&self) -> Option<&str> {
+        self.native_sha256.as_deref()
+    }
+
     pub fn identity(&self, profile: &str, floating_point_environment: &str) -> RuntimeIdentity {
         RuntimeIdentity {
             profile: profile.into(),
@@ -310,7 +438,7 @@ impl ResourcePack {
     }
 }
 
+#[cfg(feature = "ballance-runtime")]
 #[doc(hidden)]
 pub mod native;
 pub mod player_hotfix;
-mod runtime_format;

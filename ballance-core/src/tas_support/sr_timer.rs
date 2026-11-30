@@ -22,7 +22,7 @@ pub enum TimerEvent {
     CounterInactive,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct SrTimer {
     version: SrTimerVersion,
     running: bool,

@@ -2,13 +2,13 @@
 //! no camera translation parallax. Face names come from Levelinit's AllLevel.
 use super::{RenderAssets, fixed, scene::SceneView};
 use ballance_core::resources::ResourcePack;
+use ballance_host::assets::{geometry::Mesh as CkMesh, table::Cell};
+use ballance_host::scene::SceneContext;
 use bevy::prelude::*;
 use bevy::{
     camera::visibility::RenderLayers, image::ImageAddressMode, mesh::Indices,
     render::render_resource::PrimitiveTopology,
 };
-use virtools_runtime::assets::{geometry::Mesh as CkMesh, table::Cell};
-use virtools_runtime::context::SceneContext;
 
 #[derive(Component)]
 pub struct SkyCamera;
@@ -28,13 +28,17 @@ struct Settings {
     y: f32,
     distortion: f32,
 }
+fn sky_operands(
+    r: &ballance_host::assets::scene::SceneResource,
+) -> Option<&ballance_host::binding::Operands> {
+    r.actions(ballance_host::binding::Effect::Sky, None)
+        .next()
+        .map(|(_, args)| args)
+}
+
 fn settings(pack: &ResourcePack) -> Option<Settings> {
     let r = pack.resource("Gameplay").ok()?;
-    let b = r
-        .graph
-        .behaviors
-        .values()
-        .find(|b| b.prototype == Some([0x36691920, 0x3b261630]))?;
+    let b = sky_operands(&r)?;
     let input = |i: usize| r.parameters.value(*b.input_parameters.get(i)?).ok();
     let local = |i: usize| r.parameters.value(*b.local_parameters.get(i)?).ok();
     let sides = usize::try_from(local(0)?.as_int().ok()?).ok()?;
@@ -162,17 +166,15 @@ impl SkyView {
             self.key.clear();
             return;
         };
-        let Some(s) = settings(pack) else {
-            return;
-        };
+        let static_settings = settings(pack);
         let Some(Cell::String(prefix)) = fixed::level_cell(pack, level, b"Sky") else {
             return;
         };
         let key = format!("{}:{}", assets_path.display(), level);
         let mut data = None;
-        let mut distortion = s.distortion;
+        let mut distortion = static_settings.map_or(1.0, |s| s.distortion);
         if let Some((scene, skies)) = live {
-            // A running TT Sky supplies its own geometry, colour and distortion.
+            // A running sky controller supplies its own geometry, colour and distortion.
             // Prefer Gameplay's background over the previous menu's sky.
             for &id in skies {
                 let Ok(o) = scene.object(id) else {
@@ -181,13 +183,12 @@ impl SkyView {
                 if o.hidden {
                     continue;
                 }
-                if scene.resources.get(&o.resource).is_none_or(|r| {
-                    !r.source
-                        .graph
-                        .behaviors
-                        .values()
-                        .any(|b| b.prototype == Some([0x36691920, 0x3b261630]))
-                }) {
+                if !o.properties.contains_key("sky_distortion")
+                    && scene
+                        .resources
+                        .get(&o.resource)
+                        .is_none_or(|r| sky_operands(&r.source).is_none())
+                {
                     continue;
                 }
                 if o.resource.to_ascii_lowercase().contains("menu") {
@@ -204,7 +205,9 @@ impl SkyView {
                 }
             }
         }
-        let data = data.unwrap_or_else(|| build(s));
+        let Some(data) = data.or_else(|| static_settings.map(build)) else {
+            return;
+        };
         if self.key != key || self.mesh.as_ref() != Some(&data) {
             for entity in self.entities.drain(..) {
                 commands.entity(entity).despawn();

@@ -42,7 +42,7 @@ pub fn actual<H: SimulationHooks>(
     sim: &Simulation<H>,
     matrices: bool,
 ) -> Result<Vec<BodySample>, Error> {
-    let shared = sim.session().scene();
+    let shared = sim.runtime_state().scene();
     let scene = shared.borrow();
     sim.physics_world()
         .bodies()

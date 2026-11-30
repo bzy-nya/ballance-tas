@@ -1,8 +1,9 @@
+#![cfg(feature = "virtools")]
 use ballance_core::resources::ResourcePack;
+use ballance_host::scene::{SceneContext, identity};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use virtools_runtime::assets::scene::SceneResource;
-use virtools_runtime::context::{SceneContext, identity};
 
 fn resource(file: &str) -> Arc<SceneResource> {
     static RESOURCES: OnceLock<ResourcePack> = OnceLock::new();
@@ -10,7 +11,7 @@ fn resource(file: &str) -> Arc<SceneResource> {
         .get_or_init(|| {
             ResourcePack::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets")).unwrap()
         })
-        .resource(file)
+        .original_resource(file)
         .unwrap()
 }
 
@@ -40,13 +41,17 @@ fn module_instances_remap_objects_and_parameter_cells_without_sharing_state() {
     let mut scene = SceneContext::default();
     let mut placed = identity();
     placed[3] = [10.0, 20.0, 30.0, 1.0];
-    scene.load("first", model.clone(), None).unwrap();
-    scene.load("second", model.clone(), Some(placed)).unwrap();
+    scene.load("first", model.scene.clone(), None).unwrap();
+    scene
+        .load("second", model.scene.clone(), Some(placed))
+        .unwrap();
     let a = scene.find("first", b"PC_TwoFlames_Flame_Big", 33).unwrap();
     let b = scene.find("second", b"PC_TwoFlames_Flame_Big", 33).unwrap();
     assert_ne!(a, b);
-    let ea = scene.executor("first").unwrap();
-    let eb = scene.executor("second").unwrap();
+    let ea =
+        virtools_runtime::behavior::Executor::from_scene(&scene, "first", model.clone()).unwrap();
+    let eb =
+        virtools_runtime::behavior::Executor::from_scene(&scene, "second", model.clone()).unwrap();
     assert_eq!(
         ea.parameters()
             .read(reference_input)
@@ -71,5 +76,5 @@ fn module_instances_remap_objects_and_parameter_cells_without_sharing_state() {
     assert_eq!(scene.matrix(a).unwrap(), original_a);
     scene.restore(b, false).unwrap();
     assert_eq!(scene.matrix(b).unwrap()[3][0], 10.0);
-    assert!(scene.load("first", model.clone(), None).is_err());
+    assert!(scene.load("first", model.scene.clone(), None).is_err());
 }

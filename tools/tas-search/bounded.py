@@ -32,7 +32,7 @@ PROGRAMS = ("branch_probe", "search_replay")
 def environment(examples, include_guest=True):
     assets = ROOT / "assets/runtime"
     files = [*(examples / name for name in PROGRAMS),
-             assets / "Level_01.pack", assets / "Level_01.rules.json", *sorted(assets.glob("Shared_*.pack"))]
+             assets / "Level_01.pack", assets / "shared.pack"]
     result = {p.name: digest(p.read_bytes()) for p in files}
     if include_guest:
         guest = hashlib.sha256()

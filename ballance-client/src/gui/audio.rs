@@ -292,8 +292,8 @@ mod tests {
     type Player = crate::player::Player<Recording>;
     use crate::gui::Options;
     use ballance_core::{SimulationConfig, resources::ResourcePack};
+    use ballance_host::scene::media::{Sound, SoundInstance};
     use bevy::audio::Decodable;
-    use virtools_runtime::media::{Sound, SoundInstance};
 
     #[test]
     fn audio_sources_share_mounted_bytes_without_opening_host_files() {
@@ -337,7 +337,7 @@ mod tests {
         let (pack, config) = ballance_core::resources::load(&root, b"..").unwrap();
         for mode in [crate::player::Mode::Game, crate::player::Mode::Replay] {
             let mut p = Player::new(pack.clone(), config.clone());
-            p.mode = mode;
+            p.fixture.mode = mode;
             if mode == crate::player::Mode::Replay {
                 p = p.with_replay_skip_opening().unwrap();
                 p.movie = Some(

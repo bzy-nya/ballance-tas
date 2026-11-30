@@ -1,15 +1,14 @@
 //! TASSupport's resource edits, menu autoload and one-tick physics-clock reset.
 use super::*;
-use virtools_runtime::{
+use ballance_host::{
     assets::parameter::Value,
-    context::SceneContext,
     host::Command,
-    query::Query,
-    session::{Message, Recipient},
+    scene::{Message, Recipient, SceneContext},
 };
 
 pub fn prepare_ball_explosions(resources: &mut ResourcePack) -> Result<()> {
-    use crate::resources::native::Preparation::TasStartup;
+    use crate::resources::Preparation::TasStartup;
+    #[cfg(feature = "ballance-runtime")]
     if resources.use_native_preparation(TasStartup)?.is_some() {
         return Ok(());
     }
@@ -19,13 +18,16 @@ pub fn prepare_ball_explosions(resources: &mut ResourcePack) -> Result<()> {
     {
         return Ok(());
     }
-    resources.prepare("Balls", TasStartup.description(), |scene| {
+    #[cfg(not(feature = "virtools"))]
+    return Err(Error("missing native TAS startup preparation".into()));
+    #[cfg(feature = "virtools")]
+    resources.prepare_original("Balls", TasStartup.description(), |scene| {
         for name in [
             b"Ball_Explosion_Wood".as_slice(),
             b"Ball_Explosion_Paper",
             b"Ball_Explosion_Stone",
         ] {
-            let query = Query::new(scene);
+            let query = virtools_runtime::query::Query::new(scene);
             let root = query.script(name)?;
             let script = query.behavior(root)?;
             let [entry] = script.input_ports.as_slice() else {
@@ -62,19 +64,11 @@ pub fn prepare_ball_explosions(resources: &mut ResourcePack) -> Result<()> {
     })
 }
 
-const DEFAULT_LOAD_ACTIONS: [LoadAction; 5] = [
-    LoadAction::SelectLevel,
-    LoadAction::RequestLevelLoad,
-    LoadAction::PlayMenuLoadSound,
-    LoadAction::HideBlackScreen,
-    LoadAction::ExitMainMenu,
-];
-
 fn object(scene: &SceneContext, name: &[u8], class: u32) -> Result<u32> {
     let ids: Vec<_> = scene
         .objects()
         .filter(|object| {
-            object.name == name && virtools_runtime::value::is_child_class(object.class, class)
+            object.name == name && ballance_host::scene::value::is_child_class(object.class, class)
         })
         .map(|object| object.id)
         .collect();
@@ -314,24 +308,32 @@ pub(super) fn register_bml_on_load(runtime: &RuntimeContext<'_>) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn register_tas_nop_endpoint(runtime: &RuntimeContext<'_>) -> Result<()> {
+    // TASSupport::OnLoadScript calls DeleteBB for the three explosion scripts.
+    // BMLPlus.dll 0x10036f11 creates one detached, non-dynamic behavior for
+    // the first redirected link. InitFromGuid at 0x10036f27 constructs its
+    // two ports from the Logics.dll Nop prototype. The disconnected graph
+    // links carry the equivalent flow in Rust.
+    let mut scene = runtime.scene.borrow_mut();
+    scene.create(8, b"Nop".to_vec(), runtime.resource, false)?;
+    scene.create(9, b"In 0".to_vec(), runtime.resource, false)?;
+    scene.create(9, b"Out 0".to_vec(), runtime.resource, false)?;
+    Ok(())
+}
+
 impl BmlCompatibility {
-    pub(super) fn register_tas_link_endpoint(&mut self, runtime: &RuntimeContext<'_>) -> Result<()> {
+    pub(super) fn register_tas_link_endpoint(
+        &mut self,
+        runtime: &RuntimeContext<'_>,
+    ) -> Result<()> {
         let resource = runtime.resource.split('#').next().unwrap_or("");
-        if !self.tas_startup
+        if !self.startup.is_tas_startup()
             || self.tas_link_endpoint_registered
             || !resource.eq_ignore_ascii_case("Balls")
         {
             return Ok(());
         }
-        // TASSupport::OnLoadScript calls DeleteBB for the three explosion scripts.
-        // BMLPlus.dll 0x10036f11 creates one detached, non-dynamic behavior for
-        // the first redirected link. InitFromGuid at 0x10036f27 constructs its
-        // two ports from the Logics.dll Nop prototype. The disconnected graph
-        // links carry the equivalent flow in Rust.
-        let mut scene = runtime.scene.borrow_mut();
-        scene.create(8, b"Nop".to_vec(), runtime.resource, false)?;
-        scene.create(9, b"In 0".to_vec(), runtime.resource, false)?;
-        scene.create(9, b"Out 0".to_vec(), runtime.resource, false)?;
+        register_tas_nop_endpoint(runtime)?;
         self.tas_link_endpoint_registered = true;
         Ok(())
     }
@@ -346,78 +348,42 @@ impl BmlCompatibility {
         if self.load_at.is_some_and(|tick| self.tick >= tick) {
             self.load_at = None;
             let selected = self
-                .selected_level
+                .startup
+                .level()
                 .ok_or_else(|| Error("missing requested original level".into()))?;
             let mut scene = scene.borrow_mut();
-            let actions = self.load_actions.take();
-            for &action in actions.as_deref().unwrap_or(&DEFAULT_LOAD_ACTIONS) {
-                match action {
-                    LoadAction::SelectLevel => {
-                        let current = object(&scene, b"CurrentLevel", 52)?;
-                        let table = scene
-                            .tables
-                            .get_mut(&current)
-                            .ok_or_else(|| Error("CurrentLevel is not a data array".into()))?;
-                        let columns: Vec<_> = table
-                            .columns
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, column)| column.name == b"Level ID")
-                            .map(|(i, _)| i)
-                            .collect();
-                        let [column] = columns.as_slice() else {
-                            return Err(Error("ambiguous level ID column".into()));
-                        };
-                        if !table.set_cell(
-                            0,
-                            *column as i32,
-                            &Value::integer(i32::from(selected)),
-                            p,
-                        )? {
-                            return Err(Error("CurrentLevel has no selection row".into()));
-                        }
-                    }
-                    LoadAction::RequestLevelLoad => {
-                        let owner = self
-                            .level_owner
-                            .ok_or_else(|| Error("game event handler has no level owner".into()))?;
-                        self.commands.push(send(b"Load Level", owner));
-                    }
-                    LoadAction::PlayMenuLoadSound => {
-                        let sound = object(&scene, b"All_Sound", 23)?;
-                        self.commands.push(send(b"Menu_Load", sound));
-                    }
-                    LoadAction::HideBlackScreen => {
-                        let black = object(&scene, b"M_BlackScreen", 27)?;
-                        scene.object_mut(black)?.hidden = true;
-                    }
-                    LoadAction::ExitMainMenu => {
-                        let menu = object(&scene, b"Menu_Main", 8)?;
-                        let o = scene.object(menu)?;
-                        let resource = &scene.resources[&o.resource];
-                        let query = Query::new(&resource.source);
-                        let exit = query.unique(
-                            query
-                                .behavior(o.local)?
-                                .children
-                                .iter()
-                                .copied()
-                                .filter(|id| {
-                                    query.name(*id).is_ok_and(|name| name == b"Exit")
-                                        && query.behavior(*id).is_ok_and(|behavior| {
-                                            behavior.input_ports.len() == 1
-                                                && behavior.output_ports.is_empty()
-                                        })
-                                }),
-                            "Menu_Main exit",
-                        )?;
-                        self.commands.push(Command::ActivateInput {
-                            behavior: resource.mapping[exit as usize],
-                            slot: 0,
-                        });
-                    }
-                }
+            let current = object(&scene, b"CurrentLevel", 52)?;
+            let table = scene
+                .tables
+                .get_mut(&current)
+                .ok_or_else(|| Error("CurrentLevel is not a data array".into()))?;
+            let columns: Vec<_> = table
+                .columns
+                .iter()
+                .enumerate()
+                .filter(|(_, column)| column.name == b"Level ID")
+                .map(|(i, _)| i)
+                .collect();
+            let [column] = columns.as_slice() else {
+                return Err(Error("ambiguous level ID column".into()));
+            };
+            if !table.set_cell(0, *column as i32, &Value::integer(i32::from(selected)), p)? {
+                return Err(Error("CurrentLevel has no selection row".into()));
             }
+
+            let owner = self
+                .level_owner
+                .ok_or_else(|| Error("game event handler has no level owner".into()))?;
+            self.commands.push(send(b"Load Level", owner));
+
+            let sound = object(&scene, b"All_Sound", 23)?;
+            self.commands.push(send(b"Menu_Load", sound));
+
+            let black = object(&scene, b"M_BlackScreen", 27)?;
+            scene.object_mut(black)?.hidden = true;
+
+            let menu = object(&scene, b"Menu_Main", 8)?;
+            self.commands.push(Command::CloseMainMenu { menu });
         }
         if std::mem::take(&mut self.restore_menu_movement_phase) {
             // Env_A initializes and removes the 51 ball fragments in the menu.

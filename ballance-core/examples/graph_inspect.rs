@@ -2,14 +2,14 @@
 use virtools_runtime::assets::{parameter::Parameter, scene::SceneResource};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let r = SceneResource::decode(&std::fs::read(&args[0])?)?;
+    let r = virtools_runtime::assets::scene::decode(&std::fs::read(&args[0])?)?;
     fn dump(r: &SceneResource, id: u32, depth: usize) {
         let b = &r.graph.behaviors[&id];
         println!(
             "{}{} {} {:?} flags={:x} inputs={:?} outputs={:?}",
             " ".repeat(depth),
             id,
-            String::from_utf8_lossy(&r.document.objects[id as usize].name),
+            String::from_utf8_lossy(&r.objects[id as usize].name),
             b.prototype,
             b.flags,
             b.input_ports,
@@ -43,9 +43,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!(
                     "{}  {label}{slot} {} {:?} {} {:?}",
                     " ".repeat(depth),
-                    String::from_utf8_lossy(&r.document.objects[*pin as usize].name),
+                    String::from_utf8_lossy(&r.objects[*pin as usize].name),
                     path,
-                    String::from_utf8_lossy(&r.document.objects[source as usize].name),
+                    String::from_utf8_lossy(&r.objects[source as usize].name),
                     r.parameters.value(*pin)
                 );
             }
@@ -64,9 +64,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     ports.iter().position(|p| *p == port).map(|slot| {
                                         format!(
                                             "{node} {} {kind}{slot}",
-                                            String::from_utf8_lossy(
-                                                &r.document.objects[node as usize].name
-                                            )
+                                            String::from_utf8_lossy(&r.objects[node as usize].name)
                                         )
                                     })
                                 })
@@ -87,7 +85,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     for (&id, b) in &r.graph.behaviors {
-        let name = String::from_utf8_lossy(&r.document.objects[id as usize].name);
+        let name = String::from_utf8_lossy(&r.objects[id as usize].name);
         if args.get(1).is_some_and(|pattern| name == *pattern) {
             dump(&r, id, 0);
         }

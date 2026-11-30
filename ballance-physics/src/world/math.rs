@@ -21,11 +21,14 @@ pub fn cross(a: V, b: V) -> V {
     ]
 }
 pub(super) fn cross_double(a: V, b: V) -> V {
-    use crate::numerics::{load, store_double};
+    use crate::numerics::{cross2_to_double, load, store_double};
 
     std::array::from_fn(|i| {
         let j = (i + 1) % 3;
         let k = (i + 2) % 3;
+        if let Some(certified) = cross2_to_double(a[j], b[k], a[k], b[j]) {
+            return certified;
+        }
         let left = mul(load(a[j]), load(b[k]));
         let right = mul(load(a[k]), load(b[j]));
         store_double(left - right)
@@ -81,8 +84,16 @@ pub(super) fn compact_vector(matrix: M, vector: V, transposed: bool) -> V {
             (c[0] * x + c[2] * z) + c[1] * y,
         ];
     }
-    let [x, y, z] = vector.map(load);
     let [a, b, c] = matrix;
+    let [vx, vy, vz] = vector;
+    if let (Some(rx), Some(ry), Some(rz)) = (
+        crate::numerics::dot3_to_double([a[2], a[1], a[0]], [vz, vy, vx]),
+        crate::numerics::dot3_to_double([b[0], b[2], b[1]], [vx, vz, vy]),
+        crate::numerics::dot3_to_double([c[0], c[2], c[1]], [vx, vz, vy]),
+    ) {
+        return [rx, ry, rz];
+    }
+    let [x, y, z] = vector.map(load);
     let sum = |row: V| {
         store_double((mul(load(row[0]), x) + mul(load(row[2]), z)) + mul(load(row[1]), y))
     };
@@ -141,12 +152,29 @@ pub(super) fn signed_diagonal_vertex_world(origin: V, matrix: M, point: V) -> V 
 }
 
 pub(super) fn compact_vertex_world(origin: V, matrix: M, point: V) -> V {
-    use crate::numerics::{load, store_double};
+    use crate::numerics::{
+        add_mul_add_to_double, add_mul_to_double, add_to_double, dot3_add_to_double, load,
+        multiply_to_double, store_double,
+    };
 
     // The 0x10018d10 and 0x1000f550 products and intermediate writes
     // are exact for a signed diagonal. Translation still uses x87.
     if signed_diagonal(&matrix) && point.iter().all(|axis| axis.is_finite()) {
         return signed_diagonal_vertex_world(origin, matrix, point);
+    }
+
+    // Fast certified binary64 path preserving exact row-0/1 spills and row-2 wide sum.
+    let x0 = multiply_to_double(matrix[0][0], point[0]);
+    let xy0 = add_mul_to_double(x0, matrix[0][1], point[1]);
+    let s0 = add_mul_to_double(xy0, matrix[0][2], point[2]);
+    let r0 = add_to_double(s0, origin[0]);
+
+    let x1 = multiply_to_double(matrix[1][0], point[0]);
+    let xy1 = add_mul_to_double(x1, matrix[1][1], point[1]);
+    let r1 = add_mul_add_to_double(xy1, matrix[1][2], point[2], origin[1]);
+    let r2 = dot3_add_to_double(matrix[2], point, origin[2]);
+    if let (Some(r1), Some(r2)) = (r1, r2) {
+        return [r0, r1, r2];
     }
 
     // Physics_RT 0x10018d10 spills the first two rows while computing the

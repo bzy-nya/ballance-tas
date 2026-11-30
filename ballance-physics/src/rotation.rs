@@ -435,8 +435,41 @@ pub(super) fn accumulate_offset_impulse(
 
 
 pub(super) fn matrix(q: Quaternion) -> [[f64; 3]; 3] {
-    use super::numerics::{multiply_to_double, spill_double};
+    use super::numerics::{
+        add_mul_to_double, add_to_double, multiply_to_double, one_minus_sum_to_double,
+        spill_double, sub_mul_to_double, sub_to_double,
+    };
     let [x, y, z, w] = q;
+    if z.abs() < 1e150 && x.is_finite() && y.is_finite() && w.is_finite() {
+        let x2 = x + x;
+        let y2 = y + y;
+        let z2 = z + z;
+        let xx = multiply_to_double(x2, x);
+        let xy = multiply_to_double(y2, x);
+        let xz = multiply_to_double(z2, x);
+        let yy = multiply_to_double(y2, y);
+        let yz = multiply_to_double(z2, y);
+        let zz = multiply_to_double(z2, z);
+        let wx = multiply_to_double(x2, w);
+        let wy = multiply_to_double(y2, w);
+        return [
+            [
+                one_minus_sum_to_double(zz, yy),
+                sub_mul_to_double(xy, z2, w),
+                add_to_double(wy, xz),
+            ],
+            [
+                add_mul_to_double(xy, z2, w),
+                one_minus_sum_to_double(zz, xx),
+                sub_to_double(yz, wx),
+            ],
+            [
+                sub_to_double(xz, wy),
+                add_to_double(wx, yz),
+                one_minus_sum_to_double(yy, xx),
+            ],
+        ];
+    }
     let x2 = x + x;
     let y2 = y + y;
     let z2 = add(load(z), load(z));

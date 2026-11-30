@@ -10,14 +10,13 @@ use ballance_client::{
     },
 };
 use ballance_core::{Error, Result, resources::ResourcePack};
+use ballance_host::{
+    assets::parameter::{VECTOR2, Value},
+    scene::{SceneContext, parameters::ParameterGraph},
+};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
-use virtools_runtime::{
-    assets::parameter::{VECTOR2, Value},
-    context::SceneContext,
-    parameters::ParameterContext,
-};
 
 pub(super) const FRAME_LIMITS: [u32; 8] = [0, 30, 60, 90, 120, 144, 165, 240];
 const GRAPHICS_BACK: &[u8] = b"M_Opt_Gra_Back";
@@ -541,7 +540,7 @@ impl Menu {
     pub(super) fn overlays(
         &self,
         scene: &SceneContext,
-        parameters: &ParameterContext,
+        parameters: &ParameterGraph,
         view: &mut SceneView,
         images: &mut Assets<Image>,
         hovered: Option<Control>,
@@ -645,7 +644,7 @@ mod tests {
 
     fn click(simulation: &mut Simulation<BmlCompatibility>, input: &mut InputFrame, name: &[u8]) {
         let point = {
-            let shared = simulation.session().scene();
+            let shared = simulation.runtime_state().scene();
             let scene = shared.borrow();
             let button = scene.find_global(name, 27).unwrap();
             assert!(scene.visible_2d(button).unwrap());
@@ -665,11 +664,18 @@ mod tests {
     #[test]
     fn controls_fit_the_authored_options_and_graphics_pages() {
         let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
-        let (pack, config) = ballance_core::resources::load(&assets, b"..").unwrap();
+        #[cfg(feature = "virtools")]
+        let runtime = ballance_core::runtime::GameplayRuntime::Virtools;
+        #[cfg(all(not(feature = "virtools"), feature = "ballance-runtime"))]
+        let runtime = ballance_core::runtime::GameplayRuntime::Rules;
+        let (pack, config) =
+            ballance_core::resources::load_for_runtime(&assets, b"..", 1, runtime).unwrap();
         let mut simulation = Simulation::with_hooks(
             pack,
             config,
             BmlCompatibility::with_level_startup(SrTimerVersion::BmlPlusA6300084, 1)
+                .unwrap()
+                .with_gameplay_runtime(runtime)
                 .unwrap()
                 .with_manual_menu(),
         )
@@ -683,7 +689,7 @@ mod tests {
         }
 
         click(&mut simulation, &mut input, b"M_Main_But_3");
-        let shared = simulation.session().scene();
+        let shared = simulation.runtime_state().scene();
         let choice_offsets = |scene: &SceneContext| {
             [SYNC, CLOUDS].map(|[field, yes, no]| {
                 let center = |name| {
@@ -816,7 +822,7 @@ mod tests {
             let mut images = Assets::default();
             let overlays = general.overlays(
                 &scene,
-                &simulation.session().parameters(),
+                simulation.runtime_state().parameters(),
                 &mut view,
                 &mut images,
                 None,
@@ -854,6 +860,7 @@ mod tests {
             }
         }
         click(&mut simulation, &mut input, OPTIONS_BUTTONS[0]);
+        let shared = simulation.runtime_state().scene();
         arrange_menu_options(&mut shared.borrow_mut());
         let scene = shared.borrow();
         let graphics = Menu::layout(&scene, Preferences::default(), false);
@@ -896,10 +903,11 @@ mod tests {
         assert_eq!(timer_label(3_661_009.999), "  01:01:01.009");
     }
 
+    #[cfg(feature = "ballance-runtime")]
     #[test]
     fn rule_player_rejects_only_levels_missing_from_its_pack() {
         let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
-        let pack = ResourcePack::load_rule_assets(&assets, 1).unwrap();
+        let pack = ResourcePack::load_native_level(&assets, 1).unwrap();
         let mut scene = SceneContext::default();
         for (name, x) in [(b"M_Start_But_01", 0.), (b"M_Start_But_13", 32.)] {
             let id = scene.create(27, name.to_vec(), "test", true).unwrap();

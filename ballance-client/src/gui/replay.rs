@@ -8,6 +8,13 @@ use ballance_core::{
     observation::{GameEvent, Observation},
     simulation::SimulationHooks,
 };
+use ballance_host::{
+    assets::parameter::Value,
+    scene::{
+        PresentationSnapshot, SceneContext, SharedScene, media::Sound,
+        parameters::ParameterContext,
+    },
+};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -17,10 +24,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     },
-};
-use virtools_runtime::{
-    assets::parameter::Value, context::SceneContext, media::Sound, parameters::ParameterContext,
-    session::SharedScene,
 };
 
 pub(crate) struct Presentation {
@@ -130,11 +133,16 @@ pub struct Progress {
 pub struct Status {
     pub(super) epoch: u64,
     progress: Progress,
-    scene: Option<SceneContext>,
+    scene: Option<PresentationSnapshot>,
     parameters: Vec<(u32, Value)>,
     observation: Option<Observation>,
     counts: FrameCounts,
 }
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Status>();
+};
 
 impl Status {
     pub(super) fn cursor(&self) -> usize {
@@ -149,9 +157,9 @@ impl Status {
     ) -> Self {
         let (scene, parameters, counts) = simulation
             .map(|sim| {
-                let shared = sim.session().scene();
+                let shared = sim.runtime_state().scene();
                 let scene = shared.borrow();
-                let parameters = sim.session().parameters();
+                let parameters = sim.runtime_state().parameters();
                 let mut values = BTreeMap::new();
                 for &id in scene.emitters.keys() {
                     for slot in [32, 34, 35] {
@@ -193,7 +201,7 @@ impl Status {
                 let _ = parameters.insert(id, value);
             }
             Presentation {
-                scene: Rc::new(RefCell::new(scene)),
+                scene: Rc::new(RefCell::new(scene.into_scene())),
                 parameters,
                 observation: self.observation,
                 counts: self.counts,
@@ -423,7 +431,7 @@ fn run_fixture<R: ReplaySource>(mut player: Player<R>, channel: Channel<R>) {
                     error: player.error.clone(),
                     timings: player.timings.clone(),
                 },
-                player.simulation.as_ref(),
+                player.fixture_simulation(),
             ))
         } else {
             None

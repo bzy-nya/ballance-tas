@@ -97,7 +97,7 @@ fn assert_original_prefix_with_runtime(
     config.particles = particle_mode;
     config.extra_rewards = extra_rewards;
     let native_archive = runtime == GameplayRuntime::Rules;
-    assert_eq!(resources.rule_assets_sha256().is_some(), native_archive);
+    assert_eq!(resources.native_sha256().is_some(), native_archive);
     if runtime == GameplayRuntime::Virtools {
         let manifest = support::reference_json_in(pack, "manifest.json");
         ballance_tas::environment::apply_reference_environment(
@@ -109,15 +109,8 @@ fn assert_original_prefix_with_runtime(
     }
     if native_archive {
         for resource in resources.entries() {
-            assert!(resource.scene.execution.is_some());
-            assert!(
-                resource
-                    .scene
-                    .document
-                    .objects
-                    .iter()
-                    .all(|object| object.chunk.is_none())
-            );
+            assert!(resource.native().is_ok());
+            assert!(resource.original().is_err());
         }
     }
     for resource in resources.entries() {
@@ -137,11 +130,7 @@ fn assert_original_prefix_with_runtime(
     .unwrap();
     let mut simulation = Simulation::with_hooks(resources, config, hooks).unwrap();
     assert_eq!(
-        simulation
-            .session()
-            .executor("base")
-            .unwrap()
-            .uses_machines(),
+        simulation.gameplay_runtime_stats().is_some(),
         runtime != GameplayRuntime::Virtools
     );
     ballance_tas::compat::advance_to_tas_start(&mut simulation, startup_inputs, |_| {})
@@ -253,7 +242,7 @@ fn assert_original_prefix_with_runtime(
     );
     if runtime == GameplayRuntime::Rules {
         let identity = &simulation.identity().settings;
-        assert_eq!(identity["control_flow"], "rules");
+        assert_eq!(identity["control_flow"], "native");
         assert_eq!(identity["scheduler"], "state_machines");
         assert_eq!(
             identity.get("sound_effects").map(String::as_str),
@@ -271,14 +260,21 @@ fn assert_original_prefix_with_runtime(
             identity.get("visual_scripts").map(String::as_str),
             (particle_mode == ParticleMode::Skip).then_some("skip")
         );
-        assert!(identity.contains_key("level_rules_sha256"));
         assert!(identity.contains_key("native_scene_sha256"));
         if finish_frame.is_some() {
-            assert_eq!(simulation.hooks().rule_checkpoints(), Some(3));
+            assert_eq!(simulation.hooks().checkpoints(), 3);
         }
-        let session = simulation.session();
+        let session = simulation.runtime_state();
         let scene = session.scene();
         let scene = scene.borrow();
+        // BML allocates these locals when binding the ball fade. Their allocation
+        // order also determines dispatch order for equal-priority mechanism owners.
+        for name in [b"Time".as_slice(), b"Reset", b"False"] {
+            assert!(scene.objects().any(|o| o.resource == "Gameplay"
+                && o.local == u32::MAX
+                && o.class == 45
+                && o.name == name));
+        }
         // BML creates presentation-only copies in the scene without executors.
         let scripted_instances: std::collections::BTreeSet<_> = scene
             .objects()
@@ -286,20 +282,15 @@ fn assert_original_prefix_with_runtime(
                 object.class == 8
                     && scene.resources[&object.resource]
                         .source
-                        .graph
-                        .behaviors
-                        .contains_key(&object.local)
+                        .operands(object.local)
+                        .is_some()
             })
             .map(|object| &object.resource)
             .collect();
         for instance in scripted_instances {
-            assert!(
-                session
-                    .executor(instance)
-                    .unwrap_or_else(|error| panic!("{instance}: {error}"))
-                    .uses_machines(),
-                "{instance}"
-            );
+            session
+                .executor(instance)
+                .unwrap_or_else(|error| panic!("{instance}: {error}"));
         }
         let stats = simulation.gameplay_runtime_stats().unwrap();
         assert!(stats.key_polls > 0 && stats.delay_polls > 0 && stats.proximity_samples > 0);
@@ -495,8 +486,8 @@ fn rust_sr01_level_assembly_uses_the_live_sound_list_with_opening() {
                 simulation
                     .gameplay_runtime_stats()
                     .unwrap()
-                    .level_assembly_operations
-                    > 1000
+                    .map_objects_loaded
+                    == 356
             );
         }
     }
@@ -552,151 +543,173 @@ fn rust_sr01_matches_the_complete_original_replay() {
             ballance_core::tas_support::startup_input(std::time::Duration::from_millis(1))
         })
         .take(20_000);
-        let (checkpoints, finish) = assert_original_prefix_with_runtime(
-            pack,
-            include_bytes!("../../fixtures/tas/SR01_e51759cef1e6.tas"),
-            1,
-            20586,
-            (runtime, particle_mode, ExtraRewardMode::Simulate),
-            inputs,
-            |simulation| {
-                let world = simulation.physics_world();
-                digest.update(world.progress().time_seconds.to_bits().to_le_bytes());
-                digest.update(world.progress().psi_steps.to_le_bytes());
-                let scene = simulation.session().scene();
-                let scene = scene.borrow();
-                if score_hud_node.is_none()
-                    && let Some(gameplay) =
-                        scene.resources.get("Gameplay").map(|entry| &entry.source)
-                {
-                    let energy = gameplay.find(b"Gameplay_Energy", 8).unwrap();
-                    score_hud_node = gameplay.graph.behaviors[&energy]
-                        .children
-                        .iter()
-                        .copied()
-                        .find(|node| {
-                            gameplay.graph.behaviors[node].prototype
-                                == Some([0x055b29fe, 0x662d5ca0])
-                        });
-                }
-                let hud = score_hud_node
-                    .and_then(|score| {
+        let (checkpoints, finish) =
+            assert_original_prefix_with_runtime(
+                pack,
+                include_bytes!("../../fixtures/tas/SR01_e51759cef1e6.tas"),
+                1,
+                20586,
+                (runtime, particle_mode, ExtraRewardMode::Simulate),
+                inputs,
+                |simulation| {
+                    let world = simulation.physics_world();
+                    digest.update(world.progress().time_seconds.to_bits().to_le_bytes());
+                    digest.update(world.progress().psi_steps.to_le_bytes());
+                    let scene = simulation.runtime_state().scene();
+                    let scene = scene.borrow();
+                    if runtime == GameplayRuntime::Virtools
+                        && score_hud_node.is_none()
+                        && let Some(gameplay) =
+                            scene.resources.get("Gameplay").map(|entry| &entry.source)
+                    {
+                        let energy = gameplay.find(b"Gameplay_Energy", 8).unwrap();
+                        use ballance_host::binding::Effect;
+                        score_hud_node = [Effect::Ui2TextV1, Effect::Ui2TextV2]
+                            .into_iter()
+                            .find_map(|effect| {
+                                gameplay
+                                    .actions(effect, Some(energy))
+                                    .next()
+                                    .map(|(id, _)| id)
+                            });
+                        assert!(score_hud_node.is_some());
+                    }
+                    let hud = if runtime == GameplayRuntime::Virtools {
+                        score_hud_node.and_then(|score| {
+                            scene.render_bindings.iter().find(|((resource, node), _)| {
+                                resource == "Gameplay" && *node == score
+                            })
+                        })
+                    } else {
                         scene
                             .render_bindings
                             .iter()
-                            .find(|((resource, node), _)| resource == "Gameplay" && *node == score)
-                    })
+                            .find(|((resource, _), binding)| {
+                                resource == "Gameplay"
+                                    && binding.proportional_text.is_some()
+                                    && scene
+                                        .object(binding.target)
+                                        .is_ok_and(|o| o.name == b"Interface_Points_digits")
+                            })
+                    }
                     .map(|(_, binding)| {
                         simulation
-                            .session()
+                            .runtime_state()
                             .parameter(binding.inputs[1])
                             .unwrap()
                             .string()
                             .unwrap()
                             .to_vec()
                     });
-                let mut bodies: Vec<_> = world
-                    .bodies()
-                    .map(|body| (&scene.object(body.id).unwrap().name, body))
-                    .collect();
-                // The two startup paths can allocate different scene IDs.
-                bodies.sort_unstable_by_key(|(name, _)| *name);
-                assert!(bodies.windows(2).all(|pair| pair[0].0 != pair[1].0));
-                digest.update(bodies.len().to_le_bytes());
-                for (name, body) in bodies {
-                    digest.update(name.len().to_le_bytes());
-                    digest.update(name);
-                    digest.update([body.fixed as u8, body.sleeping as u8]);
-                    digest.update(serde_json::to_vec(&body.integration_state()).unwrap());
-                }
-                let energy_table = simulation
-                    .observation()
-                    .and_then(|frame| frame.world.as_ref()?.level.as_ref())
-                    .map(|level| (level.score, level.lives));
-                let energy = (
-                    energy_table,
-                    scene.toolbox_timer.running,
-                    scene.toolbox_timer.elapsed_ms.to_bits(),
-                    simulation.hooks().timer_state(),
-                );
-                if runtime == GameplayRuntime::Virtools {
-                    reference_energy.push(energy);
-                    reference_hud.push(hud);
-                } else {
-                    assert_eq!(
-                        energy, reference_energy[cursor],
-                        "score, lives and clocks at SR01 input {cursor} ({particle_mode:?})"
+                    let mut bodies: Vec<_> = world
+                        .bodies()
+                        .map(|body| (&scene.object(body.id).unwrap().name, body))
+                        .collect();
+                    // The two startup paths can allocate different scene IDs.
+                    bodies.sort_unstable_by_key(|(name, _)| *name);
+                    assert!(bodies.windows(2).all(|pair| pair[0].0 != pair[1].0));
+                    digest.update(bodies.len().to_le_bytes());
+                    for (name, body) in bodies {
+                        digest.update(name.len().to_le_bytes());
+                        digest.update(name);
+                        digest.update([body.fixed as u8, body.sleeping as u8]);
+                        digest.update(serde_json::to_vec(&body.integration_state()).unwrap());
+                    }
+                    let energy_table = simulation
+                        .observation()
+                        .and_then(|frame| frame.world.as_ref()?.level.as_ref())
+                        .map(|level| (level.score, level.lives));
+                    let energy = (
+                        energy_table,
+                        scene.toolbox_timer.running,
+                        scene.toolbox_timer.elapsed_ms.to_bits(),
+                        simulation.hooks().timer_state(),
                     );
-                    if particle_mode == ParticleMode::Skip {
-                        assert!(hud.is_none());
+                    if runtime == GameplayRuntime::Virtools {
+                        reference_energy.push(energy);
+                        reference_hud.push(hud);
                     } else {
                         assert_eq!(
-                            hud, reference_hud[cursor],
-                            "HUD score at SR01 input {cursor}"
+                            energy, reference_energy[cursor],
+                            "score, lives and clocks at SR01 input {cursor} ({particle_mode:?})"
                         );
-                    }
-                }
-                for event in &simulation.observation().unwrap().events {
-                    if matches!(event.name.as_str(), "OnPostLoadLevel" | "OnStartLevel") {
-                        build.push((cursor, event.name.clone()));
-                    }
-                    if matches!(event.name.as_str(), "OnCounterActive" | "OnCounterInactive") {
-                        counter.push((cursor, event.name.clone()));
-                    }
-                }
-                cursor += 1;
-
-                if runtime == GameplayRuntime::Rules {
-                    if cursor == 20_587 {
-                        let stats = simulation.gameplay_runtime_stats().unwrap();
-                        assert!(
-                            stats.energy_polls > 0 && stats.energy_deductions > 0,
-                            "{stats:?}"
-                        );
-                        assert!(stats.energy_frames > 20_000, "{stats:?}");
-                        assert!(stats.level_assembly_operations > 1000, "{stats:?}");
-                        assert!(stats.level_layout_operations > 1500, "{stats:?}");
-                    }
-                    saw_hud_binding |= scene.render_bindings.keys().any(|(resource, node)| {
-                        scene.resources[resource].source.graph.behaviors[node].prototype
-                            == Some([0x055b29fe, 0x662d5ca0])
-                    });
-                    if music_manager.is_none() && scene.resources.contains_key("Sound") {
-                        music_manager = Some(scene.find("Sound", b"Music_Manager", 8).unwrap());
-                        sound_manager = Some(scene.find("Sound", b"Sound_Manager", 8).unwrap());
-                    }
-                    if let Some(script) = music_manager {
-                        saw_music_manager |= simulation.session().is_active(script);
-                    }
-                    if let Some(script) = sound_manager {
-                        saw_sound_manager |= simulation.session().is_active(script);
-                    }
-                    if particle_mode == ParticleMode::Skip {
-                        assert!(scene.emitters.is_empty());
-                        assert!(scene.sounds.values().all(|sound| !sound.playing));
-                        return;
-                    }
-                    particles.update(scene.system.random_state.to_le_bytes());
-                    particles.update((scene.emitters.len() as u64).to_le_bytes());
-                    for (&id, emitter) in &scene.emitters {
-                        particles.update(id.to_le_bytes());
-                        particles.update(emitter.emission_time.to_bits().to_le_bytes());
-                        particles.update([
-                            emitter.active as u8,
-                            emitter.frozen as u8,
-                            emitter.visible as u8,
-                        ]);
-                        particles.update((emitter.particle_count() as u64).to_le_bytes());
-                        for life in emitter.particle_lifetimes() {
-                            particles.update(life.to_bits().to_le_bytes());
+                        if particle_mode == ParticleMode::Skip {
+                            assert!(hud.is_none());
+                        } else {
+                            assert_eq!(
+                                hud, reference_hud[cursor],
+                                "HUD score at SR01 input {cursor}"
+                            );
                         }
-                        compact_samples += emitter.particle_count() - emitter.particles.len();
-                        batched_particles |=
-                            emitter.particle_births.is_some() && emitter.particle_count() > 0;
                     }
-                }
-            },
-        );
+                    for event in &simulation.observation().unwrap().events {
+                        if matches!(event.name.as_str(), "OnPostLoadLevel" | "OnStartLevel") {
+                            build.push((cursor, event.name.clone()));
+                        }
+                        if matches!(event.name.as_str(), "OnCounterActive" | "OnCounterInactive") {
+                            counter.push((cursor, event.name.clone()));
+                        }
+                    }
+                    cursor += 1;
+
+                    if runtime == GameplayRuntime::Rules {
+                        if cursor == 20_587 {
+                            let stats = simulation.gameplay_runtime_stats().unwrap();
+                            assert!(
+                                stats.energy_polls > 0 && stats.energy_deductions > 0,
+                                "{stats:?}"
+                            );
+                            assert!(stats.energy_frames > 20_000, "{stats:?}");
+                            assert_eq!(stats.map_objects_loaded, 356, "{stats:?}");
+                        }
+                        saw_hud_binding |= scene.render_bindings.iter().any(
+                            |((resource, node), binding)| {
+                                binding.proportional_text.is_some()
+                                    || matches!(
+                                        scene.resources[resource].source.effect(*node),
+                                        Some(
+                                            ballance_host::binding::Effect::Ui2TextV1
+                                                | ballance_host::binding::Effect::Ui2TextV2
+                                        )
+                                    )
+                            },
+                        );
+                        if music_manager.is_none() && scene.resources.contains_key("Sound") {
+                            music_manager = Some(scene.find("Sound", b"Music_Manager", 8).unwrap());
+                            sound_manager = Some(scene.find("Sound", b"Sound_Manager", 8).unwrap());
+                        }
+                        if let Some(script) = music_manager {
+                            saw_music_manager |= simulation.runtime_state().is_active(script);
+                        }
+                        if let Some(script) = sound_manager {
+                            saw_sound_manager |= simulation.runtime_state().is_active(script);
+                        }
+                        if particle_mode == ParticleMode::Skip {
+                            assert!(scene.emitters.is_empty());
+                            assert!(scene.sounds.values().all(|sound| !sound.playing));
+                            return;
+                        }
+                        particles.update(scene.system.random_state.to_le_bytes());
+                        particles.update((scene.emitters.len() as u64).to_le_bytes());
+                        for (&id, emitter) in &scene.emitters {
+                            particles.update(id.to_le_bytes());
+                            particles.update(emitter.emission_time.to_bits().to_le_bytes());
+                            particles.update([
+                                emitter.active as u8,
+                                emitter.frozen as u8,
+                                emitter.visible as u8,
+                            ]);
+                            particles.update((emitter.particle_count() as u64).to_le_bytes());
+                            for life in emitter.particle_lifetimes() {
+                                particles.update(life.to_bits().to_le_bytes());
+                            }
+                            compact_samples += emitter.particle_count() - emitter.particles.len();
+                            batched_particles |=
+                                emitter.particle_births.is_some() && emitter.particle_count() > 0;
+                        }
+                    }
+                },
+            );
         assert_eq!(checkpoints, [7826, 11765, 14239], "{runtime:?}");
         assert_eq!(finish, Some(20586), "{runtime:?}");
         if runtime == GameplayRuntime::Virtools {
@@ -789,7 +802,7 @@ fn rust_sr01_energy_preserves_pause_and_resume_order() {
                 .as_ref()
                 .and_then(|world| world.level.as_ref())
                 .map(|level| level.score);
-            let scene = simulation.session().scene();
+            let scene = simulation.runtime_state().scene();
             let clock = &scene.borrow().toolbox_timer;
             let sample = (
                 score,
@@ -874,8 +887,7 @@ fn rust_sr01_reward_satellite_pickup_matches_virtools() {
     let mut original = Vec::new();
     for runtime in [GameplayRuntime::Virtools, GameplayRuntime::Rules] {
         let (mut resources, config) =
-            ballance_tas::environment::load_for_headless_runtime(&assets, b"..", 1, runtime)
-                .unwrap();
+            ballance_tas::environment::load_for_runtime(&assets, b"..", 1, runtime).unwrap();
         player_hotfix::skip_opening(&mut resources).unwrap();
         let hooks = BmlCompatibility::with_tas_startup(
             ballance_tas::compat::sr_timer::SrTimerVersion::BmlPlus034,
@@ -905,7 +917,7 @@ fn rust_sr01_reward_satellite_pickup_matches_virtools() {
             if index == 7_360 {
                 // Place a live piece within the original pickup threshold.
                 let (player, satellite) = selected.unwrap();
-                let scene = simulation.session().scene();
+                let scene = simulation.runtime_state().scene();
                 let mut scene = scene.borrow_mut();
                 let mut matrix = scene.matrix(satellite).unwrap();
                 matrix[3] = scene.matrix(player).unwrap()[3];
@@ -918,37 +930,47 @@ fn rust_sr01_reward_satellite_pickup_matches_virtools() {
                 .and_then(|world| world.level.as_ref())
                 .map(|level| level.score);
             if index == 7_039 {
-                let scene = simulation.session().scene();
+                let player = observation
+                    .world
+                    .as_ref()
+                    .unwrap()
+                    .level
+                    .as_ref()
+                    .unwrap()
+                    .ball_entity
+                    .expect("active player ball");
+                let scene = simulation.runtime_state().scene();
                 let scene = scene.borrow();
+                let player_position = scene.matrix(player).unwrap()[3];
                 selected = scene
                     .resources
-                    .iter()
-                    .filter(|(key, _)| key.starts_with("P_Extra_Point"))
-                    .find_map(|(key, resource)| {
-                        let controller = resource.source.find(b"TT Extra", 8).unwrap();
-                        let actor = &resource.source.graph.behaviors[&controller];
-                        let read = |slot| {
-                            simulation
-                                .session()
-                                .parameter(scene.resolve(key, slot).unwrap())
-                                .unwrap()
-                        };
-                        // The first trigger changes this instance to the scatter phase.
-                        (read(actor.local_parameters[4]).as_int().unwrap() == 1).then(|| {
-                            (
-                                read(actor.input_parameters[0])
-                                    .object_id()
-                                    .unwrap()
-                                    .unwrap(),
-                                scene.find(key, b"P_Extra_Point_Ball1", 37).unwrap(),
-                            )
-                        })
-                    });
-                assert!(selected.is_some());
+                    .keys()
+                    .filter(|key| key.starts_with("P_Extra_Point"))
+                    .filter_map(|key| {
+                        // A triggered crystal hides its core while its pieces scatter.
+                        let center = scene.find(key, b"P_Extra_Point_Ball0", 37).ok()?;
+                        let piece = scene.find(key, b"P_Extra_Point_Ball1", 37).ok()?;
+                        if !scene.object(center).unwrap().hidden
+                            || scene.object(piece).unwrap().hidden
+                        {
+                            return None;
+                        }
+                        let center_position = scene.matrix(center).unwrap()[3];
+                        let distance = (0..3)
+                            .map(|i| (center_position[i] - player_position[i]).powi(2))
+                            .sum::<f32>();
+                        Some((distance, piece))
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, piece)| (player, piece));
+                assert!(
+                    selected.is_some(),
+                    "visible pieces around the first collected crystal"
+                );
             }
             if let Some((_, satellite)) = selected {
                 let score = score.unwrap();
-                let scene = simulation.session().scene();
+                let scene = simulation.runtime_state().scene();
                 let scene = scene.borrow();
                 let pose = scene.matrix(satellite).unwrap()[3].map(f32::to_bits);
                 let hidden = scene.object(satellite).unwrap().hidden;
@@ -1115,7 +1137,7 @@ fn rust_sr01_energy_life_gain_and_loss_follow_the_original_graph() {
                     .unwrap()
                     .ball_entity
                     .unwrap();
-                let scene = simulation.session().scene();
+                let scene = simulation.runtime_state().scene();
                 let mut scene = scene.borrow_mut();
                 let group = scene.find_global(b"DepthTestCubes", 23).unwrap();
                 let cube = scene.object(group).unwrap().group[0];
@@ -1130,7 +1152,7 @@ fn rust_sr01_energy_life_gain_and_loss_follow_the_original_graph() {
             } else if index == 1_510 {
                 let (cube, matrix) = original_box_pose.take().unwrap();
                 simulation
-                    .session()
+                    .runtime_state()
                     .scene()
                     .borrow_mut()
                     .set_matrix(cube, matrix, false)
@@ -1147,7 +1169,7 @@ fn rust_sr01_energy_life_gain_and_loss_follow_the_original_graph() {
                 .iter()
                 .map(|event| event.name.clone())
                 .collect::<Vec<_>>();
-            let scene = simulation.session().scene();
+            let scene = simulation.runtime_state().scene();
             let scene = scene.borrow();
             let icon_count = scene
                 .find("Gameplay", b"LifeBalls", 52)

@@ -7,7 +7,7 @@ impl LevelHost {
         callback: &Callback,
         target: u32,
         scene: &SceneContext,
-        p: &ParameterContext,
+        p: &ParameterGraph,
     ) -> Result<bool> {
         let block = &callback.block;
         let Some(other) = block.input(p, 0)?.object_id()? else {
@@ -39,7 +39,7 @@ impl LevelHost {
         let (definition, limits) = match callback.kind {
             CallbackKind::Ball => {
                 let a = world_point(1, 2)?;
-                let b = if block.local(p, 1)?.as_word()? != 0 && block.inputs.len() >= 5 {
+                let b = if block.inputs.len() >= 5 && block.local(p, 1)?.as_word()? != 0 {
                     world_point(3, 4)?
                 } else {
                     a

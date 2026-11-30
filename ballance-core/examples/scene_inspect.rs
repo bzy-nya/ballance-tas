@@ -1,17 +1,18 @@
 //! Inspect live-contract names and types without embedding resource IDs.
 use ballance_core::resources::ResourcePack;
+use ballance_host::assets::parameter::StoredValue;
 use std::path::Path;
-use virtools_runtime::{assets::parameter::StoredValue, query::Query};
+use virtools_runtime::query::Query;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let assets = ResourcePack::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets"))?;
     for name in std::env::args().skip(1) {
-        let r = assets.resource(&name)?;
+        let r = assets.original_resource(&name)?;
         let q = Query::new(&r);
         println!("RESOURCE {name}");
         for (id, t) in &r.tables {
             println!(
                 "TABLE {} {:?}",
-                String::from_utf8_lossy(&r.document.objects[*id as usize].name),
+                String::from_utf8_lossy(&r.objects[*id as usize].name),
                 t.columns
                     .iter()
                     .map(|c| String::from_utf8_lossy(&c.name))
@@ -20,11 +21,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         for (id, t) in &r.tables {
             if [b"CurrentLevel".as_slice(), b"Energy", b"IngameParameter"]
-                .contains(&r.document.objects[*id as usize].name.as_slice())
+                .contains(&r.objects[*id as usize].name.as_slice())
             {
                 println!(
                     "DATA {} {:?}",
-                    String::from_utf8_lossy(&r.document.objects[*id as usize].name),
+                    String::from_utf8_lossy(&r.objects[*id as usize].name),
                     t.rows.first()
                 );
             }

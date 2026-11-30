@@ -28,7 +28,7 @@ fn sr04_and_sr10_start_only_the_placed_flame_emitters() {
             assert!(player.error.is_none(), "{:?}", player.error);
         }
         let sim = player.simulation.as_ref().unwrap();
-        let shared = sim.session().scene();
+        let shared = sim.runtime_state().scene();
         let scene = shared.borrow();
         let active_flames: Vec<_> = scene
             .emitters
@@ -64,7 +64,7 @@ fn gui_player_matches_original_sr04_through_input_8652() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let reference = support::reference_json("trajectory.json");
     let (pack, config) = ballance_tas::environment::load(&root.join("assets"), b"..").unwrap();
-    let original_base = pack.resource("base").unwrap();
+    let original_base = pack.original_resource("base").unwrap();
     let mut player = Player::new(pack, config)
         .with_replay_skip_opening()
         .unwrap();
@@ -130,7 +130,7 @@ fn gui_player_matches_original_sr04_through_input_8652() {
         expected
     );
     assert_eq!(
-        player.pack.resource("base").unwrap().graph,
+        player.pack.original_resource("base").unwrap().graph,
         original_base.graph
     );
 }

@@ -1,25 +1,18 @@
 //! Trace the authored startup path; no hand-selected subgraph entry points.
 use ballance_core::resources::ResourcePack;
 use ballance_core::{input::InputFrame, physics::DeltaTime};
-use std::path::Path;
-use virtools_runtime::{
-    behavior::{BlockContext, BlockResult, FlowPoint},
+use ballance_host::{
+    action::{BlockContext, BlockResult, FlowPoint},
     host::{Host, RejectHost, RuntimeContext},
-    session::Session,
 };
+use std::path::Path;
+use virtools_runtime::session::Session;
 #[derive(Default)]
 struct Probe {
     outputs: std::collections::VecDeque<String>,
 }
-impl Host for Probe {
-    fn execute(
-        &mut self,
-        c: &mut BlockContext<'_>,
-        r: &RuntimeContext<'_>,
-    ) -> virtools_runtime::Result<BlockResult> {
-        RejectHost.execute(c, r)
-    }
-    fn flow(&mut self, p: FlowPoint, r: &RuntimeContext<'_>) -> virtools_runtime::Result<()> {
+impl ballance_host::host::Services for Probe {
+    fn flow(&mut self, p: FlowPoint, r: &RuntimeContext<'_>) -> ballance_host::Result<()> {
         if let FlowPoint::Output { node, slot } = p {
             let scene = r.scene.borrow();
             let source = &scene.resources[r.resource].source;
@@ -27,7 +20,7 @@ impl Host for Probe {
                 "{}:{} {} out {}",
                 r.resource,
                 node,
-                String::from_utf8_lossy(&source.document.objects[node as usize].name),
+                String::from_utf8_lossy(&source.objects[node as usize].name),
                 slot
             ));
             if self.outputs.len() > 40 {
@@ -37,12 +30,21 @@ impl Host for Probe {
         Ok(())
     }
 }
+impl Host for Probe {
+    fn execute(
+        &mut self,
+        c: &mut BlockContext<'_>,
+        r: &RuntimeContext<'_>,
+    ) -> ballance_host::Result<BlockResult> {
+        RejectHost.execute(c, r)
+    }
+}
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
     let assets = ResourcePack::load(&root)?;
     let mut session = Session::default();
     for resource in assets.entries() {
-        session.register(&resource.namespace, resource.scene.clone())?;
+        session.register(&resource.namespace, resource.original()?.clone())?;
     }
     session.load_registered("base")?;
     // Optional, explicit database mount for diagnosing the installed snapshot.
@@ -86,7 +88,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .collect::<Vec<_>>()
         );
         eprintln!("last_outputs={:?}", host.outputs);
-        for (&id, table) in &scene.tables {
+        for (&id, table) in scene.tables.iter() {
             let object = scene.object(id)?;
             if object.name.windows(4).any(|s| s == b"Mode") {
                 eprintln!(
@@ -100,13 +102,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Ok(executor) = session.executor(key) else {
                 continue;
             };
-            for (&node, behavior) in &resource.source.graph.behaviors {
+            for (&node, behavior) in &executor.graph().behaviors {
                 if behavior.prototype.is_some() && executor.is_active(node)? {
                     eprintln!(
                         "running={key}:{node} {} {:?}",
-                        String::from_utf8_lossy(
-                            &resource.source.document.objects[node as usize].name
-                        ),
+                        String::from_utf8_lossy(&resource.source.objects[node as usize].name),
                         behavior.prototype
                     );
                 }

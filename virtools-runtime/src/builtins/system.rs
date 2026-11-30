@@ -1,6 +1,4 @@
 //! TT system queries over the configured guest environment.
-use ballance_runtime::effect::Effect;
-use crate::behavior::Dispatch;
 use crate::{
     Error, Result,
     assets::{
@@ -15,17 +13,18 @@ pub(super) fn execute(
     c: &mut BlockContext<'_>,
     r: &RuntimeContext<'_>,
 ) -> Result<Option<BlockResult>> {
-    match c.dispatch() {
-        Dispatch::Native(Effect::ExitToSystem)
-        | Dispatch::Legacy([0x5bc50af4, 0x41e92536], 0x10000) => {
+    match (
+        c.prototype().unwrap_or_default(),
+        c.version().unwrap_or_default(),
+    ) {
+        ([0x5bc50af4, 0x41e92536], 0x10000) => {
             // TT_InterfaceManager_RT 0x10005720 posts the player's exit
             // command and activates Out. The host handles it after the frame.
-            r.scene.borrow_mut().exit_requested = true;
+            r.scene.borrow_mut().request_exit();
             c.consume_input(0)?;
             c.activate_output(0)?;
         }
-        Dispatch::Native(Effect::TimeSettings)
-        | Dispatch::Legacy([0x060a0f8c, 0x09203b5f], 0x10000) => {
+        ([0x060a0f8c, 0x09203b5f], 0x10000) => {
             use crate::timing::{BehaviorRate, FrameRate};
             let values: Vec<_> = (0..7)
                 .map(|i| c.optional_input_value(i))
@@ -92,8 +91,7 @@ pub(super) fn execute(
             c.consume_input(0)?;
             c.activate_output(0)?;
         }
-        Dispatch::Native(Effect::ListDriver)
-        | Dispatch::Legacy([0x62d00456, 0x30eb4245], 0x10000) => {
+        ([0x62d00456, 0x30eb4245], 0x10000) => {
             let Some(array) = c.input_value(0)?.object_id()? else {
                 c.activate_output(1)?;
                 return Ok(Some(BlockResult::Done));
@@ -141,8 +139,7 @@ pub(super) fn execute(
             c.set_output(0, Value::integer(scene.system.current_driver))?;
             c.activate_output(0)?;
         }
-        Dispatch::Native(Effect::ListScreenModes)
-        | Dispatch::Legacy([0x4e7a0194, 0x040328fd], 0x10000) => {
+        ([0x4e7a0194, 0x040328fd], 0x10000) => {
             let driver = c.input_value(0)?.as_int()?;
             let Some(array) = c.input_value(1)?.object_id()? else {
                 c.activate_output(1)?;
@@ -204,8 +201,7 @@ pub(super) fn execute(
             c.set_output(0, Value::integer(scene.system.current_mode))?;
             c.activate_output(0)?;
         }
-        Dispatch::Native(Effect::ChangeScreenMode)
-        | Dispatch::Legacy([0x38b84d97, 0x13932f28], 0x10000) => {
+        ([0x38b84d97, 0x13932f28], 0x10000) => {
             let driver = c.input_value(0)?.as_int()?;
             let mode = c.input_value(1)?.as_int()?;
             let mut scene = r.scene.borrow_mut();
@@ -220,8 +216,7 @@ pub(super) fn execute(
             }
             c.activate_output(usize::from(!valid))?;
         }
-        Dispatch::Native(Effect::OperationSystem)
-        | Dispatch::Legacy([0x4c94621d, 0x24fe2cf3], 0x10000) => {
+        ([0x4c94621d, 0x24fe2cf3], 0x10000) => {
             for (i, v) in (if r.scene.borrow().system.windows {
                 [2, 0, 6]
             } else {
@@ -234,8 +229,7 @@ pub(super) fn execute(
             }
             c.activate_output(0)?;
         }
-        Dispatch::Native(Effect::GetMemoryStatus)
-        | Dispatch::Legacy([0x3b826e04, 0x6e764285], 0x10000) => {
+        ([0x3b826e04, 0x6e764285], 0x10000) => {
             let memory = r.scene.borrow().system.memory.clone();
             c.set_output(0, Value::word(c.output_value(0)?.guid, memory.load_percent))?;
             for (slot, bytes) in [
@@ -257,8 +251,7 @@ pub(super) fn execute(
             }
             c.activate_output(0)?;
         }
-        Dispatch::Native(Effect::GetEnvironmentVariable)
-        | Dispatch::Legacy([0x4c6513e9, 0x20e11177], 0x10000) => {
+        ([0x4c6513e9, 0x20e11177], 0x10000) => {
             let name = c.input_value(0)?.string()?.to_vec();
             c.consume_input(0)?;
             let value = r.scene.borrow().system.variable(&name).map(<[u8]>::to_vec);
@@ -273,8 +266,7 @@ pub(super) fn execute(
                 )));
             }
         }
-        Dispatch::Native(Effect::ReadRegistry)
-        | Dispatch::Legacy([0x460044b5, 0x6e927b66], 0x10000) => {
+        ([0x460044b5, 0x6e927b66], 0x10000) => {
             let array = c.local_value(0)?.as_word()? != 0;
             let section = c.input_value(0)?.string()?.to_vec();
             if !array {

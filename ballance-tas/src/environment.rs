@@ -1,7 +1,7 @@
 //! Reference environment and headless replay configuration.
 use ballance_core::{Result, SimulationConfig, resources::ResourcePack, runtime::GameplayRuntime};
+use ballance_host::scene::system::{DisplayDriver, DisplayMode};
 use std::path::Path;
-use virtools_runtime::system::{DisplayDriver, DisplayMode};
 
 pub use ballance_core::resources::{load, load_for_runtime};
 
@@ -89,13 +89,7 @@ pub fn load_for_headless_runtime(
 ) -> Result<(ResourcePack, SimulationConfig)> {
     let (pack, mut config) = load_for_runtime(root, guest_directory, level, runtime)?;
     if runtime == GameplayRuntime::Rules {
-        config.particles = ballance_core::simulation::ParticleMode::Skip;
-        config.hud_render_bindings = false;
-        config.visual_scripts = false;
-        config.music_manager = false;
-        config.sound_manager = false;
-        config.wave_audio = false;
-        config.sound_effects = false;
+        config = config.with_headless_search();
     }
     Ok((pack, config))
 }

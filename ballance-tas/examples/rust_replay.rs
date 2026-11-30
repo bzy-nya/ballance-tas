@@ -72,8 +72,14 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         .map(|s| s.parse::<usize>())
         .transpose()?
         .unwrap_or(usize::MAX);
-    let (mut assets, mut config) =
-        ballance_tas::environment::load_for_headless_runtime(Path::new(&args[0]), b"..", level, gameplay)?;
+    let loading = std::time::Instant::now();
+    let (mut assets, mut config) = ballance_tas::environment::load_for_headless_runtime(
+        Path::new(&args[0]),
+        b"..",
+        level,
+        gameplay,
+    )?;
+    let resource_load_ms = loading.elapsed().as_secs_f64() * 1000.0;
     config.extra_rewards = extra_rewards;
     let skip_opening = args.get(5).is_some();
     if let Some(option) = args.get(5) {
@@ -175,7 +181,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         }
         if tracing {
             if entity_trace_frame == Some(frame) || entity_trace_name.is_some() {
-                let shared = simulation.session().scene();
+                let shared = simulation.runtime_state().scene();
                 let scene = shared.borrow();
                 let entities=scene.objects().filter(|o|o.matrix.is_some() && entity_trace_name.as_ref().is_none_or(|name|name.split(',').any(|name|o.name==name.as_bytes()))).map(|o|serde_json::json!({"id":o.id,"name":String::from_utf8_lossy(&o.name),"resource":o.resource,"class":o.class,"parent":o.parent,"matrix":scene.matrix(o.id).unwrap(),"local_matrix":scene.local_matrix(o.id).unwrap()})).collect::<Vec<_>>();
                 let bodies = if entity_trace_frame == Some(frame) {
@@ -188,7 +194,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
                     Vec::new()
                 };
                 let tables = if entity_trace_frame == Some(frame) {
-                    let parameters = simulation.session().parameters();
+                    let parameters = simulation.runtime_state().parameters();
                     scene.tables.iter().map(|(&id, table)| serde_json::json!({"id":id,"name":String::from_utf8_lossy(&scene.object(id).unwrap().name),"table":format!("{table:?}"),"values":table.rows.iter().enumerate().map(|(row, _)| (0..table.columns.len()).map(|column| format!("{:?}", table.cell_value(row as i32, column as i32, &parameters))).collect::<Vec<_>>()).collect::<Vec<_>>()})).collect::<Vec<_>>()
                 } else {
                     Vec::new()
@@ -201,7 +207,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
             }
             if physics_trace {
                 let world = simulation.physics_world();
-                let scene = simulation.session().scene();
+                let scene = simulation.runtime_state().scene();
                 let scene = scene.borrow();
                 let ball = observation
                     .world
@@ -238,9 +244,9 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let report = serde_json::json!({"success":success,"until_finish":until_finish,"checkpoint":checkpoint,"finished":finished,"game_over":game_over,
         "level":level,"tas":args[1],"keyboard":format!("{semantics:?}"),"startup_frames":startup_frames,"startup_ms":startup_ms,
         "frames":frames,"tas_frames":movie.frames().len(),"first_ball":first_ball,"first_active":first_active,"last_ball":last,
-        "host_ms":host_ms,"construction_ms":construction_ms,"loop_fps":frames as f64*1000.0/host_ms,
+        "resource_load_ms":resource_load_ms,"host_ms":host_ms,"construction_ms":construction_ms,"loop_fps":frames as f64*1000.0/host_ms,
         "gameplay_runtime":gameplay,"gameplay_runtime_stats":simulation.gameplay_runtime_stats(),"play_minion_mode":play_minion,"rewritten_play_minion_nodes":simulation.hooks().rewritten_play_minion_nodes(),"suppress_sound_instances":play_minion == PlayMinionMode::Intercept,"suppressed_sound_calls":simulation.hooks().suppressed_sound_calls(),
-        "events":events,"runtime_identity":simulation.identity(),"trace":args[3],"sr_timer_version":SrTimerVersion::BmlPlus034,"player_skip_opening":skip_opening,"scope":"pure Rust physics + virtools-runtime; original-game parity checked separately"});
+        "events":events,"runtime_identity":simulation.identity(),"trace":args[3],"sr_timer_version":SrTimerVersion::BmlPlus034,"player_skip_opening":skip_opening,"scope":"recorded inputs through the selected gameplay runtime and Rust physics"});
     #[cfg(feature = "runtime-profile")]
     let report = {
         let mut report = report;

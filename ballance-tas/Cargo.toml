@@ -10,7 +10,8 @@ default-run = "ballance-tas"
 default = []
 gui = ["dep:ballance-client", "ballance-client/gui", "dep:rfd", "dep:tempfile"]
 physics-profile = ["ballance-core/physics-profile"]
-runtime-profile = ["virtools-runtime/runtime-profile"]
+runtime-profile = ["ballance-core/runtime-profile"]
+x87-native = ["ballance-core/x87-native"]
 
 [[bin]]
 name = "ballance-tas-gui"
@@ -19,9 +20,11 @@ required-features = ["gui"]
 
 [dependencies]
 ballance-client = { path = "../ballance-client", optional = true }
-ballance-core = { path = "../ballance-core" }
+ballance-core = { path = "../ballance-core", features = ["ballance-runtime"] }
+ballance-host = { path = "../ballance-core/host" }
 virtools-runtime = { path = "../virtools-runtime" }
 flate2 = "1.1"
+rayon = "1.12.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
 sha2 = "0.10"
@@ -29,5 +32,4 @@ rfd = { version = "0.16", optional = true }
 tempfile = { version = "3", optional = true }
 
 [dev-dependencies]
-rayon = "1.12.0"
 tempfile = "3"

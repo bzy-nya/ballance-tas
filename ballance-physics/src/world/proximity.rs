@@ -1,13 +1,14 @@
 //! Persistent closest features are also the coordinate frames of friction.
 //! Querying the same face afresh at impact loses the edge that led into it.
-use super::{PhysicsWorld, Shape, collision::Triangle, math::*};
-use std::{cell::OnceCell, sync::OnceLock};
-#[derive(Default)]
+use super::{FastMap, PhysicsWorld, Shape, collision::Triangle, math::*};
+use std::cell::OnceCell;
+#[derive(Clone, Default)]
 pub(super) struct Queries {
     stamp: Option<super::polyhedron::PairStamp>,
     lifecycle: super::mindist::Lifecycle,
     revival: Option<f64>,
-    exact: std::collections::BTreeMap<u32, (u64, Triangle)>,
+    pub(super) exact: std::collections::BTreeMap<u32, (u64, Triangle)>,
+    pub(super) tracked: FastMap<u32, Tracked>,
     convex_lifecycle: super::mindist::Lifecycle<()>,
     convex_handles: Option<[super::poly_query::Handle; 2]>,
     convex_event_base: f64,
@@ -15,24 +16,24 @@ pub(super) struct Queries {
     convex_face_root: std::sync::OnceLock<Option<f64>>,
     pub dirty: std::collections::BTreeSet<u32>,
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Tracked {
     pub feature: Feature,
     pub serial: u64,
     pub event_base: f64,
     pub sector_recheck: bool,
     pub last_collision: Option<f64>,
-    pub collision_roots: OnceLock<Box<[super::ccd::CollisionRoot]>>,
+    pub collision_roots: Option<super::ccd::CollisionRoots>,
     // One absolute prediction for the retained vertex or face.
-    pub static_root: OnceLock<Option<f64>>,
-    pub face_sector: OnceLock<Option<super::ccd::FaceSector>>,
-    pub geometry: OnceLock<Box<super::ccd::StaticTriangleGeometry>>,
+    pub static_root: Option<Option<f64>>,
+    pub face_sector: Option<Option<super::ccd::FaceSector>>,
+    pub geometry: Option<Box<super::ccd::StaticTriangleGeometry>>,
 }
 impl Tracked {
     pub(super) fn invalidate_predictions(&mut self) {
-        self.collision_roots.take();
-        self.static_root.take();
-        self.face_sector.take();
+        self.collision_roots = None;
+        self.static_root = None;
+        self.face_sector = None;
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,6 +166,22 @@ impl Feature {
     }
 }
 impl PhysicsWorld {
+    pub(super) fn tracked_proximity(&self, sphere: u32, mesh: u32, feature: u32) -> Option<&Tracked> {
+        self.sphere_queries.get(&(sphere, mesh))?.tracked.get(&feature)
+    }
+
+    pub(super) fn tracked_proximity_mut(
+        &mut self,
+        sphere: u32,
+        mesh: u32,
+        feature: u32,
+    ) -> Option<&mut Tracked> {
+        self.sphere_queries
+            .get_mut(&(sphere, mesh))?
+            .tracked
+            .get_mut(&feature)
+    }
+
     pub(super) fn recheck_sphere_triangle(&mut self, key: super::ContactKey, sector: bool) {
         let Ok(feature) = u32::try_from(key.feature) else {
             return;
@@ -172,13 +189,13 @@ impl PhysicsWorld {
         // simulate_time_event rechecks the delivered mindist (0x100181c4).
         // The event key orders the bodies by ID; the query puts the sphere first.
         for pair in [(key.a, key.b), (key.b, key.a)] {
-            if let Some(tracked) = self.proximities.get_mut(&(pair.0, pair.1, feature)) {
+            if let Some(query) = self.sphere_queries.get_mut(&pair)
+                && let Some(tracked) = query.tracked.get_mut(&feature)
+            {
                 tracked.invalidate_predictions();
                 tracked.event_base = self.clock.time_seconds;
                 tracked.sector_recheck = sector;
-                if let Some(query) = self.sphere_queries.get_mut(&pair) {
-                    query.dirty.insert(feature);
-                }
+                query.dirty.insert(feature);
             }
         }
     }
@@ -260,7 +277,7 @@ impl PhysicsWorld {
     }
 
     pub(super) fn initialize_revived_convex_watchers(&self) {
-        use std::collections::btree_map::Entry;
+        use std::collections::hash_map::Entry;
 
         let mut watchers = self.convex_compounds.lock().unwrap();
         for (a, b) in self.broadphase.pairs() {
@@ -333,17 +350,15 @@ impl PhysicsWorld {
                 .for_each(drop);
             for (sphere, mesh) in [(a, b), (b, a)] {
                 self.sphere_compounds.get_mut().unwrap().remove(&(sphere, mesh));
-                if self.sphere_queries.remove(&(sphere, mesh)).is_some() {
-                    self.proximities
-                        .extract_if((sphere, mesh, 0)..=(sphere, mesh, u32::MAX), |_, _| true)
-                        .for_each(drop);
-                }
-                let ledges = super::polyhedron::LedgePair::ledges_for(sphere, mesh);
-                self.poly_queue.get_mut().unwrap()
-                    .extract_if(ledges.clone(), |_, _| true).for_each(drop);
-                let features = (*ledges.start(), 0)..=(*ledges.end(), u32::MAX);
-                self.poly_features.get_mut().unwrap()
-                    .extract_if(features, |_, _| true).for_each(drop);
+                self.sphere_queries.remove(&(sphere, mesh));
+                self.poly_queue
+                    .get_mut()
+                    .unwrap()
+                    .retain(|pair, _| !pair.has_bodies(sphere, mesh));
+                self.poly_features
+                    .get_mut()
+                    .unwrap()
+                    .retain(|(pair, _), _| !pair.has_bodies(sphere, mesh));
             }
             self.convex_compounds.get_mut().unwrap().remove(&(a, b));
         }
@@ -426,7 +441,7 @@ impl PhysicsWorld {
                     .take(usize::from(changed))
                     .chain(dirty.into_iter().map(|feature| Some(u64::from(feature))));
                 for only in visits {
-                    let proximities = &mut self.proximities;
+                    let tracked_map = &mut queries.tracked;
                     let mut exact=queries.lifecycle.update_with(now,psi,horizon,bulk_psi,sphere,mesh,surface,only,None,Some(&self.broadphase),|triangle,origin| {
                         use crate::numerics::{load,square_root,store_double};
                         let &(rotation, center) = local_pose.get_or_init(|| {
@@ -434,19 +449,19 @@ impl PhysicsWorld {
                             (rotation, inverse(rotation, sub(sphere.origin(), mesh.origin())))
                         });
                         if origin.is_new() {
-                            proximities.remove(&(sphere.id,mesh.id,triangle.feature));
+                            tracked_map.remove(&triangle.feature);
                         }
-                        let tracked=proximities.entry((sphere.id,mesh.id,triangle.feature)).or_insert_with(|| {
+                        let tracked = tracked_map.entry(triangle.feature).or_insert_with(|| {
                             Tracked {
                                 feature: Feature::Vertex(0),
                                 serial: 0,
                                 event_base: now,
                                 sector_recheck: false,
                                 last_collision: None,
-                                collision_roots: OnceLock::new(),
-                                static_root: OnceLock::new(),
-                                face_sector: OnceLock::new(),
-                                geometry: OnceLock::new(),
+                                collision_roots: None,
+                                static_root: None,
+                                face_sector: None,
+                                geometry: None,
                             }
                         });
                         let previous_feature=tracked.feature;
@@ -499,8 +514,9 @@ impl PhysicsWorld {
                         let previous = queries.exact.insert(triangle.feature, (order, triangle));
                         if previous.map(|(order, _)| order) != Some(order) {
                             self.proximity_serial += 1;
-                            self.proximities
-                                .get_mut(&(sphere.id, mesh.id, triangle.feature))
+                            queries
+                                .tracked
+                                .get_mut(&triangle.feature)
                                 .unwrap()
                                 .serial = self.proximity_serial;
                         }

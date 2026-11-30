@@ -3,7 +3,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub use virtools_runtime::host::GameplayRuntimeStats;
+pub use ballance_host::host::GameplayRuntimeStats;
+#[cfg(feature = "virtools")]
+pub use virtools_runtime::query as original;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

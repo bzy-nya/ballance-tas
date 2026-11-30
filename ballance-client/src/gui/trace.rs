@@ -387,7 +387,11 @@ fn finish<R: ReplaySource>(
             "replay"
         };
         #[cfg(test)]
-        let mode = if p.mode == Mode::Game { "game" } else { mode };
+        let mode = if p.fixture.mode == Mode::Game {
+            "game"
+        } else {
+            mode
+        };
         data["mode"] = mode.into();
         data["cursor"] = p.cursor.into();
         data["level"] = p.level.into();
@@ -397,15 +401,7 @@ fn finish<R: ReplaySource>(
         data["startup"] = p.starting.into();
         data["ball"] = p.observation().is_some_and(|o| o.ball.is_some()).into();
         data["error"] = serde_json::to_value(&p.error).unwrap();
-        #[cfg(test)]
-        let live_counts = p.simulation.as_ref().map(|sim| {
-            let shared = sim.session().scene();
-            super::replay::FrameCounts::capture(sim, &shared.borrow())
-        });
-        let counts = p.presentation.as_ref().map(|p| &p.counts);
-        #[cfg(test)]
-        let counts = counts.or(live_counts.as_ref());
-        if let Some(counts) = counts {
+        if let Some(counts) = p.presentation.as_ref().map(|p| &p.counts) {
             data["physics_bodies"] = counts.bodies.into();
             data["awake_dynamic_bodies"] = counts.awake.into();
             data["physics_contacts"] = counts.contacts.into();
@@ -477,7 +473,7 @@ mod tests {
         );
         player.restart(true).unwrap();
         player.starting = false;
-        player.mode = Mode::Game;
+        player.fixture.mode = Mode::Game;
         player.cursor = 42;
         let mut gui = Gui::empty(Options::default());
         gui.player = Some(player);

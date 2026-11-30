@@ -1,4 +1,4 @@
-use virtools_runtime::assets::{behavior::Graph, nmo::Document};
+use virtools_runtime::assets::nmo::Document;
 
 const EXAMPLE: &[u8] = include_bytes!("../../fixtures/assets/two-nodes.nmo");
 
@@ -10,7 +10,7 @@ fn independent_container_decodes_file_indices_flags_and_graph_order() {
     assert_eq!(document.objects[0].name, b"root");
     assert!(document.managers.is_empty());
     assert!(document.dependencies.is_empty());
-    let graph = Graph::decode(&document).unwrap();
+    let graph = virtools_runtime::assets::behavior::decode(&document).unwrap();
     assert_eq!(graph.behaviors.len(), 2);
     assert_eq!(graph.ports.len(), 2);
     let root = &graph.behaviors[&0];
@@ -38,7 +38,7 @@ fn malformed_container_and_graph_are_rejected() {
     assert!(Document::decode(&bad).is_err());
     let mut document = Document::decode(EXAMPLE).unwrap();
     document.objects[2].class_id = 32;
-    assert!(Graph::decode(&document).is_err());
+    assert!(virtools_runtime::assets::behavior::decode(&document).is_err());
     let mut document = Document::decode(EXAMPLE).unwrap();
     let chunk = document.objects[0].chunk.as_mut().unwrap();
     chunk.data = [1_u32, 3, 99, 2, 3, 99]

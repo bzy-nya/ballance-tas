@@ -8,34 +8,94 @@ use crate::{
         collision::{CollisionMesh, MeshImage},
     },
 };
+use ballance_host::assets::geometry::Mesh;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex},
 };
-use virtools_runtime::assets::geometry::Mesh;
 
 pub(crate) type SurfaceKey = [u8; 32];
+pub(crate) type PtrSurfaceKey = ([u64; 3], Vec<(bool, usize, usize, usize)>);
+
+pub(crate) fn ptr_key(scale: [f64; 3], parts: &[(bool, &Mesh)]) -> PtrSurfaceKey {
+    (
+        scale.map(f64::to_bits),
+        parts
+            .iter()
+            .map(|&(convex, mesh)| {
+                (
+                    convex,
+                    mesh as *const Mesh as usize,
+                    mesh.positions.len(),
+                    mesh.triangles.len(),
+                )
+            })
+            .collect(),
+    )
+}
 
 pub(crate) fn fingerprint(scale: [f64; 3], parts: &[(bool, &Mesh)]) -> SurfaceKey {
     let mut hash = Sha256::new();
+    let mut buf = [0u8; 4096];
+    let mut len = 0usize;
+    let push_bytes = |hash: &mut Sha256, buf: &mut [u8; 4096], len: &mut usize, bytes: &[u8]| {
+        if *len + bytes.len() > buf.len() {
+            hash.update(&buf[..*len]);
+            *len = 0;
+        }
+        buf[*len..*len + bytes.len()].copy_from_slice(bytes);
+        *len += bytes.len();
+    };
     for axis in scale {
-        hash.update(axis.to_bits().to_le_bytes());
+        push_bytes(&mut hash, &mut buf, &mut len, &axis.to_bits().to_le_bytes());
     }
-    hash.update((parts.len() as u64).to_le_bytes());
+    push_bytes(
+        &mut hash,
+        &mut buf,
+        &mut len,
+        &(parts.len() as u64).to_le_bytes(),
+    );
     for &(convex, mesh) in parts {
-        hash.update([u8::from(convex)]);
-        hash.update((mesh.positions.len() as u64).to_le_bytes());
-        for value in mesh.positions.iter().flatten() {
-            hash.update(value.to_bits().to_le_bytes());
+        push_bytes(&mut hash, &mut buf, &mut len, &[u8::from(convex)]);
+        push_bytes(
+            &mut hash,
+            &mut buf,
+            &mut len,
+            &(mesh.positions.len() as u64).to_le_bytes(),
+        );
+        for pos in &mesh.positions {
+            if len + 12 > buf.len() {
+                hash.update(&buf[..len]);
+                len = 0;
+            }
+            buf[len..len + 4].copy_from_slice(&pos[0].to_bits().to_le_bytes());
+            buf[len + 4..len + 8].copy_from_slice(&pos[1].to_bits().to_le_bytes());
+            buf[len + 8..len + 12].copy_from_slice(&pos[2].to_bits().to_le_bytes());
+            len += 12;
         }
         if !convex {
-            hash.update((mesh.triangles.len() as u64).to_le_bytes());
-            for index in mesh.triangles.iter().flatten() {
-                hash.update(index.to_le_bytes());
+            push_bytes(
+                &mut hash,
+                &mut buf,
+                &mut len,
+                &(mesh.triangles.len() as u64).to_le_bytes(),
+            );
+            for tri in &mesh.triangles {
+                if len + 6 > buf.len() {
+                    hash.update(&buf[..len]);
+                    len = 0;
+                }
+                buf[len..len + 2].copy_from_slice(&tri[0].to_le_bytes());
+                buf[len + 2..len + 4].copy_from_slice(&tri[1].to_le_bytes());
+                buf[len + 4..len + 6].copy_from_slice(&tri[2].to_le_bytes());
+                len += 6;
             }
         }
+    }
+    if len > 0 {
+        hash.update(&buf[..len]);
     }
     hash.finalize().into()
 }
@@ -120,8 +180,12 @@ impl Part {
 
     fn load(self) -> Result<Shape> {
         Ok(match self {
-            Self::Convex(mesh) => Shape::Convex(Arc::new(CollisionMesh::from_image(mesh).map_err(physics_error)?)),
-            Self::Concave(mesh) => Shape::TriangleMesh(Arc::new(CollisionMesh::from_image(mesh).map_err(physics_error)?)),
+            Self::Convex(mesh) => Shape::Convex(Arc::new(
+                CollisionMesh::from_image(mesh).map_err(physics_error)?,
+            )),
+            Self::Concave(mesh) => Shape::TriangleMesh(Arc::new(
+                CollisionMesh::from_image(mesh).map_err(physics_error)?,
+            )),
             Self::Compound(parts) => {
                 if parts.is_empty() || parts.iter().any(|p| matches!(p, Self::Compound(_))) {
                     return Err(Error("invalid prepared compound surface".into()));
@@ -134,7 +198,10 @@ impl Part {
 
 #[derive(Debug)]
 pub(crate) enum SurfaceCache {
-    Prepared(BTreeMap<SurfaceKey, Shape>),
+    Prepared {
+        by_digest: BTreeMap<SurfaceKey, Shape>,
+        by_ptr: Mutex<HashMap<PtrSurfaceKey, Shape>>,
+    },
     Capture(Mutex<BTreeMap<SurfaceKey, Shape>>),
 }
 
@@ -149,12 +216,32 @@ impl SurfaceCache {
                 return Err(Error("duplicate prepared collision surface".into()));
             }
         }
-        Ok(Some(Arc::new(Self::Prepared(shapes))))
+        Ok(Some(Arc::new(Self::Prepared {
+            by_digest: shapes,
+            by_ptr: Mutex::new(HashMap::new()),
+        })))
+    }
+
+    pub(crate) fn get_by_ptr(&self, key: &PtrSurfaceKey) -> Option<Shape> {
+        match self {
+            Self::Prepared { by_ptr, .. } => by_ptr.lock().unwrap().get(key).cloned(),
+            Self::Capture(_) => None,
+        }
+    }
+
+    pub(crate) fn record_ptr(&self, key: PtrSurfaceKey, shape: &Shape) {
+        if let Self::Prepared { by_ptr, .. } = self {
+            by_ptr
+                .lock()
+                .unwrap()
+                .entry(key)
+                .or_insert_with(|| shape.clone());
+        }
     }
 
     pub(crate) fn get(&self, key: &SurfaceKey) -> Option<Shape> {
         match self {
-            Self::Prepared(entries) => entries.get(key).cloned(),
+            Self::Prepared { by_digest, .. } => by_digest.get(key).cloned(),
             Self::Capture(entries) => entries.lock().unwrap().get(key).cloned(),
         }
     }

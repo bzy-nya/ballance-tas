@@ -4,14 +4,14 @@ use super::{
     RenderAssets, fixed,
     scene::{self, SceneView},
 };
+use ballance_host::assets::appearance::Sprite3d;
+use ballance_host::scene::SceneContext;
 use bevy::prelude::*;
 use bevy::{
     asset::RenderAssetUsages, image::ImageAddressMode, mesh::Indices,
     render::render_resource::PrimitiveTopology,
 };
 use std::collections::{HashMap, HashSet};
-use virtools_runtime::assets::appearance::Sprite3d;
-use virtools_runtime::context::SceneContext;
 
 fn sprite_mesh(sprite: &Sprite3d) -> Mesh {
     let half_size = Vec2::from_array(sprite.half_size);
@@ -120,13 +120,8 @@ impl SpriteView {
             let Some(source) = scene.resources.get(&object.resource) else {
                 continue;
             };
-            let sprite = match source.source.sprite_3d(object.local) {
-                Ok(Some(sprite)) => sprite,
-                Ok(None) => continue,
-                Err(error) => {
-                    view.warn(error.to_string());
-                    continue;
-                }
+            let Some(sprite) = source.source.sprite_3d(object.local) else {
+                continue;
             };
             let Some(material_object) = sprite
                 .material
@@ -136,10 +131,10 @@ impl SpriteView {
                 continue;
             };
             let material_source = &scene.resources[&material_object.resource].source;
-            let Ok(Some(authored)) = material_source.material(material_object.local) else {
+            let Some(authored) = material_source.material(material_object.local) else {
                 continue;
             };
-            let mut material = fixed::FixedMaterial::authored(&authored, true);
+            let mut material = fixed::FixedMaterial::authored(authored, true);
             // Native sprite batches use material diffuse as vertex diffuse.
             material.surface.settings.y = 2.;
             material.properties(&material_object.properties);
@@ -154,7 +149,7 @@ impl SpriteView {
             material.color_key(
                 authored
                     .texture
-                    .and_then(|id| material_source.texture(id).ok().flatten())
+                    .and_then(|id| material_source.texture(id))
                     .is_some_and(|t| t.transparent_color.is_some()),
             );
             retained.insert(object.id);
@@ -240,24 +235,18 @@ mod tests {
                 fs::copy(file.path(), runtime.join(file.file_name())).unwrap();
             }
         }
-        let native = ResourcePack::load_rule_assets(installation.path(), 1).unwrap();
+        let native = ResourcePack::load_native_level(installation.path(), 1).unwrap();
         let mut scene = SceneContext::default();
         let mut ids = Vec::new();
         let mut cores = Vec::new();
         for (resource, count) in [("P_Extra_Life", 1), ("P_Extra_Point", 7)] {
             let source = original.resource(resource).unwrap();
             let compiled = native.resource(resource).unwrap();
-            let sprites = source
-                .document
-                .objects
-                .iter()
-                .enumerate()
-                .filter_map(|(id, object)| Some((id as u32, Sprite3d::decode(object).unwrap()?)))
-                .collect::<Vec<_>>();
+            let sprites = &source.presentation.sprites_3d;
             assert_eq!(sprites.len(), count);
             scene.load(resource, compiled.clone(), None).unwrap();
-            for (slot, sprite) in sprites {
-                assert_eq!(compiled.sprite_3d(slot).unwrap(), Some(sprite));
+            for (&slot, &sprite) in sprites {
+                assert_eq!(compiled.sprite_3d(slot), Some(sprite));
                 assert_eq!(sprite.mode, 0);
                 let id = scene.resolve(resource, slot).unwrap();
                 if sprite.half_size == [0.5; 2] {

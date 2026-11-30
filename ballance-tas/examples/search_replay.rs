@@ -88,7 +88,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let resources = level.map(|l| [l.score, l.lives]);
                 let ball = observation.ball.clone();
                 let world = sim.physics_world();
-                let scene = sim.session().scene();
+                let scene = sim.runtime_state().scene();
                 let scene = scene.borrow();
                 let other = |a, b| {
                     let id = if Some(a) == player {

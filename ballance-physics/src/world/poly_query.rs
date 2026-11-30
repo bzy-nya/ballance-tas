@@ -1,5 +1,5 @@
 //! Directed closest-feature walks. Flat minima retain the incoming features.
-use super::{Body,Shape,collision::{CollisionMesh,Triangle},math::*,polyhedron::{Closest,Feature}};
+use super::{Body,collision::{CollisionMesh,Triangle},math::*,polyhedron::{Closest,Feature}};
 use crate::numerics::{add as wide_add, mul, sub as wide_sub, load,spill_double,store_double,store_single};
 use crate::numerics::Extended;
 use crate::numerics::{sub_double, sub_double_spilled};
@@ -675,18 +675,30 @@ impl Frame<'_> {
             // for this pose, so the extra row-X spill cannot change them.
             signed_diagonal_vertex_world(self.origin, self.rotation, p)
         } else {
-            let p = p.map(load);
-            self.with_expanded_pose(|pose| {
-                std::array::from_fn(|axis| {
-                    let [x, y, z] = std::array::from_fn(|i| mul(pose.rotation[axis][i], p[i]));
-                    let xy = if axis < 2 {
-                        spill_double(wide_add(spill_double(x), y))
-                    } else {
-                        wide_add(x, y)
-                    };
-                    store_double(wide_add(wide_add(xy, z), pose.origin[axis]))
+            let x0 = crate::numerics::multiply_to_double(self.rotation[0][0], p[0]);
+            let xy0 = crate::numerics::add_mul_to_double(x0, self.rotation[0][1], p[1]);
+            let x1 = crate::numerics::multiply_to_double(self.rotation[1][0], p[0]);
+            let xy1 = crate::numerics::add_mul_to_double(x1, self.rotation[1][1], p[1]);
+            if let (Some(r0), Some(r1), Some(r2)) = (
+                crate::numerics::add_mul_add_to_double(xy0, self.rotation[0][2], p[2], self.origin[0]),
+                crate::numerics::add_mul_add_to_double(xy1, self.rotation[1][2], p[2], self.origin[1]),
+                crate::numerics::dot3_add_to_double(self.rotation[2], p, self.origin[2]),
+            ) {
+                [r0, r1, r2]
+            } else {
+                let p = p.map(load);
+                self.with_expanded_pose(|pose| {
+                    std::array::from_fn(|axis| {
+                        let [x, y, z] = std::array::from_fn(|i| mul(pose.rotation[axis][i], p[i]));
+                        let xy = if axis < 2 {
+                            spill_double(wide_add(spill_double(x), y))
+                        } else {
+                            wide_add(x, y)
+                        };
+                        store_double(wide_add(wide_add(xy, z), pose.origin[axis]))
+                    })
                 })
-            })
+            }
         };
         let point = other.native_local(world);
         if let Some(slot) = slot {
@@ -737,6 +749,9 @@ impl Frame<'_> {
                     store_double(d[i])
                 }
             });
+        }
+        if let Some(certified) = crate::numerics::transform_diff_to_double(p, self.origin, self.rotation) {
+            return certified;
         }
         self.with_expanded_pose(|pose| {
             let d = difference_wide(p, self.origin);
@@ -1113,10 +1128,74 @@ fn edge_pair_checks(
     let l_points = l_frame.topology.edge_vertices(l);
     let k_vector = k_frame.edge_direction_in_other_space(k, l_frame);
     let l_vector = l_frame.edge_direction(l);
+    let kv = k_vector.map(store_double);
+    let lv = l_vector.map(store_double);
+    const PARALLEL_LIMIT: f64 = 9.999_999_999_999_999e-19;
+    // Fast certified binary64 path for non-parallel edge pairs: both edge
+    // vectors are already spilled to f64, and the four output checks are f32.
+    if let (Some(nx), Some(ny), Some(nz)) = (
+        crate::numerics::cross2_to_double(kv[1], lv[2], kv[2], lv[1]),
+        crate::numerics::cross2_to_double(kv[2], lv[0], kv[0], lv[2]),
+        crate::numerics::cross2_to_double(kv[0], lv[1], kv[1], lv[0]),
+    ) {
+        let normal_f64 = [nx, ny, nz];
+        let norm2 = (nx * nx + ny * ny) + nz * nz;
+        if norm2 > 2.0e-18 && norm2.is_finite() {
+            let checks_f64 = |axis: V, edge: [V; 2], pt: V| -> Option<[f32; 2]> {
+                let plane = [
+                    crate::numerics::cross2_to_double(axis[1], nz, axis[2], ny)?,
+                    crate::numerics::cross2_to_double(axis[2], nx, axis[0], nz)?,
+                    crate::numerics::cross2_to_double(axis[0], ny, axis[1], nx)?,
+                ];
+                let proj = |p: V| {
+                    let y = plane[1] * p[1];
+                    let z = plane[2] * p[2];
+                    let x = plane[0] * p[0];
+                    ((y + z) + x, y.abs() + z.abs() + x.abs())
+                };
+                let (first, af) = proj(edge[0]);
+                let (second, a_s) = proj(edge[1]);
+                let (point, ap) = proj(pt);
+                let span = first - second;
+                let span_err = (af + a_s) * (32.0 * f64::EPSILON);
+                let d0 = first - point;
+                let d1 = point - second;
+                let c0 = d0 * span;
+                let c1 = d1 * span;
+                let e0 = d0.abs() * span_err
+                    + span.abs() * (af + ap) * (32.0 * f64::EPSILON)
+                    + c0.abs() * (32.0 * f64::EPSILON)
+                    + 1e-100;
+                let e1 = d1.abs() * span_err
+                    + span.abs() * (ap + a_s) * (32.0 * f64::EPSILON)
+                    + c1.abs() * (32.0 * f64::EPSILON)
+                    + 1e-100;
+                if c0.is_finite()
+                    && c1.is_finite()
+                    && ((c0 - e0) as f32).to_bits() == ((c0 + e0) as f32).to_bits()
+                    && ((c1 - e1) as f32).to_bits() == ((c1 + e1) as f32).to_bits()
+                {
+                    Some([c0 as f32, c1 as f32])
+                } else {
+                    None
+                }
+            };
+            if let (Some(ck), Some(cl)) = (
+                checks_f64(lv, k_to_l, l_points[0]),
+                checks_f64(kv, l_points, k_to_l[0]),
+            ) {
+                return EdgePairChecks {
+                    checks: [ck, cl],
+                    k_in_l: k_to_l,
+                    normal: normal_f64,
+                    parallel: false,
+                };
+            }
+        }
+    }
     let normal = compact_cross(k_vector, l_vector);
     // IVP_KK_Input and calc_unscaled_KK_vals (0x10020c60, 0x10020e60)
     // compute the bounds in L's space, with f32 results for both endpoints.
-    const PARALLEL_LIMIT: f64 = 9.999_999_999_999_999e-19;
     if dot_ordered(normal, normal, [0, 1, 2]) > load(PARALLEL_LIMIT) {
         let checks = |axis, edge: [V; 2], point: V| {
             let plane = compact_cross(axis, normal);
@@ -1236,11 +1315,8 @@ fn edge_pair_transition(frames: &[Frame<'_>; 2], k: Edge, l: Edge, pair: &EdgePa
     })
 }
 
-pub(super) fn query(a:&Body,hull:&CollisionMesh,b:&Body,triangle:&Triangle,previous:Option<[Handle;2]>,time:f64,cache_result:bool,invalid:bool)->Result<(Closest,[Handle;2]),QueryFailure> {
-    let geometry = match &b.shape {
-        Shape::TriangleMesh(mesh) => mesh.terminal_geometry(triangle),
-        _ => None,
-    };
+pub(super) fn query(a:&Body,hull:&CollisionMesh,b:&Body,surface:&CollisionMesh,triangle:&Triangle,previous:Option<[Handle;2]>,time:f64,cache_result:bool,invalid:bool)->Result<(Closest,[Handle;2]),QueryFailure> {
+    let geometry = surface.terminal_geometry(triangle);
     query_topologies(
         [hull.topology(), TopologyView::terminal(triangle, geometry)],
         [a, b].map(|body| body.query_pose(time, cache_result)),

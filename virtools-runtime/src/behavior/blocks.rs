@@ -4,10 +4,8 @@
 //! Physics, rendering, object loading and other unknown blocks remain errors.
 
 use super::{BlockContext, BlockResult, BlockRunner};
-use crate::assets::parameter::{BOOL, COMP_OPERATOR, INT, Parameter, STRING, StoredValue, Value};
-use crate::behavior::Dispatch;
+use crate::assets::parameter::{BOOL, COMP_OPERATOR, Parameter, STRING, StoredValue, Value};
 use crate::{Error, Result};
-use ballance_runtime::effect::Effect;
 
 #[derive(Debug, Default)]
 pub struct BasicBlocks;
@@ -38,13 +36,11 @@ impl BasicBlocks {
 impl BlockRunner for BasicBlocks {
     fn execute(&mut self, context: &mut BlockContext<'_>) -> Result<BlockResult> {
         let guid = context
-            .behavior
-            .prototype
+            .prototype()
             .ok_or_else(|| Error("missing block prototype".into()))?;
-        let version = context.behavior.version.unwrap_or(0);
-        match context.dispatch() {
-            Dispatch::Native(Effect::Threshold)
-            | Dispatch::Legacy([0x655e6af4, 0x08c0596f], 0x10000) => {
+        let version = context.version().unwrap_or(0);
+        match (guid, version) {
+            ([0x655e6af4, 0x08c0596f], 0x10000) => {
                 context.consume_input(0)?;
                 let x = f32::from_bits(context.input_value(0)?.as_word()?);
                 let min = f32::from_bits(context.input_value(1)?.as_word()?);
@@ -59,8 +55,7 @@ impl BlockRunner for BasicBlocks {
                 context.set_output(0, Value::real(context.output_value(0)?.guid, result))?;
                 context.activate_output(port)?;
             }
-            Dispatch::Native(Effect::MiniCalculator)
-            | Dispatch::Legacy([0x55bc3115, 0x1dfe1e40], 0x10000) => {
+            ([0x55bc3115, 0x1dfe1e40], 0x10000) => {
                 // Mini Calculator accepts a legacy string (first character)
                 // or CK_BINARYOPERATOR's 1-based enum. Read/write float bits
                 // directly: derived float types and IEEE exceptional results
@@ -103,8 +98,7 @@ impl BlockRunner for BasicBlocks {
                 context.consume_input(0)?;
                 context.activate_output(0)?;
             }
-            Dispatch::Native(Effect::WaitForAll)
-            | Dispatch::Legacy([0xc044a999, 0xfdfefaf7], 0x10000) => {
+            ([0xc044a999, 0xfdfefaf7], 0x10000) => {
                 for slot in 0..context.behavior.input_ports.len() {
                     if !context.input_active(slot)? {
                         return Ok(BlockResult::ActivateNextFrame);
@@ -115,16 +109,14 @@ impl BlockRunner for BasicBlocks {
                 }
                 context.activate_output(0)?;
             }
-            Dispatch::Native(Effect::BinaryMemory)
-            | Dispatch::Legacy([0xd02d67dd, 0x10211fdd], 0x10000) => {
+            ([0xd02d67dd, 0x10211fdd], 0x10000) => {
                 let first = context.input_active(0)?;
                 let slot = usize::from(!first);
                 context.consume_input(slot)?;
                 context.activate_output(slot)?;
                 context.set_output(0, Value::truth(first))?;
             }
-            Dispatch::Native(Effect::CounterV1 | Effect::CounterV2)
-            | Dispatch::Legacy([0x998f000f, 0xf000f899], 0x10000 | 0x20000) => {
+            ([0x998f000f, 0xf000f899], 0x10000 | 0x20000) => {
                 let count = context.input_value(0)?.as_int()?;
                 let start = context.input_value(1)?.as_int()?;
                 let step = context.input_value(2)?.as_int()?;
@@ -162,22 +154,12 @@ impl BlockRunner for BasicBlocks {
                     context.activate_output(usize::from(!finished))?;
                 }
             }
-            Dispatch::Native(Effect::Op) | Dispatch::Legacy([0x2d5d6d01, 0x6a353eb0], 0x20000) => {
+            ([0x2d5d6d01, 0x6a353eb0], 0x20000) => {
                 let operation = [
                     context.local_with(1, Value::as_word)?,
                     context.local_with(2, Value::as_word)?,
                 ];
-                let result = if let Some(bound) =
-                    context.arithmetic.filter(|op| op.guid == operation)
-                {
-                    let operand = |slot| {
-                        context
-                            .optional_input_with(slot, |value| Ok((value.guid, value.as_word())))
-                            .map(|value| value.unwrap_or((INT, Ok(0))))
-                    };
-                    let (a, b) = (operand(0)?, operand(1)?);
-                    bound.calculation.evaluate_words(a, b, bound.target)?
-                } else {
+                let result = {
                     let a = context
                         .optional_input_value(0)?
                         .unwrap_or_else(|| Value::integer(0));
@@ -187,15 +169,19 @@ impl BlockRunner for BasicBlocks {
                     let old = context.output_value(0)?;
                     context
                         .parameters
-                        .evaluate(operation, &a, &b, old.guid)?
+                        .evaluate_operator(
+                            crate::assets::operation::operator(operation),
+                            &a,
+                            &b,
+                            old.guid,
+                        )?
                         .unwrap_or(old)
                 };
                 context.set_output(0, result)?;
                 context.consume_input(0)?;
                 context.activate_output(0)?;
             }
-            Dispatch::Native(Effect::Test)
-            | Dispatch::Legacy([0x17d66d26, 0x726b7dec], 0x10000) => {
+            ([0x17d66d26, 0x726b7dec], 0x10000) => {
                 context.consume_input(0)?;
                 let operator = context.input_value(0)?;
                 if operator.guid != COMP_OPERATOR {
@@ -237,7 +223,7 @@ impl BlockRunner for BasicBlocks {
                     context.activate_output(usize::from(!result))?;
                 }
             }
-            Dispatch::Native(Effect::Nop) | Dispatch::Legacy([0x302561c4, 0x0d282980], 0x10000) => {
+            ([0x302561c4, 0x0d282980], 0x10000) => {
                 for slot in 0..context.behavior.input_ports.len() {
                     context.consume_input(slot)?;
                 }
@@ -245,14 +231,12 @@ impl BlockRunner for BasicBlocks {
                     context.activate_output(slot)?;
                 }
             }
-            Dispatch::Native(Effect::BinarySwitch)
-            | Dispatch::Legacy([0xeb506901, 0x984afccc], 0x10000) => {
+            ([0xeb506901, 0x984afccc], 0x10000) => {
                 context.consume_input(0)?;
                 let condition = context.input_value(0)?.as_word()? != 0;
                 context.activate_output(usize::from(!condition))?;
             }
-            Dispatch::Native(Effect::Identity)
-            | Dispatch::Legacy([0x15151652, 0xaeefffd5], 0x10000) => {
+            ([0x15151652, 0xaeefffd5], 0x10000) => {
                 for slot in 0..context.behavior.input_parameters.len() {
                     let value = context.input_value(slot)?.clone();
                     context.set_output(slot, value)?;
@@ -260,8 +244,7 @@ impl BlockRunner for BasicBlocks {
                 context.consume_input(0)?;
                 context.activate_output(0)?;
             }
-            Dispatch::Native(Effect::ParameterSelector)
-            | Dispatch::Legacy([0x63eb2b0c, 0x27e2767e], 0x10000) => {
+            ([0x63eb2b0c, 0x27e2767e], 0x10000) => {
                 for slot in 0..context.behavior.input_ports.len() {
                     if context.input_active(slot)? {
                         context.consume_input(slot)?;
@@ -272,8 +255,7 @@ impl BlockRunner for BasicBlocks {
                 }
                 context.activate_output(0)?;
             }
-            Dispatch::Native(Effect::Sequencer)
-            | Dispatch::Legacy([0x42530844, 0x257b6053], 0x20000) => {
+            ([0x42530844, 0x257b6053], 0x20000) => {
                 if context.input_active(1)? {
                     context.consume_input(1)?;
                     let current = word(&context.output_value(0)?)? as i32;
@@ -295,7 +277,7 @@ impl BlockRunner for BasicBlocks {
                     context.activate_output(0)?;
                 }
             }
-            Dispatch::Legacy([0x42530844, 0x257b6053], 0x10000) => {
+            ([0x42530844, 0x257b6053], 0x10000) => {
                 let local = *context
                     .behavior
                     .local_parameters
@@ -326,8 +308,7 @@ impl BlockRunner for BasicBlocks {
                     context.activate_output(0)?;
                 }
             }
-            Dispatch::Native(Effect::KeyEvent)
-            | Dispatch::Legacy([0x1af2274b, 0x6b8c1524], 0x10000) => {
+            ([0x1af2274b, 0x6b8c1524], 0x10000) => {
                 // Off has priority and deliberately leaves the Key State value
                 // unchanged. IsKeyDown uses held, not the TAS release flag.
                 if context.input_active(1)? {
@@ -359,8 +340,7 @@ impl BlockRunner for BasicBlocks {
                 set_output_word(context, 0, u32::from(pressed))?;
                 return Ok(BlockResult::ActivateNextFrame);
             }
-            Dispatch::Native(Effect::Delayer)
-            | Dispatch::Legacy([0x15d472a5, 0x3bea409f], 0x20000) => {
+            ([0x15d472a5, 0x3bea409f], 0x20000) => {
                 if context.input_active(0)? {
                     context.consume_input(0)?;
                     set_output_word(context, 0, 0)?;

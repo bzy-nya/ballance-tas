@@ -2,8 +2,12 @@
 name = "ballance-runtime"
 version = "0.1.0"
 edition = "2024"
-description = "Data-driven Ballance level behavior and scene coordination"
+description = "Native Rust gameplay for Ballance level packs"
 publish = false
 
+[features]
+runtime-profile = ["ballance-host/runtime-profile"]
+
 [dependencies]
-serde = { version = "1.0", features = ["derive"] }
+ballance-host = { path = "../ballance-core/host" }
+serde = { version = "1.0", features = ["derive", "rc"] }

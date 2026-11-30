@@ -1,17 +1,15 @@
 //! The desktop player's language preference and the original menu string bindings.
 use ballance_core::{Error, Result, SimulationConfig, resources::ResourcePack};
-use std::{
-    env, fs,
-    path::{Path, PathBuf},
-};
-use virtools_runtime::{
+use ballance_host::{
     assets::{
         parameter::Value,
         table::{Cell, Column, ColumnType, Table},
     },
-    query::Query,
-    session::Session,
-    system::{RegistryValue, VirtualSystem},
+    scene::system::{RegistryValue, VirtualSystem},
+};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -95,8 +93,13 @@ impl Language {
             .unwrap_or_default()
     }
 
-    pub(crate) fn apply_in_menu(self, session: &Session) -> Result<()> {
-        const GET_CELL: [u32; 2] = [0x33b99f51, 0x07d95c45];
+    pub(crate) fn apply_in_menu(
+        self,
+        session: &mut ballance_core::simulation::RuntimeState,
+    ) -> Result<()> {
+        if session.apply_menu_language(Self::COLUMNS[self as usize], self as u32)? {
+            return Ok(());
+        }
         let scene = session.scene();
         let parameters = session.parameters();
         let (language_id, settings_id, settings_column, column, strings, key_names) = {
@@ -105,18 +108,13 @@ impl Language {
                 .resources
                 .get("Menu")
                 .ok_or_else(|| Error("Options menu is not loaded".into()))?;
-            let query = Query::new(&menu.source);
-            let init = query.script(b"Menu_Init")?;
-            let local = query.unique(
-                query
-                    .behavior(init)?
-                    .local_parameters
-                    .iter()
-                    .copied()
-                    .filter(|&id| query.name(id).is_ok_and(|name| name == b"Language ID")),
-                "Menu_Init language",
-            )?;
-            let language_id = scene.resolve("Menu", local)?;
+            let menu_text = menu
+                .source
+                .game_bindings()
+                .menu_text
+                .as_ref()
+                .ok_or_else(|| Error("Menu has no language bindings".into()))?;
+            let language_id = scene.resolve("Menu", menu_text.language)?;
             let table_id = |name: &[u8]| {
                 scene.find_global(name, 52).ok_or_else(|| {
                     Error(format!(
@@ -136,28 +134,9 @@ impl Language {
                 .ok_or_else(|| Error("Missing GameSettings language column".into()))?
                 as i32;
 
-            // Refresh only the strings produced by the original Menu_Init lookups.
-            // Running the entire script again would also reload options and score tables.
-            let mut strings = Vec::new();
-            for node in query.nodes(init, GET_CELL)? {
-                if query.input_source(node, 1).ok() != Some(local) {
-                    continue;
-                }
-                let behavior = query.behavior(node)?;
-                let Some(target) = behavior.target else {
-                    continue;
-                };
-                if parameters
-                    .read(scene.resolve("Menu", target)?)?
-                    .object_id()?
-                    != Some(translations_id)
-                {
-                    continue;
-                }
-                let row = parameters
-                    .read(scene.resolve("Menu", behavior.input_parameters[0])?)?
-                    .as_int()?;
-                let output = scene.resolve("Menu", behavior.output_parameters[0])?;
+            let mut strings = Vec::with_capacity(menu_text.labels.len());
+            for &(row, label) in &menu_text.labels {
+                let output = scene.resolve("Menu", label)?;
                 let text = translations
                     .cell_value(row, column, &parameters)?
                     .ok_or_else(|| Error(format!("Missing translation row {row}")))?;
@@ -306,7 +285,7 @@ mod tests {
         Simulation, input::InputFrame, physics::DeltaTime, runtime::GameplayRuntime,
     };
 
-    fn menu_label(session: &Session, name: &[u8]) -> String {
+    fn menu_label(session: &ballance_core::simulation::RuntimeState, name: &[u8]) -> String {
         let scene = session.scene();
         let scene = scene.borrow();
         let target = scene.find_global(name, 27).unwrap();
@@ -319,10 +298,17 @@ mod tests {
         String::from_utf8_lossy(value.string().unwrap()).into_owned()
     }
 
+    const RUNTIMES: &[GameplayRuntime] = &[
+        #[cfg(feature = "virtools")]
+        GameplayRuntime::Virtools,
+        #[cfg(feature = "ballance-runtime")]
+        GameplayRuntime::Rules,
+    ];
+
     #[test]
     fn authored_tutorial_loads_all_six_languages() {
         let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
-        for runtime in [GameplayRuntime::Virtools, GameplayRuntime::Rules] {
+        for &runtime in RUNTIMES {
             let (mut pack, config) =
                 resources::load_for_runtime(&assets, b"..", 1, runtime).unwrap();
             prepare_locales(&mut pack).unwrap();
@@ -344,7 +330,7 @@ mod tests {
                 };
                 let filename = format!("../Text/Tutorial{}.txt", language as usize + 1);
                 let source = simulation
-                    .session()
+                    .runtime_state()
                     .scene()
                     .borrow()
                     .system
@@ -361,12 +347,12 @@ mod tests {
                 let mut chapters = Vec::new();
                 for _ in 0..4500 {
                     simulation.step(&input).unwrap();
-                    let shared = simulation.session().scene();
+                    let shared = simulation.runtime_state().scene();
                     let scene = shared.borrow();
                     let Some(id) = scene.find_global(b"Tutorialtext", 52) else {
                         continue;
                     };
-                    let parameters = simulation.session().parameters();
+                    let parameters = simulation.runtime_state().parameters();
                     chapters = (0..10)
                         .filter_map(|column| {
                             let value = scene.tables[&id]
@@ -394,7 +380,7 @@ mod tests {
     #[test]
     fn english_default_and_live_options_language_in_both_runtimes() {
         let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
-        for runtime in [GameplayRuntime::Virtools, GameplayRuntime::Rules] {
+        for &runtime in RUNTIMES {
             let (mut pack, mut config) =
                 resources::load_for_runtime(&assets, b"..", 1, runtime).unwrap();
             prepare_locales(&mut pack).unwrap();
@@ -416,10 +402,12 @@ mod tests {
             for _ in 0..1450 {
                 simulation.step(&input).unwrap();
             }
-            assert_eq!(menu_label(simulation.session(), b"M_Main_But_3"), "Options");
-            let shared = simulation.session().scene();
+            assert_eq!(
+                menu_label(simulation.runtime_state(), b"M_Main_But_3"),
+                "Options"
+            );
             let point = {
-                let scene = shared.borrow();
+                let scene = simulation.runtime_state().scene().borrow();
                 let button = scene.find_global(b"M_Main_But_3", 27).unwrap();
                 let [l, t, r, b] = scene.rect_2d(button).unwrap();
                 [(l + r) * 0.5, (t + b) * 0.5]
@@ -433,19 +421,19 @@ mod tests {
                 simulation.step(&input).unwrap();
             }
             assert_eq!(
-                menu_label(simulation.session(), b"M_Options_Title"),
+                menu_label(simulation.runtime_state(), b"M_Options_Title"),
                 "Options"
             );
-            let key_name = || {
-                let scene = shared.borrow();
+            let key_name = |session: &ballance_core::simulation::RuntimeState| {
+                let scene = session.scene().borrow();
                 let id = scene.find("Menu", b"Keyboard_Strings", 52).unwrap();
                 let name = scene.tables[&id]
-                    .cell_value(0, 0, &simulation.session().parameters())
+                    .cell_value(0, 0, session.parameters())
                     .unwrap()
                     .unwrap();
                 name.string().unwrap().to_vec()
             };
-            let english_key = key_name();
+            let english_key = key_name(simulation.runtime_state());
             assert!(!english_key.is_empty());
             for (language, expected) in [
                 (Language::German, "Optionen"),
@@ -456,16 +444,25 @@ mod tests {
                 (Language::English, "Options"),
             ] {
                 let frame = simulation.next_frame();
-                language.apply_in_menu(simulation.session()).unwrap();
+                language
+                    .apply_in_menu(simulation.runtime_state_mut())
+                    .unwrap();
                 assert_eq!(simulation.next_frame(), frame);
                 assert_eq!(
-                    menu_label(simulation.session(), b"M_Options_Title"),
+                    menu_label(simulation.runtime_state(), b"M_Options_Title"),
                     expected
                 );
                 if language == Language::German {
-                    assert_ne!(key_name(), english_key);
+                    assert_ne!(key_name(simulation.runtime_state()), english_key);
                 }
-                let scene = shared.borrow();
+                #[cfg(feature = "ballance-runtime")]
+                if let Some(settings) = simulation.runtime_state().game_settings() {
+                    assert_eq!(settings.language_column, language as i32 + 1);
+                    if language == Language::German {
+                        assert_ne!(settings.key_names[0], english_key);
+                    }
+                }
+                let scene = simulation.runtime_state().scene().borrow();
                 let settings = scene.find_global(b"GameSettings", 52).unwrap();
                 let table = &scene.tables[&settings];
                 let col = table
@@ -475,7 +472,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(
                     table
-                        .cell_value(0, col as i32, &simulation.session().parameters())
+                        .cell_value(0, col as i32, simulation.runtime_state().parameters())
                         .unwrap()
                         .unwrap()
                         .as_int()

@@ -1,38 +1,46 @@
-use crate::behavior::Dispatch;
 use crate::{
     Result,
     assets::parameter::*,
     behavior::{BlockContext, BlockResult},
     host::RuntimeContext,
 };
-use ballance_runtime::effect::Effect;
 pub(super) fn execute(
     c: &mut BlockContext<'_>,
     r: &RuntimeContext<'_>,
 ) -> Result<Option<BlockResult>> {
     if matches!(
-        c.dispatch(),
-        Dispatch::Native(Effect::Ui2Picking) | Dispatch::Legacy([0x1616120f, 0x5b2f48ce], 0x20000)
+        (
+            c.prototype().unwrap_or_default(),
+            c.version().unwrap_or_default()
+        ),
+        ([0x1616120f, 0x5b2f48ce], 0x20000)
     ) {
         return pick(c, r).map(Some);
     }
     if matches!(
-        c.dispatch(),
-        Dispatch::Native(Effect::InputString) | Dispatch::Legacy([0x52fd6294, 0x612f51a5], 0x10000)
+        (
+            c.prototype().unwrap_or_default(),
+            c.version().unwrap_or_default()
+        ),
+        ([0x52fd6294, 0x612f51a5], 0x10000)
     ) {
         return input_string(c, r, true).map(Some);
     }
     if matches!(
-        c.dispatch(),
-        Dispatch::Native(Effect::InputString693E)
-            | Dispatch::Legacy([0x693e7e4b, 0x100104c4], 0x10000)
+        (
+            c.prototype().unwrap_or_default(),
+            c.version().unwrap_or_default()
+        ),
+        ([0x693e7e4b, 0x100104c4], 0x10000)
     ) {
         return input_string(c, r, false).map(Some);
     }
     if matches!(
-        c.dispatch(),
-        Dispatch::Native(Effect::KeyWaiter | Effect::KeyWaiter2FFB)
-            | Dispatch::Legacy([0x016d010b, 0x017d010b] | [0x2ffb3ef0, 0x21807ae3], 0x10000)
+        (
+            c.prototype().unwrap_or_default(),
+            c.version().unwrap_or_default()
+        ),
+        ([0x016d010b, 0x017d010b] | [0x2ffb3ef0, 0x21807ae3], 0x10000)
     ) {
         if c.behavior.input_ports.len() > 1 && c.input_active(1)? {
             c.consume_input(1)?;
@@ -42,7 +50,7 @@ pub(super) fn execute(
             .optional_local_value(0)?
             .map_or(Ok(false), |value| value.boolean())?;
         if any_key {
-            let Some(key) = r.scene.borrow().first_buffered_key_press else {
+            let Some(key) = r.scene.borrow().first_buffered_key_press() else {
                 return Ok(Some(BlockResult::ActivateNextFrame));
             };
             c.set_output(0, Value::word(c.output_value(0)?.guid, u32::from(key)))?;
@@ -57,8 +65,11 @@ pub(super) fn execute(
         return Ok(Some(BlockResult::Done));
     }
     if matches!(
-        c.dispatch(),
-        Dispatch::Native(Effect::PushButton2) | Dispatch::Legacy([0x14d325d1, 0x6748654e], 0x10000)
+        (
+            c.prototype().unwrap_or_default(),
+            c.version().unwrap_or_default()
+        ),
+        ([0x14d325d1, 0x6748654e], 0x10000)
     ) {
         let target = r
             .target(c)?
@@ -94,8 +105,11 @@ pub(super) fn execute(
         return Ok(Some(BlockResult::ActivateNextFrame));
     }
     if !matches!(
-        c.dispatch(),
-        Dispatch::Native(Effect::MouseWaiter) | Dispatch::Legacy([0x014d010b, 0x015d010b], 0x10000)
+        (
+            c.prototype().unwrap_or_default(),
+            c.version().unwrap_or_default()
+        ),
+        ([0x014d010b, 0x015d010b], 0x10000)
     ) {
         return Ok(None);
     }
@@ -293,7 +307,7 @@ fn input_string(
         0
     };
     let held_shift = c.input.key_held(0x2a) || c.input.key_held(0x36);
-    let pressed = r.scene.borrow().pressed_keys;
+    let pressed = r.scene.borrow().pressed_keys();
     let key_output = if toolbox { 2 } else { 1 };
     let mut changed = false;
     for key in 1..=u8::MAX {

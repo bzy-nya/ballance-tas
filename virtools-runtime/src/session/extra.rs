@@ -1,15 +1,6 @@
 //! TT Extra's authored collectible controller, including its satellite scripts.
 use super::*;
 use crate::context::{Matrix, inverse, point, rotation_matrix, vector};
-use ballance_runtime::reward::{self, Phase, Reward, distance_squared as distance};
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ExtraRewardMode {
-    #[default]
-    Simulate,
-    /// Award the trigger bonus and all remaining pieces through the authored outputs.
-    Instant,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
@@ -89,20 +80,18 @@ impl Orbit {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct Satellite {
+struct Satellite {
     id: u32,
     previous: [f32; 3],
     force: f32,
     active: bool,
 }
 #[derive(Debug, Clone)]
-pub(crate) struct Extra {
+pub(super) struct Extra {
     balls: Vec<Satellite>,
     floor: Option<u32>,
     center: u32,
     orbit: Option<Box<Orbit>>,
-    native: Option<Reward>,
-    particle_children: Option<bool>,
 }
 
 impl Extra {
@@ -112,7 +101,6 @@ impl Extra {
         target: u32,
         matrix: Matrix,
         angle: f32,
-        position_only: bool,
     ) -> Result<()> {
         let orbit = match &mut self.orbit {
             Some(orbit) => {
@@ -137,9 +125,7 @@ impl Extra {
                 }
                 point(matrix, p)
             };
-            if position_only {
-                scene.move_reward_satellite(ball.id, step)?;
-            } else {
+            {
                 let mut satellite = scene.matrix(ball.id)?;
                 let position = step(satellite[3][..3].try_into().unwrap());
                 satellite[3][..3].copy_from_slice(&position);
@@ -250,8 +236,6 @@ impl<R: Host> SessionRunner<'_, R> {
             floor,
             center,
             orbit: None,
-            native: None,
-            particle_children: None,
         })
     }
     pub(super) fn extra_lifecycle(
@@ -260,7 +244,7 @@ impl<R: Host> SessionRunner<'_, R> {
         c: &mut BlockContext<'_>,
     ) -> Result<()> {
         let id = self.scene.borrow().resolve(self.key, c.node)?;
-        let removed = self.scene.borrow_mut().extras.remove(&id);
+        let removed = self.resources.extras.remove(&id);
         if let Some(extra) = removed {
             for ball in &extra.balls {
                 self.extra_show(ball.id, true)?;
@@ -278,12 +262,12 @@ impl<R: Host> SessionRunner<'_, R> {
             let scene = self.scene.borrow();
             (
                 scene.resolve(self.key, c.node)?,
-                scene.extra_reward_mode == ExtraRewardMode::Instant,
+                self.resources.extra_reward_mode == ExtraRewardMode::Instant,
             )
         };
         let target = self.target(c)?;
         let initialized = c.local_value(5)?.boolean()?;
-        let mut extra = self.scene.borrow_mut().extras.remove(&id);
+        let mut extra = self.resources.extras.remove(&id);
         let off = c.input_active(1)?;
         let on = c.input_active(0)?;
         let initialize = c.input_active(2)?;
@@ -313,7 +297,7 @@ impl<R: Host> SessionRunner<'_, R> {
                 }
             }
             if let Some(extra) = extra {
-                self.scene.borrow_mut().extras.insert(id, extra);
+                self.resources.extras.insert(id, extra);
             }
             return Ok(BlockResult::Done);
         }
@@ -325,7 +309,7 @@ impl<R: Host> SessionRunner<'_, R> {
         }
         if initialize && !on || (!on && !c.local_value(0)?.boolean()?) {
             if let Some(extra) = extra {
-                self.scene.borrow_mut().extras.insert(id, extra);
+                self.resources.extras.insert(id, extra);
             }
             return Ok(if initialize && !initialized {
                 BlockResult::Done
@@ -334,9 +318,6 @@ impl<R: Host> SessionRunner<'_, R> {
             });
         }
         let mut extra = extra.ok_or_else(|| Error("TT Extra: missing initialized state".into()))?;
-        let use_native = !instant
-            && c.action() == Some(ballance_runtime::machines::Action::Reward)
-            && self.key.split('#').next() == Some("P_Extra_Point");
         let exact = !instant && c.local_value(11)?.boolean()?;
         if on {
             c.set_local(0, Value::truth(true))?;
@@ -356,22 +337,6 @@ impl<R: Host> SessionRunner<'_, R> {
                     self.extra_show(ball.id, true)?;
                 }
             }
-        }
-        if use_native {
-            let mut state = match extra.native.take() {
-                Some(state) => state,
-                None => Reward::new(extra.balls.len() as i32, local(c, 6)?),
-            };
-            if on {
-                state.enable(
-                    c.input.delta_millis(),
-                    exact.then(|| c.input_value(13)?.as_int()).transpose()?,
-                );
-            }
-            self.advance_reward(c, target, &mut extra, &mut state, exact)?;
-            extra.native = Some(state);
-            self.scene.borrow_mut().extras.insert(id, extra);
-            return Ok(BlockResult::ActivateNextFrame);
         }
         if exact {
             let mut delay = c.local_value(9)?.as_int()?.wrapping_sub(1);
@@ -394,13 +359,7 @@ impl<R: Host> SessionRunner<'_, R> {
                 {
                     if !instant {
                         let angle = scalar(c, 4)? * local(c, 8)?;
-                        extra.update_orbit(
-                            &mut self.scene.borrow_mut(),
-                            target,
-                            matrix,
-                            angle,
-                            false,
-                        )?;
+                        extra.update_orbit(&mut self.scene.borrow_mut(), target, matrix, angle)?;
                     }
                 } else {
                     if instant {
@@ -442,7 +401,7 @@ impl<R: Host> SessionRunner<'_, R> {
                     let damping = scalar(c, 6)?;
                     for ball in &mut extra.balls {
                         let p = self.extra_position(ball.id)?;
-                        let next = reward::scatter(p, ball.previous, away, damping, force);
+                        let next = scatter(p, ball.previous, away, damping, force);
                         ball.previous = p;
                         self.extra_move(ball.id, next)?;
                     }
@@ -459,8 +418,7 @@ impl<R: Host> SessionRunner<'_, R> {
                     c.set_local(7, Value::integer(0))?;
                     award_pieces(c, left)?;
                 } else {
-                    let hits =
-                        self.collect_reward_pieces(c, &mut extra.balls, local(c, 8)?, false)?;
+                    let hits = self.collect_reward_pieces(c, &mut extra.balls, local(c, 8)?)?;
                     left -= hits;
                     c.set_local(7, Value::integer(left))?;
                     if hits > 0 {
@@ -470,176 +428,8 @@ impl<R: Host> SessionRunner<'_, R> {
             }
             RewardPhase::Idle | RewardPhase::Settled => (),
         }
-        self.scene.borrow_mut().extras.insert(id, extra);
+        self.resources.extras.insert(id, extra);
         Ok(BlockResult::ActivateNextFrame)
-    }
-
-    fn advance_reward(
-        &mut self,
-        c: &mut BlockContext<'_>,
-        target: u32,
-        extra: &mut Extra,
-        state: &mut Reward,
-        exact: bool,
-    ) -> Result<()> {
-        let skip_particles =
-            self.scene.borrow().particle_mode == crate::particles::ParticleMode::Skip;
-        if skip_particles && extra.particle_children.is_none() {
-            let mut scene = self.scene.borrow_mut();
-            let mut particle_children = true;
-            for satellite in &extra.balls {
-                particle_children &= scene.cache_reward_children(satellite.id)?;
-            }
-            extra.particle_children = Some(particle_children);
-        }
-        let position_only = skip_particles && extra.particle_children == Some(true);
-        let delta_ms = c.input.delta_millis();
-        let dt = state.tick_clock(delta_ms, exact, || c.input_with(13, Value::as_int))?;
-        self.resources.mechanism_stats.reward_frames += 1;
-        match state.phase {
-            Phase::Orbiting => {
-                let player = self.reward_player(c)?;
-                let activation = scalar(c, 2)?;
-                let matrix = self.scene.borrow().matrix(target)?;
-                if distance(matrix[3][..3].try_into().unwrap(), player) > activation * activation {
-                    self.orbit_reward(extra, target, matrix, scalar(c, 4)? * dt, position_only)?;
-                } else {
-                    state.trigger(player);
-                    self.start_reward_release(c, extra)?;
-                }
-            }
-            Phase::Scattering { .. } => {
-                if let Some(origin) = state.scatter_frame(delta_ms) {
-                    let force = scalar(c, 5)? * dt;
-                    let damping = scalar(c, 6)?;
-                    for ball in &mut extra.balls {
-                        let p = self.extra_position(ball.id)?;
-                        let next = reward::scatter(p, ball.previous, origin, damping, force);
-                        ball.previous = p;
-                        self.move_reward_piece(ball.id, next, position_only)?;
-                    }
-                } else {
-                    RewardPhase::Collecting.set(c)?;
-                }
-            }
-            Phase::Collecting => {
-                if state.remaining_pieces <= 0 {
-                    state.phase = Phase::Settled;
-                    RewardPhase::Settled.set(c)?;
-                    c.activate_output(2)?;
-                } else {
-                    let hits =
-                        self.collect_reward_pieces(c, &mut extra.balls, dt, position_only)?;
-                    state.remaining_pieces -= hits;
-                    if hits != 0 {
-                        self.resources.mechanism_stats.reward_piece_hits += hits as u64;
-                        c.set_local(7, Value::integer(state.remaining_pieces))?;
-                        award_pieces(c, hits)?;
-                    }
-                }
-            }
-            Phase::Settled => {}
-        }
-        Ok(())
-    }
-
-    fn orbit_reward(
-        &mut self,
-        extra: &mut Extra,
-        target: u32,
-        matrix: Matrix,
-        angle: f32,
-        position_only: bool,
-    ) -> Result<()> {
-        extra.update_orbit(
-            &mut self.scene.borrow_mut(),
-            target,
-            matrix,
-            angle,
-            position_only,
-        )?;
-        if position_only {
-            self.resources.mechanism_stats.reward_position_updates += extra.balls.len() as u64;
-        }
-        Ok(())
-    }
-
-    pub(super) fn advance_quiet_reward(
-        &mut self,
-        c: &mut BlockContext<'_>,
-        step_controller: bool,
-        proximity_delay: Option<u32>,
-    ) -> Result<bool> {
-        let mut next_delay = None;
-        if let Some(slot) = proximity_delay {
-            let delay = c.parameters.read_with(slot, Value::as_int)?;
-            let next = delay.wrapping_sub(1);
-            if next <= 0 {
-                // An actual distance sample may activate the controller.
-                return Ok(false);
-            }
-            next_delay = Some((slot, next));
-        }
-        if step_controller {
-            let target = self.target(c)?;
-            let (id, matrix, position_only) = {
-                let scene = self.scene.borrow();
-                let id = scene.resolve(self.key, c.node)?;
-                let Some(extra) = scene.extras.get(&id) else {
-                    return Ok(false);
-                };
-                let skip_particles = scene.particle_mode == crate::particles::ParticleMode::Skip;
-                if !extra
-                    .native
-                    .as_ref()
-                    .is_some_and(|reward| reward.phase == Phase::Orbiting)
-                    || skip_particles && extra.particle_children.is_none()
-                    || !c.local_with(0, Value::boolean)?
-                {
-                    return Ok(false);
-                }
-                (
-                    id,
-                    scene.matrix(target)?,
-                    skip_particles && extra.particle_children == Some(true),
-                )
-            };
-            let activation = scalar(c, 2)?;
-            let player = self.reward_player(c)?;
-            let outside =
-                distance(matrix[3][..3].try_into().unwrap(), player) > activation * activation;
-            if !outside {
-                return Ok(false);
-            }
-            let exact = c.local_with(11, Value::boolean)?;
-            let speed = scalar(c, 4)?;
-            let mut scene = self.scene.borrow_mut();
-            // Orbit updates write entity transforms without dispatching other
-            // rewards. Borrow the controller separately while updating them.
-            let mut controllers = std::mem::take(&mut scene.extras);
-            let result = (|| {
-                let extra = controllers.get_mut(&id).expect("active reward");
-                let dt = extra.native.as_mut().expect("native reward").tick_clock(
-                    c.input.delta_millis(),
-                    exact,
-                    || c.input_with(13, Value::as_int),
-                )?;
-                extra.update_orbit(&mut scene, target, matrix, speed * dt, position_only)?;
-                Ok::<_, Error>(extra.balls.len())
-            })();
-            scene.extras = controllers;
-            let satellite_count = result?;
-            let stats = &mut self.resources.mechanism_stats;
-            stats.reward_position_updates += if position_only { satellite_count as u64 } else { 0 };
-            stats.reward_frames += 1;
-        }
-        let stats = &mut self.resources.mechanism_stats;
-        if let Some((slot, next)) = next_delay {
-            c.parameters.write(slot, Value::integer(next))?;
-            stats.proximity_polls += 1;
-        }
-        stats.reward_direct_frames += 1;
-        Ok(true)
     }
 
     fn reward_player(&self, c: &BlockContext<'_>) -> Result<[f32; 3]> {
@@ -649,46 +439,11 @@ impl<R: Host> SessionRunner<'_, R> {
         self.extra_position(id)
     }
 
-    fn start_reward_release(&mut self, c: &mut BlockContext<'_>, extra: &mut Extra) -> Result<()> {
-        RewardPhase::Releasing.set(c)?;
-        if let Some(floor) = extra.floor
-            && !c.input_with(12, Value::boolean)?
-        {
-            self.extra_show(floor, false)?;
-        }
-        self.extra_script(extra.center, false)?;
-        self.extra_show(extra.center, false)?;
-        self.extra_script(extra.center, true)?;
-        for ball in &mut extra.balls {
-            ball.previous = self.extra_position(ball.id)?;
-        }
-        c.set_output(0, Value::integer(1))?;
-        c.activate_output(0)
-    }
-
-    fn move_reward_piece(
-        &mut self,
-        id: u32,
-        position: [f32; 3],
-        position_only: bool,
-    ) -> Result<()> {
-        if position_only {
-            self.scene
-                .borrow_mut()
-                .move_reward_satellite(id, |_| position)?;
-            self.resources.mechanism_stats.reward_position_updates += 1;
-            Ok(())
-        } else {
-            self.extra_move(id, position)
-        }
-    }
-
     fn collect_reward_pieces(
         &mut self,
         c: &BlockContext<'_>,
         balls: &mut [Satellite],
         dt: f32,
-        position_only: bool,
     ) -> Result<i32> {
         let player = self.reward_player(c)?;
         let damping = scalar(c, 8)?;
@@ -715,11 +470,31 @@ impl<R: Host> SessionRunner<'_, R> {
                     }
                 }
             } else {
-                let next = reward::pursue(position, ball.previous, player, damping, ball.force, dt);
+                let next = pursue(position, ball.previous, player, damping, ball.force, dt);
                 ball.previous = position;
-                self.move_reward_piece(ball.id, next, position_only)?;
+                self.extra_move(ball.id, next)?;
             }
         }
         Ok(hits)
     }
+}
+
+fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let [x, y, z] = std::array::from_fn(|i| a[i] - b[i]);
+    (x * x + y * y) + z * z
+}
+
+fn scatter(p: [f32; 3], last: [f32; 3], origin: [f32; 3], damping: f32, force: f32) -> [f32; 3] {
+    std::array::from_fn(|i| p[i] + (p[i] - last[i]) * damping + (p[i] - origin[i]) * force)
+}
+
+fn pursue(
+    p: [f32; 3],
+    last: [f32; 3],
+    player: [f32; 3],
+    damping: f32,
+    force: f32,
+    dt: f32,
+) -> [f32; 3] {
+    std::array::from_fn(|i| p[i] + (p[i] - last[i]) * damping + (player[i] - p[i]) * force * dt)
 }

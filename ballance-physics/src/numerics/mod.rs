@@ -6,6 +6,22 @@ use crate::{Error, Result};
 mod exponential;
 mod extended;
 mod trigonometry;
+#[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
+mod x87;
+
+#[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
+pub(crate) use x87::Pc64Guard;
+
+#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+pub(crate) struct Pc64Guard;
+
+#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+impl Pc64Guard {
+    #[inline]
+    pub(crate) fn enter() -> Self {
+        Self
+    }
+}
 
 pub(super) fn friction_energy_damping(delta: f64) -> f32 {
     // ln(0.9_f32), rounded to the engine's PC64 extended precision.
@@ -29,11 +45,19 @@ pub(super) fn sine(value: Extended) -> Extended {
     Extended::from_apfloat(trigonometry::sine(value.to_apfloat()))
 }
 pub(super) fn cosine(value: Extended) -> Extended {
+    let bits = value.to_bits();
+    let exponent = (bits >> 64) as u32 & 0x7fff;
+    if exponent < 16383 - 32 {
+        return Extended::from_bits(0x3fff_8000_0000_0000_0000);
+    }
+    if exponent < 16383 - 2 {
+        return Extended::from_bits(trigonometry::small_cosine(bits));
+    }
     Extended::from_apfloat(trigonometry::cosine(value.to_apfloat()))
 }
 
 pub(super) use extended::{
-    Extended, add, inverse_sqrt_correction, load, load_single, mul, mul_single, spill_double,
+    Extended, add, half, inverse_sqrt_correction, load, load_single, mul, mul_single, spill_double,
     spill_single, store_double, store_single, sub, sub_double, sub_double_spilled,
 };
 
@@ -63,31 +87,40 @@ pub(super) fn reciprocal_sqrt_power_of_four(value: Extended) -> Option<Extended>
     None
 }
 
-/// Correctly rounded PC64 square root using a 128-bit integer radicand.
+/// Correctly rounded PC64 square root using a 128-bit integer radicand
+/// (or native `FSQRT` on `x86_64` with `--features x87-native`).
 pub(super) fn square_root(value: Extended) -> Extended {
-    if value.is_zero() || value.is_infinite() && !value.is_negative() {
-        return value;
+    #[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
+    {
+        return x87::sqrt(value);
     }
-    if value.is_nan() || value.is_negative() {
-        return Extended::NAN;
+    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+    {
+        if value.is_zero() || value.is_infinite() && !value.is_negative() {
+            return value;
+        }
+        if value.is_nan() || value.is_negative() {
+            return Extended::NAN;
+        }
+        let bits = value.to_bits();
+        let significand = bits as u64;
+        let biased = ((bits >> 64) & 0x7fff) as i32;
+        let shift = significand.leading_zeros();
+        let significand = significand << shift;
+        let exponent = biased.max(1) - 16383 - shift as i32;
+        let radicand = u128::from(significand) << (63 + exponent.rem_euclid(2));
+        let (floor, remainder) = sqrt_floor(radicand);
+        let mut rounded = floor + u128::from(remainder > floor);
+        let mut result_exponent = exponent.div_euclid(2) + 16383;
+        if rounded == 1_u128 << 64 {
+            rounded >>= 1;
+            result_exponent += 1;
+        }
+        Extended::from_bits((result_exponent as u128) << 64 | rounded)
     }
-    let bits = value.to_bits();
-    let significand = bits as u64;
-    let biased = ((bits >> 64) & 0x7fff) as i32;
-    let shift = significand.leading_zeros();
-    let significand = significand << shift;
-    let exponent = biased.max(1) - 16383 - shift as i32;
-    let radicand = u128::from(significand) << (63 + exponent.rem_euclid(2));
-    let (floor, remainder) = sqrt_floor(radicand);
-    let mut rounded = floor + u128::from(remainder > floor);
-    let mut result_exponent = exponent.div_euclid(2) + 16383;
-    if rounded == 1_u128 << 64 {
-        rounded >>= 1;
-        result_exponent += 1;
-    }
-    Extended::from_bits((result_exponent as u128) << 64 | rounded)
 }
 
+#[cfg_attr(all(target_arch = "x86_64", feature = "x87-native"), allow(dead_code))]
 #[inline]
 fn sqrt_floor(radicand: u128) -> (u128, u128) {
     // The normalized radicand has 127 or 128 bits. Take the residual in
@@ -169,6 +202,298 @@ pub(super) fn dot_single(a: [f32; 3], b: [f32; 3]) -> Extended {
         }
     }
     add(add(mul_single(a[2], b[2]), mul_single(a[1], b[1])), mul_single(a[0], b[0]))
+}
+
+#[inline]
+pub(super) fn dot_single_xyz(a: [f32; 3], b: [f32; 3]) -> Extended {
+    let [x, y, z] = std::array::from_fn(|i| f64::from(a[i]) * f64::from(b[i]));
+    let exact_sum = |a: f64, b: f64, sum: f64| {
+        let (large, small) = if a.abs() >= b.abs() { (a, b) } else { (b, a) };
+        sum - large == small
+    };
+    let xy = x + y;
+    if exact_sum(x, y, xy) {
+        let sum = xy + z;
+        if exact_sum(xy, z, sum) && sum.is_finite() {
+            return load(sum);
+        }
+        if xy.is_finite() && z.is_finite() {
+            return add(load(xy), load(z));
+        }
+    }
+    add(add(mul_single(a[0], b[0]), mul_single(a[1], b[1])), mul_single(a[2], b[2]))
+}
+
+#[inline]
+fn exact_mul_ok(a: f64, b: f64, p: f64) -> bool {
+    let exp = p.to_bits() & 0x7ff0_0000_0000_0000;
+    (60 << 52..0x7ff0_0000_0000_0000).contains(&exp)
+        || (a == 0. && b.is_finite())
+        || (b == 0. && a.is_finite())
+}
+
+#[inline]
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let v = s - a;
+    (s, (a - (s - v)) + (b - v))
+}
+
+#[inline]
+fn certify_double_sum(sum: f64, tail: f64, uncertainty: f64) -> Option<f64> {
+    let rounded = sum + tail;
+    if !sum.is_normal() || !rounded.is_normal() {
+        return None;
+    }
+    let residual = if sum.abs() >= tail.abs() {
+        ((sum - rounded) + tail).abs()
+    } else {
+        ((tail - rounded) + sum).abs()
+    };
+    let abs_bits = rounded.abs().to_bits();
+    let binade = abs_bits & 0x7ff0_0000_0000_0000;
+    let half_ulp = f64::from_bits(binade)
+        * if abs_bits == binade {
+            2.0_f64.powi(-54)
+        } else {
+            2.0_f64.powi(-53)
+        };
+    (residual + uncertainty < half_ulp).then_some(rounded)
+}
+
+/// Certified hardware binary64 evaluation of
+/// `store_double(mul(load(a0), load(b0)) - mul(load(a1), load(b1)))`.
+#[inline]
+pub(super) fn cross2_to_double(a0: f64, b0: f64, a1: f64, b1: f64) -> Option<f64> {
+    let b1_neg = -b1;
+    let p1 = a0 * b0;
+    let p2 = a1 * b1_neg;
+    if !exact_mul_ok(a0, b0, p1) || !exact_mul_ok(a1, b1_neg, p2) {
+        return None;
+    }
+    let e1 = a0.mul_add(b0, -p1);
+    let e2 = a1.mul_add(b1_neg, -p2);
+    let (sum, s_err) = two_sum(p1, p2);
+    let tail = s_err + (e1 + e2);
+    let uncertainty = (p1.abs() + p2.abs() + sum.abs()) * 2.0_f64.powi(-61);
+    certify_double_sum(sum, tail, uncertainty)
+}
+
+/// Certified hardware binary64 evaluation of
+/// `store_double((mul(load(a[0]), load(b[0])) + mul(load(a[1]), load(b[1]))) + mul(load(a[2]), load(b[2])))`.
+#[inline]
+pub(super) fn dot3_to_double(a: [f64; 3], b: [f64; 3]) -> Option<f64> {
+    let p0 = a[0] * b[0];
+    let p1 = a[1] * b[1];
+    let p2 = a[2] * b[2];
+    if !exact_mul_ok(a[0], b[0], p0)
+        || !exact_mul_ok(a[1], b[1], p1)
+        || !exact_mul_ok(a[2], b[2], p2)
+    {
+        return None;
+    }
+    let e0 = a[0].mul_add(b[0], -p0);
+    let e1 = a[1].mul_add(b[1], -p1);
+    let e2 = a[2].mul_add(b[2], -p2);
+    let (s01, t01) = two_sum(p0, p1);
+    if !s01.is_finite() {
+        return None;
+    }
+    let (sum, t2) = two_sum(s01, p2);
+    let tail = (t01 + t2) + ((e0 + e1) + e2);
+    let uncertainty = (p0.abs() + p1.abs() + p2.abs() + s01.abs() + sum.abs()) * 2.0_f64.powi(-61);
+    certify_double_sum(sum, tail, uncertainty)
+}
+
+#[inline]
+pub(super) fn add_to_double(a: f64, b: f64) -> f64 {
+    let sum = a + b;
+    let abs_bits = sum.abs().to_bits();
+    let exponent = abs_bits & 0x7ff0_0000_0000_0000;
+    if (64 << 52..0x7ff0_0000_0000_0000).contains(&exponent) && a.is_finite() && b.is_finite() {
+        if abs_bits & 1 == 0 {
+            return sum;
+        }
+        let v = sum - a;
+        let err = (a - (sum - v)) + (b - v);
+        let threshold = exponent - (53 << 52) - (1 << 42);
+        if err.abs().to_bits() < threshold {
+            return sum;
+        }
+    } else if (a == 0. && b.is_finite()) || (b == 0. && a.is_finite()) {
+        return sum;
+    }
+    store_double(add(load(a), load(b)))
+}
+
+#[inline]
+pub(super) fn sub_to_double(a: f64, b: f64) -> f64 {
+    add_to_double(a, -b)
+}
+
+#[inline]
+pub(super) fn one_minus_sum_to_double(a: f64, b: f64) -> f64 {
+    if a.is_finite() && b.is_finite() {
+        let (ab, e_ab) = two_sum(a, b);
+        if ab.is_finite() {
+            let (sum, e_s) = two_sum(1.0, -ab);
+            let tail = e_s - e_ab;
+            let uncertainty = (ab.abs() + sum.abs()) * 2.0_f64.powi(-61);
+            if let Some(rounded) = certify_double_sum(sum, tail, uncertainty) {
+                return rounded;
+            }
+        }
+    }
+    store_double(sub(load(1.0), add(load(a), load(b))))
+}
+
+#[inline]
+pub(super) fn add_mul_to_double(base: f64, a: f64, b: f64) -> f64 {
+    let product = a * b;
+    if exact_mul_ok(a, b, product) && base.is_finite() {
+        let e = a.mul_add(b, -product);
+        let (sum, s_err) = two_sum(base, product);
+        let tail = s_err + e;
+        let uncertainty = (product.abs() + sum.abs()) * 2.0_f64.powi(-61);
+        if let Some(rounded) = certify_double_sum(sum, tail, uncertainty) {
+            return rounded;
+        }
+    }
+    store_double(add(load(base), mul(load(a), load(b))))
+}
+
+#[inline]
+pub(super) fn sub_mul_to_double(base: f64, a: f64, b: f64) -> f64 {
+    add_mul_to_double(base, -a, b)
+}
+
+/// Certified hardware binary64 evaluation of
+/// `store_double((load(base) + mul(load(a), load(b))) + load(c))`.
+#[inline]
+pub(super) fn add_mul_add_to_double(base: f64, a: f64, b: f64, c: f64) -> Option<f64> {
+    let p = a * b;
+    if !exact_mul_ok(a, b, p) || !base.is_finite() || !c.is_finite() {
+        return None;
+    }
+    let e = a.mul_add(b, -p);
+    let (s1, t1) = two_sum(base, p);
+    if !s1.is_finite() {
+        return None;
+    }
+    let (sum, t2) = two_sum(s1, c);
+    let tail = (t1 + t2) + e;
+    let uncertainty = (p.abs() + s1.abs() + sum.abs()) * 2.0_f64.powi(-61);
+    certify_double_sum(sum, tail, uncertainty)
+}
+
+/// Certified hardware binary64 evaluation of
+/// `store_double(((mul(load(a[0]), load(b[0])) + mul(load(a[1]), load(b[1]))) + mul(load(a[2]), load(b[2]))) + load(c))`.
+#[inline]
+pub(super) fn dot3_add_to_double(a: [f64; 3], b: [f64; 3], c: f64) -> Option<f64> {
+    if !c.is_finite() {
+        return None;
+    }
+    let p0 = a[0] * b[0];
+    let p1 = a[1] * b[1];
+    let p2 = a[2] * b[2];
+    if !exact_mul_ok(a[0], b[0], p0)
+        || !exact_mul_ok(a[1], b[1], p1)
+        || !exact_mul_ok(a[2], b[2], p2)
+    {
+        return None;
+    }
+    let e0 = a[0].mul_add(b[0], -p0);
+    let e1 = a[1].mul_add(b[1], -p1);
+    let e2 = a[2].mul_add(b[2], -p2);
+    let (s01, t01) = two_sum(p0, p1);
+    if !s01.is_finite() {
+        return None;
+    }
+    let (s012, t2) = two_sum(s01, p2);
+    if !s012.is_finite() {
+        return None;
+    }
+    let (sum, t3) = two_sum(s012, c);
+    let tail = ((t01 + t2) + t3) + ((e0 + e1) + e2);
+    let uncertainty =
+        (p0.abs() + p1.abs() + p2.abs() + s01.abs() + s012.abs() + sum.abs()) * 2.0_f64.powi(-60);
+    certify_double_sum(sum, tail, uncertainty)
+}
+
+/// Certified hardware binary64 evaluation of `Frame::native_local`:
+/// `store_double(((d[2]*m[2][i] + d[1]*m[1][i]) + d[0]*m[0][i]))` where `d = p - origin` in PC64.
+#[inline]
+pub(super) fn transform_diff_to_double(
+    p: [f64; 3],
+    origin: [f64; 3],
+    matrix: [[f64; 3]; 3],
+) -> Option<[f64; 3]> {
+    let mut d = [0.0; 3];
+    let mut ed = [0.0; 3];
+    for k in 0..3 {
+        if !p[k].is_finite() || !origin[k].is_finite() {
+            return None;
+        }
+        let (s, e) = two_sum(p[k], -origin[k]);
+        if !s.is_finite() {
+            return None;
+        }
+        d[k] = s;
+        ed[k] = e;
+    }
+    let mut out = [0.0; 3];
+    for i in 0..3 {
+        let r2 = matrix[2][i];
+        let r1 = matrix[1][i];
+        let r0 = matrix[0][i];
+        let p2 = d[2] * r2;
+        let p1 = d[1] * r1;
+        let p0 = d[0] * r0;
+        if !exact_mul_ok(d[2], r2, p2)
+            || !exact_mul_ok(d[1], r1, p1)
+            || !exact_mul_ok(d[0], r0, p0)
+        {
+            return None;
+        }
+        let e2 = d[2].mul_add(r2, -p2) + ed[2] * r2;
+        let e1 = d[1].mul_add(r1, -p1) + ed[1] * r1;
+        let e0 = d[0].mul_add(r0, -p0) + ed[0] * r0;
+        let (s21, t21) = two_sum(p2, p1);
+        if !s21.is_finite() {
+            return None;
+        }
+        let (sum, t0) = two_sum(s21, p0);
+        let tail = (t21 + t0) + ((e2 + e1) + e0);
+        let d_err = (ed[2].abs() * r2.abs() + ed[1].abs() * r1.abs() + ed[0].abs() * r0.abs())
+            * 2.0_f64.powi(-51);
+        let uncertainty =
+            (p2.abs() + p1.abs() + p0.abs() + s21.abs() + sum.abs()) * 2.0_f64.powi(-60) + d_err;
+        out[i] = certify_double_sum(sum, tail, uncertainty)?;
+    }
+    Some(out)
+}
+
+#[inline]
+pub(super) fn add_scaled_double_f64(value: f64, speed: f32, delta: f64) -> f64 {
+    if (speed == 0. || delta == 0.) && speed.is_finite() && delta.is_finite() && value.is_finite() {
+        if value == 0. {
+            let product_sign = speed.is_sign_negative() ^ delta.is_sign_negative();
+            return if value.is_sign_negative() && product_sign { -0. } else { 0. };
+        }
+        return value;
+    }
+    let s = f64::from(speed);
+    let product = s * delta;
+    if exact_mul_ok(s, delta, product) && value.is_finite() {
+        let e = s.mul_add(delta, -product);
+        let (sum, s_err) = two_sum(value, product);
+        let tail = s_err + e;
+        let uncertainty = (product.abs() + sum.abs()) * 2.0_f64.powi(-61);
+        if let Some(rounded) = certify_double_sum(sum, tail, uncertainty) {
+            return rounded;
+        }
+    }
+    store_double(load(value) + load_single(speed) * load(delta))
 }
 
 #[inline]
@@ -385,6 +710,90 @@ mod tests {
                     expected.to_bits(),
                     "{a:?} + {b:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn direct_small_cosine_matches_the_full_instruction() {
+        let mut state = 0x51a7_39f1_82c4_09db_u64;
+        for exp in 16383 - 32..16383 - 2 {
+            for _ in 0..256 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let head = exp as u128 | (u128::from(state & 1) << 15);
+                let x = Extended::from_bits((head << 64) | u128::from(state | (1 << 63)));
+                let reference = Extended::from_apfloat(trigonometry::cosine(x.to_apfloat()));
+                assert_eq!(cosine(x).to_bits(), reference.to_bits(), "exp={exp} x={x:?}");
+            }
+        }
+        // Very small arguments (< 2^-32) must match 1.0 exactly.
+        for exp in [0u128, 1, 16383 - 64, 16383 - 33] {
+            let x = Extended::from_bits((exp << 64) | (1 << 63));
+            let reference = Extended::from_apfloat(trigonometry::cosine(x.to_apfloat()));
+            assert_eq!(cosine(x).to_bits(), reference.to_bits());
+        }
+    }
+
+    #[test]
+    fn certified_dot3_cross2_and_scaled_double_match_pc64() {
+        let mut seed = 0xa491_7c2e_55f3_1b89_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let exponent = 1023 + (seed >> 55) as i32 - 256;
+            f64::from_bits((seed & 0x800f_ffff_ffff_ffff) | ((exponent as u64) << 52))
+        };
+        for _ in 0..30_000 {
+            let a = [next(), next(), next()];
+            let b = [next(), next(), next()];
+            if let Some(got) = dot3_to_double(a, b) {
+                let expected = store_double(
+                    (mul(load(a[0]), load(b[0])) + mul(load(a[1]), load(b[1])))
+                        + mul(load(a[2]), load(b[2])),
+                );
+                assert_eq!(got.to_bits(), expected.to_bits());
+            }
+            if let Some(got) = cross2_to_double(a[0], b[0], a[1], b[1]) {
+                let expected =
+                    store_double(mul(load(a[0]), load(b[0])) - mul(load(a[1]), load(b[1])));
+                assert_eq!(got.to_bits(), expected.to_bits());
+            }
+            let speed = a[0] as f32;
+            let got = add_scaled_double_f64(a[1], speed, b[0]);
+            let expected = store_double(load(a[1]) + load_single(speed) * load(b[0]));
+            assert_eq!(got.to_bits(), expected.to_bits());
+
+            assert_eq!(
+                add_to_double(a[0], b[0]).to_bits(),
+                store_double(add(load(a[0]), load(b[0]))).to_bits()
+            );
+            assert_eq!(
+                one_minus_sum_to_double(a[0], b[0]).to_bits(),
+                store_double(sub(load(1.0), add(load(a[0]), load(b[0])))).to_bits()
+            );
+            assert_eq!(
+                add_mul_to_double(a[0], a[1], b[1]).to_bits(),
+                store_double(add(load(a[0]), mul(load(a[1]), load(b[1])))).to_bits()
+            );
+            if let Some(got) = add_mul_add_to_double(a[0], a[1], b[1], b[2]) {
+                let expected = store_double(add(
+                    add(load(a[0]), mul(load(a[1]), load(b[1]))),
+                    load(b[2]),
+                ));
+                assert_eq!(got.to_bits(), expected.to_bits());
+            }
+            if let Some(got) = dot3_add_to_double(a, b, a[0]) {
+                let expected = store_double(add(
+                    add(
+                        add(mul(load(a[0]), load(b[0])), mul(load(a[1]), load(b[1]))),
+                        mul(load(a[2]), load(b[2])),
+                    ),
+                    load(a[0]),
+                ));
+                assert_eq!(got.to_bits(), expected.to_bits());
             }
         }
     }

@@ -4,9 +4,42 @@ use crate::physics::{
     BodyParameters,
     world::{BodyDefinition, Material, collision::CollisionMesh},
 };
-use crate::resources::native::surfaces;
+use ballance_host::rigid_body::{CollisionShape, RigidBody};
 use std::sync::Arc;
 impl LevelHost {
+    fn collision_shape(
+        &self,
+        collision_scale: [f64; 3],
+        meshes: &[(bool, &ballance_host::assets::geometry::Mesh)],
+        immutable_sources: bool,
+    ) -> Result<Shape> {
+        #[cfg(feature = "ballance-runtime")]
+        if let Some(cache) = &self.surface_cache {
+            let pkey = immutable_sources
+                .then(|| crate::resources::native::surfaces::ptr_key(collision_scale, meshes));
+            if let Some(ref pk) = pkey
+                && let Some(shape) = cache.get_by_ptr(pk)
+            {
+                return Ok(shape);
+            }
+            let key = crate::resources::native::surfaces::fingerprint(collision_scale, meshes);
+            if let Some(shape) = cache.get(&key) {
+                if let Some(pk) = pkey {
+                    cache.record_ptr(pk, &shape);
+                }
+                return Ok(shape);
+            }
+            let shape = build_mesh_shape(collision_scale, meshes)?;
+            cache.record(key, &shape);
+            if let Some(pk) = pkey {
+                cache.record_ptr(pk, &shape);
+            }
+            return Ok(shape);
+        }
+        let _ = immutable_sources;
+        build_mesh_shape(collision_scale, meshes)
+    }
+
     pub(super) fn physicalize(
         &mut self,
         c: &mut BlockContext<'_>,
@@ -16,25 +49,13 @@ impl LevelHost {
             .target(c)?
             .ok_or_else(|| Error("null physicalize target".into()))?;
         let physicalize = c.input_active(0)?;
-        let now = std::time::Instant::now();
-        let has_body = self.world.body(id).is_ok();
-        let elapsed_ms = now.elapsed().as_secs_f32() * 1000.;
-        self.profiler.lookups = self.profiler.lookups.saturating_add(1);
-        self.profiler.last_lookup_ms = elapsed_ms;
-        self.profiler.longest_lookup_ms = self.profiler.longest_lookup_ms.max(elapsed_ms);
-        if !physicalize {
-            self.profiler.dephysicalizations = self.profiler.dephysicalizations.saturating_add(1);
-            self.remove_body(id)?;
-            c.consume_input(1)?;
-            c.activate_output(1)?;
+        if !self.prepare_body(id, physicalize)? {
+            let signal = usize::from(!physicalize);
+            c.consume_input(signal)?;
+            c.activate_output(signal)?;
             return Ok(BlockResult::Done);
         }
-        self.profiler.physicalizations = self.profiler.physicalizations.saturating_add(1);
         c.consume_input(0)?;
-        if has_body {
-            c.activate_output(0)?;
-            return Ok(BlockResult::Done);
-        }
         let fixed = c.input_value(0)?.as_word()? != 0;
         let friction = c.input_value(1)?.float()?;
         let elasticity = c.input_value(2)?.float()?;
@@ -73,7 +94,70 @@ impl LevelHost {
                 "Physicalize shape channels do not match their declared counts".into(),
             ));
         }
-        let scene = r.scene.borrow();
+        let shape = if balls > 0 || surface.is_empty() {
+            if surface.is_empty() {
+                collision_enabled = false;
+            }
+            let radius = if balls > 0 {
+                c.input_value(11 + convex + 2 * (balls - 1) + 1)?.float()?
+            } else {
+                1.0
+            };
+            CollisionShape::Sphere { radius }
+        } else {
+            let concave_start = 11 + convex + 2 * balls;
+            CollisionShape::Mesh {
+                surface,
+                convex: (11..11 + convex).map(|i| i as u32).collect(),
+                concave: (concave_start..concave_start + concave)
+                    .map(|i| i as u32)
+                    .collect(),
+            }
+        };
+        let settings = RigidBody {
+            fixed,
+            friction,
+            elasticity,
+            mass,
+            group,
+            frozen,
+            collision: collision_enabled,
+            mass_center: (!auto_center).then_some(shift),
+            linear_damping: damping,
+            angular_damping: angular,
+            shape,
+        };
+        self.install_body(id, &settings, &r.scene.borrow(), |slot| {
+            c.input_value(slot as usize)?.object_id()
+        })?;
+        c.activate_output(0)?;
+        Ok(BlockResult::Done)
+    }
+
+    pub(super) fn prepare_body(&mut self, id: u32, enabled: bool) -> Result<bool> {
+        let now = std::time::Instant::now();
+        let exists = self.world.body(id).is_ok();
+        let elapsed = now.elapsed().as_secs_f32() * 1000.;
+        self.profiler.lookups = self.profiler.lookups.saturating_add(1);
+        self.profiler.last_lookup_ms = elapsed;
+        self.profiler.longest_lookup_ms = self.profiler.longest_lookup_ms.max(elapsed);
+        if enabled {
+            self.profiler.physicalizations = self.profiler.physicalizations.saturating_add(1);
+            Ok(!exists)
+        } else {
+            self.profiler.dephysicalizations = self.profiler.dephysicalizations.saturating_add(1);
+            self.remove_body(id)?;
+            Ok(false)
+        }
+    }
+
+    pub(super) fn install_body(
+        &mut self,
+        id: u32,
+        settings: &RigidBody,
+        scene: &SceneContext,
+        mut mesh_id: impl FnMut(u32) -> Result<Option<u32>>,
+    ) -> Result<()> {
         let matrix = scene.matrix(id)?;
         // Physics_RT's Physicalize calls CK3dEntity::GetScale(..., TRUE)
         // (retail 0x100023cb..0x100023d9), i.e. the local axes. Parent
@@ -90,112 +174,86 @@ impl LevelHost {
         {
             return Err(Error("singular physicalized transform".into()));
         }
-        let shape = if balls > 0 || surface.is_empty() {
-            if surface.is_empty() {
-                collision_enabled = false;
-            }
-            // Original physics_RT takes the final declared radius; the saved
-            // position channels are not used by its IVP ball constructor.
-            let radius = if balls > 0 {
-                c.input_value(11 + convex + 2 * (balls - 1) + 1)?.float()?
-            } else {
-                1.0
-            };
-            Shape::Sphere(f64::from(radius))
-        } else if let Some(shape) = self.surfaces.get(&surface) {
-            shape.clone()
-        } else {
-            let mut meshes = Vec::new();
-            for (count, offset, is_convex) in [
-                (convex, 11, true),
-                (concave, 11 + convex + 2 * balls, false),
-            ] {
-                for i in 0..count {
-                    let Some(mesh) = c.input_value(offset + i)?.object_id()? else {
-                        continue;
-                    };
-                    let (mesh, _) = scene.mesh(mesh)?;
-                    meshes.push((is_convex, mesh));
-                }
-            }
-            let digest = self
-                .surface_cache
-                .as_ref()
-                .map(|_| surfaces::fingerprint(collision_scale, &meshes));
-            let prepared = self
-                .surface_cache
-                .as_ref()
-                .zip(digest)
-                .and_then(|(cache, digest)| cache.get(&digest));
-            let shape = if let Some(prepared) = prepared {
-                prepared
-            } else {
-                let mut parts = Vec::with_capacity(meshes.len());
-                for (is_convex, mesh) in meshes {
-                    let positions: Vec<V> = mesh
-                        .positions
-                        .iter()
-                        .map(|p| {
-                            std::array::from_fn(|i| {
-                                if is_convex {
-                                    f64::from(p[i]) * collision_scale[i]
-                                } else {
-                                    f64::from(p[i] * collision_scale[i] as f32)
-                                }
-                            })
-                        })
-                        .collect();
-                    parts.push(if is_convex {
-                        Shape::Convex(Arc::new(CollisionMesh::compact_convex(&positions).map_err(physics_error)?))
-                    } else {
-                        Shape::TriangleMesh(Arc::new(CollisionMesh::new(
-                            &positions,
-                            &mesh.triangles,
-                        ).map_err(physics_error)?))
-                    });
-                }
-                let shape = if parts.len() == 1 {
-                    parts.pop().unwrap()
+        let shape = match &settings.shape {
+            CollisionShape::Sphere { radius } => Shape::Sphere(f64::from(*radius)),
+            CollisionShape::CurrentMesh | CollisionShape::CurrentConcaveMesh => {
+                let mesh = scene
+                    .object(id)?
+                    .current_mesh
+                    .ok_or_else(|| Error("physicalized object has no mesh".into()))?;
+                let surface = &scene.object(mesh)?.name;
+                if let Some(shape) = self.surfaces.get(surface) {
+                    shape.clone()
                 } else {
-                    Shape::Compound(parts)
-                };
-                if let Some((cache, digest)) = self.surface_cache.as_ref().zip(digest) {
-                    cache.record(digest, &shape);
+                    let convex = matches!(settings.shape, CollisionShape::CurrentMesh);
+                    let immutable = !scene.generated_meshes.contains_key(&mesh);
+                    let shape = self.collision_shape(
+                        collision_scale,
+                        &[(convex, scene.mesh(mesh)?.0)],
+                        immutable,
+                    )?;
+                    std::sync::Arc::make_mut(&mut self.surfaces)
+                        .insert(surface.clone(), shape.clone());
+                    shape
                 }
-                shape
-            };
-            self.surfaces.insert(surface, shape.clone());
-            shape
+            }
+            CollisionShape::Mesh {
+                surface,
+                convex,
+                concave,
+            } => {
+                if let Some(existing) = self.surfaces.get(surface) {
+                    existing.clone()
+                } else {
+                    let mut meshes = Vec::with_capacity(convex.len() + concave.len());
+                    let mut immutable = true;
+                    for (parts, is_convex) in [(convex, true), (concave, false)] {
+                        for &part in parts {
+                            if let Some(id) = mesh_id(part)? {
+                                immutable &= !scene.generated_meshes.contains_key(&id);
+                                meshes.push((is_convex, scene.mesh(id)?.0));
+                            }
+                        }
+                    }
+                    let shape = self.collision_shape(collision_scale, &meshes, immutable)?;
+                    std::sync::Arc::make_mut(&mut self.surfaces)
+                        .insert(surface.clone(), shape.clone());
+                    shape
+                }
+            }
         };
-        self.world.insert(BodyDefinition {
-            id,
-            body: BodyParameters {
-                position: std::array::from_fn(|i| f64::from(matrix[3][i])),
-                orientation: physics_orientation(&matrix),
-                mass,
-                linear_damping: damping,
-                angular_damping: [angular; 3],
-                ..Default::default()
-            },
-            shape,
-            material: Material {
-                friction,
-                elasticity,
-            },
-            fixed,
-            frozen,
-            collision_enabled,
-            group,
-        }).map_err(physics_error)?;
-        if !auto_center {
-            self.world.override_mass_center(id, shift.map(f64::from)).map_err(physics_error)?;
+        self.world
+            .insert(BodyDefinition {
+                id,
+                body: BodyParameters {
+                    position: std::array::from_fn(|i| f64::from(matrix[3][i])),
+                    orientation: physics_orientation(&matrix),
+                    mass: settings.mass,
+                    linear_damping: settings.linear_damping,
+                    angular_damping: [settings.angular_damping; 3],
+                    ..Default::default()
+                },
+                shape,
+                material: Material {
+                    friction: settings.friction,
+                    elasticity: settings.elasticity,
+                },
+                fixed: settings.fixed,
+                frozen: settings.frozen,
+                collision_enabled: settings.collision,
+                group: settings.group.clone(),
+            })
+            .map_err(physics_error)?;
+        if let Some(shift) = settings.mass_center {
+            self.world
+                .override_mass_center(id, shift.map(f64::from))
+                .map_err(physics_error)?;
         }
-        c.activate_output(0)?;
-        Ok(BlockResult::Done)
+        Ok(())
     }
 }
 
-pub(super) fn scene_scale(matrix: &virtools_runtime::context::Matrix) -> [f32; 3] {
+pub(super) fn scene_scale(matrix: &ballance_host::scene::Matrix) -> [f32; 3] {
     std::array::from_fn(|i| length(std::array::from_fn(|j| f64::from(matrix[i][j]))) as f32)
 }
 
@@ -232,4 +290,40 @@ mod tests {
             [0., 0., 0., 1.3228756189346313]
         );
     }
+}
+
+fn build_mesh_shape(
+    collision_scale: [f64; 3],
+    meshes: &[(bool, &ballance_host::assets::geometry::Mesh)],
+) -> Result<Shape> {
+    let mut parts = Vec::with_capacity(meshes.len());
+    for &(is_convex, mesh) in meshes {
+        let positions: Vec<V> = mesh
+            .positions
+            .iter()
+            .map(|p| {
+                std::array::from_fn(|i| {
+                    if is_convex {
+                        f64::from(p[i]) * collision_scale[i]
+                    } else {
+                        f64::from(p[i] * collision_scale[i] as f32)
+                    }
+                })
+            })
+            .collect();
+        parts.push(if is_convex {
+            Shape::Convex(Arc::new(
+                CollisionMesh::compact_convex(&positions).map_err(physics_error)?,
+            ))
+        } else {
+            Shape::TriangleMesh(Arc::new(
+                CollisionMesh::new(&positions, &mesh.triangles).map_err(physics_error)?,
+            ))
+        });
+    }
+    Ok(if parts.len() == 1 {
+        parts.pop().unwrap()
+    } else {
+        Shape::Compound(parts)
+    })
 }

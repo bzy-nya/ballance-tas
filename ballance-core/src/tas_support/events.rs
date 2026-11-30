@@ -1,62 +1,27 @@
 //! BML+ game callbacks resolved from authored topology, not file-local numbers.
 //! Adapted from a6300084 GameEventHooks and Behavior After (MIT).
-use crate::{Error, Result};
-use std::collections::BTreeMap;
-use virtools_runtime::{
+#[cfg(feature = "virtools")]
+use crate::Error;
+use crate::Result;
+#[cfg(feature = "virtools")]
+use ballance_host::assets::parameter::StoredValue;
+use ballance_host::{
+    action::FlowPoint,
     assets::{
         lifecycle::Dependencies,
-        parameter::{BOOL, FLOAT, StoredValue, TIME, Value},
-        scene::SceneResource,
+        parameter::{BOOL, FLOAT, TIME, Value},
     },
-    behavior::FlowPoint,
-    context::SceneContext,
     host::RuntimeContext,
-    query::Query,
+    scene::SceneContext,
 };
+use std::collections::BTreeMap;
 #[derive(Debug, Default)]
 pub struct EventHooks {
     pub points: BTreeMap<FlowPoint, Vec<String>>,
     pub level_owner_entry: Option<u32>,
+    pub(crate) score_menu_exits: usize,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct EventImage {
-    pub level_owner_entry: Option<u32>,
-    pub signals: Vec<(FlowPoint, Vec<String>)>,
-}
-
-impl EventImage {
-    pub(crate) fn bind(&self, resource: &SceneResource) -> Result<EventHooks> {
-        let mut points = BTreeMap::new();
-        for (point, events) in &self.signals {
-            let valid = match *point {
-                FlowPoint::Link(id) => resource.graph.links.contains_key(&id),
-                FlowPoint::Output { node, slot } => resource
-                    .graph
-                    .behaviors
-                    .get(&node)
-                    .is_some_and(|behavior| slot < behavior.output_ports.len()),
-            };
-            if !valid
-                || events.is_empty()
-                || events.iter().any(String::is_empty)
-                || points.insert(*point, events.clone()).is_some()
-            {
-                return Err(Error("invalid native event binding".into()));
-            }
-        }
-        if self
-            .level_owner_entry
-            .is_some_and(|slot| !resource.graph.behaviors.contains_key(&slot))
-        {
-            return Err(Error("invalid native level event owner".into()));
-        }
-        Ok(EventHooks {
-            points,
-            level_owner_entry: self.level_owner_entry,
-        })
-    }
-}
 const BEHAVIOR_LINK: u32 = 6;
 const BEHAVIOR: u32 = 8;
 const BEHAVIOR_IO: u32 = 9;
@@ -108,7 +73,12 @@ impl EventHooks {
         scene.set_name(button, b"M_Options_But_4".to_vec())?;
         let row = scene.insert_table_row(array, Some(3), runtime.parameters)? as i32;
         let table = scene.tables.get_mut(&array).unwrap();
-        table.set_cell(row, 0, &Value::object(ENTITY_2D_TYPE, Some(button)), runtime.parameters)?;
+        table.set_cell(
+            row,
+            0,
+            &Value::object(ENTITY_2D_TYPE, Some(button)),
+            runtime.parameters,
+        )?;
         table.set_cell(row, 1, &Value::word(BOOL, 1), runtime.parameters)?;
         scene.save_initial(array, false)?;
 
@@ -121,7 +91,12 @@ impl EventHooks {
         // Preserve the CK registration order of the selector pins
         // (0x10015fd1–0x10016093), which outlive this script callback.
         register(LOCAL_PARAMETER, &["Pin 5"])?;
-        for (name, port) in [("Pin 5", "Out 5"), ("Pin 5", "Out 5"), ("pIn 4", "In 4"), ("pIn 4", "In 4")] {
+        for (name, port) in [
+            ("Pin 5", "Out 5"),
+            ("Pin 5", "Out 5"),
+            ("pIn 4", "In 4"),
+            ("pIn 4", "In 4"),
+        ] {
             register(INPUT_PARAMETER, &[name])?;
             register(BEHAVIOR_IO, &[port])?;
         }
@@ -131,16 +106,29 @@ impl EventHooks {
         // TT_Toolbox_RT.dll 0x10021040 declare the layouts.
         register(BEHAVIOR, &["2D Text"])?;
         register(BEHAVIOR_IO, &["On", "Off", "Exit On", "Exit Off"])?;
-        register(INPUT_PARAMETER, &[
-            "Font", "Text", "Alignment", "Margins", "Offset", "Paragraph Indentation",
-            "Background Material", "Caret Size", "Caret Material",
-        ])?;
+        register(
+            INPUT_PARAMETER,
+            &[
+                "Font",
+                "Text",
+                "Alignment",
+                "Margins",
+                "Offset",
+                "Paragraph Indentation",
+                "Background Material",
+                "Caret Size",
+                "Caret Material",
+            ],
+        )?;
         register(OUTPUT_PARAMETER, &["Text Extents", "Line Count"])?;
         register(LOCAL_PARAMETER, &["Text Properties"])?;
         register(INPUT_PARAMETER, &["Target"])?;
 
         register(BEHAVIOR, &["TT PushButton2"])?;
-        register(BEHAVIOR_IO, &["On", "Off", "Released", "Roll Over", "Mouse Down"])?;
+        register(
+            BEHAVIOR_IO,
+            &["On", "Off", "Released", "Roll Over", "Mouse Down"],
+        )?;
         register(LOCAL_PARAMETER, &["", ""])?;
         register(INPUT_PARAMETER, &["Target"])?;
         register(LOCAL_PARAMETER, &["Button", "Text"])?;
@@ -187,10 +175,8 @@ impl EventHooks {
                 // Highscore adds its Out and one link per Activate Script
                 // before either End Level hook (0x100152b2–0x100152d8).
                 scene.create(BEHAVIOR_IO, b"Out".to_vec(), runtime.resource, false)?;
-                for events in self.points.values() {
-                    if events.iter().any(|name| name == "OnPostEndLevel") {
-                        scene.create(BEHAVIOR_LINK, Vec::new(), runtime.resource, false)?;
-                    }
+                for _ in 0..self.score_menu_exits {
+                    scene.create(BEHAVIOR_LINK, Vec::new(), runtime.resource, false)?;
                 }
             }
             register_hook_block(&mut scene, runtime.resource)?;
@@ -214,7 +200,10 @@ impl EventHooks {
                     register_hook_block(&mut scene, runtime.resource)?;
                 }
                 if script == b"Gameplay_Ingame"
-                    && scene.find(runtime.resource, b"Fadeout Manager", BEHAVIOR).is_ok()
+                    && scene.resources[runtime.resource]
+                        .source
+                        .game_bindings()
+                        .ball_fade
                 {
                     // NewBallType's OnLoadScript (0x1001b24e) registers
                     // these locals even when the custom ball list is empty.
@@ -224,7 +213,12 @@ impl EventHooks {
                         (b"Reset", Value::word(BOOL, 1)),
                         (b"False", Value::word(BOOL, 0)),
                     ] {
-                        let id = scene.create(LOCAL_PARAMETER, name.to_vec(), runtime.resource, false)?;
+                        let id = scene.create(
+                            LOCAL_PARAMETER,
+                            name.to_vec(),
+                            runtime.resource,
+                            false,
+                        )?;
                         runtime.parameters.insert(id, value)?;
                     }
                 }
@@ -261,37 +255,30 @@ impl EventHooks {
     }
 
     pub(super) fn fix_extra_life_emitter_inputs(runtime: &RuntimeContext<'_>) -> Result<()> {
-        const SPHERICAL_PARTICLE_SYSTEM: [u32; 2] = [0x67c88f47, 0x8880721e];
-        let source = runtime.scene.borrow().resources[runtime.resource].source.clone();
-        let query = Query::new(&source);
-        for (&script, behavior) in &source.graph.behaviors {
-            // Object Load dispatches scripts in file order. OnEditScript_ExtraLife_Fix
-            // registers a local and direct input for each value (0x10016741–0x100167bf).
-            if behavior.flags & 2 == 0
-                || !matches!(
-                    query.name(script)?,
-                    b"P_Extra_Life_Particle_Blob Script" | b"P_Extra_Life_Particle_Fizz Script"
-                )
-            {
-                continue;
-            }
-            let emitter = query.unique(
-                query.nodes(script, SPHERICAL_PARTICLE_SYSTEM)?,
-                "extra-life particle emitter",
-            )?;
+        let source = runtime.scene.borrow().resources[runtime.resource]
+            .source
+            .clone();
+        let emitters = &source.game_bindings().extra_life_emitters;
+        for &(script, emitter) in emitters {
             runtime.append_behavior_input(
                 script,
                 emitter,
                 b"Real-Time Mode",
                 Value::word(BOOL, 1),
             )?;
-            runtime.append_behavior_input(script, emitter, b"DeltaTime", Value::real(FLOAT, 20.0))?;
+            runtime.append_behavior_input(
+                script,
+                emitter,
+                b"DeltaTime",
+                Value::real(FLOAT, 20.0),
+            )?;
         }
         Ok(())
     }
 
-    pub fn bind(resource: &SceneResource) -> Result<Self> {
-        let q = Query::new(resource);
+    #[cfg(feature = "virtools")]
+    pub fn bind(resource: &virtools_runtime::assets::scene::SceneResource) -> Result<Self> {
+        let q = virtools_runtime::query::Query::new(resource);
         let mut hooks = Self::default();
         let root = |name: &[u8]| -> Result<Option<u32>> {
             let ids: Vec<_> = resource
@@ -400,6 +387,7 @@ impl EventHooks {
             for &node in &q.behavior(highscore)?.children {
                 if q.behavior(node)?.prototype == Some([0x4c7e7bc3, 0x0b693155]) {
                     hooks.add(FlowPoint::Output { node, slot: 0 }, "OnPostEndLevel");
+                    hooks.score_menu_exits += 1;
                 }
             }
         }
@@ -445,11 +433,12 @@ impl EventHooks {
         }
         Ok(hooks)
     }
+    #[cfg(feature = "virtools")]
     fn add(&mut self, point: FlowPoint, event: &'static str) {
         self.points.entry(point).or_default().push(event.to_owned());
     }
 }
-#[cfg(test)]
+#[cfg(all(test, feature = "virtools"))]
 mod tests {
     use super::*;
     #[test]
@@ -458,8 +447,8 @@ mod tests {
             &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets"),
         )
         .unwrap();
-        let base = EventHooks::bind(&assets.resource("base").unwrap()).unwrap();
-        let gameplay = EventHooks::bind(&assets.resource("Gameplay").unwrap()).unwrap();
+        let base = EventHooks::bind(&assets.original_resource("base").unwrap()).unwrap();
+        let gameplay = EventHooks::bind(&assets.original_resource("Gameplay").unwrap()).unwrap();
         let names: std::collections::BTreeSet<_> = base
             .points
             .values()

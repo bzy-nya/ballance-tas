@@ -1,18 +1,18 @@
-use crate::behavior::Dispatch;
 use crate::{
     Error, Result,
     assets::parameter::*,
     behavior::{BlockContext, BlockResult},
     host::RuntimeContext,
 };
-use ballance_runtime::effect::Effect;
 pub(super) fn execute(
     c: &mut BlockContext<'_>,
     r: &RuntimeContext<'_>,
 ) -> Result<Option<BlockResult>> {
-    match c.dispatch() {
-        Dispatch::Native(Effect::LookAt | Effect::LookAt3D48)
-        | Dispatch::Legacy([0x26843971, 0x86249317] | [0x3d4861f8, 0x2861703d], 0x10000) => {
+    match (
+        c.prototype().unwrap_or_default(),
+        c.version().unwrap_or_default(),
+    ) {
+        ([0x26843971, 0x86249317] | [0x3d4861f8, 0x2861703d], 0x10000) => {
             let Some(target) = r.target(c)? else {
                 return Ok(Some(BlockResult::Fault {
                     error: crate::behavior::BehaviorError::Owner,
@@ -30,9 +30,11 @@ pub(super) fn execute(
             let mode = c.local_value(1)?.as_int()?;
             let roll = c.local_value(2)?.as_scalar()?;
             let locked = if matches!(
-                c.dispatch(),
-                Dispatch::Native(Effect::LookAt3D48)
-                    | Dispatch::Legacy([0x3d4861f8, 0x2861703d], 0x10000)
+                (
+                    c.prototype().unwrap_or_default(),
+                    c.version().unwrap_or_default()
+                ),
+                ([0x3d4861f8, 0x2861703d], 0x10000)
             ) {
                 [
                     c.input_value(4)?.boolean()?,
@@ -126,8 +128,7 @@ pub(super) fn execute(
             c.activate_output(0)?;
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::SetPosition)
-        | Dispatch::Legacy([0xe456e78a, 0x456789aa], 0x10000) => {
+        ([0xe456e78a, 0x456789aa], 0x10000) => {
             c.consume_input(0)?;
             c.activate_output(0)?;
             let Some(target) = r.target(c)? else {
@@ -152,7 +153,7 @@ pub(super) fn execute(
             scene.set_matrix(target, matrix, hierarchy)?;
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::Rotate) | Dispatch::Legacy([0xffffffee, 0xeeffffff], 0x10000) => {
+        ([0xffffffee, 0xeeffffff], 0x10000) => {
             let target = r
                 .target(c)?
                 .ok_or_else(|| Error("null Rotate target".into()))?;
@@ -191,8 +192,7 @@ pub(super) fn execute(
             }
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::RayIntersection)
-        | Dispatch::Legacy([0x671e4a87, 0x383b2912], 0x10000) => {
+        ([0x671e4a87, 0x383b2912], 0x10000) => {
             let mut origin = c.input_value(0)?.vector()?;
             let mut direction = c.input_value(1)?.vector()?;
             let reference = c
@@ -279,8 +279,7 @@ pub(super) fn execute(
             }
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::SpeedOMeter)
-        | Dispatch::Legacy([0x51bd5521, 0x672c67bf], 0x10000) => {
+        ([0x51bd5521, 0x672c67bf], 0x10000) => {
             let Some(target) = r.target(c)? else {
                 return Ok(Some(BlockResult::Fault {
                     error: crate::behavior::BehaviorError::Owner,
@@ -330,8 +329,7 @@ pub(super) fn execute(
             c.activate_output(0)?;
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::SetParent)
-        | Dispatch::Legacy([0x9d9d9d98, 0x7e7a7f75], 0x10000) => {
+        ([0x9d9d9d98, 0x7e7a7f75], 0x10000) => {
             let Some(target) = r.target(c)? else {
                 return Ok(Some(BlockResult::Fault {
                     error: crate::behavior::BehaviorError::Owner,
@@ -348,8 +346,7 @@ pub(super) fn execute(
             c.activate_output(0)?;
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::GetNearestInGroup)
-        | Dispatch::Legacy([0x085207eb, 0x584950d8], 0x10000) => {
+        ([0x085207eb, 0x584950d8], 0x10000) => {
             c.consume_input(0)?;
             c.activate_output(0)?;
             let Some(group) = c.input_value(0)?.object_id()? else {
@@ -396,8 +393,7 @@ pub(super) fn execute(
             }
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::SetDynamicPosition)
-        | Dispatch::Legacy([0x0fd4755f, 0x7de22dc8], 0x10000) => {
+        ([0x0fd4755f, 0x7de22dc8], 0x10000) => {
             let Some(target) = r.target(c)? else {
                 return Ok(Some(BlockResult::Fault {
                     error: crate::behavior::BehaviorError::Owner,
@@ -480,7 +476,7 @@ pub(super) fn execute(
                 BlockResult::Done
             }));
         }
-        Dispatch::Native(Effect::Scale) | Dispatch::Legacy([0x41236987, 0xa54a87a6], 0x10000) => {
+        ([0x41236987, 0xa54a87a6], 0x10000) => {
             let Some(target) = r.target(c)? else {
                 return Ok(Some(BlockResult::Fault {
                     error: crate::behavior::BehaviorError::Owner,
@@ -521,8 +517,7 @@ pub(super) fn execute(
             c.activate_output(0)?;
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::BoxBoxIntersection)
-        | Dispatch::Legacy([0x64154401, 0x76cf37af], 0x10000) => {
+        ([0x64154401, 0x76cf37af], 0x10000) => {
             c.consume_input(0)?;
             let (a, b) = (
                 c.input_value(0)?.object_id()?,
@@ -548,8 +543,7 @@ pub(super) fn execute(
             c.activate_output(usize::from(!intersects))?;
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::SetEulerOrientation)
-        | Dispatch::Legacy([0x0c4966d8, 0x6c0c6d14], 0x10000) => {
+        ([0x0c4966d8, 0x6c0c6d14], 0x10000) => {
             let Some(target) = r.target(c)? else {
                 return Ok(Some(BlockResult::Fault {
                     error: crate::behavior::BehaviorError::Owner,
@@ -611,8 +605,7 @@ pub(super) fn execute(
             scene.set_matrix(target, matrix, hierarchy)?;
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::SetWorldMatrix)
-        | Dispatch::Legacy([0xaa4aa6f0, 0xddefdef4], 0x10000) => {
+        ([0xaa4aa6f0, 0xddefdef4], 0x10000) => {
             let target = r
                 .target(c)?
                 .ok_or_else(|| Error("null Set World Matrix target".into()))?;
@@ -631,8 +624,7 @@ pub(super) fn execute(
             c.activate_output(0)?;
             return Ok(Some(BlockResult::Done));
         }
-        Dispatch::Native(Effect::PlayAnimation3Entity)
-        | Dispatch::Legacy([0x64221225, 0x769a143f], 0x10000) => {
+        (kind @ ([0x64221225, 0x769a143f] | [0x1c9236e1, 0x42f40996]), 0x10000) => {
             let Some(animation) = c.input_value(0)?.object_id()? else {
                 return Ok(Some(BlockResult::Done));
             };
@@ -667,16 +659,20 @@ pub(super) fn execute(
             }
             c.set_local(0, Value::real(c.local_value(0)?.guid, step))?;
             c.set_output(0, Value::real(c.output_value(0)?.guid, step))?;
-            let curve = crate::assets::curve::Curve::decode(&c.input_value(2)?)?;
-            crate::assets::animation::apply(&mut r.scene.borrow_mut(), animation, curve.y(step))?;
+            let curve = c.input_value(2)?.into_curve()?;
+            let mut scene = r.scene.borrow_mut();
+            if kind == [0x1c9236e1, 0x42f40996] {
+                crate::assets::animation::apply_group(&mut scene, animation, curve.y(step))?;
+            } else {
+                crate::assets::animation::apply(&mut scene, animation, curve.y(step))?;
+            }
             return Ok(Some(if done {
                 BlockResult::Done
             } else {
                 BlockResult::ActivateNextFrame
             }));
         }
-        Dispatch::Native(Effect::PositionOnCurve)
-        | Dispatch::Legacy([0x676776d0, 0x20d457bd], 0x10000) => {
+        ([0x676776d0, 0x20d457bd], 0x10000) => {
             let target = r
                 .target(c)?
                 .ok_or_else(|| Error("null curve position target".into()))?;

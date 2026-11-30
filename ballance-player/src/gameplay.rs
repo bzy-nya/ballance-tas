@@ -86,7 +86,7 @@ impl Gameplay {
     }
 
     pub fn set_language(&mut self, language: Language) -> Result<()> {
-        language.apply_in_menu(self.simulation.session())?;
+        language.apply_in_menu(self.simulation.runtime_state_mut())?;
         language.apply_at_startup(&mut self.config);
         Ok(())
     }
@@ -97,7 +97,11 @@ impl Gameplay {
     }
 
     pub fn exit_requested(&self) -> bool {
-        self.simulation.session().scene().borrow().exit_requested()
+        self.simulation
+            .runtime_state()
+            .scene()
+            .borrow()
+            .exit_requested()
     }
 
     pub fn needs_update(&self) -> bool {
@@ -167,7 +171,7 @@ impl Gameplay {
             self.cursor += 1;
             let audio_started = Instant::now();
             self.audio.observe_scene(
-                &self.simulation.session().scene().borrow(),
+                &self.simulation.runtime_state().scene().borrow(),
                 delta.millis(),
                 true,
             );
@@ -184,7 +188,7 @@ impl Gameplay {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "virtools"))]
 mod tests {
     use super::*;
 

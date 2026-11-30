@@ -98,8 +98,12 @@ fn run() -> Result<Value, Box<dyn std::error::Error>> {
     let level = manifest["level"]
         .as_u64()
         .ok_or("missing reference level")? as u8;
-    let (mut resources, mut config) =
-        ballance_tas::environment::load_for_headless_runtime(Path::new(&args[0]), b"..", level, gameplay)?;
+    let (mut resources, mut config) = ballance_tas::environment::load_for_headless_runtime(
+        Path::new(&args[0]),
+        b"..",
+        level,
+        gameplay,
+    )?;
     for resource in resources.entries() {
         if manifest["resources"][&resource.path] != resource.sha256 {
             return Err(format!("reference resource mismatch: {}", resource.path).into());
@@ -291,7 +295,7 @@ fn run() -> Result<Value, Box<dyn std::error::Error>> {
         }
         if !differences.is_empty() {
             let world = simulation.physics_world();
-            let scene = simulation.session().scene();
+            let scene = simulation.runtime_state().scene();
             let scene = scene.borrow();
             first = Some(
                 json!({"input_index":index,"physics_s":world.progress().time_seconds,"differences":differences,"ball_id":id,

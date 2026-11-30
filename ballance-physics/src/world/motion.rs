@@ -3,7 +3,10 @@ use crate::numerics::mul;
 use super::{Body, BodyParameters, math::*};
 use crate::{
     Result,
-    numerics::{Extended, add_scaled_double, load, reciprocal_single, sub_double_spilled},
+    numerics::{
+        Extended, add_scaled_double, add_scaled_double_f64, load, reciprocal_single,
+        sub_double_spilled,
+    },
     rotation::{AngularSpeedLimit, Rotation},
 };
 use std::sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}};
@@ -91,6 +94,43 @@ pub(super) struct Motion {
     published_sample_time: Option<u64>,
 }
 impl Motion {
+    pub(super) fn rebind_pose_clock(&mut self, clock: &Arc<AtomicU64>) {
+        self.object_cache.clock = Arc::clone(clock);
+    }
+
+    pub(super) fn same_fixed_anchors(&self, other: &Self) -> bool {
+        self.position.map(f64::to_bits) == other.position.map(f64::to_bits)
+            && self.velocity.map(f32::to_bits) == other.velocity.map(f32::to_bits)
+            && self.time.to_bits() == other.time.to_bits()
+            && self.started == other.started
+            && self.inverse_duration.to_bits() == other.inverse_duration.to_bits()
+            && self.core_position.map(f64::to_bits) == other.core_position.map(f64::to_bits)
+            && self.published_angular.map(f32::to_bits) == other.published_angular.map(f32::to_bits)
+            && self.published_sample_time == other.published_sample_time
+            && self.publication_basis.map(|(q, _)| q) == other.publication_basis.map(|(q, _)| q)
+    }
+
+    pub(super) fn restore_from(&mut self, source: &Self, clock: &Arc<AtomicU64>) {
+        self.position = source.position;
+        self.velocity = source.velocity;
+        self.time = source.time;
+        self.started = source.started;
+        self.inverse_duration = source.inverse_duration;
+        self.rotation = source.rotation.clone();
+        self.published_angular = source.published_angular;
+        self.publication_basis = source.publication_basis;
+        self.core_position = source.core_position;
+        self.impact_velocity_change = source.impact_velocity_change;
+        self.impact_angular_change = source.impact_angular_change;
+        if !Arc::ptr_eq(&self.object_cache.clock, clock) {
+            self.object_cache.clock = Arc::clone(clock);
+        }
+        *self.object_cache.value.get_mut().unwrap() = *source.object_cache.value.lock().unwrap();
+        *self.collision_speeds.0.get_mut().unwrap() = None;
+        *self.sampled_pose.0.get_mut().unwrap() = *source.sampled_pose.0.lock().unwrap();
+        self.published_sample_time = source.published_sample_time;
+    }
+
     pub fn new(
         body: &BodyParameters,
         inertia: [f32; 3],
@@ -174,6 +214,14 @@ impl LinearAnchor {
 
     #[inline]
     pub fn position_at(&self, time: f64) -> V {
+        if time.is_finite()
+            && (self.time == 0. || time >= self.time && self.time >= time * 0.5)
+        {
+            let dt = time - self.time;
+            return std::array::from_fn(|i| {
+                add_scaled_double_f64(self.position[i], self.velocity[i], dt)
+            });
+        }
         self.position_after(self.elapsed_at(time))
     }
 }

@@ -1,17 +1,13 @@
 //! Presentation state for the desktop host.
 #[cfg(test)]
-use ballance_core::runtime::GameplayRuntime;
-#[cfg(test)]
-use ballance_core::{Simulation, input::InputState, tas_support::BmlCompatibility};
+use ballance_core::input::InputFrame;
 use ballance_core::{SimulationConfig, observation::Observation, resources::ResourcePack};
-#[cfg(test)]
-use ballance_core::{input::InputFrame, physics::DeltaTime};
 #[cfg(any(feature = "gui", test))]
 use std::time::Duration;
 #[cfg(test)]
-mod fixture;
+pub(crate) mod fixture;
 #[cfg(test)]
-use fixture::GameClock;
+pub(crate) use fixture::Mode;
 
 /// The desktop's recording document, owned by the frontend.
 pub trait ReplaySource: Clone + Send + 'static {
@@ -33,13 +29,6 @@ impl ReplaySource for NoReplay {
     fn input_at(&self, _: usize) -> Option<InputFrame> {
         match *self {}
     }
-}
-
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Mode {
-    Replay,
-    Game,
 }
 
 #[cfg(feature = "gui")]
@@ -79,24 +68,10 @@ impl UpdateTimings {
 
 pub struct Player<R: ReplaySource = NoReplay> {
     pub pack: ResourcePack,
-    #[cfg(test)]
-    replay_pack: Option<ResourcePack>,
-    #[cfg(test)]
-    startup_deltas: Vec<DeltaTime>,
-    #[cfg(test)]
-    config: SimulationConfig,
-    #[cfg(test)]
-    gameplay_runtime: GameplayRuntime,
-    #[cfg(test)]
-    pub simulation: Option<Simulation<BmlCompatibility>>,
     pub movie: Option<R>,
-    #[cfg(test)]
-    pub(crate) mode: Mode,
     pub level: u8,
     /// Number of movie/manual inputs completed after the startup anchor.
     pub cursor: usize,
-    #[cfg(test)]
-    pub startup_frames: usize,
     pub starting: bool,
     pub playing: bool,
     pub speed: f64,
@@ -106,17 +81,14 @@ pub struct Player<R: ReplaySource = NoReplay> {
     pub(crate) presentation: Option<crate::gui::replay::Presentation>,
     #[cfg(feature = "gui")]
     pub transport_pending: bool,
-    #[cfg(test)]
-    clock: GameClock,
-    #[cfg(test)]
-    pending_steps: usize,
-    #[cfg(test)]
-    pending_manual: InputState,
     #[cfg(feature = "gui")]
     pub(crate) audio: crate::playback_audio::AudioCapture,
     #[cfg(feature = "gui")]
     pub(crate) timings: UpdateTimings,
+    #[cfg(test)]
+    pub(crate) fixture: fixture::LocalFixture,
 }
+
 impl<R: ReplaySource> Player<R> {
     pub fn new(
         pack: ResourcePack,
@@ -124,23 +96,9 @@ impl<R: ReplaySource> Player<R> {
     ) -> Self {
         Self {
             pack,
-            #[cfg(test)]
-            replay_pack: None,
-            #[cfg(test)]
-            startup_deltas: Vec::new(),
-            #[cfg(test)]
-            config,
-            #[cfg(test)]
-            gameplay_runtime: GameplayRuntime::Virtools,
-            #[cfg(test)]
-            simulation: None,
             movie: None,
-            #[cfg(test)]
-            mode: Mode::Replay,
             level: 1,
             cursor: 0,
-            #[cfg(test)]
-            startup_frames: 0,
             starting: false,
             playing: false,
             speed: 1.,
@@ -150,18 +108,15 @@ impl<R: ReplaySource> Player<R> {
             presentation: None,
             #[cfg(feature = "gui")]
             transport_pending: false,
-            #[cfg(test)]
-            clock: GameClock::default(),
-            #[cfg(test)]
-            pending_steps: 0,
-            #[cfg(test)]
-            pending_manual: Default::default(),
             #[cfg(feature = "gui")]
             audio: Default::default(),
             #[cfg(feature = "gui")]
             timings: Default::default(),
+            #[cfg(test)]
+            fixture: fixture::LocalFixture::new(config),
         }
     }
+
     pub fn stop(&mut self) {
         #[cfg(feature = "gui")]
         {
@@ -169,80 +124,75 @@ impl<R: ReplaySource> Player<R> {
             self.presentation = None;
         }
         #[cfg(test)]
-        {
-            self.pending_manual = Default::default();
-            self.simulation = None;
-            self.startup_deltas.clear();
-            self.pending_steps = 0;
-            self.clock.clear();
-        }
+        self.fixture.clear();
         self.starting = false;
         self.playing = false;
         self.seek_target = None;
         self.cursor = 0;
         self.error = None;
     }
+
     pub fn observation(&self) -> Option<&Observation> {
         #[cfg(feature = "gui")]
-        if let Some(presentation) = &self.presentation {
-            return presentation.observation.as_ref();
+        {
+            self.presentation
+                .as_ref()
+                .and_then(|presentation| presentation.observation.as_ref())
         }
-        #[cfg(test)]
-        return self.simulation.as_ref().and_then(Simulation::observation);
-        #[cfg(not(test))]
-        None
+        #[cfg(all(not(feature = "gui"), test))]
+        {
+            self.fixture.observation()
+        }
+        #[cfg(all(not(feature = "gui"), not(test)))]
+        {
+            None
+        }
     }
 
     pub fn has_simulation(&self) -> bool {
         #[cfg(feature = "gui")]
-        if self.presentation.is_some() {
-            return true;
+        {
+            self.presentation.is_some()
         }
-        #[cfg(test)]
-        return self.simulation.is_some();
-        #[cfg(not(test))]
-        false
+        #[cfg(all(not(feature = "gui"), test))]
+        {
+            self.fixture.simulation.is_some()
+        }
+        #[cfg(all(not(feature = "gui"), not(test)))]
+        {
+            false
+        }
     }
 
     #[cfg(feature = "gui")]
-    pub fn presentation_scene(&self) -> Option<virtools_runtime::session::SharedScene> {
-        if let Some(p) = &self.presentation {
-            return Some(p.scene.clone());
-        }
-        #[cfg(test)]
-        return self.simulation.as_ref().map(|sim| sim.session().scene());
-        #[cfg(not(test))]
-        None
+    pub fn presentation_scene(&self) -> Option<ballance_host::scene::SharedScene> {
+        self.presentation.as_ref().map(|p| p.scene.clone())
     }
 
     #[cfg(feature = "gui")]
     pub(crate) fn presentation_parameters(
         &self,
-    ) -> Option<virtools_runtime::parameters::ParameterContext> {
-        if let Some(p) = &self.presentation {
-            return Some(p.parameters.clone());
-        }
-        #[cfg(test)]
-        return self
-            .simulation
-            .as_ref()
-            .map(|sim| sim.session().parameters());
-        #[cfg(not(test))]
-        None
+    ) -> Option<ballance_host::scene::parameters::ParameterContext> {
+        self.presentation.as_ref().map(|p| p.parameters.clone())
     }
 
-    /// Publish handles from a simulation owned by a frontend on the window thread.
+    /// Publish a presentation snapshot from a simulation owned by a frontend on the window thread.
     /// Worker threads use the snapshot channel instead.
     #[cfg(feature = "gui")]
     pub fn present_live<H: ballance_core::simulation::SimulationHooks>(
         &mut self,
         simulation: &ballance_core::Simulation<H>,
     ) {
-        let scene = simulation.session().scene();
-        let counts = crate::gui::replay::FrameCounts::capture(simulation, &scene.borrow());
+        let state = simulation.runtime_state();
+        let scene_ref = state.scene().borrow();
+        let counts = crate::gui::replay::FrameCounts::capture(simulation, &scene_ref);
+        let parameters = capture_presentation_parameters(&scene_ref, state.parameters());
+        let scene = std::rc::Rc::new(std::cell::RefCell::new(
+            scene_ref.live_presentation_scene(),
+        ));
         self.presentation = Some(crate::gui::replay::Presentation {
             scene,
-            parameters: simulation.session().parameters(),
+            parameters,
             observation: simulation.observation().cloned(),
             counts,
         });
@@ -261,11 +211,45 @@ impl<R: ReplaySource> Player<R> {
 
     pub fn ended(&self) -> bool {
         #[cfg(test)]
-        if self.mode == Mode::Game {
+        if self.fixture.mode == Mode::Game {
             return false;
         }
         self.movie
             .as_ref()
             .is_some_and(|r| self.cursor >= r.frame_count())
     }
+}
+
+#[cfg(feature = "gui")]
+pub(crate) fn capture_presentation_parameters(
+    scene: &ballance_host::scene::SceneContext,
+    source: &ballance_host::scene::parameters::ParameterGraph,
+) -> ballance_host::scene::parameters::ParameterContext {
+    let parameters = ballance_host::scene::parameters::ParameterContext::default();
+    let mut seen = std::collections::BTreeSet::new();
+    for binding in scene.render_bindings.values() {
+        for &id in binding
+            .inputs
+            .iter()
+            .chain(&binding.outputs)
+            .chain(&binding.locals)
+        {
+            if seen.insert(id)
+                && let Ok(value) = source.read(id)
+            {
+                let _ = parameters.insert(id, value);
+            }
+        }
+    }
+    for &id in scene.emitters.keys() {
+        for slot in [32, 34, 35] {
+            if let Some(param) = crate::render::particles::parameter_id(scene, id, slot)
+                && seen.insert(param)
+                && let Ok(value) = source.read(param)
+            {
+                let _ = parameters.insert(param, value);
+            }
+        }
+    }
+    parameters
 }

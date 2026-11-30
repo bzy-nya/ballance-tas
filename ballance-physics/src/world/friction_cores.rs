@@ -1,9 +1,9 @@
 //! The retail all-core vectors include a separate entry for a fixed support
 //! in each friction system that touches it.
-use super::{Body, Contact};
+use super::{BodyMap, Contact};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct CoreVectors(Vec<Vec<u32>>);
 
 impl CoreVectors {
@@ -19,7 +19,7 @@ impl CoreVectors {
         &self.0[self.owner(movable).expect("missing friction system")]
     }
 
-    pub fn connect(&mut self, first: u32, second: u32, bodies: &BTreeMap<u32, Body>) {
+    pub fn connect(&mut self, first: u32, second: u32, bodies: &BodyMap) {
         let owner = |id| (!bodies[&id].fixed).then(|| self.owner(id)).flatten();
         match (owner(first), owner(second)) {
             (Some(a), Some(b)) if a != b => {
@@ -47,7 +47,7 @@ impl CoreVectors {
     pub fn prune<'a>(
         &mut self,
         rows: impl Iterator<Item = &'a Contact>,
-        bodies: &BTreeMap<u32, Body>,
+        bodies: &BodyMap,
     ) {
         let mut owners = BTreeMap::new();
         for (index, cores) in self.0.iter().enumerate() {

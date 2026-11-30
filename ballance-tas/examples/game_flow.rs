@@ -20,6 +20,13 @@ impl SimulationHooks for Trace {
         eprintln!("loaded {}", r.resource);
         self.plugin.after_load(r)
     }
+    fn level_event(
+        &mut self,
+        event: ballance_host::host::LevelEvent,
+        r: &RuntimeContext<'_>,
+    ) -> Result<()> {
+        self.plugin.level_event(event, r)
+    }
     fn flow(&mut self, p: FlowPoint, r: &RuntimeContext<'_>) -> Result<()> {
         if let FlowPoint::Output { node, slot } = p {
             let scene = r.scene.borrow();
@@ -28,7 +35,7 @@ impl SimulationHooks for Trace {
                 "{}:{} {} out{slot}",
                 r.resource,
                 node,
-                String::from_utf8_lossy(&source.document.objects[node as usize].name)
+                String::from_utf8_lossy(&source.objects[node as usize].name)
             ));
             if self.outputs.len() > 30 {
                 self.outputs.pop_front();
@@ -136,7 +143,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             break;
         }
     }
-    let shared = sim.session().scene();
+    let shared = sim.runtime_state().scene();
     let scene = shared.borrow();
     eprintln!(
         "frames={} resources={:?} bodies={} diagnostics={:?}",
@@ -151,14 +158,18 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     );
     eprintln!("last_outputs={:?}", sim.hooks().outputs);
     for (key, resource) in &scene.resources {
-        let Ok(executor) = sim.session().executor(key) else {
+        let Some(executor) = sim
+            .runtime_state()
+            .virtools()
+            .and_then(|session| session.executor(key).ok())
+        else {
             continue;
         };
-        for (&id, b) in &resource.source.graph.behaviors {
+        for (&id, b) in &executor.graph().behaviors {
             if b.prototype.is_some() && executor.is_active(id)? {
                 eprintln!(
                     "running {key}:{id} {} {:?}",
-                    String::from_utf8_lossy(&resource.source.document.objects[id as usize].name),
+                    String::from_utf8_lossy(&resource.source.objects[id as usize].name),
                     b.prototype
                 );
             }

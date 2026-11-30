@@ -1,4 +1,6 @@
-use ballance_core::{observation::GameEvent, simulation::ExtraRewardMode};
+use ballance_core::{
+    observation::GameEvent, simulation::ExtraRewardMode, tas_support::FrameEventFlags,
+};
 
 #[derive(Default)]
 pub(crate) struct Level01Finish {
@@ -8,6 +10,7 @@ pub(crate) struct Level01Finish {
 }
 
 impl Level01Finish {
+    #[allow(dead_code)]
     pub fn observe(
         &mut self,
         frame: usize,
@@ -28,6 +31,29 @@ impl Level01Finish {
                 "OnGameOver" => return true,
                 _ => {}
             }
+        }
+        self.settled
+    }
+
+    #[allow(dead_code)]
+    pub fn observe_flags(
+        &mut self,
+        frame: usize,
+        flags: FrameEventFlags,
+        rewards: ExtraRewardMode,
+    ) -> bool {
+        if flags.contains(FrameEventFlags::FINISH_REACHED) {
+            self.finish.get_or_insert(frame);
+        }
+        if flags.contains(FrameEventFlags::COUNTER_INACTIVE) && self.finish.is_some() {
+            self.counter_stop.get_or_insert(frame);
+            self.settled = rewards == ExtraRewardMode::Instant;
+        }
+        if flags.contains(FrameEventFlags::PRE_END) && self.counter_stop.is_some() {
+            self.settled = true;
+        }
+        if flags.contains(FrameEventFlags::GAME_OVER) {
+            return true;
         }
         self.settled
     }

@@ -4,9 +4,9 @@
 use serde::Serialize;
 
 use crate::{Error, Result};
-use virtools_runtime::assets::geometry::Entity;
-use virtools_runtime::assets::scene::SceneResource;
-use virtools_runtime::assets::table::{Cell, Table};
+use ballance_host::assets::geometry::Entity;
+use ballance_host::assets::scene::SceneResource;
+use ballance_host::assets::table::{Cell, Table};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PlayerBall {
@@ -180,7 +180,7 @@ impl LevelData {
         let endings = placed(level, b"PE_Levelende")?;
         let mut sectors = Vec::new();
         for (&index, members) in &level.groups {
-            let name = &level.document.objects[index as usize].name;
+            let name = &level.objects[index as usize].name;
             if name.starts_with(b"Sector_") {
                 sectors.push((ascii(name)?, members.clone()));
             }
@@ -253,11 +253,10 @@ fn table_bool(resource: &SceneResource, table: &Table, row: &[Cell], name: &[u8]
 }
 fn group(resource: &SceneResource, name: &[u8], required: bool) -> Result<Vec<u32>> {
     let matches = resource
-        .document
         .objects
         .iter()
         .enumerate()
-        .filter(|(_, object)| object.class_id == 23 && object.name == name)
+        .filter(|(_, object)| object.class == 23 && object.name == name)
         .map(|(i, _)| i as u32)
         .collect::<Vec<_>>();
     match matches.as_slice() {
@@ -283,7 +282,7 @@ fn placed(resource: &SceneResource, name: &[u8]) -> Result<Vec<PlacedObject>> {
                 .ok_or_else(|| Error("level marker is not a decoded entity".into()))?;
             Ok(PlacedObject {
                 entity: index,
-                name: ascii(&resource.document.objects[index as usize].name)?,
+                name: ascii(&resource.objects[index as usize].name)?,
                 world_matrix: *world_matrix,
             })
         })

@@ -1,12 +1,11 @@
 //! Draw descriptions for the guest's screen-space entities.
 use super::scene::SceneView;
+use ballance_host::{
+    assets::{entity2d::Entity2d, parameter::Value},
+    scene::{ContextObject, SceneContext, parameters::ParameterGraph},
+};
 use bevy::prelude::*;
 use std::collections::BTreeMap;
-use virtools_runtime::{
-    assets::{entity2d::Entity2d, parameter::Value},
-    context::{ContextObject, SceneContext},
-    parameters::ParameterContext,
-};
 
 mod text;
 use text::BoundText;
@@ -33,7 +32,7 @@ fn vec4(value: &Value) -> Option<[f32; 4]> {
 
 pub fn collect(
     scene: &SceneContext,
-    parameters: &ParameterContext,
+    parameters: &ParameterGraph,
     view: &mut SceneView,
     images: &mut Assets<Image>,
 ) -> Vec<Overlay> {
@@ -42,7 +41,7 @@ pub fn collect(
 
 pub fn collect_filtered(
     scene: &SceneContext,
-    parameters: &ParameterContext,
+    parameters: &ParameterGraph,
     view: &mut SceneView,
     images: &mut Assets<Image>,
     show: impl FnMut(u32) -> bool,
@@ -53,29 +52,18 @@ pub fn collect_filtered(
 /// Replace one sprite's material while retaining its layer and text.
 pub fn collect_with_material_override(
     scene: &SceneContext,
-    parameters: &ParameterContext,
+    parameters: &ParameterGraph,
     view: &mut SceneView,
     images: &mut Assets<Image>,
     mut show: impl FnMut(u32) -> bool,
     material_override: Option<(u32, u32)>,
 ) -> Vec<Overlay> {
     let mut labels = BTreeMap::<_, Vec<_>>::new();
-    for ((resource, node), binding) in &scene.render_bindings {
-        let Some(behavior) = scene
-            .resources
-            .get(resource)
-            .and_then(|r| r.source.graph.behaviors.get(node))
-        else {
+    for binding in scene.render_bindings.values() {
+        let Some(proportional) = binding.proportional_text else {
             continue;
         };
-        if behavior.prototype == Some([0x055b29fe, 0x662d5ca0])
-            && let Some(text) = BoundText::read(
-                binding,
-                scene,
-                parameters,
-                behavior.version.unwrap_or_default(),
-            )
-        {
+        if let Some(text) = BoundText::read(binding, scene, parameters, proportional) {
             labels.entry(binding.target).or_default().push(text);
         }
     }
@@ -190,7 +178,7 @@ fn entity_sprite(
     });
     if let Some(material) = material.and_then(|id| scene.object(id).ok()) {
         let source = scene.resources.get(&material.resource);
-        let authored = source.and_then(|r| r.source.material(material.local).ok().flatten());
+        let authored = source.and_then(|r| r.source.material(material.local));
         color = material
             .properties
             .get("diffuse")
@@ -241,7 +229,7 @@ pub enum TextAnchor {
 /// Draw text in a host-added control using a font already loaded by the game.
 pub fn atlas_text(
     scene: &SceneContext,
-    parameters: &ParameterContext,
+    parameters: &ParameterGraph,
     view: &mut SceneView,
     images: &mut Assets<Image>,
     font_name: &[u8],
@@ -262,7 +250,7 @@ pub fn atlas_text(
 
 pub fn atlas_text_anchored(
     scene: &SceneContext,
-    parameters: &ParameterContext,
+    parameters: &ParameterGraph,
     view: &mut SceneView,
     images: &mut Assets<Image>,
     font_name: &[u8],
@@ -310,7 +298,7 @@ fn decode_text(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use virtools_runtime::assets::parameter::COLOR;
+    use ballance_host::assets::parameter::COLOR;
 
     #[test]
     fn runtime_material_overrides_the_saved_overlay_material() {
@@ -326,7 +314,7 @@ mod tests {
                 .insert("diffuse".into(), Value::floats(COLOR, color));
         }
         scene.entities_2d.get_mut(&button).unwrap().material = Some(base);
-        let params = ParameterContext::default();
+        let params = ParameterGraph::default();
         let mut view = SceneView::default();
         let mut images = Assets::default();
         assert_eq!(

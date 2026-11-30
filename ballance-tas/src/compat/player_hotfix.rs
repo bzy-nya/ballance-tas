@@ -5,7 +5,7 @@ use virtools_runtime::query::Query;
 pub(crate) fn bypass_screen_mode_test(pack: &mut ResourcePack) -> Result<()> {
     // Player 0.3.3 (0x407d50–0x408035) removes Delayer -> Change
     // ScreenMode and redirects both Time Settings outputs to its target.
-    pack.prepare(
+    pack.prepare_original(
         "base",
         "Player 0.3.3 bypasses the 640x480 resolution test",
         |scene| {

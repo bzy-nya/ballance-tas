@@ -20,7 +20,10 @@ fn cross(a: F, b: F) -> [E; 3] {
     let mut p = std::array::from_fn(|i| {
         let j = (i + 1) % 3;
         let k = (i + 2) % 3;
-        sub(mul_single(a[j], b[k]), mul_single(a[k], b[j]))
+        sub_double(
+            f64::from(a[j]) * f64::from(b[k]),
+            f64::from(a[k]) * f64::from(b[j]),
+        )
     });
     p[2] = spill_single(p[2]);
     p
@@ -1271,7 +1274,7 @@ pub(super) fn broken(contact: &Contact) -> bool {
 pub(super) fn importance(contact:&Contact)->i32 {contact.friction.as_ref().map_or(0,|state|state.pull_since)}
 pub(super) fn energy_change(contact:&Contact)->f32 {contact.friction.as_ref().map_or(0.,|state|state.energy_change)}
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct PairEnergy {
     pub first: u32,
     pub integrated: f32,
@@ -1391,7 +1394,7 @@ pub(super) fn shared_spring<'a>(
 /// Identify the controller that owns each movable core until the static
 /// controller has solved pressure and processed its pending splits.
 pub(super) fn system_roots(
-    bodies: &std::collections::BTreeMap<u32, Body>,
+    bodies: &super::BodyMap,
     links: impl IntoIterator<Item = (u32, u32)>,
 ) -> std::collections::BTreeMap<u32, u32> {
     use std::collections::BTreeMap;
@@ -1424,6 +1427,7 @@ pub(super) fn system_roots(
     parent.keys().map(|&id| (id, root(&parent, id))).collect()
 }
 
+#[derive(Clone)]
 pub(super) struct FrictionSystems {
     pub owners: std::collections::BTreeMap<u32, u32>,
     rows_by_owner: std::collections::BTreeMap<u32, usize>,
@@ -1443,7 +1447,7 @@ impl FrictionSystems {
 /// Count the actual contact rows. A deleted row can still link its cores
 /// until the static controller reaches the union-find step (0x1001d71e).
 pub(super) fn systems<'a>(
-    bodies: &std::collections::BTreeMap<u32, Body>,
+    bodies: &super::BodyMap,
     contacts: impl Iterator<Item = &'a Contact>,
     pending_splits: &std::collections::BTreeSet<(u32, u32)>,
 ) -> FrictionSystems {
@@ -1580,7 +1584,7 @@ struct PressureCore {
 }
 
 fn pressure_energy_accepted(
-    bodies: &std::collections::BTreeMap<u32, Body>,
+    bodies: &super::BodyMap,
     cores: &[PressureCore],
     order: &super::friction_cores::CoreVectors,
 ) -> bool {
@@ -1629,7 +1633,7 @@ fn pressure_energy_accepted(
 
 #[cold]
 fn pressure_energy_near_threshold(
-    bodies: &std::collections::BTreeMap<u32, Body>,
+    bodies: &super::BodyMap,
     cores: &[PressureCore],
     order: &[u32],
 ) -> bool {
@@ -1672,7 +1676,7 @@ pub(super) struct PressureScratch {
     pub(super) row_slots: Vec<usize>,
     indices: Vec<usize>,
     rows: Vec<PressureRow>,
-    matrix: Vec<Vec<f64>>,
+    matrix: super::lcp::FlatMatrix,
     desired: Vec<f64>,
     rows_by_core: Vec<(u32, usize, usize)>,
     core_row_ranges: Vec<[std::ops::Range<usize>; 2]>,
@@ -1686,7 +1690,7 @@ pub(super) struct PressureScratch {
 /// f32 velocity changes. A system that loses a contact still uses this path for
 /// its remaining row during that PSI.
 pub(super) fn solve_normal_system(
-    bodies: &mut std::collections::BTreeMap<u32,Body>,
+    bodies: &mut super::BodyMap,
     contacts: &mut [Contact],
     indices: &[usize],
     inverse_psi: E,
@@ -1720,14 +1724,8 @@ pub(super) fn solve_normal_system(
     // IVP_Friction_Solver takes its matrix and desired vector from the
     // environment's scratch arena (0x10036316–0x10036399 in the PSI solver).
     // Retain row capacity across systems and clear only the active square.
-    if scratch.matrix.len() < n {
-        scratch.matrix.resize_with(n, Vec::new);
-    }
-    let matrix = &mut scratch.matrix[..n];
-    for row in matrix.iter_mut() {
-        row.resize(n, 0.);
-        row.fill(0.);
-    }
+    scratch.matrix.resize_zero(n);
+    let matrix = &mut scratch.matrix;
     scratch.desired.resize(n, 0.);
     let desired = &mut scratch.desired[..];
     for (row, (normal, cores, gap,_)) in infos.iter().enumerate() {
@@ -1822,11 +1820,9 @@ pub(super) fn solve_normal_system(
     let result_scale = store_double(mul(scale, load(max_desired)));
     // Both normalization multipliers are positive or +0. The retail
     // FMUL/FSTP loops (0x10036285 and 0x100362aa) keep either sign of zero.
-    for row in matrix.iter_mut() {
-        for v in row {
-            if *v != 0. {
-                *v = store_double(mul(scale, load(*v)));
-            }
+    for v in matrix.as_mut_slice().iter_mut() {
+        if *v != 0. {
+            *v = store_double(mul(scale, load(*v)));
         }
     }
     for v in desired.iter_mut() {
@@ -2437,7 +2433,7 @@ mod tests {
         });
         let inverse = inverse_virtual_mass(&cores);
         assert_eq!(inverse.to_bits(), 0x3fc5_1eb8);
-        let matrix = [vec![1.]];
+        let matrix = super::super::lcp::FlatMatrix::from_rows(&[vec![1.]]);
         let desired = [f64::from_bits(0x3fb0_9f95_9223_d663)];
         let mut scratch = super::super::lcp::WarmPressureScratch::default();
         let mut solve = |inverse| super::super::lcp::warm_pressures(

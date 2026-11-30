@@ -1,6 +1,4 @@
 //! CKBuildingBlocks array primitives backed by the shared parameter context.
-use ballance_runtime::effect::Effect;
-use crate::behavior::Dispatch;
 use crate::{
     Error, Result,
     assets::{
@@ -104,7 +102,9 @@ fn write_row(
     Ok(())
 }
 fn insert_row(r: &RuntimeContext<'_>, id: u32) -> Result<usize> {
-    r.scene.borrow_mut().insert_table_row(id, None, r.parameters)
+    r.scene
+        .borrow_mut()
+        .insert_table_row(id, None, r.parameters)
 }
 
 fn destroy_owned_cells(
@@ -115,13 +115,17 @@ fn destroy_owned_cells(
 ) {
     // CKDataArray destroys its own parameters with CK_DESTROY_FREEID |
     // CK_DESTROY_NONOTIFY (CK2.dll 0x24026d18, 0x24027fa3, 0x240280f0).
-    destroy.extend(cells.into_iter().filter_map(|cell| match cell {
-        Cell::Parameter(Some(id))
-            if scene.object(id).is_ok_and(|parameter| parameter.parameter_owner == Some(owner)) =>
-        {
-            Some(id)
+    destroy.extend(cells.into_iter().filter_map(|cell| {
+        match cell {
+            Cell::Parameter(Some(id))
+                if scene
+                    .object(id)
+                    .is_ok_and(|parameter| parameter.parameter_owner == Some(owner)) =>
+            {
+                Some(id)
+            }
+            _ => None,
         }
-        _ => None,
     }));
 }
 
@@ -138,7 +142,12 @@ mod tests {
         table.columns = [
             ("First", ColumnType::Parameter(INT)),
             ("Second", ColumnType::Parameter(BOOL)),
-        ].map(|(name, kind)| Column { name: name.as_bytes().to_vec(), kind }).to_vec();
+        ]
+        .map(|(name, kind)| Column {
+            name: name.as_bytes().to_vec(),
+            kind,
+        })
+        .to_vec();
         scene.insert_table_row(id, None, &parameters).unwrap();
         scene.insert_table_row(id, None, &parameters).unwrap();
         let before = scene.tables[&id].rows.clone();
@@ -147,15 +156,21 @@ mod tests {
         let rows = &scene.tables[&id].rows;
         for (after, before) in [(&rows[0], &before[0]), (&rows[2], &before[1])] {
             for (after, before) in after.iter().zip(before) {
-                assert!(matches!((after, before), (Cell::Parameter(a), Cell::Parameter(b)) if a == b));
+                assert!(
+                    matches!((after, before), (Cell::Parameter(a), Cell::Parameter(b)) if a == b)
+                );
             }
         }
-        let [Cell::Parameter(Some(first)), Cell::Parameter(Some(second))] = rows[1].as_slice() else {
+        let [Cell::Parameter(Some(first)), Cell::Parameter(Some(second))] = rows[1].as_slice()
+        else {
             panic!("inserted row did not allocate CKParameterOut objects");
         };
         assert_eq!(scene.object(*first).unwrap().parameter_owner, Some(id));
         assert_eq!(scene.object(*second).unwrap().parameter_owner, Some(id));
-        assert_eq!(scene.object(*second).unwrap().ck_id, scene.object(*first).unwrap().ck_id + 1);
+        assert_eq!(
+            scene.object(*second).unwrap().ck_id,
+            scene.object(*first).unwrap().ck_id + 1
+        );
         assert_eq!(parameters.read(*first).unwrap().as_int().unwrap(), 0);
         assert!(!parameters.read(*second).unwrap().boolean().unwrap());
     }
@@ -190,7 +205,12 @@ mod tests {
         assert!(!parameter.dynamic);
         let shared = scene.create(3, vec![], "script", true).unwrap();
         let mut destroy = Vec::new();
-        destroy_owned_cells(&scene, owner, removed.into_iter().chain([Cell::Parameter(Some(shared))]), &mut destroy);
+        destroy_owned_cells(
+            &scene,
+            owner,
+            removed.into_iter().chain([Cell::Parameter(Some(shared))]),
+            &mut destroy,
+        );
         assert_eq!(destroy, vec![owned]);
     }
 }
@@ -200,10 +220,10 @@ pub(super) fn execute(
     r: &RuntimeContext<'_>,
     destroy: &mut Vec<u32>,
 ) -> Result<Option<BlockResult>> {
-    if c.behavior.version != Some(0x10000) {
+    if c.version() != Some(0x10000) {
         return Ok(None);
     }
-    let guid = c.behavior.prototype.unwrap();
+    let guid = c.prototype().unwrap();
     if !matches!(
         guid,
         [0x05cb7802, 0x04a64a58]
@@ -231,9 +251,11 @@ pub(super) fn execute(
     }
     let id = target(c, r)?;
     let mut out = 0;
-    match c.dispatch() {
-        Dispatch::Native(Effect::SortRows)
-        | Dispatch::Legacy([0x6f623e68, 0x62bb5a98], 0x10000) => {
+    match (
+        c.prototype().unwrap_or_default(),
+        c.version().unwrap_or_default(),
+    ) {
+        ([0x6f623e68, 0x62bb5a98], 0x10000) => {
             let column = c.input_value(0)?.as_int()?;
             let ascending = c
                 .optional_input_value(1)?
@@ -247,8 +269,7 @@ pub(super) fn execute(
                 .unwrap()
                 .sort_rows(column, ascending, r.parameters)?;
         }
-        Dispatch::Native(Effect::InsertColumn)
-        | Dispatch::Legacy([0x05cb7802, 0x04a64a58], 0x10000) => {
+        ([0x05cb7802, 0x04a64a58], 0x10000) => {
             let at = c.input_value(0)?.as_int()?;
             let name = c.input_value(1)?.string()?.to_vec();
             let kind = match c.input_value(2)?.as_int()? {
@@ -290,7 +311,9 @@ pub(super) fn execute(
                         ColumnType::String => Cell::String(vec![]),
                         ColumnType::Object => Cell::Object(None),
                         ColumnType::Parameter(ty) => r.scene.borrow_mut().new_table_parameter(
-                            id, Value::zero(ty)?, r.parameters,
+                            id,
+                            Value::zero(ty)?,
+                            r.parameters,
                         )?,
                     });
                 }
@@ -302,8 +325,7 @@ pub(super) fn execute(
                 }
             }
         }
-        Dispatch::Native(Effect::RemoveColumn)
-        | Dispatch::Legacy([0x3f377888, 0x128a7767], 0x10000) => {
+        ([0x3f377888, 0x128a7767], 0x10000) => {
             let col = c.input_value(0)?.as_int()?;
             let mut scene = r.scene.borrow_mut();
             let t = scene.tables.get_mut(&id).unwrap();
@@ -319,12 +341,15 @@ pub(super) fn execute(
                     t.key_column -= 1;
                 }
                 t.columns.remove(col as usize);
-                let removed = t.rows.iter_mut().map(|row| row.remove(col as usize)).collect::<Vec<_>>();
+                let removed = t
+                    .rows
+                    .iter_mut()
+                    .map(|row| row.remove(col as usize))
+                    .collect::<Vec<_>>();
                 destroy_owned_cells(&scene, id, removed, destroy);
             }
         }
-        Dispatch::Native(Effect::RemoveKeyRow | Effect::RemoveRow)
-        | Dispatch::Legacy([0x1fa57136, 0x14310857] | [0x0f8334ea, 0x279a40cd], 0x10000) => {
+        ([0x1fa57136, 0x14310857] | [0x0f8334ea, 0x279a40cd], 0x10000) => {
             let row = if guid[0] == 0x1fa57136 {
                 Some(c.input_value(0)?.as_int()?)
             } else {
@@ -345,8 +370,7 @@ pub(super) fn execute(
                 out = 1;
             }
         }
-        Dispatch::Native(Effect::ChangeValueIf | Effect::RemoveRowIf | Effect::ValueCount)
-        | Dispatch::Legacy(
+        (
             [0x57865622, 0x662d2fee] | [0x534377de, 0x75fd478a] | [0x07253edb, 0x4d1237ed],
             0x10000,
         ) => {
@@ -382,7 +406,7 @@ pub(super) fn execute(
                 out = 1;
             }
         }
-        Dispatch::Native(Effect::GetCell) | Dispatch::Legacy([0x33b99f51, 0x07d95c45], 0x10000) => {
+        ([0x33b99f51, 0x07d95c45], 0x10000) => {
             let row = c.input_value(0)?.as_int()?;
             let col = c.input_value(1)?.as_int()?;
             let found = {
@@ -400,7 +424,7 @@ pub(super) fn execute(
                 out = 1;
             }
         }
-        Dispatch::Native(Effect::SetCell) | Dispatch::Legacy([0x30ed1c6d, 0x4a3b7067], 0x10000) => {
+        ([0x30ed1c6d, 0x4a3b7067], 0x10000) => {
             let row = c.input_value(0)?.as_int()?;
             let col = c.input_value(1)?.as_int()?;
             let value = c.optional_input_value(2)?;
@@ -415,7 +439,7 @@ pub(super) fn execute(
                 true
             });
         }
-        Dispatch::Native(Effect::GetRow) | Dispatch::Legacy([0x33b77f41, 0x07b95c45], 0x10000) => {
+        ([0x33b77f41, 0x07b95c45], 0x10000) => {
             let row = c.input_value(0)?.as_int()?;
             if row >= 0 && (row as usize) < r.scene.borrow().tables[&id].rows.len() {
                 output_row(c, r, id, row, 0)?;
@@ -423,16 +447,14 @@ pub(super) fn execute(
                 out = 1;
             }
         }
-        Dispatch::Native(Effect::ClearArray)
-        | Dispatch::Legacy([0x35c9352f, 0x7b1a193b], 0x10000) => {
+        ([0x35c9352f, 0x7b1a193b], 0x10000) => {
             let mut scene = r.scene.borrow_mut();
             let t = scene.tables.get_mut(&id).unwrap();
             let removed = std::mem::take(&mut t.rows);
             t.order = 0;
             destroy_owned_cells(&scene, id, removed.into_iter().flatten(), destroy);
         }
-        Dispatch::Native(Effect::AddRow | Effect::SetRow)
-        | Dispatch::Legacy([0x1c7e5dc6, 0x3f6423c2] | [0x62e87901, 0x2df007dd], 0x10000) => {
+        ([0x1c7e5dc6, 0x3f6423c2] | [0x62e87901, 0x2df007dd], 0x10000) => {
             let add = guid[0] == 0x1c7e5dc6;
             let first = usize::from(!add);
             let row = if add { -1 } else { c.input_value(0)?.as_int()? };
@@ -454,8 +476,7 @@ pub(super) fn execute(
                 write_row(c, r, id, row as usize, 1)?;
             }
         }
-        Dispatch::Native(Effect::GetKeyRow)
-        | Dispatch::Legacy([0x49064205, 0x10e72f7a], 0x10000) => {
+        ([0x49064205, 0x10e72f7a], 0x10000) => {
             let col = r.scene.borrow().tables[&id].key_column;
             if col < 0 {
                 return Err(Error("Get Key Row requires a key column".into()));
@@ -468,8 +489,7 @@ pub(super) fn execute(
                 out = 1;
             }
         }
-        Dispatch::Native(Effect::TestCell)
-        | Dispatch::Legacy([0x4e6c6da8, 0x636904fc], 0x10000) => {
+        ([0x4e6c6da8, 0x636904fc], 0x10000) => {
             let row = c.input_value(0)?.as_int()?;
             let col = c.input_value(1)?.as_int()?;
             let op = c.input_value(2)?.as_int()?;
@@ -482,8 +502,7 @@ pub(super) fn execute(
                 r.parameters,
             )?);
         }
-        Dispatch::Native(Effect::RowSearch)
-        | Dispatch::Legacy([0x78863443, 0x45af59b6], 0x10000) => {
+        ([0x78863443, 0x45af59b6], 0x10000) => {
             let col = c.input_value(0)?.as_int()?;
             let start = c.input_value(1)?.as_int()?;
             let op = c.input_value(2)?.as_int()?;
@@ -496,8 +515,7 @@ pub(super) fn execute(
                 out = 1;
             }
         }
-        Dispatch::Native(Effect::Iterator)
-        | Dispatch::Legacy([0x198f0af9, 0x0268249f], 0x10000) => {
+        ([0x198f0af9, 0x0268249f], 0x10000) => {
             let start = c.input_value(0)?.as_int()?;
             let count = r.scene.borrow().tables[&id].rows.len() as i32;
             if start >= count {
@@ -544,8 +562,7 @@ pub(super) fn execute(
                 out = 1;
             }
         }
-        Dispatch::Native(Effect::IteratorIf)
-        | Dispatch::Legacy([0x6bec4be6, 0x12d64c7c], 0x10000) => {
+        ([0x6bec4be6, 0x12d64c7c], 0x10000) => {
             let first = c.input_active(0)?;
             let start = if first {
                 0
@@ -564,8 +581,7 @@ pub(super) fn execute(
                 out = 1;
             }
         }
-        Dispatch::Native(Effect::GetHighest)
-        | Dispatch::Legacy([0x46f71e13, 0x13d26f61], 0x10000) => {
+        ([0x46f71e13, 0x13d26f61], 0x10000) => {
             let col = c.input_value(0)?.as_int()?;
             let mut best = None;
             let count = r.scene.borrow().tables[&id].rows.len();

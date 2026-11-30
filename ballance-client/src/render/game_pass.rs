@@ -60,7 +60,8 @@ impl Plugin for GamePass {
 
 fn direct_sky_output(camera: &ExtractedCamera, target: &ViewTarget, msaa: &Msaa) -> bool {
     // The first camera replaces the entire viewport image with its resolved
-    // sky. With matching formats that resolve can also serve as the copy.
+    // sky. With matching formats and extents that resolve can also serve as
+    // the copy. A resize can update the GPU image before the camera size.
     camera.sorted_camera_index_for_target == 0
         && matches!(camera.target, Some(NormalizedRenderTarget::Image(_)))
         && matches!(
@@ -74,6 +75,10 @@ fn direct_sky_output(camera: &ExtractedCamera, target: &ViewTarget, msaa: &Msaa)
         && camera.compositing_space.is_none()
         && msaa.samples() > 1
         && target.out_texture_view_format() == Some(target.main_texture_format())
+        && target
+            .sampled_main_texture()
+            .zip(target.out_texture())
+            .is_some_and(|(sampled, output)| sampled.size() == output.texture().size())
 }
 
 fn needs_blit(view: ViewQuery<(&ExtractedCamera, &ViewTarget, &Msaa)>) -> bool {

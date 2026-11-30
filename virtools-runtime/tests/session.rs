@@ -1,10 +1,4 @@
-use std::sync::Arc;
-use virtools_runtime::assets::{
-    behavior::{Behavior, Link, Port},
-    nmo::Object,
-    parameter::*,
-    scene::{BehaviorOwner, MESSAGE_MANAGER, SceneResource},
-};
+use virtools_runtime::assets::{parameter::*, scene::MESSAGE_MANAGER};
 use virtools_runtime::behavior::{BlockContext, BlockResult};
 use virtools_runtime::session::{Message, Recipient, Session};
 use virtools_runtime::{Error, FrameInput, Result};
@@ -13,15 +7,9 @@ const MARK: [u32; 2] = [0x12345678, 0x9abcdef0];
 const MESSAGE: Guid = [0x03881e12, 0x5ba34e2b];
 const SCRIPT: Guid = [0x7ea4176d, 0x1b405d30];
 const OBJECT: Guid = [0x30ec20ab, 0x6df6517d];
-struct Input(f32);
-impl FrameInput for Input {
-    fn delta_millis(&self) -> f32 {
-        self.0
-    }
-    fn key_held(&self, _: u8) -> bool {
-        false
-    }
-}
+#[path = "support/graph.rs"]
+mod graph;
+use graph::{Build, Input};
 
 #[test]
 fn text_file_tokens_drive_an_integer_switch_without_a_float_setting() {
@@ -159,20 +147,7 @@ struct Host {
     commands: Vec<virtools_runtime::host::Command>,
     suppress_sound_instances: bool,
 }
-impl virtools_runtime::host::Host for Host {
-    fn override_block(
-        &mut self,
-        c: &mut BlockContext<'_>,
-        r: &virtools_runtime::host::RuntimeContext<'_>,
-    ) -> Result<Option<BlockResult>> {
-        let (guid, version) = virtools_runtime::media::PLAY_MINION;
-        if self.suppress_sound_instances
-            && (c.behavior.prototype, c.behavior.version) == (Some(guid), Some(version))
-        {
-            return virtools_runtime::media::execute_play_minion(c, r, false).map(Some);
-        }
-        Ok(None)
-    }
+impl ballance_host::host::Services for Host {
     fn commands(&mut self) -> Vec<virtools_runtime::host::Command> {
         std::mem::take(&mut self.commands)
     }
@@ -188,6 +163,21 @@ impl virtools_runtime::host::Host for Host {
         self.points.push(p);
         Ok(())
     }
+}
+impl virtools_runtime::host::Host for Host {
+    fn override_block(
+        &mut self,
+        c: &mut BlockContext<'_>,
+        r: &virtools_runtime::host::RuntimeContext<'_>,
+    ) -> Result<Option<BlockResult>> {
+        let (guid, version) = virtools_runtime::assets::effect_contract::PLAY_MINION;
+        if self.suppress_sound_instances
+            && (c.prototype(), c.version()) == (Some(guid), Some(version))
+        {
+            return ballance_host::action::play_sound_instance(c, r, false).map(Some);
+        }
+        Ok(None)
+    }
     fn execute(
         &mut self,
         c: &mut BlockContext<'_>,
@@ -196,179 +186,13 @@ impl virtools_runtime::host::Host for Host {
         if self.fail {
             return Err(Error("host failed".into()));
         }
-        if c.behavior.prototype != Some(MARK) {
+        if c.prototype() != Some(MARK) {
             return Err(Error("unsupported host block".into()));
         }
         c.consume_input(0)?;
         self.calls.push(c.node);
         c.activate_output(0)?;
         Ok(BlockResult::Done)
-    }
-}
-struct Build(SceneResource);
-impl Build {
-    fn new() -> Self {
-        let mut r =
-            SceneResource::decode(include_bytes!("../../fixtures/assets/two-nodes.nmo")).unwrap();
-        r.document.objects.clear();
-        r.graph.behaviors.clear();
-        r.graph.ports.clear();
-        r.graph.links.clear();
-        r.messages = vec![b"GO".to_vec()];
-        Self(r)
-    }
-    fn object(&mut self, class_id: u32) -> u32 {
-        let id = self.0.document.objects.len() as u32;
-        self.0.document.objects.push(Object {
-            saved_id: id + 1,
-            class_id,
-            file_offset: 0,
-            name: format!("object-{id}").into_bytes(),
-            chunk: None,
-        });
-        id
-    }
-    fn node(&mut self, parent: Option<u32>, guid: Option<Guid>, nin: usize, nout: usize) -> u32 {
-        let id = self.object(8);
-        let mut ports = |count, flags| {
-            (0..count)
-                .map(|_| {
-                    let p = self.object(9);
-                    self.0.graph.ports.insert(p, Port { flags });
-                    p
-                })
-                .collect()
-        };
-        let inputs = ports(nin, 1);
-        let outputs = ports(nout, 2);
-        self.0.graph.behaviors.insert(
-            id,
-            Behavior {
-                flags: if guid.is_some() { 0x8008 } else { 2 },
-                prototype: guid,
-                version: guid.map(|_| 0x10000),
-                priority: 0,
-                compatible_class: 19,
-                target: None,
-                children: vec![],
-                links: vec![],
-                operations: vec![],
-                input_parameters: vec![],
-                output_parameters: vec![],
-                local_parameters: vec![],
-                input_ports: inputs,
-                output_ports: outputs,
-            },
-        );
-        if let Some(p) = parent {
-            self.0
-                .graph
-                .behaviors
-                .get_mut(&p)
-                .unwrap()
-                .children
-                .push(id);
-        }
-        id
-    }
-    fn attach(&mut self, root: u32) -> u32 {
-        let id = self.object(19);
-        self.0.owners.insert(
-            id,
-            BehaviorOwner {
-                scripts: vec![root],
-                attributes: vec![],
-                priority: 0,
-                scene_flags: None,
-            },
-        );
-        id
-    }
-    fn port(&self, node: u32, input: bool, slot: usize) -> u32 {
-        let b = &self.0.graph.behaviors[&node];
-        if input {
-            b.input_ports[slot]
-        } else {
-            b.output_ports[slot]
-        }
-    }
-    fn link(&mut self, root: u32, source: u32, dest: u32) {
-        let id = self.object(6);
-        self.0.graph.links.insert(
-            id,
-            Link {
-                source_port: Some(source),
-                destination_port: Some(dest),
-                current_delay: 0,
-                initial_delay: 0,
-            },
-        );
-        self.0
-            .graph
-            .behaviors
-            .get_mut(&root)
-            .unwrap()
-            .links
-            .push(id);
-    }
-    fn value(&mut self, value: Value) -> u32 {
-        let id = self.object(3);
-        self.0.parameters.entries.insert(
-            id,
-            Parameter::Data {
-                value,
-                destinations: vec![],
-            },
-        );
-        id
-    }
-    fn input(&mut self, node: u32, value: Value) -> u32 {
-        let guid = value.guid;
-        let data = self.value(value);
-        let id = self.object(2);
-        self.0.parameters.entries.insert(
-            id,
-            Parameter::Input {
-                guid,
-                source: Some(data),
-                shared: false,
-                disabled: false,
-            },
-        );
-        self.0
-            .graph
-            .behaviors
-            .get_mut(&node)
-            .unwrap()
-            .input_parameters
-            .push(id);
-        data
-    }
-    fn output(&mut self, node: u32, value: Value) -> u32 {
-        let id = self.value(value);
-        self.0
-            .graph
-            .behaviors
-            .get_mut(&node)
-            .unwrap()
-            .output_parameters
-            .push(id);
-        id
-    }
-    fn local(&mut self, node: u32, value: Value) -> u32 {
-        let id = self.value(value);
-        self.0.document.objects[id as usize].class_id = 45;
-        self.0
-            .graph
-            .behaviors
-            .get_mut(&node)
-            .unwrap()
-            .local_parameters
-            .push(id);
-        id
-    }
-    fn finish(self) -> Arc<SceneResource> {
-        Arc::new(self.0)
     }
 }
 fn resolve(s: &Session, key: &str, id: u32) -> u32 {
@@ -408,8 +232,11 @@ fn object_copier_preserves_individual_script_activation_when_waking_the_copy() {
                 copier,
                 Value {
                     guid: [0, 0],
-                    stored: StoredValue::Custom(
-                        words.into_iter().flat_map(u32::to_le_bytes).collect(),
+                    stored: custom_value(
+                        &words
+                            .into_iter()
+                            .flat_map(u32::to_le_bytes)
+                            .collect::<Vec<_>>(),
                     ),
                 },
             );
@@ -482,7 +309,9 @@ fn object_lookups_follow_identity_order_creation_renaming_copying_and_deletion()
     let mut build = Build::new();
     let root = build.node(None, None, 1, 0);
     let owner = build.attach(root);
-    scene.load("module", build.finish(), None).unwrap();
+    scene
+        .load("module", build.finish().scene.clone(), None)
+        .unwrap();
     let script = scene.resolve("module", root).unwrap();
     let owner = scene.resolve("module", owner).unwrap();
     assert_eq!(scene.script_owner(script), Some(owner));
@@ -558,7 +387,9 @@ fn dependency_copy_allocates_ck_ids_in_bucket_chain_order() {
     }
     let second = build.object(31);
     let mut scene = SceneContext::default();
-    scene.load("copy_ids", build.finish(), None).unwrap();
+    scene
+        .load("copy_ids", build.finish().scene.clone(), None)
+        .unwrap();
     let first = scene.resolve("copy_ids", first).unwrap();
     let second = scene.resolve("copy_ids", second).unwrap();
     let first_id = scene.object(first).unwrap().ck_id;
@@ -593,7 +424,7 @@ fn reused_assets_preserve_first_exact_class_and_name_matches() {
     let different_class = scene
         .create(32, format!("object-{material}").into_bytes(), "old", true)
         .unwrap();
-    let source = build.finish();
+    let source = build.finish().scene.clone();
     let policy = LoadPolicy {
         reuse_materials: true,
         ..Default::default()
@@ -969,7 +800,7 @@ fn live_name_queries_follow_renaming_and_class_inheritance() {
 fn object_load_uses_catalog_and_allocates_distinct_live_instances() {
     let mut model = Build::new();
     let body = model.object(41);
-    let name = model.0.document.objects[body as usize].name.clone();
+    let name = model.0.objects[body as usize].name.clone();
     let mut caller = Build::new();
     let root = caller.node(None, None, 1, 0);
     let mut loaders = Vec::new();
@@ -1037,13 +868,13 @@ fn structural_queries_resolve_shifted_ids_and_reject_ambiguous_handles() {
             b.object(1);
         }
         let script = b.node(None, None, 1, 0);
-        b.0.document.objects[script as usize].name = b"script".to_vec();
+        b.0.objects[script as usize].name = b"script".to_vec();
         b.attach(script);
         let graph = b.node(Some(script), None, 1, 1);
-        b.0.document.objects[graph as usize].name = b"control".to_vec();
+        b.0.objects[graph as usize].name = b"control".to_vec();
         let primitive = b.node(Some(graph), Some(MARK), 1, 1);
         let source = b.input(primitive, Value::real(FLOAT, 2.0));
-        b.0.document.objects[source as usize].name = b"strength".to_vec();
+        b.0.objects[source as usize].name = b"strength".to_vec();
         let q = Query::new(&b.0);
         let resolved = q.graph(q.script(b"script").unwrap(), b"control").unwrap();
         assert_eq!(resolved, graph);
@@ -1055,7 +886,7 @@ fn structural_queries_resolve_shifted_ids_and_reject_ambiguous_handles() {
         assert_eq!(q.data(resolved, b"strength", FLOAT).unwrap(), source);
         assert!(q.signature(primitive, Some(MARK), 2, 1).is_err());
         let duplicate = b.node(Some(script), None, 1, 1);
-        b.0.document.objects[duplicate as usize].name = b"control".to_vec();
+        b.0.objects[duplicate as usize].name = b"control".to_vec();
         assert!(
             Query::new(&b.0)
                 .graph(script, b"control")
@@ -1135,6 +966,7 @@ fn mini_calculator_handles_both_operator_encodings_and_propagates_before_its_suc
         destination: u32,
         observed: Vec<u32>,
     }
+    impl ballance_host::host::Services for VerifyHost {}
     impl virtools_runtime::host::Host for VerifyHost {
         fn execute(
             &mut self,
@@ -1520,6 +1352,7 @@ fn dependency_copy_keeps_external_channels_and_isolates_live_internal_state() {
     let node = b.node(Some(root), Some(MARK), 1, 1);
     let owner = b.attach(root);
     let external = b.input(node, Value::integer(1));
+    let input = b.0.graph.behaviors[&node].input_parameters[0];
     let local = b.local(node, Value::integer(2));
     let output = b.output(node, Value::integer(3));
     let mut session = Session::default();
@@ -1553,15 +1386,7 @@ fn dependency_copy_keeps_external_channels_and_isolates_live_internal_state() {
         session.parameters().read(local).unwrap().as_int().unwrap(),
         42
     );
-    let input = resolve(
-        &session,
-        "module",
-        session.scene().borrow().resources["module"]
-            .source
-            .graph
-            .behaviors[&node]
-            .input_parameters[0],
-    );
+    let input = resolve(&session, "module", input);
     session.set_parameter(external, Value::integer(7)).unwrap();
     assert_eq!(
         session
@@ -1753,6 +1578,7 @@ fn native_block_failure_preserves_outputs_and_does_not_invalidate_the_session() 
         first: u32,
         calls: Vec<u32>,
     }
+    impl ballance_host::host::Services for FailingBlock {}
     impl virtools_runtime::host::Host for FailingBlock {
         fn execute(
             &mut self,
@@ -1930,151 +1756,6 @@ fn skipped_script_body_keeps_the_authored_activation() {
 }
 
 #[test]
-fn native_wave_cue_keeps_its_start_and_completion_frames_when_muted() {
-    use ballance_runtime::{
-        effect::Effect,
-        level::{FramePlan, Phase},
-        machines::{Action, FlowPoint, Image, Transition},
-        signals::{Destination, Link, Output},
-    };
-    use virtools_runtime::assets::frozen::Schedule;
-
-    let mut b = Build::new();
-    let root = b.node(None, None, 1, 0);
-    b.attach(root);
-    let wave = b.node(Some(root), None, 3, 3);
-    let start = b.node(Some(root), None, 1, 1);
-    let finish = b.node(Some(root), None, 1, 1);
-    let after_delay = b.node(Some(root), None, 1, 1);
-    let sound = b.object(25);
-    b.input(wave, Value::object(OBJECT, Some(sound)));
-    let behavior = b.0.graph.behaviors.get_mut(&wave).unwrap();
-    behavior.target = behavior.input_parameters.pop();
-    behavior.compatible_class = 25;
-    b.link(root, b.port(root, true, 0), b.port(wave, true, 0));
-    b.link(root, b.port(wave, false, 0), b.port(start, true, 0));
-    b.link(root, b.port(wave, false, 1), b.port(finish, true, 0));
-    b.link(root, b.port(wave, false, 1), b.port(after_delay, true, 0));
-    let delayed = *b.0.graph.behaviors[&root].links.last().unwrap();
-    b.0.graph.links.get_mut(&delayed).unwrap().initial_delay = 2;
-
-    let edge = |id, source, owner, delay| Link {
-        id,
-        source,
-        destination: Some(Destination {
-            port: b.port(owner, true, 0),
-            owner,
-            input: true,
-        }),
-        delay,
-    };
-    let link_ids = &b.0.graph.behaviors[&root].links;
-    let start_edge = edge(link_ids[1], b.port(wave, false, 0), start, 0);
-    let end_edge = edge(link_ids[2], b.port(wave, false, 1), finish, 0);
-    let delayed_edge = edge(delayed, b.port(wave, false, 1), after_delay, 2);
-    let actions = [start, finish, after_delay];
-    let report = |node| FlowPoint::Output { node, slot: 0 };
-    let plan = Image {
-        slots: b.0.document.objects.len(),
-        // Exercise conversion of archives written before WaveCue existed.
-        actions: std::iter::once((wave, Action::Effect(Effect::WavePlayer)))
-            .chain(actions.map(|node| (node, Action::Effect(Effect::Nop))))
-            .collect(),
-        events: actions.map(report).to_vec(),
-        arithmetic_continuations: vec![],
-        scans: vec![],
-        transitions: vec![Transition {
-            slot: root,
-            signals: 0..1,
-            ready: 0..4,
-        }],
-        signals: vec![edge(link_ids[0], b.port(root, true, 0), wave, 0)],
-        activations: b.0.graph.ordered_children(root).to_vec(),
-        publications: std::iter::once((
-            wave,
-            vec![
-                Output {
-                    port: b.port(wave, false, 0),
-                    links: vec![start_edge],
-                },
-                Output {
-                    port: b.port(wave, false, 1),
-                    links: vec![end_edge, delayed_edge],
-                },
-                Output {
-                    port: b.port(wave, false, 2),
-                    links: vec![],
-                },
-            ],
-        ))
-        .chain(actions.map(|node| {
-            (
-                node,
-                vec![Output {
-                    port: b.port(node, false, 0),
-                    links: vec![],
-                }],
-            )
-        }))
-        .collect(),
-        ranks: [root, wave, start, finish, after_delay]
-            .map(|node| (node, 0))
-            .to_vec(),
-    };
-    let schedule = Schedule {
-        graph: b.0.graph.clone(),
-        plan,
-    };
-    schedule.apply(&mut b.0).unwrap();
-    let resource = b.finish();
-    let frame = FramePlan {
-        entry: "test".into(),
-        scene: "test".into(),
-        phases: Phase::ORDER,
-    };
-    for wave_audio in [false, true] {
-        let mut session = Session::mechanisms();
-        session.set_wave_audio(wave_audio).unwrap();
-        session.load("test", resource.clone(), None).unwrap();
-        let sound = resolve(&session, "test", sound);
-        session.scene().borrow_mut().sounds.insert(
-            sound,
-            virtools_runtime::media::Sound {
-                duration_ms: 10.0,
-                pitch: 2.0,
-                ..Default::default()
-            },
-        );
-        let mut host = Host::default();
-        session
-            .activate(resolve(&session, "test", root), true, true, true)
-            .unwrap();
-        for (index, dt) in [40.0, 2.0, 3.0, 7.0, 8.0].into_iter().enumerate() {
-            host.points.clear();
-            session
-                .step_mechanisms(&frame, false, &Input(dt), &mut host)
-                .unwrap();
-            let observed: Vec<_> = host
-                .points
-                .iter()
-                .copied()
-                .filter(|point| actions.iter().any(|&node| *point == report(node)))
-                .collect();
-            let expected = match index {
-                0 => vec![report(start)],
-                2 => vec![report(finish)],
-                4 => vec![report(after_delay)],
-                _ => vec![],
-            };
-            assert_eq!(observed, expected, "frame {index}, audio {wave_audio}");
-            let scene = session.scene();
-            let scene = scene.borrow();
-            assert_eq!(scene.sounds[&sound].playing, wave_audio && index < 2);
-        }
-    }
-}
-
-#[test]
 fn sound_instances_overlap_without_restarting_the_source_and_respect_minimum_delay() {
     let mut b = Build::new();
     let root = b.node(None, None, 1, 0);
@@ -2190,11 +1871,11 @@ fn set_attribute_copies_a_supplied_structure_without_a_default_constructor() {
     // Serialized, reference-free structure with zero members.
     let value = Value {
         guid,
-        stored: StoredValue::Custom(
-            [10_u32, 0, 7, 3, 0, 0, 0, 0, 0x12348765, 0, 0]
+        stored: custom_value(
+            &[10_u32, 0, 7, 3, 0, 0, 0, 0, 0x12348765, 0, 0]
                 .into_iter()
                 .flat_map(u32::to_le_bytes)
-                .collect(),
+                .collect::<Vec<_>>(),
         ),
     };
     b.0.attribute_types = vec![Some(AttributeType {

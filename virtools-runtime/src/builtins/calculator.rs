@@ -295,15 +295,17 @@ impl Program {
         Ok(stack[0])
     }
 }
-pub(super) fn execute(c: &mut BlockContext<'_>, r: &RuntimeContext<'_>) -> Result<BlockResult> {
+pub(crate) type Cache = std::collections::BTreeMap<u32, (Vec<u8>, Arc<Program>)>;
+pub(super) fn execute(
+    c: &mut BlockContext<'_>,
+    r: &RuntimeContext<'_>,
+    calculators: &mut Cache,
+) -> Result<BlockResult> {
     c.consume_input(0)?;
     c.activate_output(0)?;
     let expression = c.input_value(0)?.string()?.to_vec();
     let id = r.global(c.node)?;
-    let cached = r
-        .scene
-        .borrow()
-        .calculators
+    let cached = calculators
         .get(&id)
         .filter(|(text, _)| *text == expression)
         .map(|(_, program)| program.clone());
@@ -313,10 +315,7 @@ pub(super) fn execute(c: &mut BlockContext<'_>, r: &RuntimeContext<'_>) -> Resul
         match Program::compile(&expression) {
             Ok(program) => {
                 let program = Arc::new(program);
-                r.scene
-                    .borrow_mut()
-                    .calculators
-                    .insert(id, (expression.clone(), program.clone()));
+                calculators.insert(id, (expression.clone(), program.clone()));
                 c.set_local(0, Value::text(&expression))?;
                 program
             }
@@ -345,7 +344,7 @@ pub(super) fn execute(c: &mut BlockContext<'_>, r: &RuntimeContext<'_>) -> Resul
                 )))
             }
         },
-        c.behavior.version.unwrap_or(0) >= 0x20000,
+        c.version().unwrap_or(0) >= 0x20000,
     );
     match result {
         Ok(result) => {

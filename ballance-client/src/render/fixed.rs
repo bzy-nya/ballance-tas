@@ -2,6 +2,10 @@
 //! modulation. Convert to linear only at the output of that legacy pipeline.
 use super::scene;
 use ballance_core::resources::ResourcePack;
+use ballance_host::assets::{
+    appearance::{Light, rgba},
+    table::Cell,
+};
 use bevy::prelude::*;
 use bevy::{
     asset::{AssetPath, embedded_asset, embedded_path, io::embedded::EMBEDDED, uuid_handle},
@@ -13,10 +17,6 @@ use bevy::{
     },
     render::storage::ShaderBuffer,
     shader::ShaderRef,
-};
-use virtools_runtime::assets::{
-    appearance::{Light, rgba},
-    table::Cell,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
@@ -120,7 +120,7 @@ impl FixedMaterial {
             }
         }
     }
-    pub fn authored(m: &virtools_runtime::assets::appearance::Material, prelit: bool) -> Self {
+    pub fn authored(m: &ballance_host::assets::appearance::Material, prelit: bool) -> Self {
         let threshold = (m.flags >> 24) as f32 / 255.;
         Self {
             surface: Surface {
@@ -157,7 +157,7 @@ impl FixedMaterial {
     }
     pub fn properties(
         &mut self,
-        properties: &std::collections::BTreeMap<String, virtools_runtime::assets::parameter::Value>,
+        properties: &std::collections::BTreeMap<String, ballance_host::assets::parameter::Value>,
     ) {
         DrawState::read(properties).apply(self);
         for (name, color) in [
@@ -256,12 +256,12 @@ fn blend_factor(mode: u8) -> BlendFactor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ballance_host::{
+        assets::parameter::{COLOR, Value},
+        scene::SceneContext,
+    };
     use bevy::{asset::AssetPlugin, pbr::Material, tasks::block_on};
     use std::path::Path;
-    use virtools_runtime::{
-        assets::parameter::{COLOR, Value},
-        context::SceneContext,
-    };
 
     #[test]
     fn fixed_material_resolves_the_embedded_shader() {
@@ -281,17 +281,17 @@ mod tests {
     fn compiled_scenes_keep_authored_lights_in_preview_and_live_view() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
         let original = ResourcePack::load(&root).unwrap();
-        let level = ResourcePack::load_rule_assets(&root, 1).unwrap();
+        let level = ResourcePack::load_native_level(&root, 1).unwrap();
         let menu = ResourcePack::load_menu_assets(&root).unwrap();
         for native in [&level, &menu] {
             for entry in native.entries() {
                 let authored = original.resource(&entry.namespace).unwrap();
-                for (id, object) in authored.document.objects.iter().enumerate() {
-                    if let Some(light) = Light::decode(object).unwrap() {
+                for (id, object) in authored.objects.iter().enumerate() {
+                    if let Some(light) = authored.light(id as u32) {
                         assert!((1..=3).contains(&light.kind));
                         assert!(light.range >= 0. && light.power >= 0.);
-                        assert_eq!(entry.scene.light(id as u32).unwrap(), Some(light));
-                        assert_eq!(entry.scene.hidden(id as u32), authored.hidden(id as u32));
+                        assert_eq!(entry.scene().light(id as u32), Some(light));
+                        assert_eq!(entry.scene().hidden(id as u32), authored.hidden(id as u32));
                         if object.name == b"Light_Ingame" {
                             assert_eq!(light.kind, 3);
                             assert!(light.active && light.specular);
@@ -306,13 +306,16 @@ mod tests {
 
         let live = |pack: &ResourcePack| {
             let mut scene = SceneContext::default();
-            scene.load("Gameplay", pack.resource("Gameplay").unwrap(), None).unwrap();
+            scene
+                .load("Gameplay", pack.resource("Gameplay").unwrap(), None)
+                .unwrap();
             let id = scene.find("Gameplay", b"Light_Ingame", 39).unwrap();
             let object = scene.object_mut(id).unwrap();
             object.hidden = false;
-            object
-                .properties
-                .insert("light_color".into(), Value::floats(COLOR, [0.25, 0.5, 0.75, 1.]));
+            object.properties.insert(
+                "light_color".into(),
+                Value::floats(COLOR, [0.25, 0.5, 0.75, 1.]),
+            );
             lighting(pack, 1, Some((&scene, &[id])))
         };
         let expected = live(&original);
@@ -327,11 +330,8 @@ mod tests {
         let pack = ResourcePack::load(&root).unwrap();
         let life = pack.resource("P_Extra_Life").unwrap();
         let mut layers = 0;
-        for object in life.document.objects.iter().filter(|o| o.class_id == 30) {
-            let material = virtools_runtime::assets::appearance::Material::decode(object)
-                .unwrap()
-                .unwrap();
-            let fixed = FixedMaterial::authored(&material, true);
+        for (&id, material) in &life.presentation.materials {
+            let fixed = FixedMaterial::authored(material, true);
             let Some(factors) = fixed.blend else {
                 continue;
             };
@@ -354,7 +354,7 @@ mod tests {
                 assert!(
                     (output - 1.).abs() < 1e-6,
                     "{} alpha={alpha}: {output}",
-                    String::from_utf8_lossy(&object.name)
+                    String::from_utf8_lossy(&life.objects[id as usize].name)
                 );
             }
         }
@@ -375,7 +375,7 @@ pub struct DrawState {
 }
 impl DrawState {
     pub fn read(
-        properties: &std::collections::BTreeMap<String, virtools_runtime::assets::parameter::Value>,
+        properties: &std::collections::BTreeMap<String, ballance_host::assets::parameter::Value>,
     ) -> Self {
         if properties.is_empty() {
             return Self::default();
@@ -461,7 +461,7 @@ pub fn level_cell(pack: &ResourcePack, level: u8, column: &[u8]) -> Option<Cell>
     let (_, table) = r
         .tables
         .iter()
-        .find(|(id, _)| r.document.objects[**id as usize].name == b"AllLevel")?;
+        .find(|(id, _)| r.objects[**id as usize].name == b"AllLevel")?;
     let column = table.columns.iter().position(|c| c.name == column)?;
     table
         .rows
@@ -491,7 +491,7 @@ fn preview(pack: &ResourcePack, level: u8) -> Lighting {
     };
     if let Ok(r) = pack.resource("Gameplay") {
         for (&id, entity) in &r.entities {
-            if let Ok(Some(light)) = r.light(id)
+            if let Some(light) = r.light(id)
                 && !r.hidden(id)
             {
                 add(&mut out, light, entity.world_matrix, color);
@@ -504,7 +504,7 @@ fn preview(pack: &ResourcePack, level: u8) -> Lighting {
 pub fn lighting(
     pack: &ResourcePack,
     level: u8,
-    live: Option<(&virtools_runtime::context::SceneContext, &[u32])>,
+    live: Option<(&ballance_host::scene::SceneContext, &[u32])>,
 ) -> Lighting {
     let mut lighting = preview(pack, level);
     if let Some((scene, lights)) = live {
@@ -519,7 +519,7 @@ pub fn lighting(
             let Some(r) = scene.resources.get(&o.resource) else {
                 continue;
             };
-            if let (Ok(Some(light)), Some(matrix)) = (r.source.light(o.local), o.matrix) {
+            if let (Some(light), Some(matrix)) = (r.source.light(o.local), o.matrix) {
                 let color = o
                     .properties
                     .get("light_color")
