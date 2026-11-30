@@ -7,14 +7,15 @@ pub(super) struct Queries {
     stamp: Option<super::polyhedron::PairStamp>,
     lifecycle: super::mindist::Lifecycle,
     revival: Option<f64>,
-    pub(super) exact: std::collections::BTreeMap<u32, (u64, Triangle)>,
+    /// Compact feature-sorted exact triangles (replaces per-pair `BTreeMap`).
+    pub(super) exact: Vec<(u32, u64, Triangle)>,
     pub(super) tracked: FastMap<u32, Tracked>,
     convex_lifecycle: super::mindist::Lifecycle<()>,
     convex_handles: Option<[super::poly_query::Handle; 2]>,
     convex_event_base: f64,
     convex_recheck: bool,
     convex_face_root: std::sync::OnceLock<Option<f64>>,
-    pub dirty: std::collections::BTreeSet<u32>,
+    pub dirty: Vec<u32>,
 }
 #[derive(Clone, Debug)]
 pub(super) struct Tracked {
@@ -195,7 +196,9 @@ impl PhysicsWorld {
                 tracked.invalidate_predictions();
                 tracked.event_base = self.clock.time_seconds;
                 tracked.sector_recheck = sector;
-                query.dirty.insert(feature);
+                if !query.dirty.contains(&feature) {
+                    query.dirty.push(feature);
+                }
             }
         }
     }
@@ -276,22 +279,33 @@ impl PhysicsWorld {
         }
     }
 
-    pub(super) fn initialize_revived_convex_watchers(&self) {
+    pub(super) fn initialize_revived_convex_watchers(&mut self) {
         use std::collections::hash_map::Entry;
 
-        let mut watchers = self.convex_compounds.lock().unwrap();
-        for (a, b) in self.broadphase.pairs() {
-            let (first, second) = (&self.bodies[&a], &self.bodies[&b]);
+        let ctx = super::QueryContext {
+            time_seconds: self.clock.time_seconds,
+            last_psi_seconds: self.clock.last_psi_seconds,
+            psi: self.psi,
+            next_psi_nominal: self.next_psi_nominal,
+            gravity: self.gravity,
+            broadphase: &self.broadphase,
+        };
+        let caches = &mut self.caches;
+        let bodies = &self.bodies;
+        let mut leaves = [Vec::new(), Vec::new()];
+        for (a, b) in ctx.broadphase.pairs() {
+            let (first, second) = (&bodies[&a], &bodies[&b]);
             if !matches!(first.shape, Shape::Compound(_)) && !matches!(second.shape, Shape::Compound(_)) {
                 continue;
             }
             if !first.group.is_empty() && first.group == second.group {
                 continue;
             }
-            let Entry::Vacant(watcher) = watchers.entry((a, b)) else {
+            let Entry::Vacant(watcher) = caches.convex_compounds.entry((a, b)) else {
                 continue;
             };
-            let mut leaves = [Vec::new(), Vec::new()];
+            leaves[0].clear();
+            leaves[1].clear();
             first.shape.leaves(&mut leaves[0]);
             second.shape.leaves(&mut leaves[1]);
             if leaves.iter().flatten().all(|shape| matches!(shape, Shape::Convex(_))) {
@@ -300,7 +314,13 @@ impl PhysicsWorld {
                 // publishes the cores' new speeds. Its constructor
                 // immediately scans both surfaces (0x100380ac).
                 watcher.insert(Default::default()).update(
-                    self, first, second, [&leaves[0], &leaves[1]],
+                    ctx,
+                    &mut caches.poly_queue,
+                    &mut caches.poly_features,
+                    &mut caches.invalid_convex,
+                    first,
+                    second,
+                    [&leaves[0], &leaves[1]],
                 );
             }
         }
@@ -316,6 +336,7 @@ impl PhysicsWorld {
                 return;
             }
             body.query_quiet = body.fixed || body.sleeping;
+            body.refresh_collision_speeds();
             let stamp = super::polyhedron::CoreStamp::read(body);
             if body.query_stamp.as_ref() != Some(&stamp) {
                 body.query_stamp = Some(stamp);
@@ -337,6 +358,11 @@ impl PhysicsWorld {
             self.psi,
             (self.next_psi_nominal - self.clock.time_seconds).max(0.),
         );
+        for id in self.broadphase.drain_clock_updates() {
+            if let Some(body) = self.bodies.get_mut(&id) {
+                body.clock_revision += 1;
+            }
+        }
         // These caches only acquire entries through an overlap delegator.
         // recheck_ov_element visits only invalidated delegators and deletes
         // their mindists (ivp_mindist.cxx, 0x10017552–0x10017579).
@@ -345,22 +371,17 @@ impl PhysicsWorld {
             if self.broadphase.contains(a, b) {
                 continue;
             }
-            self.invalid_convex.get_mut().unwrap()
+            self.caches.invalid_convex
                 .extract_if(super::polyhedron::LedgePair::ledges_for(a, b), |_, _| true)
                 .for_each(drop);
             for (sphere, mesh) in [(a, b), (b, a)] {
-                self.sphere_compounds.get_mut().unwrap().remove(&(sphere, mesh));
+                self.caches.sphere_compounds.remove(&(sphere, mesh));
                 self.sphere_queries.remove(&(sphere, mesh));
-                self.poly_queue
-                    .get_mut()
-                    .unwrap()
-                    .retain(|pair, _| !pair.has_bodies(sphere, mesh));
-                self.poly_features
-                    .get_mut()
-                    .unwrap()
-                    .retain(|(pair, _), _| !pair.has_bodies(sphere, mesh));
+                self.caches.poly_queue.remove_bodies(sphere, mesh);
+                self.caches.poly_features.remove_bodies(sphere, mesh);
             }
-            self.convex_compounds.get_mut().unwrap().remove(&(a, b));
+            self.caches.convex_compounds.remove(&(a, b));
+            self.event_queue.mark_dirty(a, b);
         }
         let trace = OnceCell::new();
         // Only registered collision proxies participate in overlap
@@ -383,7 +404,7 @@ impl PhysicsWorld {
                 let (Shape::TriangleMesh(surface) | Shape::Convex(surface)) = &mesh.shape else {
                     continue;
                 };
-                let stamp = super::polyhedron::stamp(self, sphere, mesh);
+                let stamp = super::polyhedron::stamp(self.query_context(), sphere, mesh);
                 let revival = if matches!(mesh.shape, Shape::TriangleMesh(_)) {
                     self.broadphase.pair_revived_at(sphere.id, mesh.id)
                 } else {
@@ -435,6 +456,8 @@ impl PhysicsWorld {
                 let mut dirty = std::mem::take(&mut queries.dirty);
                 if changed {
                     dirty.clear();
+                } else if dirty.len() > 1 {
+                    dirty.sort_unstable();
                 }
                 queries.stamp = Some(stamp);
                 let visits = std::iter::once(None)
@@ -508,11 +531,21 @@ impl PhysicsWorld {
                     });
                     queries
                         .exact
-                        .retain(|f, _| queries.lifecycle.is_exact(*f));
+                        .retain(|&(f, _, _)| queries.lifecycle.is_exact(f));
                     exact.sort_by_key(|(_, _, order)| *order);
                     for (triangle, _, order) in exact {
-                        let previous = queries.exact.insert(triangle.feature, (order, triangle));
-                        if previous.map(|(order, _)| order) != Some(order) {
+                        let previous = match queries.exact.binary_search_by_key(&triangle.feature, |&(f, _, _)| f) {
+                            Ok(slot) => {
+                                let prev = queries.exact[slot].1;
+                                queries.exact[slot] = (triangle.feature, order, triangle);
+                                Some(prev)
+                            }
+                            Err(slot) => {
+                                queries.exact.insert(slot, (triangle.feature, order, triangle));
+                                None
+                            }
+                        };
+                        if previous != Some(order) {
                             self.proximity_serial += 1;
                             queries
                                 .tracked
@@ -546,7 +579,7 @@ impl PhysicsWorld {
         self.sphere_queries
             .get(&(sphere, mesh))
             .into_iter()
-            .flat_map(|queries| queries.exact.values().map(|&(_, triangle)| triangle))
+            .flat_map(|queries| queries.exact.iter().map(|&(_, _, triangle)| triangle))
     }
 
     pub(super) fn sphere_query_is_exact(&self, sphere: u32, mesh: u32, feature: u32) -> bool {
@@ -565,6 +598,6 @@ impl PhysicsWorld {
         }
         self.sphere_queries
             .get(&(sphere, mesh))
-            .is_some_and(|q| q.exact.contains_key(&feature))
+            .is_some_and(|q| q.exact.binary_search_by_key(&feature, |&(f, _, _)| f).is_ok())
     }
 }

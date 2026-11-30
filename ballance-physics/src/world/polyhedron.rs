@@ -1,5 +1,10 @@
 //! Closest finite features for convex ledges against triangle ledges.
-use super::{Body, PhysicsWorld, ScheduledEvent, ContactKey, ContactRegion, Shape, collision::{CollisionMesh,Triangle},math::*};
+use super::{
+    Body, ContactKey, ContactRegion, FastMap, PhysicsWorld, QueryCaches, QueryContext,
+    ScheduledEvent, Shape,
+    collision::{CollisionMesh, Triangle},
+    math::*,
+};
 use super::poly_query::{QueryFailure, TopologyView};
 use super::motion::CollisionSpeeds;
 use crate::numerics::{
@@ -40,8 +45,8 @@ pub(super) struct Queue {
     terminal_exact_order: Option<u64>,
     invalid_terminal: bool,
     failed_timed_recheck: bool,
-    events:Vec<(f64,ScheduledEvent)>,
-    rechecks:std::collections::BTreeMap<u64,bool>,
+    events: Vec<(f64, ScheduledEvent)>,
+    rechecks: Vec<(u64, bool)>,
 }
 #[derive(Clone)]
 enum LedgeLifecycle {
@@ -58,8 +63,213 @@ impl Queue {
             invalid_terminal: false,
             failed_timed_recheck: false,
             events: Vec::new(),
-            rechecks: Default::default(),
+            rechecks: Vec::new(),
         }
+    }
+
+    #[inline]
+    fn set_recheck(&mut self, feature: u64, short_delay: bool) {
+        match self.rechecks.binary_search_by_key(&feature, |&(k, _)| k) {
+            Ok(i) => self.rechecks[i].1 = short_delay,
+            Err(i) => self.rechecks.insert(i, (feature, short_delay)),
+        }
+    }
+
+    #[inline]
+    fn recheck_value(&self, feature: u64) -> Option<bool> {
+        self.rechecks
+            .binary_search_by_key(&feature, |&(k, _)| k)
+            .ok()
+            .map(|i| self.rechecks[i].1)
+    }
+}
+
+/// Secondary-indexed `LedgePair -> Queue` map enabling O(degree) cleanup when
+/// a broadphase overlap ends instead of scanning all cached pairs world-wide.
+#[derive(Clone, Default)]
+pub(super) struct PolyQueueMap {
+    entries: FastMap<LedgePair, Queue>,
+    by_bodies: FastMap<(u32, u32), Vec<LedgePair>>,
+}
+
+impl PolyQueueMap {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.by_bodies.clear();
+    }
+
+    #[inline]
+    pub(super) fn get(&self, pair: &LedgePair) -> Option<&Queue> {
+        self.entries.get(pair)
+    }
+
+    #[inline]
+    pub(super) fn get_mut(&mut self, pair: &LedgePair) -> Option<&mut Queue> {
+        self.entries.get_mut(pair)
+    }
+
+    #[inline]
+    pub(super) fn contains_key(&self, pair: &LedgePair) -> bool {
+        self.entries.contains_key(pair)
+    }
+
+    #[inline]
+    pub(super) fn get_or_insert_with(
+        &mut self,
+        pair: LedgePair,
+        make: impl FnOnce() -> Queue,
+    ) -> &mut Queue {
+        use std::collections::hash_map::Entry;
+        match self.entries.entry(pair) {
+            Entry::Occupied(occ) => occ.into_mut(),
+            Entry::Vacant(vac) => {
+                self.by_bodies
+                    .entry((pair.bodies[0], pair.bodies[1]))
+                    .or_default()
+                    .push(pair);
+                vac.insert(make())
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn remove(&mut self, pair: &LedgePair) -> Option<Queue> {
+        let removed = self.entries.remove(pair)?;
+        if let Some(list) = self.by_bodies.get_mut(&(pair.bodies[0], pair.bodies[1])) {
+            if let Some(pos) = list.iter().position(|p| p == pair) {
+                list.swap_remove(pos);
+            }
+            if list.is_empty() {
+                self.by_bodies.remove(&(pair.bodies[0], pair.bodies[1]));
+            }
+        }
+        Some(removed)
+    }
+
+    #[inline]
+    pub(super) fn remove_bodies(&mut self, a: u32, b: u32) {
+        if let Some(pairs) = self.by_bodies.remove(&(a, b)) {
+            for pair in pairs {
+                self.entries.remove(&pair);
+            }
+        }
+    }
+
+    pub(super) fn retain_body_not(&mut self, id: u32) {
+        self.entries.retain(|pair, _| !pair.contains(id));
+        self.by_bodies.retain(|&(a, b), _| a != id && b != id);
+    }
+
+    pub(super) fn restore_from(&mut self, src: &Self) {
+        if self.is_empty() && src.is_empty() {
+            return;
+        }
+        if src.is_empty() {
+            self.clear();
+            return;
+        }
+        self.entries.clone_from(&src.entries);
+        self.by_bodies.clone_from(&src.by_bodies);
+    }
+}
+
+impl std::ops::Index<&LedgePair> for PolyQueueMap {
+    type Output = Queue;
+
+    #[inline]
+    fn index(&self, pair: &LedgePair) -> &Self::Output {
+        &self.entries[pair]
+    }
+}
+
+/// Secondary-indexed `(LedgePair, u32) -> Tracked` map enabling O(degree)
+/// cleanup when a broadphase overlap ends.
+#[derive(Clone, Default)]
+pub(super) struct PolyFeatureMap {
+    entries: FastMap<(LedgePair, u32), Tracked>,
+    by_bodies: FastMap<(u32, u32), Vec<(LedgePair, u32)>>,
+}
+
+impl PolyFeatureMap {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.by_bodies.clear();
+    }
+
+    #[inline]
+    pub(super) fn get(&self, key: &(LedgePair, u32)) -> Option<&Tracked> {
+        self.entries.get(key)
+    }
+
+    #[inline]
+    pub(super) fn insert(&mut self, key: (LedgePair, u32), value: Tracked) -> Option<Tracked> {
+        let prev = self.entries.insert(key, value);
+        if prev.is_none() {
+            self.by_bodies
+                .entry((key.0.bodies[0], key.0.bodies[1]))
+                .or_default()
+                .push(key);
+        }
+        prev
+    }
+
+    #[inline]
+    pub(super) fn remove(&mut self, key: &(LedgePair, u32)) -> Option<Tracked> {
+        let removed = self.entries.remove(key)?;
+        if let Some(list) = self.by_bodies.get_mut(&(key.0.bodies[0], key.0.bodies[1])) {
+            if let Some(pos) = list.iter().position(|k| k == key) {
+                list.swap_remove(pos);
+            }
+            if list.is_empty() {
+                self.by_bodies.remove(&(key.0.bodies[0], key.0.bodies[1]));
+            }
+        }
+        Some(removed)
+    }
+
+    #[inline]
+    pub(super) fn remove_bodies(&mut self, a: u32, b: u32) {
+        if let Some(keys) = self.by_bodies.remove(&(a, b)) {
+            for key in keys {
+                self.entries.remove(&key);
+            }
+        }
+    }
+
+    pub(super) fn retain_body_not(&mut self, id: u32) {
+        self.entries.retain(|(pair, _), _| !pair.contains(id));
+        self.by_bodies.retain(|&(a, b), _| a != id && b != id);
+    }
+
+    pub(super) fn restore_from(&mut self, src: &Self) {
+        if self.is_empty() && src.is_empty() {
+            return;
+        }
+        if src.is_empty() {
+            self.clear();
+            return;
+        }
+        self.entries.clone_from(&src.entries);
+        self.by_bodies.clone_from(&src.by_bodies);
+    }
+}
+
+impl std::ops::Index<&(LedgePair, u32)> for PolyFeatureMap {
+    type Output = Tracked;
+
+    #[inline]
+    fn index(&self, key: &(LedgePair, u32)) -> &Self::Output {
+        &self.entries[key]
     }
 }
 #[derive(Clone,Copy)]
@@ -89,34 +299,34 @@ impl LedgePair {
         }
     }
     pub fn contains(self,id:u32)->bool {self.bodies.contains(&id)}
-    pub(super) fn has_bodies(self, a: u32, b: u32) -> bool { self.bodies == [a, b] }
     pub(super) fn ledges_for(a: u32, b: u32) -> std::ops::RangeInclusive<Self> {
         let bodies = [a, b];
         Self { bodies, ledges: [0; 2] }..=Self { bodies, ledges: [usize::MAX; 2] }
     }
 }
 pub(super) fn sphere_convex(
-    world: &PhysicsWorld,
+    ctx: QueryContext<'_>,
+    caches: &mut QueryCaches,
     sphere: &Body,
     body: &Body,
     hull: &CollisionMesh,
     publish: bool,
 ) -> Option<super::poly_query::Handle> {
     let key = (LedgePair::from_meshes([sphere.id, body.id], [None, Some(hull)]), 0);
-    let previous = world.poly_features.lock().unwrap().get(&key).copied();
+    let previous = caches.poly_features.get(&key).copied();
     let (_, handles) = super::poly_query::point_convex(
         sphere,
         body,
         hull,
         previous.map(|entry| entry.handles),
-        world.clock.time_seconds,
+        ctx.time_seconds,
     )?;
     if publish {
         let serial = previous.map_or_else(
-            || world.poly_serial.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            || caches.next_serial(),
             |entry| entry.serial,
         );
-        world.poly_features.lock().unwrap().insert(key, Tracked { handles, serial });
+        caches.poly_features.insert(key, Tracked { handles, serial });
     }
     Some(handles[1])
 }
@@ -125,7 +335,7 @@ pub(super) fn sphere_convex(
 pub(super) struct SphereCompound {
     stamp: Option<PairStamp>,
     parent: super::mindist::Lifecycle<()>,
-    children: std::collections::BTreeMap<usize, SphereConvexChild>,
+    children: Vec<(usize, SphereConvexChild)>,
 }
 
 #[derive(Clone, Default)]
@@ -137,22 +347,53 @@ struct SphereConvexChild {
 }
 
 impl SphereCompound {
-    pub fn update(&mut self, world: &PhysicsWorld, sphere: &Body, body: &Body, leaves: &[&Shape]) {
-        let stamp = stamp(world, sphere, body);
+    #[inline]
+    fn child(&self, key: usize) -> Option<&SphereConvexChild> {
+        self.children.iter().find_map(|(k, v)| (*k == key).then_some(v))
+    }
+
+    #[inline]
+    fn child_mut(&mut self, key: usize) -> Option<&mut SphereConvexChild> {
+        self.children.iter_mut().find_map(|(k, v)| (*k == key).then_some(v))
+    }
+
+    #[inline]
+    fn ensure_child(&mut self, key: usize) {
+        if !self.children.iter().any(|(k, _)| *k == key) {
+            self.children.push((key, SphereConvexChild::default()));
+        }
+    }
+
+    #[inline]
+    fn remove_child(&mut self, key: usize) {
+        if let Some(pos) = self.children.iter().position(|(k, _)| *k == key) {
+            self.children.swap_remove(pos);
+        }
+    }
+
+    pub fn update(
+        &mut self,
+        ctx: QueryContext<'_>,
+        poly_serial: &mut u64,
+        sphere: &Body,
+        body: &Body,
+        leaves: &[&Shape],
+    ) {
+        let stamp = stamp(ctx, sphere, body);
         let motion_changed = self.stamp.as_ref() != Some(&stamp);
-        if !motion_changed && self.children.values().all(|child| !child.recheck) {
+        if !motion_changed && self.children.iter().all(|(_, child)| !child.recheck) {
             return;
         }
         self.stamp = Some(stamp);
         let radius = sphere.radius();
-        let now = world.clock.time_seconds;
-        let (first, second) = if world.broadphase.pair_owner(sphere.id, body.id) == Some(body.id) {
+        let now = ctx.time_seconds;
+        let (first, second) = if ctx.broadphase.pair_owner(sphere.id, body.id) == Some(body.id) {
             (body, sphere)
         } else {
             (sphere, body)
         };
         let scan = motion_changed
-            .then(|| self.parent.compound_scan_range(world, first, second))
+            .then(|| self.parent.compound_scan_range(ctx, first, second))
             .flatten();
         let (origin, basis) = body.pose_at(now);
         let center = inverse(basis, sub(sphere.position, origin));
@@ -161,17 +402,17 @@ impl SphereCompound {
             let key = std::sync::Arc::as_ptr(mesh) as usize;
             if let Some(scan) = scan {
                 if mesh.compact_bounds_intersect(center, radius + scan) {
-                    self.children.entry(key).or_default();
+                    self.ensure_child(key);
                 } else {
-                    self.children.remove(&key);
+                    self.remove_child(key);
                 }
             }
-            let Some(child) = self.children.get_mut(&key) else { continue; };
+            let Some(child) = self.child_mut(key) else { continue; };
             if !motion_changed && !child.recheck {
                 continue;
             }
             child.recheck = false;
-            child.lifecycle.update_terminal(world, sphere, body, true, || {
+            child.lifecycle.update_terminal(ctx, sphere, body, true, || {
                 let (mut closest, handles) = super::poly_query::point_convex(
                     sphere,
                     body,
@@ -186,7 +427,9 @@ impl SphereCompound {
             });
             if child.lifecycle.is_exact(0) {
                 child.exact_order.get_or_insert_with(|| {
-                    world.poly_serial.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    let s = *poly_serial;
+                    *poly_serial += 1;
+                    s
                 });
             } else {
                 child.exact_order = None;
@@ -195,7 +438,7 @@ impl SphereCompound {
     }
 
     pub fn edge(&self, mesh: &CollisionMesh) -> Option<[V; 2]> {
-        let child = self.children.get(&(mesh as *const CollisionMesh as usize))?;
+        let child = self.child(mesh as *const CollisionMesh as usize)?;
         let (_, Feature::Edge(edge), _) = child.last? else { return None; };
         Some(edge)
     }
@@ -208,7 +451,7 @@ impl SphereCompound {
         mesh: &CollisionMesh,
         limit: f64,
     ) -> Option<ScheduledEvent> {
-        let child = self.children.get(&(mesh as *const CollisionMesh as usize))?;
+        let child = self.child(mesh as *const CollisionMesh as usize)?;
         let ([_, handle], Feature::Point(_), base) = child.last? else { return None; };
         if !child.lifecycle.is_exact(0) {
             return None;
@@ -221,7 +464,7 @@ impl SphereCompound {
     }
 
     pub fn exact_feature(&self, mesh: &CollisionMesh) -> Option<(super::poly_query::Handle, f64)> {
-        let child = self.children.get(&(mesh as *const CollisionMesh as usize))?;
+        let child = self.child(mesh as *const CollisionMesh as usize)?;
         let ([_, handle], _, base) = child.last?;
         child.lifecycle.is_exact(0).then_some((handle, base))
     }
@@ -233,7 +476,7 @@ impl SphereCompound {
         mesh: &CollisionMesh,
         now: f64,
     ) -> Option<(super::poly_query::Handle, u64)> {
-        let child = self.children.get(&(mesh as *const CollisionMesh as usize))?;
+        let child = self.child(mesh as *const CollisionMesh as usize)?;
         let order = child.exact_order?;
         let (previous, _, _) = child.last?;
         let (_, handles) = super::poly_query::point_convex(sphere, body, mesh, Some(previous), now)?;
@@ -247,7 +490,7 @@ impl SphereCompound {
         mesh: &CollisionMesh,
         now: f64,
     ) -> Option<super::poly_query::Handle> {
-        let child = self.children.get_mut(&(mesh as *const CollisionMesh as usize))?;
+        let child = self.child_mut(mesh as *const CollisionMesh as usize)?;
         let (previous, _, _) = child.last?;
         let (closest, handles) = super::poly_query::point_convex(sphere, body, mesh, Some(previous), now)?;
         child.last = Some((handles, closest.b, now));
@@ -256,7 +499,7 @@ impl SphereCompound {
 }
 
 pub(super) fn rechecked_compound_sphere_impact(
-    world: &PhysicsWorld,
+    world: &mut PhysicsWorld,
     event: ScheduledEvent,
 ) -> Option<ContactKey> {
     let (pair, feature) = event.poly_query?;
@@ -275,7 +518,7 @@ pub(super) fn rechecked_compound_sphere_impact(
     })?;
     // simulate_time_event (0x100181c4) recalculates the triggering mindist
     // before testing its gap. The child ledge can move to an incident face.
-    let handle = world.sphere_compounds.lock().unwrap()
+    let handle = world.caches.sphere_compounds
         .get_mut(&(sphere.id, body.id))?
         .recheck_impact(sphere, body, mesh, world.clock.time_seconds)?;
     Some(ContactKey {
@@ -293,17 +536,20 @@ pub(super) struct ConvexCompound {
 impl ConvexCompound {
     pub fn update(
         &mut self,
-        world: &PhysicsWorld,
+        ctx: QueryContext<'_>,
+        poly_queue: &mut PolyQueueMap,
+        poly_features: &mut PolyFeatureMap,
+        invalid_convex: &mut std::collections::BTreeMap<LedgePair, u64>,
         a: &Body,
         b: &Body,
         leaves: [&[&Shape]; 2],
     ) -> &std::collections::BTreeSet<LedgePair> {
-        let (owner, other) = if world.broadphase.pair_owner(a.id, b.id) == Some(b.id) {
+        let (owner, other) = if ctx.broadphase.pair_owner(a.id, b.id) == Some(b.id) {
             (b, a)
         } else {
             (a, b)
         };
-        let Some(range) = self.watcher.compound_scan_range(world, owner, other) else {
+        let Some(range) = self.watcher.compound_scan_range(ctx, owner, other) else {
             return &self.pairs;
         };
 
@@ -314,7 +560,7 @@ impl ConvexCompound {
         let admitted = [0, 1].map(|side| {
             let body = bodies[side];
             let visitor = bodies[1 - side];
-            let (origin, basis) = body.object_pose(world.clock.time_seconds);
+            let (origin, basis) = body.object_pose(ctx.time_seconds);
             let center = compact_vector(basis, sub(visitor.position, origin), true);
             leaves[side].iter().filter_map(|shape| {
                 let Shape::Convex(mesh) = shape else { return None; };
@@ -331,13 +577,11 @@ impl ConvexCompound {
                 pairs.insert(LedgePair { bodies: [a.id, b.id], ledges: [first, second] });
             }
         }
-        let mut queues = world.poly_queue.lock().unwrap();
-        let mut features = world.poly_features.lock().unwrap();
         for pair in self.pairs.difference(&pairs) {
-            if queues.remove(pair).is_some_and(|queue| queue.invalid_terminal) {
-                world.invalid_convex.lock().unwrap().remove(pair);
+            if poly_queue.remove(pair).is_some_and(|queue| queue.invalid_terminal) {
+                invalid_convex.remove(pair);
             }
-            features.remove(&(*pair, 0));
+            poly_features.remove(&(*pair, 0));
         }
         self.pairs = pairs;
         &self.pairs
@@ -403,10 +647,10 @@ impl CoreStamp {
     }
 }
 
-pub(super) fn stamp(world: &PhysicsWorld, a: &Body, b: &Body) -> PairStamp {
+pub(super) fn stamp(ctx: QueryContext<'_>, a: &Body, b: &Body) -> PairStamp {
     PairStamp {
-        last_psi: world.clock.last_psi_seconds.to_bits(),
-        next_psi: world.next_psi_nominal.to_bits(),
+        last_psi: ctx.last_psi_seconds.to_bits(),
+        next_psi: ctx.next_psi_nominal.to_bits(),
         cores: [a.query_revision, b.query_revision],
     }
 }
@@ -414,8 +658,8 @@ pub(super) fn stamp(world: &PhysicsWorld, a: &Body, b: &Body) -> PairStamp {
 pub(super) fn consume(world:&mut PhysicsWorld,event:ScheduledEvent,rejected:bool) {
     let Some((pair,feature))=event.poly_query else {return;};
     if pair.ledges[0] == 0 && pair.ledges[1] != 0 {
-        if let Some(compound) = world.sphere_compounds.get_mut().unwrap().get_mut(&(pair.bodies[0], pair.bodies[1]))
-            && let Some(child) = compound.children.get_mut(&pair.ledges[1])
+        if let Some(compound) = world.caches.sphere_compounds.get_mut(&(pair.bodies[0], pair.bodies[1]))
+            && let Some(child) = compound.child_mut(pair.ledges[1])
         {
             child.recheck = true;
         } else if rejected || !event.collision {
@@ -423,14 +667,14 @@ pub(super) fn consume(world:&mut PhysicsWorld,event:ScheduledEvent,rejected:bool
         }
         return;
     }
-    let mut queues=world.poly_queue.lock().unwrap();
-    let Some(queue)=queues.get_mut(&pair)else {return;};
+    let Some(queue)=world.caches.poly_queue.get_mut(&pair)else {return;};
     queue.events.retain(|(_,queued)|queued.key.feature!=u64::from(feature)||queued.queued!=event.queued);
     // Even a rejected impact can leave an exact mindist. It is rescheduled
     // with the longer retry delay, while sector changes use the short delay.
     if rejected || !event.collision {
-        queue.rechecks.insert(u64::from(feature), !event.collision);
+        queue.set_recheck(u64::from(feature), !event.collision);
     }
+    world.event_queue.mark_dirty(pair.bodies[0], pair.bodies[1]);
 }
 
 #[derive(Debug,Clone,Copy)]
@@ -683,17 +927,17 @@ fn point_event_sample_stays_signed_after_crossing_the_initial_plane() {
         assert_eq!(store_double(value).to_bits(), 0xbfbe_b852_0000_0000);
     }
 }
-pub(super) fn forget(world:&PhysicsWorld,a:&Body,hull:&CollisionMesh,b:&Body,surface:&CollisionMesh,feature:u32) {
-    world.poly_features.lock().unwrap().remove(&(LedgePair::from_meshes([a.id, b.id], [Some(hull), Some(surface)]),feature));
+pub(super) fn forget(poly_features:&mut PolyFeatureMap,a:&Body,hull:&CollisionMesh,b:&Body,surface:&CollisionMesh,feature:u32) {
+    poly_features.remove(&(LedgePair::from_meshes([a.id, b.id], [Some(hull), Some(surface)]),feature));
 }
-pub(super) fn closest(world:&PhysicsWorld,a:&Body,hull:&CollisionMesh,b:&Body,surface:&CollisionMesh,triangle:&Triangle,cache_result:bool)->Option<Closest> {
-    query_surface(world, a, hull, b, surface, triangle, cache_result, false).ok()
+pub(super) fn closest(ctx:QueryContext<'_>,caches:&mut QueryCaches,a:&Body,hull:&CollisionMesh,b:&Body,surface:&CollisionMesh,triangle:&Triangle,cache_result:bool)->Option<Closest> {
+    query_surface(ctx, &mut caches.poly_features, &mut caches.poly_serial, a, hull, b, surface, triangle, cache_result, false).ok()
 }
-pub(super) fn query_surface(world:&PhysicsWorld,a:&Body,hull:&CollisionMesh,b:&Body,surface:&CollisionMesh,triangle:&Triangle,cache_result:bool,invalid:bool)->Result<Closest,super::poly_query::QueryFailure> {
+pub(super) fn query_surface(ctx:QueryContext<'_>,poly_features:&mut PolyFeatureMap,poly_serial:&mut u64,a:&Body,hull:&CollisionMesh,b:&Body,surface:&CollisionMesh,triangle:&Triangle,cache_result:bool,invalid:bool)->Result<Closest,super::poly_query::QueryFailure> {
     let key=(LedgePair::from_meshes([a.id, b.id], [Some(hull), Some(surface)]),triangle.feature);
-    let tracked=world.poly_features.lock().unwrap().get(&key).copied();
+    let tracked=poly_features.get(&key).copied();
     let previous=tracked.map(|p|p.handles);
-    let result=super::poly_query::query(a,hull,b,surface,triangle,previous,world.clock.time_seconds,cache_result,invalid);
+    let result=super::poly_query::query(a,hull,b,surface,triangle,previous,ctx.time_seconds,cache_result,invalid);
     let handles = match result {
         Ok((_, handles)) => Some(handles),
         Err(super::poly_query::QueryFailure::Intrusion(handles)) => handles,
@@ -701,26 +945,30 @@ pub(super) fn query_surface(world:&PhysicsWorld,a:&Body,hull:&CollisionMesh,b:&B
     };
     if let Some(handles) = handles.filter(|_| cache_result) {
         let serial = tracked.map_or_else(
-            || world.poly_serial.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            || {
+                let s = *poly_serial;
+                *poly_serial += 1;
+                s
+            },
             |p| p.serial,
         );
-        world.poly_features.lock().unwrap().insert(key, Tracked { handles, serial });
+        poly_features.insert(key, Tracked { handles, serial });
     }
     let (query,state)=result?;
     if super::trace::settings().query_history==Some(a.id)
         &&super::trace::settings().query_feature.is_none_or(|feature|feature==triangle.feature) {
         let handles=|h:[super::poly_query::Handle;2]|h.map(|v|[u64::from(v.kind),v.edge as u64,u64::from(v.first)]);
         eprintln!("QUERY_HISTORY {{\"time\":{},\"feature\":{},\"vertices\":{:?},\"previous\":{:?},\"next\":{:?},\"position\":{:?},\"rotation\":{:?},\"distance\":{}}}",
-            world.clock.time_seconds,triangle.feature,triangle.vertices,previous.map(handles).map(|v|v.to_vec()).unwrap_or_default(),handles(state),a.query_pose(world.clock.time_seconds, false).0,a.query_pose(world.clock.time_seconds, false).1,query.distance);
+            ctx.time_seconds,triangle.feature,triangle.vertices,previous.map(handles).map(|v|v.to_vec()).unwrap_or_default(),handles(state),a.query_pose(ctx.time_seconds, false).0,a.query_pose(ctx.time_seconds, false).1,query.distance);
     }
-    if super::trace::settings().query.is_some_and(|t|world.clock.time_seconds>=t&&world.clock.time_seconds<t+0.00001) {
-        eprintln!("QUERY now={} a={} b={} triangle={triangle:?} old={previous:?} next={state:?} fresh={:?}",world.clock.time_seconds,a.id,b.id,super::poly_query::query(a,hull,b,surface,triangle,None,world.clock.time_seconds,false,false));
+    if super::trace::settings().query.is_some_and(|t|ctx.time_seconds>=t&&ctx.time_seconds<t+0.00001) {
+        eprintln!("QUERY now={} a={} b={} triangle={triangle:?} old={previous:?} next={state:?} fresh={:?}",ctx.time_seconds,a.id,b.id,super::poly_query::query(a,hull,b,surface,triangle,None,ctx.time_seconds,false,false));
         eprintln!("QUERY_POSE a={} position={:?} rotation={:?}",a.id,a.origin(),crate::rotation::matrix(a.orientation));
     }
     Ok(query)
 }
-pub(super) fn closest_convex(world:&PhysicsWorld,pair:LedgePair,a:&Body,hull_a:&CollisionMesh,b:&Body,hull_b:&CollisionMesh)->Option<Closest> {
-    query_convex(world, pair, a, hull_a, b, hull_b, false, false).ok()
+pub(super) fn closest_convex(ctx:QueryContext<'_>,caches:&mut QueryCaches,pair:LedgePair,a:&Body,hull_a:&CollisionMesh,b:&Body,hull_b:&CollisionMesh)->Option<Closest> {
+    query_convex(ctx, &mut caches.poly_features, &mut caches.convex_walks, &mut caches.poly_serial, pair, a, hull_a, b, hull_b, false, false).ok()
 }
 
 type ConvexWalkResult = Result<(Closest, [super::poly_query::Handle; 2]), QueryFailure>;
@@ -760,15 +1008,19 @@ impl ConvexWalks {
 }
 
 fn query_convex(
-    world: &PhysicsWorld, pair: LedgePair,
+    ctx: QueryContext<'_>,
+    poly_features: &mut PolyFeatureMap,
+    convex_walks: &mut ConvexWalks,
+    poly_serial: &mut u64,
+    pair: LedgePair,
     a: &Body, hull_a: &CollisionMesh, b: &Body, hull_b: &CollisionMesh,
     cache_result: bool, invalid: bool,
 ) -> Result<Closest, QueryFailure> {
     let key = (pair, 0);
-    let tracked=world.poly_features.lock().unwrap().get(&key).copied();
+    let tracked = poly_features.get(&key).copied();
     let previous = tracked.map(|entry| entry.handles);
-    let time = world.clock.time_seconds;
-    let reverse = world.broadphase.pair_owner(a.id, b.id) == Some(b.id);
+    let time = ctx.time_seconds;
+    let reverse = ctx.broadphase.pair_owner(a.id, b.id) == Some(b.id);
     let poses = [a, b].map(|body| body.query_pose(time, cache_result));
     let trace_origin = super::poly_query::walk_trace_origin(if reverse { b } else { a }, 0);
     let walk = || {
@@ -805,10 +1057,10 @@ fn query_convex(
             reverse,
             invalid,
         };
-        let cached = world.convex_walks.lock().unwrap().lookup(time.to_bits(), pair, &input);
+        let cached = convex_walks.lookup(time.to_bits(), pair, &input);
         cached.unwrap_or_else(|| {
             let result = walk();
-            world.convex_walks.lock().unwrap().entries.insert(pair, (input, result));
+            convex_walks.entries.insert(pair, (input, result));
             result
         })
     };
@@ -820,32 +1072,36 @@ fn query_convex(
         };
         if let Some(handles) = handles {
             let serial = tracked.map_or_else(
-                || world.poly_serial.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                || {
+                    let s = *poly_serial;
+                    *poly_serial += 1;
+                    s
+                },
                 |entry| entry.serial,
             );
-            world.poly_features.lock().unwrap().insert(key, Tracked { handles, serial });
+            poly_features.insert(key, Tracked { handles, serial });
         }
     }
     let (query, handles) = result?;
     if super::trace::settings().query_history.is_some_and(|id|id==a.id||id==b.id)
-        &&super::trace::settings().collision.is_some_and(|t|world.clock.time_seconds>=t&&world.clock.time_seconds<t+0.002) {
+        &&super::trace::settings().collision.is_some_and(|t|ctx.time_seconds>=t&&ctx.time_seconds<t+0.002) {
         let code=|h:[super::poly_query::Handle;2]|h.map(|v|[u64::from(v.kind),v.edge as u64,u64::from(v.first)]);
-        let poses=[a.query_pose(world.clock.time_seconds,false),b.query_pose(world.clock.time_seconds,false)];
+        let poses=[a.query_pose(ctx.time_seconds,false),b.query_pose(ctx.time_seconds,false)];
         let faces=|hull:&CollisionMesh| {let mut f=hull.triangles().to_vec();f.sort_by_key(|t|t.feature);f.into_iter().map(|t|t.vertices).collect::<Vec<_>>()};
-        eprintln!("CONVEX_QUERY {{\"time\":{},\"previous\":{:?},\"next\":{:?},\"points\":{:?},\"faces\":{:?},\"positions\":{:?},\"rotations\":{:?},\"distance\":{},\"plane\":{:?}}}",world.clock.time_seconds,tracked.map(|p|code(p.handles)).map(|p|p.to_vec()).unwrap_or_default(),code(handles),[&hull_a.vertices,&hull_b.vertices],[faces(hull_a),faces(hull_b)],poses.map(|p|p.0),poses.map(|p|p.1),query.distance,query.plane.unwrap_or([0.;3]));
+        eprintln!("CONVEX_QUERY {{\"time\":{},\"previous\":{:?},\"next\":{:?},\"points\":{:?},\"faces\":{:?},\"positions\":{:?},\"rotations\":{:?},\"distance\":{},\"plane\":{:?}}}",ctx.time_seconds,tracked.map(|p|code(p.handles)).map(|p|p.to_vec()).unwrap_or_default(),code(handles),[&hull_a.vertices,&hull_b.vertices],[faces(hull_a),faces(hull_b)],poses.map(|p|p.0),poses.map(|p|p.1),query.distance,query.plane.unwrap_or([0.;3]));
     }
     Ok(query)
 }
 
-pub(super) fn exact_convex_order(world: &PhysicsWorld, pair: LedgePair) -> Option<u64> {
-    world.poly_queue.lock().unwrap().get(&pair)?.terminal_exact_order
+pub(super) fn exact_convex_order(caches: &QueryCaches, pair: LedgePair) -> Option<u64> {
+    caches.poly_queue.get(&pair)?.terminal_exact_order
 }
 
 pub(super) fn invalid_convex_dispatch(
     world: &mut PhysicsWorld,
     units: &[Vec<u32>],
 ) -> std::collections::BTreeMap<usize, Vec<LedgePair>> {
-    let pending = world.invalid_convex.get_mut().unwrap();
+    let pending = &world.caches.invalid_convex;
     if pending.is_empty() {
         return Default::default();
     }
@@ -913,7 +1169,15 @@ fn queue_movable_rescue(world: &mut PhysicsWorld, pair: LedgePair) -> crate::Res
     Ok(())
 }
 
-fn failed_movable_convex_query(world: &PhysicsWorld, pair: LedgePair) -> bool {
+fn failed_movable_convex_query(world: &mut PhysicsWorld, pair: LedgePair) -> bool {
+    let ctx = QueryContext {
+        time_seconds: world.clock.time_seconds,
+        last_psi_seconds: world.clock.last_psi_seconds,
+        psi: world.psi,
+        next_psi_nominal: world.next_psi_nominal,
+        gravity: world.gravity,
+        broadphase: &world.broadphase,
+    };
     let [a, b] = pair.bodies.map(|id| &world.bodies[&id]);
     if a.fixed || b.fixed {
         return false;
@@ -924,11 +1188,15 @@ fn failed_movable_convex_query(world: &PhysicsWorld, pair: LedgePair) -> bool {
     ) else {
         return false;
     };
-    if !matches!(query_convex(world, pair, a, hull_a, b, hull_b, false, false), Err(QueryFailure::Intrusion(_))) {
+    let caches = &mut world.caches;
+    if !matches!(
+        query_convex(ctx, &mut caches.poly_features, &mut caches.convex_walks, &mut caches.poly_serial, pair, a, hull_a, b, hull_b, false, false),
+        Err(QueryFailure::Intrusion(_))
+    ) {
         return false;
     }
     // Preserve the directed synapses and current object poses on failure.
-    let _ = query_convex(world, pair, a, hull_a, b, hull_b, true, false);
+    let _ = query_convex(ctx, &mut caches.poly_features, &mut caches.convex_walks, &mut caches.poly_serial, pair, a, hull_a, b, hull_b, true, false);
     true
 }
 
@@ -938,7 +1206,7 @@ pub(super) fn rescue_failed_convex_event(
 ) -> crate::Result<bool> {
     let Some((pair, 0)) = event.poly_query else { return Ok(false); };
     if pair.ledges.contains(&0)
-        || !world.poly_queue.get_mut().unwrap().get(&pair)
+        || !world.caches.poly_queue.get(&pair)
             .is_some_and(|queue| queue.terminal_exact_order.is_some() && !queue.failed_timed_recheck)
         || !failed_movable_convex_query(world, pair)
     {
@@ -948,39 +1216,40 @@ pub(super) fn rescue_failed_convex_event(
     // The intrusion branch leaves the query on the exact list and exits
     // without an impact or a replacement timer (0x100181cf).
     queue_movable_rescue(world, pair)?;
-    let queue = world.poly_queue.get_mut().unwrap().get_mut(&pair).unwrap();
+    let queue = world.caches.poly_queue.get_mut(&pair).unwrap();
     queue.failed_timed_recheck = true;
     queue.events.clear();
     queue.rechecks.clear();
     world.failed_convex_events.push(pair);
+    world.event_queue.mark_dirty(pair.bodies[0], pair.bodies[1]);
     Ok(true)
 }
 
 pub(super) fn refresh_failed_convex_events(world: &mut PhysicsWorld) -> crate::Result<()> {
-    let queues = world.poly_queue.get_mut().unwrap();
     let mut pending = std::mem::take(&mut world.failed_convex_events);
-    pending.retain(|pair| queues.get(pair).is_some_and(|queue| queue.failed_timed_recheck));
+    pending.retain(|pair| world.caches.poly_queue.get(pair).is_some_and(|queue| queue.failed_timed_recheck));
     // IVP's post-integration manager walks exact queries newest first.
     // set_current_time advances the time code even for a tied timestamp
     // (0x100138f0), so this PSI must recalculate the earlier failure.
-    pending.sort_unstable_by_key(|pair| std::cmp::Reverse(queues[pair].terminal_exact_order));
+    pending.sort_unstable_by_key(|pair| std::cmp::Reverse(world.caches.poly_queue[pair].terminal_exact_order));
     pending.dedup();
     for pair in pending {
         let failed = failed_movable_convex_query(world, pair);
         if failed {
             queue_movable_rescue(world, pair)?;
         }
-        let queue = world.poly_queue.get_mut().unwrap().get_mut(&pair).unwrap();
+        let serial = failed.then(|| world.caches.next_serial());
+        let queue = world.caches.poly_queue.get_mut(&pair).unwrap();
         queue.failed_timed_recheck = false;
         queue.stamp = None;
-        if failed {
+        if let Some(serial) = serial {
             // recalc_all_exact_mindists reaches exact_mindist_went_invalid
             // from the manager (0x10013dd3, 0x10017861, 0x100187c5).
-            let serial = world.poly_serial.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            world.invalid_convex.get_mut().unwrap().insert(pair, serial);
+            world.caches.invalid_convex.insert(pair, serial);
             queue.invalid_terminal = true;
             queue.terminal_exact_order = None;
         }
+        world.event_queue.mark_dirty(pair.bodies[0], pair.bodies[1]);
     }
     Ok(())
 }
@@ -989,10 +1258,9 @@ pub(super) fn recheck_failed_convex_after_impact(
     world: &mut PhysicsWorld,
     pushed: &[u32],
 ) -> crate::Result<()> {
-    let queues = world.poly_queue.get_mut().unwrap();
     let mut pending = world.failed_convex_events.iter().filter_map(|&pair| {
         let core_order = pushed.iter().rev().position(|&id| pair.contains(id))?;
-        let queue = queues.get(&pair)?;
+        let queue = world.caches.poly_queue.get(&pair)?;
         queue.failed_timed_recheck.then_some((core_order, std::cmp::Reverse(queue.terminal_exact_order), pair))
     }).collect::<Vec<_>>();
     if pending.is_empty() {
@@ -1008,20 +1276,21 @@ pub(super) fn recheck_failed_convex_after_impact(
     // (0x1000d93f, 0x10009635–0x10009647).
     world.refresh_proximities((world.next_psi_nominal - world.clock.time_seconds).max(0.));
     for (_, _, pair) in pending {
-        if !world.poly_queue.get_mut().unwrap().contains_key(&pair) {
+        if !world.caches.poly_queue.contains_key(&pair) {
             continue;
         }
         if failed_movable_convex_query(world, pair) {
             queue_movable_rescue(world, pair)?;
         } else {
-            let queue = world.poly_queue.get_mut().unwrap().get_mut(&pair).unwrap();
+            let queue = world.caches.poly_queue.get_mut(&pair).unwrap();
             queue.failed_timed_recheck = false;
             // A successful impact recheck schedules with the long delay and
             // leaves the exact synapses linked (0x10009654–0x1000965a).
-            queue.rechecks.insert(0, false);
+            queue.set_recheck(0, false);
+            world.event_queue.mark_dirty(pair.bodies[0], pair.bodies[1]);
         }
     }
-    let queues = world.poly_queue.get_mut().unwrap();
+    let queues = &world.caches.poly_queue;
     world.failed_convex_events.retain(|pair| {
         queues.get(pair).is_some_and(|queue| queue.failed_timed_recheck)
     });
@@ -1029,25 +1298,38 @@ pub(super) fn recheck_failed_convex_after_impact(
 }
 
 pub(super) fn recheck_invalid_convex(world: &mut PhysicsWorld, pair: LedgePair) -> crate::Result<()> {
-
+    let ctx = QueryContext {
+        time_seconds: world.clock.time_seconds,
+        last_psi_seconds: world.clock.last_psi_seconds,
+        psi: world.psi,
+        next_psi_nominal: world.next_psi_nominal,
+        gravity: world.gravity,
+        broadphase: &world.broadphase,
+    };
     let [a, b] = pair.bodies.map(|id| &world.bodies[&id]);
     if !(a.collision_enabled && b.collision_enabled && world.broadphase.contains(a.id, b.id)) {
         return Ok(());
     }
     let hull_a = find_convex_ledge(&a.shape, pair.ledges[0]).expect("invalid query lost its first ledge");
     let hull_b = find_convex_ledge(&b.shape, pair.ledges[1]).expect("invalid query lost its second ledge");
-    let result = query_convex(world, pair, a, hull_a, b, hull_b, true, true);
+    let caches = &mut world.caches;
+    let result = query_convex(
+        ctx, &mut caches.poly_features, &mut caches.convex_walks, &mut caches.poly_serial,
+        pair, a, hull_a, b, hull_b, true, true,
+    );
     match result {
         Ok(closest) => {
-            world.invalid_convex.get_mut().unwrap().remove(&pair);
+            world.caches.invalid_convex.remove(&pair);
+            let serial = world.caches.next_serial();
             // The next exact update follows the promoted query's saved
             // feature handles and creates its new event.
-            let queue = world.poly_queue.get_mut().unwrap().get_mut(&pair).unwrap();
+            let queue = world.caches.poly_queue.get_mut(&pair).unwrap();
             queue.invalid_terminal = false;
             queue.stamp = None;
             let LedgeLifecycle::Terminal(lifecycle) = &mut queue.lifecycle else { unreachable!() };
             lifecycle.promote_invalid_terminal(closest);
-            queue.terminal_exact_order = Some(world.poly_serial.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+            queue.terminal_exact_order = Some(serial);
+            world.event_queue.mark_dirty(pair.bodies[0], pair.bodies[1]);
         }
         Err(QueryFailure::Intrusion(_)) => queue_movable_rescue(world, pair)?,
         Err(QueryFailure::Backside) => (),
@@ -1055,32 +1337,38 @@ pub(super) fn recheck_invalid_convex(world: &mut PhysicsWorld, pair: LedgePair) 
     Ok(())
 }
 
-pub(super) fn sweep_convex(world:&PhysicsWorld,a:&Body,hull_a:&CollisionMesh,b:&Body,hull_b:&CollisionMesh,limit:f64)->Option<ScheduledEvent> {
+pub(super) fn sweep_convex(ctx:QueryContext<'_>,caches:&mut QueryCaches,a:&Body,hull_a:&CollisionMesh,b:&Body,hull_b:&CollisionMesh,limit:f64)->Option<ScheduledEvent> {
     let pair = LedgePair::from_meshes([a.id, b.id], [Some(hull_a), Some(hull_b)]);
-    terminal_sweep(world, a, b, pair, limit, || query_convex(world, pair, a, hull_a, b, hull_b, true, false), |features, small| {
-        let tracked = world.poly_features.lock().unwrap()[&(pair, 0)];
-        let hulls = [hull_a, hull_b];
-        predict_one(world, pair, [a, b], hulls.map(CollisionMesh::triangles), features, 0, tracked.serial, small,
-            || std::array::from_fn(|side| (hulls[side].topology(), tracked.handles[side].edge)))
-    })
+    let QueryCaches { poly_queue, poly_features, convex_walks, invalid_convex, poly_serial, .. } = caches;
+    terminal_sweep(
+        ctx, poly_queue, poly_features, invalid_convex, poly_serial, a, b, pair, limit,
+        |poly_features, serial| query_convex(ctx, poly_features, convex_walks, serial, pair, a, hull_a, b, hull_b, true, false),
+        |poly_features, features, small| {
+            let tracked = poly_features[&(pair, 0)];
+            let hulls = [hull_a, hull_b];
+            predict_one(ctx, pair, [a, b], hulls.map(CollisionMesh::triangles), features, 0, tracked.serial, small,
+                || std::array::from_fn(|side| (hulls[side].topology(), tracked.handles[side].edge)))
+        },
+    )
 }
 
-pub(super) fn sweep_spheres(world: &PhysicsWorld, a: &Body, b: &Body, radius: f32, limit: f64) -> Option<ScheduledEvent> {
+pub(super) fn sweep_spheres(ctx: QueryContext<'_>, caches: &mut QueryCaches, a: &Body, b: &Body, radius: f32, limit: f64) -> Option<ScheduledEvent> {
     // IVP_ST_BALL pairs use the same terminal mindist lifecycle as other
     // ledges. The event dispatch table selects next_event_BB (0x1002d8cb).
     let pair = LedgePair::from_meshes([a.id, b.id], [None, None]);
     let key = ContactKey { a: a.id, b: b.id, feature: 0, region: ContactRegion::Face };
     let (first, second) = if a.entity_address >= b.entity_address { (a, b) } else { (b, a) };
-    terminal_sweep(world, first, second, pair, limit, || {
-        Ok(super::ccd::sphere_pair_query(first, second, radius, world.clock.time_seconds))
-    }, |features, small| {
-        let time = super::ccd::sphere_event(world, first, second, radius, &features, small)?;
+    let QueryCaches { poly_queue, poly_features, invalid_convex, poly_serial, .. } = caches;
+    terminal_sweep(ctx, poly_queue, poly_features, invalid_convex, poly_serial, first, second, pair, limit, |_, _| {
+        Ok(super::ccd::sphere_pair_query(first, second, radius, ctx.time_seconds))
+    }, |_, features, small| {
+        let time = super::ccd::sphere_event(super::ccd::SweepClock::from_query(ctx), first, second, radius, &features, small)?;
         Some(ScheduledEvent {
             poly_query: Some((pair, 0)),
             collision: true,
-            elapsed: time - world.clock.time_seconds,
-            queued: (time - world.clock.last_psi_seconds) as f32,
-            updated: world.clock.time_seconds,
+            elapsed: time - ctx.time_seconds,
+            queued: (time - ctx.last_psi_seconds) as f32,
+            updated: ctx.time_seconds,
             priority: 0,
             key,
         })
@@ -1088,31 +1376,34 @@ pub(super) fn sweep_spheres(world: &PhysicsWorld, a: &Body, b: &Body, radius: f3
 }
 
 fn terminal_sweep(
-    world: &PhysicsWorld,
+    ctx: QueryContext<'_>,
+    poly_queue: &mut PolyQueueMap,
+    poly_features: &mut PolyFeatureMap,
+    invalid_convex: &mut std::collections::BTreeMap<LedgePair, u64>,
+    poly_serial: &mut u64,
     a: &Body,
     b: &Body,
     pair: LedgePair,
     limit: f64,
-    mut query: impl FnMut() -> Result<Closest, QueryFailure>,
-    predict: impl FnOnce(Closest, bool) -> Option<ScheduledEvent>,
+    mut query: impl FnMut(&mut PolyFeatureMap, &mut u64) -> Result<Closest, QueryFailure>,
+    predict: impl FnOnce(&PolyFeatureMap, Closest, bool) -> Option<ScheduledEvent>,
 ) -> Option<ScheduledEvent> {
-    let mut queues = world.poly_queue.lock().unwrap();
-    let queue = queues.entry(pair).or_insert_with(|| Queue::new(LedgeLifecycle::Terminal(Default::default())));
+    let queue = poly_queue.get_or_insert_with(pair, || Queue::new(LedgeLifecycle::Terminal(Default::default())));
     if queue.invalid_terminal || queue.failed_timed_recheck {
         return None;
     }
-    let current = stamp(world, a, b);
+    let current = stamp(ctx, a, b);
     if queue.stamp.as_ref() != Some(&current)||!queue.rechecks.is_empty() {
-        let small=queue.stamp.as_ref() == Some(&current) && queue.rechecks.get(&0)==Some(&true);
+        let small = queue.stamp.as_ref() == Some(&current) && queue.recheck_value(0) == Some(true);
         // The bulk PSI refresh permits exact-to-hull conversion (0x1001777f).
         // Sector callbacks and updates after impact leave the exact query
         // attached when it is out of range (0x1001821a and 0x1000965a).
-        let bulk_psi = world.clock.time_seconds == world.clock.last_psi_seconds
+        let bulk_psi = ctx.time_seconds == ctx.last_psi_seconds
             && queue.stamp.as_ref().map(|stamp| stamp.last_psi) != Some(current.last_psi);
         queue.stamp=Some(current);queue.rechecks.clear();queue.events.clear();
         let LedgeLifecycle::Terminal(lifecycle) = &mut queue.lifecycle else { unreachable!() };
         let mut intrusion = false;
-        let features = lifecycle.update_terminal(world, a, b, bulk_psi, || match query() {
+        let features = lifecycle.update_terminal(ctx, a, b, bulk_psi, || match query(poly_features, poly_serial) {
             Ok(closest) => Some(closest),
             Err(error) => {
                 intrusion = matches!(error, QueryFailure::Intrusion(_));
@@ -1121,8 +1412,9 @@ fn terminal_sweep(
         });
         if intrusion && !a.fixed && !b.fixed {
             // insert_invalid_mindist prepends synapses to both objects.
-            let serial = world.poly_serial.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            world.invalid_convex.lock().unwrap().insert(pair, serial);
+            let serial = *poly_serial;
+            *poly_serial += 1;
+            invalid_convex.insert(pair, serial);
             queue.invalid_terminal = true;
             queue.terminal_exact_order = None;
             return None;
@@ -1131,28 +1423,29 @@ fn terminal_sweep(
         // newly admitted exact synapse (ivp_mindist_macros.hxx, 0x10016fc1).
         if lifecycle.is_exact(0) {
             queue.terminal_exact_order.get_or_insert_with(|| {
-                world.poly_serial.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                let s = *poly_serial;
+                *poly_serial += 1;
+                s
             });
         } else {
             queue.terminal_exact_order = None;
         }
-        if let Some(event) = features.and_then(|features| predict(features, small || bulk_psi)) {
-            queue.events.push((world.clock.last_psi_seconds + f64::from(event.queued), event));
+        if let Some(event) = features.and_then(|features| predict(poly_features, features, small || bulk_psi)) {
+            queue.events.push((ctx.last_psi_seconds + f64::from(event.queued), event));
         }
     }
-    terminal_event_in_window(queue, world.clock.time_seconds, limit)
+    terminal_event_in_window(queue, ctx.time_seconds, limit)
 }
 
 pub(super) fn cached_terminal_event(
-    world: &PhysicsWorld, a: &Body, b: &Body, pair: LedgePair, limit: f64,
+    ctx: QueryContext<'_>, poly_queue: &PolyQueueMap, a: &Body, b: &Body, pair: LedgePair, limit: f64,
 ) -> Option<Option<ScheduledEvent>> {
-    let queues = world.poly_queue.lock().unwrap();
-    let queue = queues.get(&pair)?;
+    let queue = poly_queue.get(&pair)?;
     if queue.invalid_terminal || queue.failed_timed_recheck {
         return Some(None);
     }
-    (queue.rechecks.is_empty() && queue.stamp.as_ref() == Some(&stamp(world, a, b)))
-        .then(|| terminal_event_in_window(queue, world.clock.time_seconds, limit))
+    (queue.rechecks.is_empty() && queue.stamp.as_ref() == Some(&stamp(ctx, a, b)))
+        .then(|| terminal_event_in_window(queue, ctx.time_seconds, limit))
 }
 
 fn terminal_event_in_window(queue: &Queue, now: f64, limit: f64) -> Option<ScheduledEvent> {
@@ -1163,14 +1456,13 @@ fn terminal_event_in_window(queue: &Queue, now: f64, limit: f64) -> Option<Sched
     }
     best
 }
-pub(super) fn sweep(world:&PhysicsWorld,a:&Body,hull:&CollisionMesh,b:&Body,surface:&CollisionMesh,limit:f64,rescues:&mut Vec<(u32,[f32;3])>)->Option<ScheduledEvent> {
-    let stamp=stamp(world,a,b);
+pub(super) fn sweep(ctx:QueryContext<'_>,caches:&mut QueryCaches,a:&Body,hull:&CollisionMesh,b:&Body,surface:&CollisionMesh,limit:f64,rescues:&mut Vec<(u32,[f32;3])>)->Option<ScheduledEvent> {
+    let stamp=stamp(ctx,a,b);
     let pair = LedgePair::from_meshes([a.id, b.id], [Some(hull), Some(surface)]);
-    let mut queues=world.poly_queue.lock().unwrap();
-    let queue = queues.entry(pair)
-        .or_insert_with(|| Queue::new(LedgeLifecycle::Surface(Default::default())));
+    let QueryCaches { poly_queue, poly_features, poly_serial, .. } = caches;
+    let queue = poly_queue.get_or_insert_with(pair, || Queue::new(LedgeLifecycle::Surface(Default::default())));
     let LedgeLifecycle::Surface(lifecycle) = &mut queue.lifecycle else { unreachable!() };
-    let revival = world.broadphase.pair_revived_at(a.id, b.id);
+    let revival = ctx.broadphase.pair_revived_at(a.id, b.id);
     if revival.is_some() && queue.revival != revival {
         queue.revival = revival;
         queue.stamp = None;
@@ -1179,25 +1471,24 @@ pub(super) fn sweep(world:&PhysicsWorld,a:&Body,hull:&CollisionMesh,b:&Body,surf
     if queue.stamp.as_ref() != Some(&stamp) {
         queue.stamp=Some(stamp);
         queue.rechecks.clear();
-        queue.events=predictions(world,a,hull,b,surface,lifecycle,false,None,rescues).into_iter().map(|event|(world.clock.last_psi_seconds+f64::from(event.queued),event)).collect();
+        queue.events=predictions(ctx,poly_features,poly_serial,a,hull,b,surface,lifecycle,false,None,rescues).into_iter().map(|event|(ctx.last_psi_seconds+f64::from(event.queued),event)).collect();
     }else {
         for (feature, short_delay) in std::mem::take(&mut queue.rechecks) {
             queue.events.retain(|(_,event)|event.key.feature!=feature);
-            queue.events.extend(predictions(world,a,hull,b,surface,lifecycle,short_delay,Some(feature),rescues).into_iter().map(|event|(world.clock.last_psi_seconds+f64::from(event.queued),event)));
+            queue.events.extend(predictions(ctx,poly_features,poly_serial,a,hull,b,surface,lifecycle,short_delay,Some(feature),rescues).into_iter().map(|event|(ctx.last_psi_seconds+f64::from(event.queued),event)));
         }
     }
-    surface_event_in_window(queue, world.clock.time_seconds, limit)
+    surface_event_in_window(queue, ctx.time_seconds, limit)
 }
 
 pub(super) fn cached_surface_event(
-    world: &PhysicsWorld, hull: &Body, surface: &Body, pair: LedgePair, limit: f64,
+    ctx: QueryContext<'_>, poly_queue: &PolyQueueMap, hull: &Body, surface: &Body, pair: LedgePair, limit: f64,
 ) -> Option<Option<ScheduledEvent>> {
-    let queues = world.poly_queue.lock().unwrap();
-    let queue = queues.get(&pair)?;
-    let revival = world.broadphase.pair_revived_at(hull.id, surface.id);
+    let queue = poly_queue.get(&pair)?;
+    let revival = ctx.broadphase.pair_revived_at(hull.id, surface.id);
     (queue.rechecks.is_empty() && (revival.is_none() || queue.revival == revival)
-        && queue.stamp.as_ref() == Some(&stamp(world, hull, surface)))
-        .then(|| surface_event_in_window(queue, world.clock.time_seconds, limit))
+        && queue.stamp.as_ref() == Some(&stamp(ctx, hull, surface)))
+        .then(|| surface_event_in_window(queue, ctx.time_seconds, limit))
 }
 
 fn surface_event_in_window(queue: &Queue, now: f64, limit: f64) -> Option<ScheduledEvent> {
@@ -1218,22 +1509,22 @@ fn surface_event_in_window(queue: &Queue, now: f64, limit: f64) -> Option<Schedu
     }
     best
 }
-fn predictions(world:&PhysicsWorld,a:&Body,hull:&CollisionMesh,b:&Body,surface:&CollisionMesh,lifecycle:&mut super::mindist::Lifecycle,small_delay:bool,only:Option<u64>,rescues:&mut Vec<(u32,[f32;3])>)->Vec<ScheduledEvent> {
-    let start=world.clock.time_seconds;
+fn predictions(ctx:QueryContext<'_>,poly_features:&mut PolyFeatureMap,poly_serial:&mut u64,a:&Body,hull:&CollisionMesh,b:&Body,surface:&CollisionMesh,lifecycle:&mut super::mindist::Lifecycle,small_delay:bool,only:Option<u64>,rescues:&mut Vec<(u32,[f32;3])>)->Vec<ScheduledEvent> {
+    let start=ctx.time_seconds;
     let sa=a.collision_speeds();let sb=b.collision_speeds();
     let speed=store_double(wide_add(wide_add(load(f64::from(sb.0)), load(f64::from(sa.0))), wide_add(load(f64::from(sa.2)), load(f64::from(sb.2)))));
     if speed<=0. {return vec![];}
     let mut events=Vec::new();
     let pair = LedgePair::from_meshes([a.id, b.id], [Some(hull), Some(surface)]);
-    for (triangle,features,priority) in lifecycle.update(world,a,hull,b,surface,only,rescues) {
+    for (triangle,features,priority) in lifecycle.update(ctx,poly_features,poly_serial,a,hull,b,surface,only,rescues) {
         let reverse=Triangle {vertices:[triangle.vertices[1],triangle.vertices[0],triangle.vertices[2]],feature:triangle.feature};
         let feature_topologies = || {
             let key = (pair, triangle.feature);
-            let [a, b] = world.poly_features.lock().unwrap()[&key].handles;
+            let [a, b] = poly_features[&key].handles;
             let terminal = TopologyView::terminal(&triangle, surface.terminal_geometry(&triangle));
             [(hull.topology(), a.edge), (terminal, b.edge)]
         };
-        if let Some(event) = predict_one(world, pair, [a, b], [hull.triangles(), &[triangle, reverse]],
+        if let Some(event) = predict_one(ctx, pair, [a, b], [hull.triangles(), &[triangle, reverse]],
             features, triangle.feature, priority, small_delay, feature_topologies) {
             events.push(event);
         }
@@ -1241,12 +1532,12 @@ fn predictions(world:&PhysicsWorld,a:&Body,hull:&CollisionMesh,b:&Body,surface:&
     // Bulk updates visit the exact mindist list from newest to oldest.
     events.sort_by_key(|event| std::cmp::Reverse(event.priority));
     if super::trace::settings().collision.is_some_and(|t|start>=t&&start<t+0.02) {
-        eprintln!("POLY_QUEUE now={start} a={} b={} speeds={sa:?},{sb:?} deviations={},{} radii={},{} events={:?}",a.id,b.id,a.surface_deviation,b.surface_deviation,a.radius(),b.radius(),events.iter().map(|e|(e.key.feature,surface.ledge_ranks()[&(e.key.feature as u32)],e.priority,world.clock.last_psi_seconds+f64::from(e.queued))).collect::<Vec<_>>());
+        eprintln!("POLY_QUEUE now={start} a={} b={} speeds={sa:?},{sb:?} deviations={},{} radii={},{} events={:?}",a.id,b.id,a.surface_deviation,b.surface_deviation,a.radius(),b.radius(),events.iter().map(|e|(e.key.feature,surface.ledge_ranks()[&(e.key.feature as u32)],e.priority,ctx.last_psi_seconds+f64::from(e.queued))).collect::<Vec<_>>());
     }
     events
 }
 fn predict_one<'a>(
-    world: &PhysicsWorld,
+    ctx: QueryContext<'_>,
     pair: LedgePair,
     [a, b]: [&Body; 2],
     [faces_a, faces_b]: [&[Triangle]; 2],
@@ -1256,13 +1547,13 @@ fn predict_one<'a>(
     small_delay: bool,
     feature_topologies: impl FnOnce() -> [(TopologyView<'a>, usize); 2],
 ) -> Option<ScheduledEvent> {
-    let start=world.clock.time_seconds;let limit=world.clock.last_psi_seconds+world.psi-start;
-    let small_delay = small_delay || start == world.clock.last_psi_seconds;
+    let start=ctx.time_seconds;let limit=ctx.last_psi_seconds+ctx.psi-start;
+    let small_delay = small_delay || start == ctx.last_psi_seconds;
     let sa=a.collision_speeds();let sb=b.collision_speeds();
     let speed=store_double(wide_add(wide_add(load(f64::from(sb.0)), load(f64::from(sa.0))), wide_add(load(f64::from(sa.2)), load(f64::from(sb.2)))));
     if speed<=0. {return None;}
         let length=f64::from(features.distance as f32);
-        let end=world.clock.last_psi_seconds+world.psi;
+        let end=ctx.last_psi_seconds+ctx.psi;
         let normal=features.plane.unwrap_or_else(||unit(sub(features.points[0],features.points[1])).map(|v|f64::from(v as f32)));
         let projected=projected_speed(a,b,normal,sa,sb);
         // update_exact_mindist_events admits the pair before constructing
@@ -1361,7 +1652,7 @@ fn predict_one<'a>(
                 selected = Some((time, false));
             }
         }
-        if let Some(time) = point_edge_sector(world, a, faces_a, b, faces_b, &features, selected.map_or(end, |v| v.0), speed) {
+        if let Some(time) = point_edge_sector(ctx, a, faces_a, b, faces_b, &features, selected.map_or(end, |v| v.0), speed) {
             selected = Some((time, false));
         }
         if let Some(time)=edge_pair.as_ref().and_then(|pair| edge_sector(
@@ -1378,8 +1669,8 @@ fn predict_one<'a>(
             let gap=wide_sub(load(length), load(f64::from(0.001_f32)));
             let delay=if gap>=load(1e-12) {
                 let factor=if small {0.1_f32}else{1.};let epsilon=if small {1e-7_f32}else{1e-4_f32};
-                wide_add(mul(load(f64::from(factor)), gap)/load(speed), mul(load(f64::from(epsilon)), load(world.psi)))
-            }else {mul(load(f64::from(if small {1e-5_f32}else{1e-3_f32})), load(world.psi))};
+                wide_add(mul(load(f64::from(factor)), gap)/load(speed), mul(load(f64::from(epsilon)), load(ctx.psi)))
+            }else {mul(load(f64::from(if small {1e-5_f32}else{1e-3_f32})), load(ctx.psi))};
             *time=store_double(wide_add(load(start), delay));
         }}
         if super::trace::settings().collision.is_some_and(|t|start>=t&&start<t+0.002) {
@@ -1390,8 +1681,8 @@ fn predict_one<'a>(
             if elapsed>0. && elapsed<=limit {
                 return Some(ScheduledEvent {
                     poly_query:Some((pair,feature)),
-                    elapsed,queued:((start+elapsed)-world.clock.last_psi_seconds) as f32,
-                    updated:world.clock.time_seconds,priority,
+                    elapsed,queued:((start+elapsed)-ctx.last_psi_seconds) as f32,
+                    updated:ctx.time_seconds,priority,
                     collision:is_collision,key:ContactKey {a:a.id.min(b.id),b:a.id.max(b.id),feature:u64::from(feature),region:ContactRegion::Face},
                 });
             }
@@ -1622,7 +1913,7 @@ fn incident_vertices(point: V, faces: &[Triangle]) -> Vec<V> {
 }
 
 fn point_edge_sector(
-    world: &PhysicsWorld,
+    ctx: QueryContext<'_>,
     a: &Body,
     faces_a: &[Triangle],
     b: &Body,
@@ -1636,7 +1927,7 @@ fn point_edge_sector(
         (Feature::Edge(edge), Feature::Point(point)) => (b, faces_b, point, a, faces_a, edge),
         _ => return None,
     };
-    let start = world.clock.time_seconds;
+    let start = ctx.time_seconds;
     let poses = |time, cached| {
         if cached {
             (point_body.object_pose(time), edge_body.object_pose(time))

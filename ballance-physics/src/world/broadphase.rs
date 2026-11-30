@@ -30,11 +30,13 @@ pub(super) struct Broadphase {
     neighbors: BTreeMap<u32, BTreeSet<u32>>,
     spheres: BTreeSet<u32>,
     active_pairs: Vec<(u32, u32)>,
+    active_pairs_gen: u64,
     pairs_changed: bool,
     hull_events: AtomicBool,
     pending_enable: BTreeSet<u32>,
     revivals: Vec<u32>,
     removed_overlaps: Vec<(u32, u32)>,
+    clock_updates: Vec<u32>,
 }
 #[derive(Clone)]
 struct Pair {
@@ -129,6 +131,7 @@ impl Broadphase {
         if self.active_pairs != source.active_pairs {
             self.active_pairs.clone_from(&source.active_pairs);
         }
+        self.active_pairs_gen = source.active_pairs_gen;
         self.pairs_changed = source.pairs_changed;
         *self.hull_events.get_mut() = source.hull_events.load(Ordering::Relaxed);
         if !self.pending_enable.is_empty() || !source.pending_enable.is_empty() {
@@ -140,6 +143,7 @@ impl Broadphase {
         if !self.removed_overlaps.is_empty() || !source.removed_overlaps.is_empty() {
             self.removed_overlaps.clone_from(&source.removed_overlaps);
         }
+        self.clock_updates.clear();
     }
 
     pub fn pairs(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
@@ -147,6 +151,12 @@ impl Broadphase {
     }
     pub fn active_pairs(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
         self.active_pairs.iter().copied()
+    }
+    pub fn active_pairs_gen(&self) -> u64 {
+        self.active_pairs_gen
+    }
+    pub fn drain_clock_updates(&mut self) -> std::vec::Drain<'_, u32> {
+        self.clock_updates.drain(..)
     }
     pub fn neighbors(&self, id: u32) -> impl Iterator<Item = u32> + '_ {
         self.neighbors.get(&id).into_iter().flatten().copied()
@@ -284,6 +294,7 @@ impl Broadphase {
             );
             // The watcher scans before the new core publishes its first PSI
             // speeds (0x10038000).
+            self.clock_updates.push(id);
             let activation = (!b.fixed && !sleeping).then_some(now);
             self.recheck(id, bodies, psi, 0., activation);
         }
@@ -304,7 +315,11 @@ impl Broadphase {
             if b.sleeping && p.sleeping && p.stamp.is_some() && p.key >= p.clock.next() {
                 // A dormant manager has zero gradient. Keep its time anchor
                 // current for revival without rebuilding a stationary pose stamp.
+                let prev_next = p.clock.next().to_bits();
                 p.clock.advance(now, horizon, 0., 0.);
+                if p.clock.next().to_bits() != prev_next {
+                    self.clock_updates.push(id);
+                }
                 continue;
             }
             let current = stamp(b, now + horizon);
@@ -321,7 +336,11 @@ impl Broadphase {
                 let (center, _, surface, _) = b.collision_speeds();
                 (store_double(wide_add(load(f64::from(center)), load(f64::from(surface)))), center)
             };
+            let prev_next = p.clock.next().to_bits();
             p.clock.advance(now, horizon, speed, center_speed);
+            if p.clock.next().to_bits() != prev_next || mobility_changed {
+                self.clock_updates.push(id);
+            }
             // Freezing refreshes the overlap element too. It can remove a
             // dormant pair, so the next revival can create a new mindist.
             let overlap_due = p.key < p.clock.next();
@@ -341,18 +360,19 @@ impl Broadphase {
                 *p.hull_event.get_mut() = false;
             }
         }
-        if std::mem::take(&mut self.pairs_changed) {
+        if std::mem::take(&mut self.pairs_changed) || self.active_pairs_gen == 0 {
             self.active_pairs.clear();
             self.active_pairs.extend(self.pairs.keys().copied().filter(|&(a, b)| {
                 [a, b].into_iter().any(|id| !bodies[&id].fixed && !bodies[&id].sleeping)
             }));
+            self.active_pairs_gen = self.active_pairs_gen.wrapping_add(1).max(1);
         }
     }
     pub fn finish(&mut self, now: f64) {
         if !std::mem::take(self.hull_events.get_mut()) {
             return;
         }
-        for p in self.proxies.values_mut() {
+        for (&id, p) in &mut self.proxies {
             // calc_next_PSI_matrix registers the manager only when a hull
             // listener is due (0x1001e6d7). The commit checks it for reset
             // after delivering the due listeners (0x1001eb10).
@@ -360,6 +380,7 @@ impl Broadphase {
                 && let Some(delta) = p.clock.reset(now)
             {
                 p.key += delta;
+                self.clock_updates.push(id);
             }
         }
     }
@@ -453,11 +474,13 @@ impl Clone for Broadphase {
             neighbors: self.neighbors.clone(),
             spheres: self.spheres.clone(),
             active_pairs: self.active_pairs.clone(),
+            active_pairs_gen: self.active_pairs_gen,
             pairs_changed: self.pairs_changed,
             hull_events: AtomicBool::new(self.hull_events.load(Ordering::Relaxed)),
             pending_enable: self.pending_enable.clone(),
             revivals: self.revivals.clone(),
             removed_overlaps: self.removed_overlaps.clone(),
+            clock_updates: Vec::new(),
         }
     }
 }

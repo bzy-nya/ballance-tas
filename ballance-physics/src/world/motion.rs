@@ -35,7 +35,7 @@ impl Clone for ObjectPoseCache {
 
 pub(super) type CollisionSpeeds = (f32, f32, f32, [f32; 3]);
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CollisionSpeedInput {
     velocity: [u32; 3],
     delta: [u64; 3],
@@ -45,11 +45,11 @@ struct CollisionSpeedInput {
 }
 
 #[derive(Debug, Default)]
-struct CollisionSpeedCache(std::sync::Mutex<Option<(CollisionSpeedInput, CollisionSpeeds)>>);
+struct CollisionSpeedCache(Option<(CollisionSpeedInput, CollisionSpeeds)>);
 
 impl Clone for CollisionSpeedCache {
     fn clone(&self) -> Self {
-        Self::default()
+        Self(self.0)
     }
 }
 
@@ -126,7 +126,7 @@ impl Motion {
             self.object_cache.clock = Arc::clone(clock);
         }
         *self.object_cache.value.get_mut().unwrap() = *source.object_cache.value.lock().unwrap();
-        *self.collision_speeds.0.get_mut().unwrap() = None;
+        self.collision_speeds.0 = source.collision_speeds.0;
         *self.sampled_pose.0.get_mut().unwrap() = *source.sampled_pose.0.lock().unwrap();
         self.published_sample_time = source.published_sample_time;
     }
@@ -291,18 +291,15 @@ impl Body {
         }
         pose
     }
-    pub(super) fn collision_speeds(&self) -> CollisionSpeeds {
-        if self.fixed || self.sleeping {
-            return (0., 0., 0., [1., 0., 0.]);
-        }
-        use crate::numerics::{load_single, square_root, store_single};
+    #[inline]
+    fn collision_speed_input(&self) -> CollisionSpeedInput {
         let rotation = &self.motion.rotation;
         let [x, y, z, _] = rotation.collision_delta();
         // calc_next_PSI_matrix stores these speeds on the core, and
         // calc_psi_rotation_axis writes the axis and f32 omega at
         // 0x1001e979–0x1001ea01. Queries can share those results for the
         // same inputs, including after a mid-PSI transform or impulse.
-        let input = CollisionSpeedInput {
+        CollisionSpeedInput {
             velocity: self.velocity.map(f32::to_bits),
             delta: [x, y, z].map(f64::to_bits),
             // The DLL reads the rotation axis already stored on the core.
@@ -311,21 +308,40 @@ impl Body {
             basis_revision: rotation.cached_basis_revision(),
             inverse_duration: self.motion.inverse_duration.to_bits(),
             surface_deviation: self.surface_deviation.to_bits(),
-        };
-        let speeds = {
-            let mut cached = self.motion.collision_speeds.0.lock().unwrap();
-            if let Some((saved, speeds)) = cached.as_ref() && *saved == input {
-                *speeds
-            } else {
-                let v = self.velocity.map(load_single);
-                let squared = (mul(v[0], v[0]) + mul(v[1], v[1])) + mul(v[2], v[2]);
-                let current = store_single(square_root(squared));
-                let (omega, axis) = rotation.collision_axis(self.motion.inverse_duration);
-                let surface = store_single(mul(load_single(omega), load_single(self.surface_deviation)));
-                let speeds = (current, omega, surface, axis);
-                *cached = Some((input, speeds));
-                speeds
-            }
+        }
+    }
+    #[inline]
+    fn compute_collision_speeds(&self) -> CollisionSpeeds {
+        use crate::numerics::{load_single, square_root, store_single};
+        let v = self.velocity.map(load_single);
+        let squared = (mul(v[0], v[0]) + mul(v[1], v[1])) + mul(v[2], v[2]);
+        let current = store_single(square_root(squared));
+        let (omega, axis) = self.motion.rotation.collision_axis(self.motion.inverse_duration);
+        let surface = store_single(mul(load_single(omega), load_single(self.surface_deviation)));
+        (current, omega, surface, axis)
+    }
+    pub(super) fn refresh_collision_speeds(&mut self) {
+        if self.fixed || self.sleeping {
+            return;
+        }
+        let input = self.collision_speed_input();
+        if self.motion.collision_speeds.0.as_ref().is_some_and(|(saved, _)| *saved == input) {
+            return;
+        }
+        let speeds = self.compute_collision_speeds();
+        self.motion.collision_speeds.0 = Some((input, speeds));
+    }
+    pub(super) fn collision_speeds(&self) -> CollisionSpeeds {
+        if self.fixed || self.sleeping {
+            return (0., 0., 0., [1., 0., 0.]);
+        }
+        let input = self.collision_speed_input();
+        let speeds = if let Some((saved, speeds)) = self.motion.collision_speeds.0
+            && saved == input
+        {
+            speeds
+        } else {
+            self.compute_collision_speeds()
         };
         if super::trace::settings().ccd_samples==Some(self.id)
             &&super::trace::settings().collision.is_some_and(|t|self.motion.time>=t&&self.motion.time<t+0.002) {

@@ -34,6 +34,16 @@ impl SweepClock {
     }
 
     #[inline]
+    pub(super) fn from_query(ctx: super::QueryContext<'_>) -> Self {
+        Self {
+            time_seconds: ctx.time_seconds,
+            last_psi_seconds: ctx.last_psi_seconds,
+            psi: ctx.psi,
+            next_psi_nominal: ctx.next_psi_nominal,
+        }
+    }
+
+    #[inline]
     fn queued_time(self, time: f64) -> f64 {
         let psi = self.last_psi_seconds;
         psi + f64::from((time - psi) as f32)
@@ -187,11 +197,11 @@ pub(super) fn sphere_pair_query(a: &Body, b: &Body, radius: f32, time: f64) -> s
 }
 
 pub(super) fn sphere_event(
-    world: &PhysicsWorld, a: &Body, b: &Body, radius: f32,
+    clock: SweepClock, a: &Body, b: &Body, radius: f32,
     query: &super::polyhedron::Closest, short_retry: bool,
 ) -> Option<f64> {
-    let start = world.clock.time_seconds;
-    let end = world.next_psi_nominal;
+    let start = clock.time_seconds;
+    let end = clock.next_psi_nominal;
     let initial_delta = super::math::sub(query.points[1], query.points[0]);
     let direction = normalized(initial_delta, 4);
     let (sa, sb) = (a.collision_speeds(), b.collision_speeds());
@@ -210,7 +220,7 @@ pub(super) fn sphere_event(
     let mut event = collision_event(start, end, threshold, surface + radius * 0.5, speed, initial, &sample)?;
     if event - start < f64::from(1e-6_f32) {
         let worst = add(add(load_single(sa.0), load_single(sb.0)), add(load_single(sa.2), load_single(sb.2)));
-        event = collision_retry(start, world.psi, sub(load(query.distance), load(surface)), worst, short_retry);
+        event = collision_retry(start, clock.psi, sub(load(query.distance), load(surface)), worst, short_retry);
     }
     (event < end).then_some(event)
 }

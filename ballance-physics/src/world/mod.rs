@@ -39,8 +39,7 @@ use crate::DeltaTime;
 use crate::{Error, Result};
 use collision::CollisionMesh;
 use math::*;
-use rayon::prelude::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -74,6 +73,7 @@ impl Hasher for FxHasher {
 }
 
 pub(super) type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+pub(super) type FastSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
 
 thread_local! {
     static TRIANGLE_SCRATCH: std::cell::Cell<Vec<collision::Triangle>> = const { std::cell::Cell::new(Vec::new()) };
@@ -336,6 +336,7 @@ pub struct Body {
     query_stamp: Option<polyhedron::CoreStamp>,
     query_quiet: bool,
     query_revision: u64,
+    clock_revision: u64,
     pub position: V,
     pub orientation: [f64; 4],
     pub velocity: [f32; 3],
@@ -472,7 +473,7 @@ impl Body {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ContactRegion {
     Face,
     Edge(u8),
@@ -488,7 +489,7 @@ impl From<proximity::Feature> for ContactRegion {
         }
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ContactKey {
     pub a: u32,
     pub b: u32,
@@ -528,6 +529,171 @@ impl ScheduledEvent {
                         || (candidate.updated == best.updated && candidate.priority < best.priority)))
         }) {
             *best = Some(candidate);
+        }
+    }
+
+    fn consider_ordered(best: &mut Option<Self>, candidate: Self) {
+        if best.is_none_or(|best| {
+            candidate.queued < best.queued
+                || (candidate.queued == best.queued
+                    && (candidate.updated > best.updated
+                        || (candidate.updated == best.updated
+                            && (candidate.priority < best.priority
+                                || (candidate.priority == best.priority
+                                    && (candidate.key.a, candidate.key.b) < (best.key.a, best.key.b))))))
+        }) {
+            *best = Some(candidate);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct QueryContext<'a> {
+    time_seconds: f64,
+    last_psi_seconds: f64,
+    psi: f64,
+    next_psi_nominal: f64,
+    gravity: [f32; 3],
+    broadphase: &'a broadphase::Broadphase,
+}
+
+#[derive(Clone)]
+struct QueryCaches {
+    sphere_compounds: FastMap<(u32, u32), polyhedron::SphereCompound>,
+    convex_compounds: FastMap<(u32, u32), polyhedron::ConvexCompound>,
+    convex_walks: polyhedron::ConvexWalks,
+    poly_queue: polyhedron::PolyQueueMap,
+    invalid_convex: BTreeMap<polyhedron::LedgePair, u64>,
+    poly_features: polyhedron::PolyFeatureMap,
+    poly_serial: u64,
+}
+
+impl Default for QueryCaches {
+    fn default() -> Self {
+        Self {
+            sphere_compounds: FastMap::default(),
+            convex_compounds: FastMap::default(),
+            convex_walks: Default::default(),
+            poly_queue: Default::default(),
+            invalid_convex: BTreeMap::new(),
+            poly_features: Default::default(),
+            poly_serial: 1,
+        }
+    }
+}
+
+impl QueryCaches {
+    #[inline]
+    pub(super) fn next_serial(&mut self) -> u64 {
+        let serial = self.poly_serial;
+        self.poly_serial += 1;
+        serial
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct PairEventStamp {
+    last_psi: u64,
+    next_psi: u64,
+    revs: [u64; 2],
+    clock_revs: [u64; 2],
+    revival: Option<u64>,
+}
+
+struct CachedPairSlot {
+    aid: u32,
+    bid: u32,
+    is_compound: bool,
+    dirty: bool,
+    stamp: PairEventStamp,
+    computed_at: f64,
+    generation: u64,
+    event: Option<(f64, ScheduledEvent)>,
+}
+
+#[derive(Clone, Copy)]
+struct HeapEntry {
+    slot: usize,
+    pair: (u32, u32),
+    generation: u64,
+    abs_time: f64,
+    event: ScheduledEvent,
+}
+
+impl PartialEq for HeapEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+impl Eq for HeapEntry {}
+impl PartialOrd for HeapEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for HeapEntry {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other.event.queued.total_cmp(&self.event.queued)
+            .then_with(|| self.event.updated.total_cmp(&other.event.updated))
+            .then_with(|| other.event.priority.cmp(&self.event.priority))
+            .then_with(|| other.pair.cmp(&self.pair))
+            .then_with(|| other.generation.cmp(&self.generation))
+    }
+}
+
+#[derive(Default)]
+struct EventQueue {
+    active_pairs_gen: u64,
+    last_psi_bits: u64,
+    next_psi_bits: u64,
+    any_dirty: bool,
+    cached_pairs: Vec<CachedPairSlot>,
+    window_pairs: Vec<(u32, u32)>,
+    pair_to_slot: FastMap<(u32, u32), usize>,
+    heap: BinaryHeap<HeapEntry>,
+    next_generation: u64,
+}
+
+impl EventQueue {
+    pub(super) fn clear(&mut self) {
+        self.active_pairs_gen = 0;
+        self.last_psi_bits = 0;
+        self.next_psi_bits = 0;
+        self.any_dirty = false;
+        self.cached_pairs.clear();
+        self.window_pairs.clear();
+        self.pair_to_slot.clear();
+        self.heap.clear();
+    }
+
+    #[inline]
+    pub(super) fn mark_dirty(&mut self, a: u32, b: u32) {
+        let key = (a.min(b), a.max(b));
+        if let Some(&slot) = self.pair_to_slot.get(&key) {
+            self.cached_pairs[slot].dirty = true;
+            self.any_dirty = true;
+        }
+    }
+
+    #[inline]
+    fn alloc_generation(&mut self) -> u64 {
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        self.next_generation
+    }
+
+    fn compact_heap(&mut self) {
+        self.heap.clear();
+        for (slot_idx, slot) in self.cached_pairs.iter().enumerate() {
+            if let Some((abs_time, event)) = slot.event {
+                self.heap.push(HeapEntry {
+                    slot: slot_idx,
+                    pair: (slot.aid, slot.bid),
+                    generation: slot.generation,
+                    abs_time,
+                    event,
+                });
+            }
         }
     }
 }
@@ -742,7 +908,7 @@ pub struct PhysicsWorld {
     next_psi: f64,
     next_psi_nominal: f64,
     prepared_horizon: Option<(u64, u64)>,
-    queued_leaf_event: Option<ScheduledEvent>,
+    event_queue: EventQueue,
     time_factor: f32,
     checks: u16,
     next_body_serial: u64,
@@ -753,16 +919,10 @@ pub struct PhysicsWorld {
     fixed_states_valid: bool,
     fixed_query_stamps_dirty: bool,
     sphere_queries: FastMap<(u32, u32), proximity::Queries>,
-    sphere_compounds: std::sync::Mutex<FastMap<(u32, u32), polyhedron::SphereCompound>>,
-    convex_compounds: std::sync::Mutex<FastMap<(u32, u32), polyhedron::ConvexCompound>>,
-    convex_walks: std::sync::Mutex<polyhedron::ConvexWalks>,
     broadphase:broadphase::Broadphase,
     proximity_serial: u64,
-    poly_queue: std::sync::Mutex<FastMap<polyhedron::LedgePair, polyhedron::Queue>>,
-    invalid_convex: std::sync::Mutex<BTreeMap<polyhedron::LedgePair, u64>>,
     failed_convex_events: Vec<polyhedron::LedgePair>,
-    poly_features: std::sync::Mutex<FastMap<(polyhedron::LedgePair, u32), polyhedron::Tracked>>,
-    poly_serial:std::sync::atomic::AtomicU64,
+    caches: QueryCaches,
 }
 #[derive(Debug, Clone)]
 pub struct WorldConfig {
@@ -858,7 +1018,7 @@ impl PhysicsWorld {
             next_psi: 0.0,
             next_psi_nominal: 0.0,
             prepared_horizon: None,
-            queued_leaf_event: None,
+            event_queue: EventQueue::default(),
             time_factor,
             checks: 10,
             next_body_serial: 0,
@@ -869,17 +1029,22 @@ impl PhysicsWorld {
             fixed_states_valid: true,
             fixed_query_stamps_dirty: false,
             sphere_queries: FastMap::default(),
-            sphere_compounds: std::sync::Mutex::new(FastMap::default()),
-            convex_compounds: std::sync::Mutex::new(FastMap::default()),
-            convex_walks: Default::default(),
             broadphase:Default::default(),
             proximity_serial: 0,
-            poly_queue: std::sync::Mutex::new(FastMap::default()),
-            invalid_convex: Default::default(),
             failed_convex_events: Vec::new(),
-            poly_features: std::sync::Mutex::new(FastMap::default()),
-            poly_serial:std::sync::atomic::AtomicU64::new(1),
+            caches: QueryCaches::default(),
         })
+    }
+    #[inline]
+    fn query_context(&self) -> QueryContext<'_> {
+        QueryContext {
+            time_seconds: self.clock.time_seconds,
+            last_psi_seconds: self.clock.last_psi_seconds,
+            psi: self.psi,
+            next_psi_nominal: self.next_psi_nominal,
+            gravity: self.gravity,
+            broadphase: &self.broadphase,
+        }
     }
     /// Share the prepared inertia factors associated with the loaded resources.
     pub fn set_inertia_cache(&mut self, cache: Arc<InertiaCache>) {
@@ -1019,6 +1184,7 @@ impl PhysicsWorld {
                 query_stamp: None,
                 query_quiet: false,
                 query_revision: 0,
+                clock_revision: 0,
                 position: body.position,
                 orientation,
                 velocity: body.velocity,
@@ -1132,11 +1298,12 @@ impl PhysicsWorld {
                 self.broadphase.queue_enable(id);
             }
             self.sphere_queries.retain(|(a, b), _| *a != id && *b != id);
-            self.sphere_compounds.get_mut().unwrap().retain(|(a, b), _| *a != id && *b != id);
-            self.convex_compounds.get_mut().unwrap().retain(|(a, b), _| *a != id && *b != id);
-            self.poly_queue.get_mut().unwrap().retain(|pair, _| !pair.contains(id));
-            self.invalid_convex.get_mut().unwrap().retain(|pair, _| !pair.contains(id));
-            self.poly_features.get_mut().unwrap().retain(|(pair, _), _| !pair.contains(id));
+            self.caches.sphere_compounds.retain(|(a, b), _| *a != id && *b != id);
+            self.caches.convex_compounds.retain(|(a, b), _| *a != id && *b != id);
+            self.caches.poly_queue.retain_body_not(id);
+            self.caches.invalid_convex.retain(|pair, _| !pair.contains(id));
+            self.caches.poly_features.retain_body_not(id);
+            self.event_queue.clear();
         }
         b.center_offset = offset;
         b.position = position;
@@ -1185,12 +1352,13 @@ impl PhysicsWorld {
         self.pending_friction_disconnects.retain(|&(a, b)| a != id && b != id);
         self.transferred_friction_rows.retain(|&(a, b), _| a != id && b != id);
         self.sphere_queries.retain(|(a,b),_|*a!=id&&*b!=id);
-        self.sphere_compounds.get_mut().unwrap().retain(|(a, b), _| *a != id && *b != id);
-        self.convex_compounds.get_mut().unwrap().retain(|(a, b), _| *a != id && *b != id);
-        self.convex_walks.get_mut().unwrap().remove_body(id);
-        self.poly_queue.get_mut().unwrap().retain(|pair,_|!pair.contains(id));
-        self.invalid_convex.get_mut().unwrap().retain(|pair, _| !pair.contains(id));
-        self.poly_features.get_mut().unwrap().retain(|(pair,_),_|!pair.contains(id));
+        self.caches.sphere_compounds.retain(|(a, b), _| *a != id && *b != id);
+        self.caches.convex_compounds.retain(|(a, b), _| *a != id && *b != id);
+        self.caches.convex_walks.remove_body(id);
+        self.caches.poly_queue.retain_body_not(id);
+        self.caches.invalid_convex.retain(|pair, _| !pair.contains(id));
+        self.caches.poly_features.retain_body_not(id);
+        self.event_queue.clear();
         self.joints
             .retain(|_, j| j.anchors.a != id && j.anchors.b != id);
         self.springs
@@ -1565,6 +1733,11 @@ impl PhysicsWorld {
                 self.prepared_horizon = None;
             }
             self.broadphase.finish(self.clock.time_seconds);
+            for id in self.broadphase.drain_clock_updates() {
+                if let Some(body) = self.bodies.get_mut(&id) {
+                    body.clock_revision += 1;
+                }
+            }
             let elapsed = impact.map_or(available, |event| {
                 let elapsed = event.elapsed;
                 let absolute = self.clock.time_seconds + elapsed;
@@ -1890,28 +2063,28 @@ impl PhysicsWorld {
         }
         Ok(())
     }
-    #[cfg(test)]
-    fn first_event(&mut self, max_time: f64) -> Option<ScheduledEvent> {
-        self.first_event_in_window(max_time, false)
-    }
-    fn first_event_in_window(&mut self, max_time: f64, reuse_queue: bool) -> Option<ScheduledEvent> {
-        #[cfg(feature = "physics-profile")]
-        let _span = profiling::span(profiling::Component::FirstEvent);
-        let mut best = None::<ScheduledEvent>;
-        if !reuse_queue {
-            self.queued_leaf_event = None;
+    fn sync_event_queue(&mut self) {
+        let bp_gen = self.broadphase.active_pairs_gen();
+        let old_slots = std::mem::take(&mut self.event_queue.cached_pairs);
+        let mut new_slots = Vec::with_capacity(old_slots.len().max(16));
+        self.event_queue.window_pairs.clear();
+        self.event_queue.pair_to_slot.clear();
+
+        fn has_sphere(shape: &Shape) -> bool {
+            match shape {
+                Shape::Sphere(_) => true,
+                Shape::Compound(parts) => parts.iter().any(has_sphere),
+                _ => false,
+            }
         }
-        let mut rescues = Vec::new();
-        let mut aa = Vec::new();
-        let mut bb = Vec::new();
-        // The overlap delegators own the eligible object pairs. Their keys
-        // iterate in the same body-ID order as the previous nested scan.
+        let swept = |body: &Body| {
+            matches!(body.shape, Shape::Sphere(_) | Shape::Compound(_) | Shape::Convex(_))
+        };
+
+        let mut old_iter = old_slots.into_iter().peekable();
         for (aid, bid) in self.broadphase.active_pairs() {
             let a = &self.bodies[&aid];
             let b = &self.bodies[&bid];
-            let swept = |body: &Body| {
-                matches!(body.shape, Shape::Sphere(_) | Shape::Compound(_) | Shape::Convex(_))
-            };
             if !a.collision_enabled || !b.collision_enabled || !(swept(a) || swept(b)) {
                 continue;
             }
@@ -1921,115 +2094,397 @@ impl PhysicsWorld {
             if !a.group.is_empty() && a.group == b.group {
                 continue;
             }
-            if matches!(a.shape, Shape::Compound(_)) || matches!(b.shape, Shape::Compound(_)) {
-                aa.clear();
-                bb.clear();
-                a.shape.leaves(&mut aa);
-                b.shape.leaves(&mut bb);
-                let sphere_and_compound = match (&a.shape, &b.shape) {
-                    (Shape::Sphere(_), Shape::Compound(_)) => Some((a, b, &bb)),
-                    (Shape::Compound(_), Shape::Sphere(_)) => Some((b, a, &aa)),
+            let is_compound = matches!(a.shape, Shape::Compound(_)) || matches!(b.shape, Shape::Compound(_));
+            let is_bucket_a = if is_compound {
+                !has_sphere(&a.shape) && !has_sphere(&b.shape)
+            } else {
+                matches!(
+                    (&a.shape, &b.shape),
+                    (Shape::Sphere(_), Shape::Sphere(_))
+                        | (Shape::Convex(_), Shape::Convex(_) | Shape::TriangleMesh(_))
+                        | (Shape::TriangleMesh(_), Shape::Convex(_))
+                )
+            };
+            if !is_bucket_a {
+                self.event_queue.window_pairs.push((aid, bid));
+                continue;
+            }
+            let revival = self.broadphase.pair_revived_at(aid, bid).map(f64::to_bits);
+            while old_iter.peek().is_some_and(|s| (s.aid, s.bid) < (aid, bid)) {
+                old_iter.next();
+            }
+            let slot = if old_iter.peek().is_some_and(|s| (s.aid, s.bid) == (aid, bid) && s.is_compound == is_compound) {
+                let mut reused = old_iter.next().unwrap();
+                if reused.stamp.revival != revival {
+                    reused.dirty = true;
+                }
+                reused
+            } else {
+                CachedPairSlot {
+                    aid,
+                    bid,
+                    is_compound,
+                    dirty: true,
+                    stamp: PairEventStamp { revival, ..Default::default() },
+                    computed_at: f64::NEG_INFINITY,
+                    generation: 0,
+                    event: None,
+                }
+            };
+            if slot.dirty {
+                self.event_queue.any_dirty = true;
+            }
+            let slot_idx = new_slots.len();
+            self.event_queue.pair_to_slot.insert((aid, bid), slot_idx);
+            new_slots.push(slot);
+        }
+        self.event_queue.cached_pairs = new_slots;
+        self.event_queue.active_pairs_gen = bp_gen;
+        self.event_queue.compact_heap();
+    }
+
+    fn evaluate_bucket_a_pair<'s>(
+        ctx: QueryContext<'_>,
+        caches: &mut QueryCaches,
+        a: &'s Body,
+        b: &'s Body,
+        is_compound: bool,
+        aa: &mut Vec<&'s Shape>,
+        bb: &mut Vec<&'s Shape>,
+        rescues: &mut Vec<(u32, [f32; 3])>,
+    ) -> Option<ScheduledEvent> {
+        if !is_compound {
+            return match (&a.shape, &b.shape) {
+                (Shape::Sphere(ra), Shape::Sphere(rb)) => {
+                    polyhedron::sweep_spheres(ctx, caches, a, b, *ra as f32 + *rb as f32, f64::INFINITY)
+                }
+                (Shape::Convex(hull), Shape::TriangleMesh(surface)) => {
+                    polyhedron::sweep(ctx, caches, a, hull, b, surface, f64::INFINITY, rescues)
+                }
+                (Shape::TriangleMesh(surface), Shape::Convex(hull)) => {
+                    polyhedron::sweep(ctx, caches, b, hull, a, surface, f64::INFINITY, rescues)
+                }
+                (Shape::Convex(hull_a), Shape::Convex(hull_b)) => {
+                    polyhedron::sweep_convex(ctx, caches, a, hull_a, b, hull_b, f64::INFINITY)
+                }
+                _ => None,
+            };
+        }
+        aa.clear();
+        bb.clear();
+        a.shape.leaves(aa);
+        b.shape.leaves(bb);
+        let stride = aa
+            .iter()
+            .chain(bb.iter())
+            .map(|s| match s {
+                Shape::TriangleMesh(m) | Shape::Convex(m) => m.triangle_count() as u64 + 1,
+                _ => 1,
+            })
+            .max()
+            .unwrap_or(1);
+        let convex_pair = aa.iter().chain(bb.iter()).all(|leaf| matches!(leaf, Shape::Convex(_)));
+        if convex_pair {
+            let watcher = caches.convex_compounds.entry((a.id, b.id)).or_default();
+            watcher.update(
+                ctx,
+                &mut caches.poly_queue,
+                &mut caches.poly_features,
+                &mut caches.invalid_convex,
+                a,
+                b,
+                [aa.as_slice(), bb.as_slice()],
+            );
+        }
+        let ledge_index = |body: &Body, slot: usize| {
+            if convex_pair && !body.convex_ledge_order.is_empty() {
+                body.convex_ledge_order[body.convex_ledge_order.len() - 1 - slot]
+            } else {
+                slot
+            }
+        };
+        let mut pair_best = None;
+        for i in (0..aa.len()).map(|i| ledge_index(a, i)) {
+            for j in (0..bb.len()).map(|j| ledge_index(b, j)) {
+                if convex_pair {
+                    let pair = polyhedron::LedgePair::from_leaves([a.id, b.id], [aa[i], bb[j]]);
+                    if !caches.convex_compounds[&(a.id, b.id)].pairs.contains(&pair) {
+                        continue;
+                    }
+                    if let Some(cached) = polyhedron::cached_terminal_event(ctx, &caches.poly_queue, a, b, pair, f64::INFINITY) {
+                        if let Some(mut event) = cached {
+                            event.key.feature += (i * bb.len() + j) as u64 * stride;
+                            ScheduledEvent::consider(&mut pair_best, event);
+                        }
+                        continue;
+                    }
+                } else {
+                    let oriented = match (aa[i], bb[j]) {
+                        (Shape::Convex(_), Shape::TriangleMesh(_)) => Some((a, b, [aa[i], bb[j]])),
+                        (Shape::TriangleMesh(_), Shape::Convex(_)) => Some((b, a, [bb[j], aa[i]])),
+                        _ => None,
+                    };
+                    if let Some((hull, mesh, leaves)) = oriented {
+                        let pair = polyhedron::LedgePair::from_leaves([hull.id, mesh.id], leaves);
+                        if let Some(cached) = polyhedron::cached_surface_event(ctx, &caches.poly_queue, hull, mesh, pair, f64::INFINITY) {
+                            if let Some(mut event) = cached {
+                                event.key.feature += (i * bb.len() + j) as u64 * stride;
+                                ScheduledEvent::consider(&mut pair_best, event);
+                            }
+                            continue;
+                        }
+                    }
+                }
+                let candidate = match (aa[i], bb[j]) {
+                    (Shape::Convex(hull), Shape::TriangleMesh(surface)) => {
+                        polyhedron::sweep(ctx, caches, a, hull, b, surface, f64::INFINITY, rescues)
+                    }
+                    (Shape::TriangleMesh(surface), Shape::Convex(hull)) => {
+                        polyhedron::sweep(ctx, caches, b, hull, a, surface, f64::INFINITY, rescues)
+                    }
+                    (Shape::Convex(hull_a), Shape::Convex(hull_b)) => {
+                        polyhedron::sweep_convex(ctx, caches, a, hull_a, b, hull_b, f64::INFINITY)
+                    }
                     _ => None,
                 };
-                if let Some((sphere, compound, leaves)) = sphere_and_compound {
-                    self.sphere_compounds.lock().unwrap()
-                        .entry((sphere.id, compound.id))
-                        .or_default()
-                        .update(self, sphere, compound, leaves);
+                if let Some(mut candidate) = candidate {
+                    candidate.key.feature += (i * bb.len() + j) as u64 * stride;
+                    ScheduledEvent::consider(&mut pair_best, candidate);
                 }
-                let stride = aa
-                    .iter()
-                    .chain(&bb)
-                    .map(|s| match s {
-                        Shape::TriangleMesh(m) | Shape::Convex(m) => {
-                            m.triangle_count() as u64 + 1
-                        }
-                        _ => 1,
-                    })
-                    .max()
-                    .unwrap_or(1);
-                let convex_pair = aa.iter().chain(&bb).all(|leaf| matches!(leaf, Shape::Convex(_)));
-                let mut watchers;
-                let admitted = if convex_pair {
-                    watchers = self.convex_compounds.lock().unwrap();
-                    Some(watchers
-                        .entry((a.id, b.id))
-                        .or_default()
-                        .update(self, a, b, [&aa, &bb]))
-                } else {
-                    None
+            }
+        }
+        pair_best
+    }
+
+    #[cfg(test)]
+    fn first_event(&mut self, max_time: f64) -> Option<ScheduledEvent> {
+        self.first_event_in_window(max_time, false)
+    }
+    fn first_event_in_window(&mut self, max_time: f64, reuse_queue: bool) -> Option<ScheduledEvent> {
+        #[cfg(feature = "physics-profile")]
+        let _span = profiling::span(profiling::Component::FirstEvent);
+        let mut best = None::<ScheduledEvent>;
+        let now = self.clock.time_seconds;
+        let last_psi = self.clock.last_psi_seconds;
+        let last_psi_bits = last_psi.to_bits();
+        let next_psi_bits = self.next_psi_nominal.to_bits();
+        let bp_gen = self.broadphase.active_pairs_gen();
+
+        let mut rescues = Vec::new();
+        let mut aa = Vec::new();
+        let mut bb = Vec::new();
+
+        let fast_reuse = reuse_queue
+            && self.event_queue.active_pairs_gen == bp_gen
+            && !self.event_queue.any_dirty
+            && self.event_queue.last_psi_bits == last_psi_bits
+            && self.event_queue.next_psi_bits == next_psi_bits;
+
+        if !fast_reuse {
+            if self.event_queue.active_pairs_gen != bp_gen {
+                self.sync_event_queue();
+            }
+            let ctx = QueryContext {
+                time_seconds: now,
+                last_psi_seconds: last_psi,
+                psi: self.psi,
+                next_psi_nominal: self.next_psi_nominal,
+                gravity: self.gravity,
+                broadphase: &self.broadphase,
+            };
+            let bodies = &self.bodies;
+            let caches = &mut self.caches;
+            let eq = &mut self.event_queue;
+            for slot_idx in 0..eq.cached_pairs.len() {
+                let (aid, bid, is_compound) = {
+                    let slot = &eq.cached_pairs[slot_idx];
+                    (slot.aid, slot.bid, slot.is_compound)
                 };
-                // create_exact_mindists (ivp_mindist.cxx, 0x10016650)
-                // visits the compact-surface traversal in reverse. The
-                // ledge index used by the contact key stays stable. Only
-                // construct leaf query inputs for pairs in the watcher mask.
-                let ledge_index = |body: &Body, slot: usize| {
-                    if convex_pair && !body.convex_ledge_order.is_empty() {
-                        body.convex_ledge_order[body.convex_ledge_order.len() - 1 - slot]
-                    } else {
-                        slot
+                let a = &bodies[&aid];
+                let b = &bodies[&bid];
+                if !a.collision_enabled
+                    || !b.collision_enabled
+                    || ((a.fixed || a.sleeping) && (b.fixed || b.sleeping))
+                {
+                    if eq.cached_pairs[slot_idx].event.is_some() {
+                        eq.next_generation = eq.next_generation.wrapping_add(1).max(1);
+                        let generation = eq.next_generation;
+                        let slot = &mut eq.cached_pairs[slot_idx];
+                        slot.event = None;
+                        slot.generation = generation;
                     }
+                    continue;
+                }
+                let is_clean = {
+                    let slot = &eq.cached_pairs[slot_idx];
+                    !slot.dirty
+                        && slot.stamp.last_psi == last_psi_bits
+                        && slot.stamp.next_psi == next_psi_bits
+                        && slot.stamp.revs == [a.query_revision, b.query_revision]
+                        && slot.stamp.clock_revs == [a.clock_revision, b.clock_revision]
+                        && now >= slot.computed_at
+                        && slot.event.is_none_or(|(abs_time, _)| abs_time >= now)
                 };
-                for i in (0..aa.len()).map(|i| ledge_index(a, i)) {
-                    for j in (0..bb.len()).map(|j| ledge_index(b, j)) {
-                        if let Some(admitted) = admitted {
-                            let pair = polyhedron::LedgePair::from_leaves([a.id, b.id], [aa[i], bb[j]]);
-                            if !admitted.contains(&pair) {
-                                continue;
-                            }
-                            if let Some(cached) = polyhedron::cached_terminal_event(self, a, b, pair, max_time) {
-                                if let Some(mut event) = cached {
-                                    event.key.feature += (i * bb.len() + j) as u64 * stride;
-                                    ScheduledEvent::consider(&mut best, event);
-                                }
-                                continue;
-                            }
-                        }
-                        if !convex_pair {
-                            let oriented = match (aa[i], bb[j]) {
-                                (Shape::Convex(_), Shape::TriangleMesh(_)) => Some((a, b, [aa[i], bb[j]])),
-                                (Shape::TriangleMesh(_), Shape::Convex(_)) => Some((b, a, [bb[j], aa[i]])),
-                                _ => None,
-                            };
-                            if let Some((hull, mesh, leaves)) = oriented {
-                                let pair = polyhedron::LedgePair::from_leaves([hull.id, mesh.id], leaves);
-                                if let Some(cached) = polyhedron::cached_surface_event(self, hull, mesh, pair, max_time) {
-                                    if let Some(mut event) = cached {
-                                        event.key.feature += (i * bb.len() + j) as u64 * stride;
-                                        ScheduledEvent::consider(&mut best, event);
-                                    }
-                                    continue;
-                                }
-                            }
-                        }
-                        if let Some(mut candidate) = self.leaf_event(a, aa[i], b, bb[j], max_time, &mut rescues) {
-                            candidate.key.feature += (i * bb.len() + j) as u64 * stride;
-                            ScheduledEvent::consider(&mut best, candidate);
-                        }
-                    }
+                if is_clean {
+                    continue;
+                }
+                let event = Self::evaluate_bucket_a_pair(
+                    ctx, caches, a, b, is_compound, &mut aa, &mut bb, &mut rescues,
+                );
+                let revival = ctx.broadphase.pair_revived_at(aid, bid).map(f64::to_bits);
+                eq.next_generation = eq.next_generation.wrapping_add(1).max(1);
+                let generation = eq.next_generation;
+                let entry_event = event.map(|e| (last_psi + f64::from(e.queued), e));
+                let slot = &mut eq.cached_pairs[slot_idx];
+                slot.stamp = PairEventStamp {
+                    last_psi: last_psi_bits,
+                    next_psi: next_psi_bits,
+                    revs: [a.query_revision, b.query_revision],
+                    clock_revs: [a.clock_revision, b.clock_revision],
+                    revival,
+                };
+                slot.computed_at = now;
+                slot.dirty = false;
+                slot.generation = generation;
+                slot.event = entry_event;
+                if let Some((abs_time, e)) = entry_event {
+                    eq.heap.push(HeapEntry {
+                        slot: slot_idx,
+                        pair: (aid, bid),
+                        generation,
+                        abs_time,
+                        event: e,
+                    });
+                }
+            }
+            eq.any_dirty = false;
+            eq.last_psi_bits = last_psi_bits;
+            eq.next_psi_bits = next_psi_bits;
+            if eq.heap.len() > eq.cached_pairs.len() * 4 + 64 {
+                eq.compact_heap();
+            }
+        }
+
+        // Peek min-heap for best Bucket A event in [now, now + max_time].
+        loop {
+            let Some(&top) = self.event_queue.heap.peek() else {
+                break;
+            };
+            let valid = self.event_queue.cached_pairs.get(top.slot)
+                .is_some_and(|s| s.generation == top.generation);
+            if !valid {
+                self.event_queue.heap.pop();
+                continue;
+            }
+            if top.abs_time < now {
+                self.event_queue.heap.pop();
+                let ctx = QueryContext {
+                    time_seconds: now,
+                    last_psi_seconds: last_psi,
+                    psi: self.psi,
+                    next_psi_nominal: self.next_psi_nominal,
+                    gravity: self.gravity,
+                    broadphase: &self.broadphase,
+                };
+                let (aid, bid, is_compound) = {
+                    let s = &self.event_queue.cached_pairs[top.slot];
+                    (s.aid, s.bid, s.is_compound)
+                };
+                let a = &self.bodies[&aid];
+                let b = &self.bodies[&bid];
+                let event = Self::evaluate_bucket_a_pair(
+                    ctx, &mut self.caches, a, b, is_compound, &mut aa, &mut bb, &mut rescues,
+                );
+                let generation = self.event_queue.alloc_generation();
+                let entry_event = event.map(|e| (last_psi + f64::from(e.queued), e));
+                let slot = &mut self.event_queue.cached_pairs[top.slot];
+                slot.computed_at = now;
+                slot.dirty = false;
+                slot.generation = generation;
+                slot.event = entry_event;
+                if let Some((abs_time, e)) = entry_event {
+                    self.event_queue.heap.push(HeapEntry {
+                        slot: top.slot,
+                        pair: (aid, bid),
+                        generation,
+                        abs_time,
+                        event: e,
+                    });
                 }
                 continue;
             }
-            // Terminal and polygon/surface queries enqueue absolute events for
-            // the entire PSI. Input boundaries change only their elapsed time.
-            // Replay the winner at its original position to preserve equal-time
-            // priority against window-dependent sphere/mesh and compound queries.
-            let terminal = matches!((&a.shape, &b.shape),
-                (Shape::Sphere(_), Shape::Sphere(_)) |
-                (Shape::Convex(_), Shape::Convex(_) | Shape::TriangleMesh(_)) |
-                (Shape::TriangleMesh(_), Shape::Convex(_)));
-            let candidate = if terminal && reuse_queue {
-                self.queued_leaf_event.filter(|e| (e.key.a, e.key.b) == (aid, bid)).map(|mut e| {
-                    e.elapsed = (self.clock.last_psi_seconds + f64::from(e.queued)) - self.clock.time_seconds;
-                    e
-                })
-            } else if terminal {
-                let candidate = self.leaf_event(a, &a.shape, b, &b.shape, f64::INFINITY, &mut rescues);
-                if let Some(event) = candidate {
-                    ScheduledEvent::consider(&mut self.queued_leaf_event, event);
+            let elapsed = top.abs_time - now;
+            if elapsed <= max_time {
+                let mut event = top.event;
+                event.elapsed = elapsed;
+                ScheduledEvent::consider_ordered(&mut best, event);
+            }
+            break;
+        }
+
+        // Evaluate Bucket B (window-dependent sphere-mesh / sphere-convex / sphere-compound pairs).
+        let window_count = self.event_queue.window_pairs.len();
+        for idx in 0..window_count {
+            let (aid, bid) = self.event_queue.window_pairs[idx];
+            let a = &self.bodies[&aid];
+            let b = &self.bodies[&bid];
+            if !a.collision_enabled
+                || !b.collision_enabled
+                || ((a.fixed || a.sleeping) && (b.fixed || b.sleeping))
+            {
+                continue;
+            }
+            if matches!(a.shape, Shape::Compound(_)) || matches!(b.shape, Shape::Compound(_)) {
+                let mut caches = std::mem::take(&mut self.caches);
+                {
+                    let a = &self.bodies[&aid];
+                    let b = &self.bodies[&bid];
+                    aa.clear();
+                    bb.clear();
+                    a.shape.leaves(&mut aa);
+                    b.shape.leaves(&mut bb);
+                    let ctx = self.query_context();
+                    let sphere_and_compound = match (&a.shape, &b.shape) {
+                        (Shape::Sphere(_), Shape::Compound(_)) => Some((a, b, &bb)),
+                        (Shape::Compound(_), Shape::Sphere(_)) => Some((b, a, &aa)),
+                        _ => None,
+                    };
+                    if let Some((sphere, compound, leaves)) = sphere_and_compound {
+                        caches.sphere_compounds
+                            .entry((sphere.id, compound.id))
+                            .or_default()
+                            .update(ctx, &mut caches.poly_serial, sphere, compound, leaves);
+                    }
+                    let stride = aa
+                        .iter()
+                        .chain(&bb)
+                        .map(|s| match s {
+                            Shape::TriangleMesh(m) | Shape::Convex(m) => {
+                                m.triangle_count() as u64 + 1
+                            }
+                            _ => 1,
+                        })
+                        .max()
+                        .unwrap_or(1);
+                    let mut pair_best = None;
+                    for i in 0..aa.len() {
+                        for j in 0..bb.len() {
+                            if let Some(mut candidate) = self.leaf_event(
+                                &mut caches, a, aa[i], b, bb[j], max_time, &mut rescues,
+                            ) {
+                                candidate.key.feature += (i * bb.len() + j) as u64 * stride;
+                                ScheduledEvent::consider(&mut pair_best, candidate);
+                            }
+                        }
+                    }
+                    if let Some(candidate) = pair_best {
+                        ScheduledEvent::consider_ordered(&mut best, candidate);
+                    }
                 }
-                candidate
-            } else if matches!((&a.shape, &b.shape), (Shape::Sphere(_), Shape::TriangleMesh(_)))
+                self.caches = caches;
+                continue;
+            }
+            let candidate = if matches!((&a.shape, &b.shape), (Shape::Sphere(_), Shape::TriangleMesh(_)))
                 && b.fixed
                 && a.center_offset == [0.; 3]
             {
@@ -2054,10 +2509,17 @@ impl PhysicsWorld {
                 }
                 pair_best
             } else {
-                self.leaf_event(a, &a.shape, b, &b.shape, max_time, &mut rescues)
+                let mut caches = std::mem::take(&mut self.caches);
+                let candidate = {
+                    let a = &self.bodies[&aid];
+                    let b = &self.bodies[&bid];
+                    self.leaf_event(&mut caches, a, &a.shape, b, &b.shape, max_time, &mut rescues)
+                };
+                self.caches = caches;
+                candidate
             };
             if let Some(candidate) = candidate.filter(|e| e.elapsed >= 0. && e.elapsed <= max_time) {
-                ScheduledEvent::consider(&mut best, candidate);
+                ScheduledEvent::consider_ordered(&mut best, candidate);
             }
         }
         // async_add_speed_object_ws (0x1000a350) queues the correction
@@ -2072,6 +2534,7 @@ impl PhysicsWorld {
     }
     fn leaf_event(
         &self,
+        caches: &mut QueryCaches,
         a: &Body,
         a_shape: &Shape,
         b: &Body,
@@ -2089,9 +2552,10 @@ impl PhysicsWorld {
         let va = velocity(a);
         let vb = velocity(b);
         let mut best = None;
+        let ctx = self.query_context();
         match (a_shape, b_shape) {
             (Shape::Sphere(ra), Shape::Sphere(rb)) => {
-                best = polyhedron::sweep_spheres(self, a, b, *ra as f32 + *rb as f32, time);
+                best = polyhedron::sweep_spheres(ctx, caches, a, b, *ra as f32 + *rb as f32, time);
             }
             (Shape::Sphere(r), Shape::Convex(m) | Shape::TriangleMesh(m)) => mesh_sweep(
                 a,
@@ -2104,6 +2568,7 @@ impl PhysicsWorld {
                 time,
                 &mut best,
                 self,
+                caches,
             ),
             (Shape::Convex(m) | Shape::TriangleMesh(m), Shape::Sphere(r)) => mesh_sweep(
                 b,
@@ -2116,16 +2581,18 @@ impl PhysicsWorld {
                 time,
                 &mut best,
                 self,
+                caches,
             ),
-            (Shape::Convex(hull),Shape::TriangleMesh(surface)) => best=polyhedron::sweep(self,a,hull,b,surface,time,rescues),
-            (Shape::TriangleMesh(surface),Shape::Convex(hull)) => best=polyhedron::sweep(self,b,hull,a,surface,time,rescues),
-            (Shape::Convex(hull_a),Shape::Convex(hull_b)) => best=polyhedron::sweep_convex(self,a,hull_a,b,hull_b,time),
+            (Shape::Convex(hull),Shape::TriangleMesh(surface)) => best=polyhedron::sweep(ctx,caches,a,hull,b,surface,time,rescues),
+            (Shape::TriangleMesh(surface),Shape::Convex(hull)) => best=polyhedron::sweep(ctx,caches,b,hull,a,surface,time,rescues),
+            (Shape::Convex(hull_a),Shape::Convex(hull_b)) => best=polyhedron::sweep_convex(ctx,caches,a,hull_a,b,hull_b,time),
             _ => (),
         }
         best
     }
     fn append_leaf_contacts(
         &self,
+        caches: &mut QueryCaches,
         a: &Body,
         a_shape: &Shape,
         b: &Body,
@@ -2151,20 +2618,20 @@ impl PhysicsWorld {
                 }
             }
             (Shape::Sphere(r), Shape::TriangleMesh(m) | Shape::Convex(m)) => {
-                self.mesh_contacts(a, *r, b, b_shape, m, false, feature_offset, scheduled, out)
+                self.mesh_contacts(caches, a, *r, b, b_shape, m, false, feature_offset, scheduled, out)
             }
             (Shape::TriangleMesh(m) | Shape::Convex(m), Shape::Sphere(r)) => {
-                self.mesh_contacts(b, *r, a, a_shape, m, true, feature_offset, scheduled, out)
+                self.mesh_contacts(caches, b, *r, a, a_shape, m, true, feature_offset, scheduled, out)
             }
             (Shape::Convex(hull), Shape::TriangleMesh(mesh)) => {
-                self.convex_mesh_contacts(a, hull, b, mesh, scheduled, feature_offset, prepared, out);
+                self.convex_mesh_contacts(caches, a, hull, b, mesh, scheduled, feature_offset, prepared, out);
             }
             (Shape::TriangleMesh(mesh), Shape::Convex(hull)) => {
-                self.convex_mesh_contacts(b, hull, a, mesh, scheduled, feature_offset, prepared, out);
+                self.convex_mesh_contacts(caches, b, hull, a, mesh, scheduled, feature_offset, prepared, out);
             }
             (Shape::Convex(ma), Shape::Convex(mb)) => {
                 let pair = polyhedron::LedgePair::from_leaves([a.id, b.id], [a_shape, b_shape]);
-                self.convex_pair_contacts(a, ma, b, mb, pair, feature_offset, scheduled, prepared, out);
+                self.convex_pair_contacts(caches, a, ma, b, mb, pair, feature_offset, scheduled, prepared, out);
             }
             _ => (),
         }
@@ -2338,87 +2805,67 @@ impl PhysicsWorld {
                 pairs.sort_unstable_by_key(|(a, b)| (a.id, b.id));
             }
         }
-        // A directed closest-feature query can finish after walking only a
-        // few edges even for dense hulls. Use workers when there are several
-        // independent dense pairs to amortize waking the pool.
-        let parallel = pairs.iter().filter(|(a, b)| {
-            matches!((&a.shape, &b.shape), (Shape::Convex(a), Shape::Convex(b))
-                if a.triangle_count() * b.triangle_count() > 10_000)
-        }).nth(3).is_some();
-        let solve_pair = |(a, b): (&Body, &Body), out: &mut Vec<Contact>| {
-            match (&a.shape, &b.shape) {
-                (Shape::Compound(_), _) | (_, Shape::Compound(_)) => {
-                    let mut aa = Vec::new();
-                    let mut bb = Vec::new();
-                    a.shape.leaves(&mut aa);
-                    b.shape.leaves(&mut bb);
-                    let stride = aa
-                        .iter()
-                        .chain(&bb)
-                        .map(|s| match s {
-                            Shape::Convex(m) | Shape::TriangleMesh(m) => {
-                                m.triangle_count() as u64 + 1
+        let mut caches = std::mem::take(&mut self.caches);
+        let early_return = {
+            let mut solve_pair = |(a, b): (&Body, &Body), out: &mut Vec<Contact>| {
+                match (&a.shape, &b.shape) {
+                    (Shape::Compound(_), _) | (_, Shape::Compound(_)) => {
+                        let mut aa = Vec::new();
+                        let mut bb = Vec::new();
+                        a.shape.leaves(&mut aa);
+                        b.shape.leaves(&mut bb);
+                        let stride = aa
+                            .iter()
+                            .chain(&bb)
+                            .map(|s| match s {
+                                Shape::Convex(m) | Shape::TriangleMesh(m) => {
+                                    m.triangle_count() as u64 + 1
+                                }
+                                _ => 1,
+                            })
+                            .max()
+                            .unwrap_or(1);
+                        for (i, sa) in aa.iter().enumerate() {
+                            for (j, sb) in bb.iter().enumerate() {
+                                let offset = (i * bb.len() + j) as u64 * stride;
+                                if let (Shape::Convex(ma), Shape::Convex(mb)) = (sa, sb) {
+                                    // Contact probes do not publish an object pose. The
+                                    // compound's core can be borrowed by every leaf.
+                                    let pair = polyhedron::LedgePair::from_leaves([a.id, b.id], [sa, sb]);
+                                    self.convex_pair_contacts(&mut caches, a, ma, b, mb, pair, offset, scheduled, prepared, out);
+                                    continue;
+                                }
+                                self.append_leaf_contacts(&mut caches, a, sa, b, sb, scheduled, offset, prepared, out);
                             }
-                            _ => 1,
-                        })
-                        .max()
-                        .unwrap_or(1);
-                    for (i, sa) in aa.iter().enumerate() {
-                        for (j, sb) in bb.iter().enumerate() {
-                            let offset = (i * bb.len() + j) as u64 * stride;
-                            if let (Shape::Convex(ma), Shape::Convex(mb)) = (sa, sb) {
-                                // Contact probes do not publish an object pose. The
-                                // compound's core can be borrowed by every leaf.
-                                let pair = polyhedron::LedgePair::from_leaves([a.id, b.id], [sa, sb]);
-                                self.convex_pair_contacts(a, ma, b, mb, pair, offset, scheduled, prepared, out);
-                                continue;
-                            }
-                            self.append_leaf_contacts(a, sa, b, sb, scheduled, offset, prepared, out);
                         }
                     }
+                    _ => self.append_leaf_contacts(&mut caches, a, &a.shape, b, &b.shape, scheduled, 0, prepared, out),
                 }
-                _ => self.append_leaf_contacts(a, &a.shape, b, &b.shape, scheduled, 0, prepared, out),
+            };
+            let mut early = false;
+            if let Some(trigger) = scheduled
+                && let Some(index) = pairs.iter().position(|(a, b)| (a.id, b.id) == (trigger.a, trigger.b))
+            {
+                solve_pair(pairs.remove(index), &mut contacts);
+                // An out-of-range trigger cannot build an impact system.
+                // Other pairs only contribute after this precise recheck.
+                let first = contacts.iter().filter(|row| row.key.feature == trigger.feature)
+                    .min_by_key(|row| row.key);
+                if first.is_none_or(|row| -row.penetration >= f64::from(0.01_f32 + 0.01_f32 * 0.1_f32)) {
+                    contacts.sort_by_key(|row| row.key);
+                    early = true;
+                }
             }
+            if !early {
+                for pair in pairs {
+                    solve_pair(pair, &mut contacts);
+                }
+            }
+            early
         };
-        if let Some(trigger) = scheduled
-            && let Some(index) = pairs.iter().position(|(a, b)| (a.id, b.id) == (trigger.a, trigger.b))
-        {
-            solve_pair(pairs.remove(index), &mut contacts);
-            // An out-of-range trigger cannot build an impact system.
-            // Other pairs only contribute after this precise recheck.
-            let first = contacts.iter().filter(|row| row.key.feature == trigger.feature)
-                .min_by_key(|row| row.key);
-            if first.is_none_or(|row| -row.penetration >= f64::from(0.01_f32 + 0.01_f32 * 0.1_f32)) {
-                contacts.sort_by_key(|row| row.key);
-                return contacts;
-            }
-        }
-        if parallel {
-            let solve = || {
-                pairs.into_par_iter().map(|pair| {
-                    let mut rows = Vec::new();
-                    solve_pair(pair, &mut rows);
-                    rows
-                }).collect::<Vec<_>>()
-            };
-            let results = if rayon::current_thread_index().is_some() {
-                solve()
-            } else {
-                static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
-                POOL.get_or_init(|| {
-                    rayon::ThreadPoolBuilder::new()
-                        .num_threads(rayon::current_num_threads().min(4))
-                        .thread_name(|i| format!("physics-contact-{i}"))
-                        .build()
-                        .expect("create contact worker pool")
-                })
-                .install(solve)
-            };
-            contacts.extend(results.into_iter().flatten());
-        } else {
-            for pair in pairs {
-                solve_pair(pair, &mut contacts);
-            }
+        self.caches = caches;
+        if early_return {
+            return contacts;
         }
         contacts.retain(|c| {
             c.penetration >= -COLLISION_DISTANCE - 1e-8
@@ -2484,6 +2931,7 @@ impl PhysicsWorld {
 
     fn convex_mesh_contacts(
         &self,
+        caches: &mut QueryCaches,
         a: &Body,
         hull: &CollisionMesh,
         b: &Body,
@@ -2498,10 +2946,11 @@ impl PhysicsWorld {
         let origin = b.origin();
         let centered = Aabb { min: sub(bounds.min, origin), max: sub(bounds.max, origin) };
         let query = centered.projected(std::array::from_fn(|i| r.map(|row| row[i])));
+        let ctx = self.query_context();
         mb.query_each(query, &mut |triangle| {
             // This overlap scan precedes the PSI commit. An unused candidate
             // must not publish its old interpolated pose or feature handles.
-            let Some(query) = polyhedron::closest(self, a, hull, b, mb, triangle, false) else {
+            let Some(query) = polyhedron::closest(ctx, caches, a, hull, b, mb, triangle, false) else {
                 return;
             };
             if query.distance <= 0.045 {
@@ -2545,8 +2994,9 @@ impl PhysicsWorld {
         if contact.friction.is_none() { contact.friction = fresh; }
         contact
     }
-    fn convex_pair_contacts(&self,a:&Body,ma:&CollisionMesh,b:&Body,mb:&CollisionMesh,pair:polyhedron::LedgePair,feature_offset:u64,scheduled:Option<ContactKey>,prepared:&[(ContactKey, friction::ContactGeometry)],out:&mut Vec<Contact>) {
-        let Some(query)=polyhedron::closest_convex(self,pair,a,ma,b,mb)else {return;};
+    fn convex_pair_contacts(&self,caches:&mut QueryCaches,a:&Body,ma:&CollisionMesh,b:&Body,mb:&CollisionMesh,pair:polyhedron::LedgePair,feature_offset:u64,scheduled:Option<ContactKey>,prepared:&[(ContactKey, friction::ContactGeometry)],out:&mut Vec<Contact>) {
+        let ctx = self.query_context();
+        let Some(query)=polyhedron::closest_convex(ctx,caches,pair,a,ma,b,mb)else {return;};
         if query.distance>0.045 {return;}
         let key=ContactKey {a:a.id,b:b.id,feature:feature_offset,region:polyhedron::convex_region(&query,ma,mb)};
         let trigger_pair = scheduled.is_some_and(|k| (k.a, k.b) == (a.id, b.id));
@@ -2556,12 +3006,13 @@ impl PhysicsWorld {
         }
         let mut contact = self.poly_contact(a, b, key, query, prepared);
         if a.sleeping != b.sleeping && !a.fixed && !b.fixed {
-            contact.exact_convex_order = polyhedron::exact_convex_order(self, pair);
+            contact.exact_convex_order = polyhedron::exact_convex_order(caches, pair);
         }
         out.push(contact);
     }
     fn mesh_contacts(
         &self,
+        caches: &mut QueryCaches,
         sphere: &Body,
         radius: f64,
         mesh_body: &Body,
@@ -2578,12 +3029,14 @@ impl PhysicsWorld {
         let leaf_feature = std::cell::OnceCell::new();
         let terminal_hull = matches!(self.bodies[&mesh_body.id].shape, Shape::Convex(_));
         let is_convex_leaf = matches!(mesh_shape, Shape::Convex(_));
+        let ctx = self.query_context();
+        let caches_cell = std::cell::RefCell::new(caches);
         let closest_leaf = || {
             *leaf_feature.get_or_init(|| {
                 if terminal_hull {
                     self.sphere_hull_feature(sphere, mesh_body, mesh).map(|(handle, _)| handle)
                 } else if is_convex_leaf {
-                    polyhedron::sphere_convex(self, sphere, mesh_body, mesh, false)
+                    polyhedron::sphere_convex(ctx, *caches_cell.borrow_mut(), sphere, mesh_body, mesh, false)
                 } else {
                     None
                 }
@@ -2594,9 +3047,9 @@ impl PhysicsWorld {
         let get_compound_info = || {
             *compound_info.get_or_init(|| {
                 if is_convex_leaf && is_compound {
-                    self.sphere_compounds
-                        .lock()
-                        .unwrap()
+                    caches_cell
+                        .borrow()
+                        .sphere_compounds
                         .get(&(sphere.id, mesh_body.id))
                         .map_or((None, None, None), |query| {
                             // The waking core walks its exact synapses, including
@@ -2918,8 +3371,12 @@ impl PhysicsWorld {
         }
         let empty_island = BTreeSet::new();
         let impact_bodies = impact_bodies.as_ref().unwrap_or(&empty_island);
-        let synchronized=if impact {impact_bodies.iter().map(|id|(*id,self.bodies[id].pre_impact_pose())).collect::<BTreeMap<_,_>>()}else {BTreeMap::new()};
-        let mut known=scheduled.map(|key|[key.a,key.b].into_iter().filter(|id|!self.bodies[id].fixed).collect::<BTreeSet<_>>()).unwrap_or_default();
+        let synchronized = if impact {
+            impact_bodies.iter().map(|id| (*id, self.bodies[id].pre_impact_pose())).collect::<FastMap<_, _>>()
+        } else {
+            FastMap::default()
+        };
+        let mut known = scheduled.map(|key| [key.a, key.b].into_iter().filter(|id| !self.bodies[id].fixed).collect::<BTreeSet<_>>()).unwrap_or_default();
         let remaining = self.clock.last_psi_seconds + self.psi - self.clock.time_seconds;
         let mut grown_contact = None;
         if let Some(trigger) = scheduled {
@@ -2999,15 +3456,18 @@ impl PhysicsWorld {
                     ))
             })
             .collect::<Vec<_>>();
-        let impact_keys = impacts.iter().map(|(key, _)| *key).collect::<BTreeSet<_>>();
-        let mut impacted = impact_keys
-            .iter()
-            .flat_map(|k| [k.a, k.b])
-            .collect::<BTreeSet<_>>();
-        if impact {impacted.clear();}
+        let impact_keys = impacts.iter().map(|(key, _)| *key).collect::<FastSet<_>>();
+        let mut impacted = if impact {
+            FastSet::default()
+        } else {
+            impact_keys
+                .iter()
+                .flat_map(|k| [k.a, k.b])
+                .collect::<FastSet<_>>()
+        };
         let track_rechecks = impact && !self.failed_convex_events.is_empty();
         let mut impact_recheck_order = Vec::new();
-        let mut resolved = BTreeSet::from_iter(grown_contact.map(|(key, _)| key));
+        let mut resolved = FastSet::from_iter(grown_contact.map(|(key, _)| key));
         for contact in &mut contacts {
             if !impact_keys.contains(&contact.key)||(impact&&scheduled.is_some_and(|key|key!=contact.key)) {
                 continue;
@@ -3034,6 +3494,9 @@ impl PhysicsWorld {
         if impact {
             struct ImpactRow {
                 persistent: bool,
+                resolved: bool,
+                unchanged: bool,
+                pushes: u32,
                 geometry: Option<friction::ImpactGeometry>,
                 prediction: Option<(f32, f32)>,
             }
@@ -3043,12 +3506,13 @@ impl PhysicsWorld {
                 .iter()
                 .map(|contact| ImpactRow {
                     persistent: self.contacts.contains_key(&contact.key),
+                    resolved: resolved.contains(&contact.key),
+                    unchanged: false,
+                    pushes: 0,
                     geometry: None,
                     prediction: None,
                 })
                 .collect();
-            let mut unchanged=BTreeSet::new();
-            let mut pushes=BTreeMap::<ContactKey,u32>::new();
             // Pair contacts are appended by creation and visited backwards.
             // Their geometric feature keys do not define impact priority.
             let mut impact_order=(0..contacts.len()).collect::<Vec<_>>();
@@ -3066,9 +3530,9 @@ impl PhysicsWorld {
                 for &index in &impact_order {
                     let contact = &mut contacts[index];
                     let row = &mut rows[index];
-                    if unchanged.contains(&contact.key)
-                        || (!row.persistent && !resolved.contains(&contact.key))
-                        || ![contact.key.a, contact.key.b].iter().any(|id| impacted.contains(id))
+                    if row.unchanged
+                        || (!row.persistent && !row.resolved)
+                        || (!impacted.contains(&contact.key.a) && !impacted.contains(&contact.key.b))
                     {
                         continue;
                     }
@@ -3101,11 +3565,15 @@ impl PhysicsWorld {
                     }
                 }
                 let (a, b) = body_pair_mut(&mut self.bodies, contact.key.a, contact.key.b);
-                let count=pushes.entry(contact.key).or_default();*count+=1;
-                let response=impact::resolve(a,b,contact,self.psi,true,*count,Some((anchors, addon)));
+                rows[index].pushes += 1;
+                let count = rows[index].pushes;
+                let response=impact::resolve(a,b,contact,self.psi,true,count,Some((anchors, addon)));
                 if response.changed {
+                    rows[index].resolved = true;
                     resolved.insert(contact.key);
-                    unchanged.clear();
+                    for row in &mut rows {
+                        row.unchanged = false;
+                    }
                     if track_rechecks {
                         // Subsequent pushes append previously untouched
                         // cores in reverse solver-side order.
@@ -3123,11 +3591,15 @@ impl PhysicsWorld {
                             }
                         }
                     }
-                }else {unchanged.insert(contact.key);}
+                } else {
+                    rows[index].unchanged = true;
+                }
             }
         }
-        for id in known.difference(&impacted) {
-            self.bodies.get_mut(id).unwrap().undo_impact_sync(&synchronized[id]);
+        for id in &known {
+            if !impacted.contains(id) {
+                self.bodies.get_mut(id).unwrap().undo_impact_sync(&synchronized[id]);
+            }
         }
         contacts.retain(|c| {
             self.contacts.contains_key(&c.key)
@@ -3149,7 +3621,9 @@ impl PhysicsWorld {
                     self.clock.time_seconds,
                 );
             }
-            for id in &impacted {
+            let mut impacted_sorted: Vec<u32> = impacted.iter().copied().collect();
+            impacted_sorted.sort_unstable();
+            for id in &impacted_sorted {
                 let body = self.bodies.get_mut(id).unwrap();
                 if synchronized[id].sleeping {
                     // Revival belongs to the contact, even when its impulse
@@ -3180,10 +3654,10 @@ impl PhysicsWorld {
         // iteration. Retain every contact reachable from an awake body or
         // joint, but do not traverse through fixed floors into sleeping islands.
         let friction_impact = impact && contacts.iter().all(|c| c.friction.is_some());
-        let mut reachable = if friction_impact { BTreeSet::new() } else { self.awake_bodies()
+        let mut reachable = if friction_impact { FastSet::default() } else { self.awake_bodies()
             .filter(|b| scope.is_none_or(|ids| ids.contains(&b.id)))
             .map(|b| b.id)
-            .collect::<BTreeSet<_>>() };
+            .collect::<FastSet<_>>() };
         while !friction_impact && reachable.len() < self.movable_ids.len() {
             let size = reachable.len();
             for c in &contacts {
@@ -3222,7 +3696,8 @@ impl PhysicsWorld {
                 self.core_vectors.connect(first, second, &self.bodies);
             }
         }
-        let mut friction_keys = Vec::with_capacity(contacts.len());
+        let mut in_friction = vec![false; contacts.len()];
+        let mut friction_count = 0usize;
         if !impact {
             let mut pairs: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
             for (i, c) in contacts.iter().enumerate() {
@@ -3304,11 +3779,12 @@ impl PhysicsWorld {
                     }
                 }
                 for &i in &indices {
-                    friction_keys.push(contacts[i].key);
+                    if !in_friction[i] {
+                        in_friction[i] = true;
+                        friction_count += 1;
+                    }
                 }
             }
-            friction_keys.sort_unstable();
-            friction_keys.dedup();
             // Constraint controllers run after tangential friction and before
             // static pressure, in the simulation unit's controller order.
             if self.joint_order.is_none() {
@@ -3323,8 +3799,8 @@ impl PhysicsWorld {
             }
             // Separated contacts still contribute their saved pressure to
             // the tangent controller, then expire before pressure solving.
-            for contact in &mut contacts {
-                if friction_keys.binary_search(&contact.key).is_ok() {
+            for (i, contact) in contacts.iter_mut().enumerate() {
+                if in_friction[i] {
                     friction::expire_after_tangent(contact);
                 }
             }
@@ -3335,19 +3811,23 @@ impl PhysicsWorld {
             // Pending splits can bridge that closure to inactive rows.
             let restricted;
             let owners = if self.pending_friction_disconnects.is_empty()
-                || friction_keys.len() == before_pressure.total_rows
+                || friction_count == before_pressure.total_rows
             {
                 &before_pressure.owners
             } else {
                 restricted = friction::system_roots(
                     &self.bodies,
-                    friction_keys.iter().map(|key| (key.a, key.b))
+                    contacts
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, _)| in_friction[i])
+                        .map(|(_, c)| (c.key.a, c.key.b))
                         .chain(self.pending_friction_disconnects.iter().copied()),
                 );
                 &restricted
             };
             let mut systems = BTreeMap::<u32, Vec<usize>>::new();
-            for (index,contact) in contacts.iter().enumerate().filter(|(_,c)|friction_keys.binary_search(&c.key).is_ok()) {
+            for (index, contact) in contacts.iter().enumerate().filter(|&(i, _)| in_friction[i]) {
                 if let Some(&owner) = owners.get(&contact.key.a).or_else(|| owners.get(&contact.key.b)) {
                     systems.entry(owner).or_default().push(index);
                 }
@@ -3395,17 +3875,15 @@ impl PhysicsWorld {
                 }
             }
         } else {
-            friction_keys.extend(
-                contacts
-                    .iter()
-                    .filter(|c| c.friction.is_some())
-                    .map(|c| c.key),
-            );
-            friction_keys.sort_unstable();
+            for (i, c) in contacts.iter().enumerate() {
+                if c.friction.is_some() {
+                    in_friction[i] = true;
+                }
+            }
         }
         let active = active
             .into_iter()
-            .filter(|i| friction_keys.binary_search(&contacts[*i].key).is_err())
+            .filter(|&i| !in_friction[i])
             .collect::<Vec<_>>();
         // Positions/orientations and normal responses are invariant over all
         // velocity iterations. Keep the original arithmetic and ordering.
@@ -4072,7 +4550,7 @@ fn exact_sphere_mesh_sweep(
     let surface = ccd::StaticSurface::new(body, sphere, origin);
     let exact = &queries.exact;
     let tracked_map = &mut queries.tracked;
-    for &(_, ref triangle) in exact.values() {
+    for &(_, _, ref triangle) in exact {
         let mut tracked = tracked_map
             .get_mut(&triangle.feature)
             .map(ccd::TrackedAccess::Mut);
@@ -4164,6 +4642,7 @@ fn mesh_sweep(
     time: f64,
     best: &mut Option<ScheduledEvent>,
     world: &PhysicsWorld,
+    caches: &mut QueryCaches,
 ) {
     let origin = body.origin();
     let local_motion = std::cell::OnceCell::new();
@@ -4193,8 +4672,7 @@ fn mesh_sweep(
     }
     let is_compound = matches!(world.bodies[&body.id].shape, Shape::Compound(_));
     let compound_feature = if is_compound && !exact_only {
-        let compounds = world.sphere_compounds.lock().unwrap();
-        if let Some(query) = compounds.get(&(sphere.id, body.id)) {
+        if let Some(query) = caches.sphere_compounds.get(&(sphere.id, body.id)) {
             if let Some(event) = query.point_event(world, sphere, body, mesh, time) {
                 ScheduledEvent::consider(best, event);
             }
@@ -4280,7 +4758,7 @@ fn mesh_sweep(
     {
         // Keep the face's directed entry across changes in separation.
         // Each convex child is a distinct compact ledge.
-        polyhedron::sphere_convex(world, sphere, body, mesh, true);
+        polyhedron::sphere_convex(world.query_context(), caches, sphere, body, mesh, true);
     }
     let clock = ccd::SweepClock::from_world(world);
     let surface = ccd::StaticSurface::new(body, sphere, origin);
@@ -4538,7 +5016,9 @@ mod cache_tests {
         world.set_entity_address(2, 0xf000_0000).unwrap();
         world.set_entity_address(7, 0x7100_0000).unwrap();
         let mut rows = Vec::new();
-        world.append_leaf_contacts(&world.bodies[&2], &world.bodies[&2].shape, &world.bodies[&7], &world.bodies[&7].shape, None, 0, &[], &mut rows);
+        let mut caches = std::mem::take(&mut world.caches);
+        world.append_leaf_contacts(&mut caches, &world.bodies[&2], &world.bodies[&2].shape, &world.bodies[&7], &world.bodies[&7].shape, None, 0, &[], &mut rows);
+        world.caches = caches;
         assert_eq!((rows[0].key.a, rows[0].key.b), (2, 7));
         assert_eq!(rows[0].friction.as_ref().unwrap().body_id(), 2);
         assert_eq!(friction::Friction::spheres(&world.bodies[&7], &world.bodies[&2], 0.).body_id(), 2);
@@ -4593,7 +5073,7 @@ mod cache_tests {
         let [a, b] = fixture.geometry.each_ref().map(|ledge| ledge.origin);
         let shifted = |scale| std::array::from_fn(|axis| a[axis] + (b[axis] - a[axis]) * scale);
         let exact_order = |world: &PhysicsWorld| {
-            polyhedron::exact_convex_order(world, polyhedron::LedgePair::new(&world.bodies[&1], &world.bodies[&2]))
+            polyhedron::exact_convex_order(&world.caches, polyhedron::LedgePair::new(&world.bodies[&1], &world.bodies[&2]))
         };
         let failed_event_setup = || {
             let mut world = PhysicsWorld::new(WorldConfig {
@@ -4623,7 +5103,7 @@ mod cache_tests {
                 first: side == 0,
             });
             let seed = polyhedron::Tracked { handles, serial: 0 };
-            world.poly_features.get_mut().unwrap().insert((pair, 0), seed);
+            world.caches.poly_features.insert((pair, 0), seed);
             world.first_event(world.psi);
             let initial_order = exact_order(&world);
             assert!(initial_order.is_some());
@@ -4632,7 +5112,7 @@ mod cache_tests {
             let body = world.bodies.get_mut(&2).unwrap();
             body.position = shifted(fixture.scale);
             body.reset_mass_center_motion();
-            world.poly_features.get_mut().unwrap().insert((pair, 0), seed);
+            world.caches.poly_features.insert((pair, 0), seed);
             let event = ScheduledEvent {
                 elapsed: 0.,
                 queued: world.clock.time_seconds as f32,
@@ -4652,7 +5132,7 @@ mod cache_tests {
         assert_eq!(pushes(&world), fixture.linear_pushes);
         assert_eq!(world.bodies[&1].motion.impact_angular_change[0], world.psi as f32);
         assert_eq!(exact_order(&world), initial_order);
-        assert!(world.invalid_convex.get_mut().unwrap().is_empty());
+        assert!(world.caches.invalid_convex.is_empty());
         assert!(!polyhedron::rescue_failed_convex_event(&mut world, event).unwrap());
         assert!(world.failed_convex_events == [pair]);
         assert!(world.first_event(world.psi).is_none());
@@ -4664,12 +5144,12 @@ mod cache_tests {
         polyhedron::recheck_failed_convex_after_impact(&mut world, &[1, 2]).unwrap();
         assert_eq!(pushes(&world), fixture.linear_pushes.map(|push| push.map(|axis| 2. * axis)));
         assert_eq!(exact_order(&world), initial_order);
-        assert!(world.invalid_convex.get_mut().unwrap().is_empty());
+        assert!(world.caches.invalid_convex.is_empty());
 
         world.clock.time_seconds = world.psi;
         polyhedron::refresh_failed_convex_events(&mut world).unwrap();
         assert!(world.failed_convex_events.is_empty());
-        assert!(world.invalid_convex.get_mut().unwrap().contains_key(&pair));
+        assert!(world.caches.invalid_convex.contains_key(&pair));
         assert!(exact_order(&world).is_none());
         assert_eq!(pushes(&world), fixture.linear_pushes.map(|push| push.map(|axis| 3. * axis)));
 
@@ -4682,7 +5162,7 @@ mod cache_tests {
         assert_eq!(pushes(&world), fixture.linear_pushes);
         assert!(world.failed_convex_events.is_empty());
         assert_eq!(exact_order(&world), initial_order);
-        assert!(world.invalid_convex.get_mut().unwrap().is_empty());
+        assert!(world.caches.invalid_convex.is_empty());
     }
 
     #[test]
@@ -4744,7 +5224,7 @@ mod cache_tests {
         let removed = polyhedron::LedgePair::new(world.body(1).unwrap(), world.body(2).unwrap());
         let retained = polyhedron::LedgePair::new(world.body(1).unwrap(), world.body(3).unwrap());
         let feature_serial = |world: &PhysicsWorld, pair| {
-            world.poly_features.lock().unwrap().get(&(pair, 0)).map(|entry| entry.serial)
+            world.caches.poly_features.get(&(pair, 0)).map(|entry| entry.serial)
         };
         let old_removed = feature_serial(&world, removed).unwrap();
         let old_retained = feature_serial(&world, retained).unwrap();
@@ -4752,7 +5232,7 @@ mod cache_tests {
         world.bodies.get_mut(&2).unwrap().collision_enabled = false;
         world.broadphase.remove(2);
         world.refresh_proximities(world.psi);
-        assert!(!world.poly_queue.lock().unwrap().contains_key(&removed));
+        assert!(!world.caches.poly_queue.contains_key(&removed));
         assert_eq!(feature_serial(&world, removed), None);
         assert_eq!(feature_serial(&world, retained), Some(old_retained));
 
@@ -5001,7 +5481,9 @@ mod cache_tests {
         world.insert(resting).unwrap();
         world.insert(neighbor).unwrap();
         let mut contacts = Vec::new();
-        world.append_leaf_contacts(&world.bodies[&2], &world.bodies[&2].shape, &world.bodies[&3], &world.bodies[&3].shape, None, 0, &[], &mut contacts);
+        let mut caches = std::mem::take(&mut world.caches);
+        world.append_leaf_contacts(&mut caches, &world.bodies[&2], &world.bodies[&2].shape, &world.bodies[&3], &world.bodies[&3].shape, None, 0, &[], &mut contacts);
+        world.caches = caches;
         assert_eq!(contacts.len(), 1);
         world.contacts.extend(contacts.into_iter().map(|c| (c.key, c)));
         world.wake(1).unwrap();

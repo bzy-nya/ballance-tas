@@ -1,23 +1,15 @@
 //! Restorable Rust solver state. Collision geometry remains shared.
-use super::{Body, FastMap, PhysicsWorld, Result, math::Aabb, polyhedron};
+use super::{Body, EventQueue, FastMap, PhysicsWorld, Result, math::Aabb};
 use crate::Error;
 use std::collections::BTreeMap;
 use std::sync::{
-    Arc, Mutex, OnceLock,
+    Arc, OnceLock,
     atomic::{AtomicU64, Ordering},
 };
 
 /// An independent in-memory checkpoint of the native Rust physics solver.
-/// Query caches that live behind `Mutex` on a live `PhysicsWorld` are stored
-/// lock-free here so parallel Rayon workers restore without mutex contention.
 pub struct PhysicsCheckpoint {
     world: PhysicsWorld,
-    sphere_compounds: FastMap<(u32, u32), polyhedron::SphereCompound>,
-    convex_compounds: FastMap<(u32, u32), polyhedron::ConvexCompound>,
-    convex_walks: polyhedron::ConvexWalks,
-    poly_queue: FastMap<polyhedron::LedgePair, polyhedron::Queue>,
-    invalid_convex: BTreeMap<polyhedron::LedgePair, u64>,
-    poly_features: FastMap<(polyhedron::LedgePair, u32), polyhedron::Tracked>,
 }
 
 const _: fn() = || {
@@ -27,38 +19,19 @@ const _: fn() = || {
 
 impl PhysicsCheckpoint {
     /// Resume this checkpoint as a separate world.
-    pub fn into_world(mut self) -> PhysicsWorld {
-        *self.world.sphere_compounds.get_mut().unwrap() = self.sphere_compounds;
-        *self.world.convex_compounds.get_mut().unwrap() = self.convex_compounds;
-        *self.world.convex_walks.get_mut().unwrap() = self.convex_walks;
-        *self.world.poly_queue.get_mut().unwrap() = self.poly_queue;
-        *self.world.invalid_convex.get_mut().unwrap() = self.invalid_convex;
-        *self.world.poly_features.get_mut().unwrap() = self.poly_features;
+    pub fn into_world(self) -> PhysicsWorld {
         self.world
     }
 
     /// Clone a fresh physics world from this reusable checkpoint without consuming it.
     pub fn clone_world(&self) -> Result<PhysicsWorld> {
-        let mut world = self.world.copy_checkpoint_body()?;
-        *world.sphere_compounds.get_mut().unwrap() = self.sphere_compounds.clone();
-        *world.convex_compounds.get_mut().unwrap() = self.convex_compounds.clone();
-        *world.convex_walks.get_mut().unwrap() = self.convex_walks.clone();
-        *world.poly_queue.get_mut().unwrap() = self.poly_queue.clone();
-        *world.invalid_convex.get_mut().unwrap() = self.invalid_convex.clone();
-        *world.poly_features.get_mut().unwrap() = self.poly_features.clone();
-        Ok(world)
+        self.world.copy_checkpoint_body()
     }
 
     /// Duplicate this checkpoint.
     pub fn try_clone(&self) -> Result<Self> {
         Ok(Self {
             world: self.world.copy_checkpoint_body()?,
-            sphere_compounds: self.sphere_compounds.clone(),
-            convex_compounds: self.convex_compounds.clone(),
-            convex_walks: self.convex_walks.clone(),
-            poly_queue: self.poly_queue.clone(),
-            invalid_convex: self.invalid_convex.clone(),
-            poly_features: self.poly_features.clone(),
         })
     }
 }
@@ -110,6 +83,7 @@ fn restore_body_in_place(dst: &mut Body, src: &Body, pose_time_code: &Arc<Atomic
         dst.query_stamp = src.query_stamp.clone();
         dst.query_quiet = src.query_quiet;
         dst.query_revision = src.query_revision;
+        dst.clock_revision = src.clock_revision;
         dst.position = src.position;
         dst.orientation = src.orientation;
         dst.velocity = src.velocity;
@@ -226,12 +200,6 @@ impl PhysicsWorld {
     pub fn checkpoint(&self) -> Result<PhysicsCheckpoint> {
         Ok(PhysicsCheckpoint {
             world: self.copy_checkpoint_body()?,
-            sphere_compounds: clone_locked_inner(&self.sphere_compounds)?,
-            convex_compounds: clone_locked_inner(&self.convex_compounds)?,
-            convex_walks: clone_locked_inner(&self.convex_walks)?,
-            poly_queue: clone_locked_inner(&self.poly_queue)?,
-            invalid_convex: clone_locked_inner(&self.invalid_convex)?,
-            poly_features: clone_locked_inner(&self.poly_features)?,
         })
     }
 
@@ -320,7 +288,7 @@ impl PhysicsWorld {
         self.next_psi = src.next_psi;
         self.next_psi_nominal = src.next_psi_nominal;
         self.prepared_horizon = src.prepared_horizon;
-        self.queued_leaf_event = src.queued_leaf_event;
+        self.event_queue.clear();
         self.time_factor = src.time_factor;
         self.checks = src.checks;
         self.next_body_serial = src.next_body_serial;
@@ -333,44 +301,16 @@ impl PhysicsWorld {
         self.fixed_states_valid = src.fixed_states_valid;
         self.fixed_query_stamps_dirty = src.fixed_query_stamps_dirty;
         restore_fast_map(&mut self.sphere_queries, &src.sphere_queries);
-        restore_fast_map(
-            self.sphere_compounds
-                .get_mut()
-                .map_err(|_| Error("physics checkpoint encountered a poisoned solver lock".into()))?,
-            &checkpoint.sphere_compounds,
-        );
-        restore_fast_map(
-            self.convex_compounds
-                .get_mut()
-                .map_err(|_| Error("physics checkpoint encountered a poisoned solver lock".into()))?,
-            &checkpoint.convex_compounds,
-        );
-        self.convex_walks
-            .get_mut()
-            .map_err(|_| Error("physics checkpoint encountered a poisoned solver lock".into()))?
-            .clone_from(&checkpoint.convex_walks);
+        restore_fast_map(&mut self.caches.sphere_compounds, &src.caches.sphere_compounds);
+        restore_fast_map(&mut self.caches.convex_compounds, &src.caches.convex_compounds);
+        self.caches.convex_walks.clone_from(&src.caches.convex_walks);
         self.broadphase.restore_from(&src.broadphase);
         self.proximity_serial = src.proximity_serial;
-        restore_fast_map(
-            self.poly_queue
-                .get_mut()
-                .map_err(|_| Error("physics checkpoint encountered a poisoned solver lock".into()))?,
-            &checkpoint.poly_queue,
-        );
-        restore_btree_map(
-            self.invalid_convex
-                .get_mut()
-                .map_err(|_| Error("physics checkpoint encountered a poisoned solver lock".into()))?,
-            &checkpoint.invalid_convex,
-        );
+        self.caches.poly_queue.restore_from(&src.caches.poly_queue);
+        restore_btree_map(&mut self.caches.invalid_convex, &src.caches.invalid_convex);
         restore_vec(&mut self.failed_convex_events, &src.failed_convex_events);
-        restore_fast_map(
-            self.poly_features
-                .get_mut()
-                .map_err(|_| Error("physics checkpoint encountered a poisoned solver lock".into()))?,
-            &checkpoint.poly_features,
-        );
-        *self.poly_serial.get_mut() = src.poly_serial.load(Ordering::Relaxed);
+        self.caches.poly_features.restore_from(&src.caches.poly_features);
+        self.caches.poly_serial = src.caches.poly_serial;
         Ok(())
     }
 
@@ -427,7 +367,7 @@ impl PhysicsWorld {
             next_psi: self.next_psi,
             next_psi_nominal: self.next_psi_nominal,
             prepared_horizon: self.prepared_horizon,
-            queued_leaf_event: self.queued_leaf_event,
+            event_queue: EventQueue::default(),
             time_factor: self.time_factor,
             checks: self.checks,
             next_body_serial: self.next_body_serial,
@@ -438,23 +378,10 @@ impl PhysicsWorld {
             fixed_states_valid: self.fixed_states_valid,
             fixed_query_stamps_dirty: self.fixed_query_stamps_dirty,
             sphere_queries: self.sphere_queries.clone(),
-            sphere_compounds: Mutex::default(),
-            convex_compounds: Mutex::default(),
-            convex_walks: Mutex::default(),
             broadphase: self.broadphase.clone(),
             proximity_serial: self.proximity_serial,
-            poly_queue: Mutex::default(),
-            invalid_convex: Mutex::default(),
             failed_convex_events: self.failed_convex_events.clone(),
-            poly_features: Mutex::default(),
-            poly_serial: AtomicU64::new(self.poly_serial.load(Ordering::Relaxed)),
+            caches: self.caches.clone(),
         })
     }
-}
-
-fn clone_locked_inner<T: Clone>(state: &Mutex<T>) -> Result<T> {
-    let state = state
-        .lock()
-        .map_err(|_| Error("physics checkpoint encountered a poisoned solver lock".into()))?;
-    Ok(state.clone())
 }

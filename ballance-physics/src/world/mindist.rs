@@ -1,6 +1,6 @@
 //! Admission of terminal ledges from the conservative hull-distance queues.
 use super::{
-    Body, PhysicsWorld, Shape,
+    Body, FastMap, FastSet, QueryContext, Shape,
     broadphase::Broadphase,
     collision::{CollisionMesh, Triangle},
     math::*,
@@ -9,7 +9,180 @@ use super::{
 use crate::numerics::{
     Extended, add as wide_add, load, mul, store_double, store_single, sub as wide_sub,
 };
-use std::{cell::OnceCell, collections::{BTreeMap, BinaryHeap}, sync::Arc};
+use std::{cell::{Cell, OnceCell}, collections::BinaryHeap, sync::Arc};
+
+thread_local! {
+    static FEATURE_SCRATCH: Cell<FastSet<u32>> = Cell::new(FastSet::default());
+}
+
+fn with_feature_scratch<R>(f: impl FnOnce(&mut FastSet<u32>) -> R) -> R {
+    FEATURE_SCRATCH.with(|cell| {
+        let mut set = cell.take();
+        set.clear();
+        let out = f(&mut set);
+        set.clear();
+        cell.set(set);
+        out
+    })
+}
+
+/// Compact map for `Lifecycle` entries: zero heap allocation for empty and
+/// single-entry lifecycles (every `Lifecycle<()>` terminal pair stays `Single`),
+/// and O(1) `FastMap` for multi-triangle surface lifecycles.
+#[derive(Clone, Default)]
+enum EntryMap<T> {
+    #[default]
+    Empty,
+    Single(u32, Entry<T>),
+    Many(FastMap<u32, Entry<T>>),
+}
+
+impl<T> EntryMap<T> {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Single(_, _) => 1,
+            Self::Many(map) => map.len(),
+        }
+    }
+
+    #[inline]
+    fn contains_key(&self, key: &u32) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Single(k, _) => k == key,
+            Self::Many(map) => map.contains_key(key),
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: &u32) -> Option<&Entry<T>> {
+        match self {
+            Self::Empty => None,
+            Self::Single(k, v) => (k == key).then_some(v),
+            Self::Many(map) => map.get(key),
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, key: &u32) -> Option<&mut Entry<T>> {
+        match self {
+            Self::Empty => None,
+            Self::Single(k, v) => (k == key).then_some(v),
+            Self::Many(map) => map.get_mut(key),
+        }
+    }
+
+    fn insert(&mut self, key: u32, value: Entry<T>) {
+        match self {
+            Self::Empty => *self = Self::Single(key, value),
+            Self::Single(k, v) if *k == key => *v = value,
+            Self::Single(_, _) => {
+                let Self::Single(old_k, old_v) = std::mem::replace(self, Self::Empty) else {
+                    unreachable!()
+                };
+                let mut map = FastMap::default();
+                map.reserve(4);
+                map.insert(old_k, old_v);
+                map.insert(key, value);
+                *self = Self::Many(map);
+            }
+            Self::Many(map) => {
+                map.insert(key, value);
+            }
+        }
+    }
+
+    fn ensure_entry(&mut self, key: u32, make: impl FnOnce() -> Entry<T>) {
+        if !self.contains_key(&key) {
+            self.insert(key, make());
+        }
+    }
+
+    fn remove(&mut self, key: &u32) {
+        match self {
+            Self::Empty => {}
+            Self::Single(k, _) if k == key => *self = Self::Empty,
+            Self::Single(_, _) => {}
+            Self::Many(map) => {
+                map.remove(key);
+            }
+        }
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&u32, &mut Entry<T>) -> bool) {
+        match self {
+            Self::Empty => {}
+            Self::Single(k, v) => {
+                if !keep(k, v) {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Many(map) => map.retain(keep),
+        }
+    }
+
+    fn for_each_mut(&mut self, mut f: impl FnMut(&mut Entry<T>)) {
+        match self {
+            Self::Empty => {}
+            Self::Single(_, v) => f(v),
+            Self::Many(map) => {
+                for v in map.values_mut() {
+                    f(v);
+                }
+            }
+        }
+    }
+
+    fn for_each(&self, mut f: impl FnMut(u32, &Entry<T>)) {
+        match self {
+            Self::Empty => {}
+            Self::Single(k, v) => f(*k, v),
+            Self::Many(map) => {
+                for (&k, v) in map {
+                    f(k, v);
+                }
+            }
+        }
+    }
+
+    fn values(&self) -> EntryValues<'_, T> {
+        match self {
+            Self::Empty => EntryValues::Empty,
+            Self::Single(_, v) => EntryValues::Single(Some(v)),
+            Self::Many(map) => EntryValues::Many(map.values()),
+        }
+    }
+}
+
+enum EntryValues<'a, T> {
+    Empty,
+    Single(Option<&'a Entry<T>>),
+    Many(std::collections::hash_map::Values<'a, u32, Entry<T>>),
+}
+
+impl<'a, T> Iterator for EntryValues<'a, T> {
+    type Item = &'a Entry<T>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::Single(slot) => slot.take(),
+            Self::Many(iter) => iter.next(),
+        }
+    }
+}
+
+impl<T> std::ops::Index<&u32> for EntryMap<T> {
+    type Output = Entry<T>;
+
+    #[inline]
+    fn index(&self, key: &u32) -> &Self::Output {
+        self.get(key).expect("missing mindist lifecycle entry")
+    }
+}
 
 #[derive(Default, Clone)]
 pub(super) struct HullClock {
@@ -139,7 +312,7 @@ pub(super) struct Lifecycle<T = Triangle> {
     clocks: [HullClock; 2],
     parent: Option<[f32; 2]>,
     serial: u64,
-    entries: BTreeMap<u32, Entry<T>>,
+    entries: EntryMap<T>,
     exact_refresh: Vec<ExactRefresh>,
     external: bool,
     earliest_hull: Option<[f32; 2]>,
@@ -153,7 +326,7 @@ impl<T> Default for Lifecycle<T> {
             clocks: Default::default(),
             parent: None,
             serial: 0,
-            entries: BTreeMap::new(),
+            entries: EntryMap::Empty,
             exact_refresh: Vec::new(),
             external: false,
             earliest_hull: None,
@@ -335,7 +508,7 @@ impl<T> Lifecycle<T> {
             for &(delta, center_delta) in &clocks[side].resets()[self.clocks[side].resets().len()..] {
                 self.earliest_hull = None;
                 self.listeners = None;
-                for e in self.entries.values_mut() {
+                self.entries.for_each_mut(|e| {
                     if let Some(keys) = &mut e.hull {
                         keys[side] += delta;
                         if let Some(h) = &mut e.halfspace {
@@ -345,7 +518,7 @@ impl<T> Lifecycle<T> {
                             );
                         }
                     }
-                }
+                });
                 if let Some(keys) = &mut self.parent {
                     keys[side] += delta;
                 }
@@ -469,7 +642,7 @@ impl<T> Lifecycle<T> {
         self.listeners = None;
         let delta = -clock.progress;
         let center_delta = -clock.center_progress;
-        for entry in self.entries.values_mut() {
+        self.entries.for_each_mut(|entry| {
             if let Some(keys) = &mut entry.hull {
                 keys[side] += delta;
                 if let Some(h) = &mut entry.halfspace {
@@ -479,7 +652,7 @@ impl<T> Lifecycle<T> {
                     );
                 }
             }
-        }
+        });
         if let Some(keys) = &mut self.parent {
             keys[side] += delta;
         }
@@ -505,13 +678,13 @@ impl Lifecycle<()> {
         });
         self.remember(0, closest.distance, closest.plane);
     }
-    pub fn compound_scan_range(&mut self, world: &PhysicsWorld, a: &Body, b: &Body) -> Option<f64> {
-        self.synchronize(world.broadphase.clocks(a.id, b.id)?);
+    pub fn compound_scan_range(&mut self, ctx: QueryContext<'_>, a: &Body, b: &Body) -> Option<f64> {
+        self.synchronize(ctx.broadphase.clocks(a.id, b.id)?);
         if let Some(keys) = self.parent {
             let mut due = false;
             for (i, body) in [a, b].into_iter().enumerate() {
                 if keys[i] < self.clocks[i].next {
-                    world.broadphase.note_hull_event(body.id);
+                    ctx.broadphase.note_hull_event(body.id);
                     due = true;
                 }
             }
@@ -519,21 +692,21 @@ impl Lifecycle<()> {
                 return None;
             }
         }
-        let range = range(a, b, world.psi, a.collision_speeds(), b.collision_speeds());
-        self.parent = Some(self.watcher_keys(world.clock.time_seconds, range));
+        let range = range(a, b, ctx.psi, a.collision_speeds(), b.collision_speeds());
+        self.parent = Some(self.watcher_keys(ctx.time_seconds, range));
         Some(range[0] + range[1])
     }
 
     pub fn update_terminal(
         &mut self,
-        world: &PhysicsWorld,
+        ctx: QueryContext<'_>,
         a: &Body,
         b: &Body,
         allow_hull_conversion: bool,
         query: impl FnMut() -> Option<Closest>,
     ) -> Option<Closest> {
         self.update_terminal_for_pair(
-            &world.broadphase, world.clock.time_seconds, world.psi, a, b,
+            ctx.broadphase, ctx.time_seconds, ctx.psi, a, b,
             allow_hull_conversion, query,
         )
     }
@@ -576,7 +749,7 @@ impl Lifecycle<()> {
         }
         let retain_exact = !allow_hull_conversion && self.is_exact(0);
         let closest = query()?;
-        self.entries.entry(0).or_insert(Entry {
+        self.entries.ensure_entry(0, || Entry {
             geometry: (),
             hull: None,
             order: 0,
@@ -618,7 +791,9 @@ impl Lifecycle<Triangle> {
 
     pub fn update(
         &mut self,
-        world: &PhysicsWorld,
+        ctx: QueryContext<'_>,
+        poly_features: &mut polyhedron::PolyFeatureMap,
+        poly_serial: &mut u64,
         a: &Body,
         hull: &CollisionMesh,
         b: &Body,
@@ -626,30 +801,26 @@ impl Lifecycle<Triangle> {
         only: Option<u64>,
         rescues: &mut Vec<(u32, [f32; 3])>,
     ) -> Vec<(Triangle, Closest, u64)> {
-        if let Some(clocks) = world.broadphase.clocks(a.id, b.id) {
+        if let Some(clocks) = ctx.broadphase.clocks(a.id, b.id) {
             self.synchronize(clocks);
         }
-        let reciprocal_hull = world
-            .bodies
-            .get(&a.id)
-            .filter(|body| matches!(body.shape, super::Shape::Compound(_)))
-            .map(|_| hull);
+        let reciprocal_hull = matches!(a.shape, super::Shape::Compound(_)).then_some(hull);
         self.update_with(
-            world.clock.time_seconds,
-            world.psi,
-            (world.next_psi_nominal - world.clock.time_seconds).max(0.),
-            world.clock.time_seconds == world.clock.last_psi_seconds,
+            ctx.time_seconds,
+            ctx.psi,
+            (ctx.next_psi_nominal - ctx.time_seconds).max(0.),
+            ctx.time_seconds == ctx.last_psi_seconds,
             a,
             b,
             surface,
             only,
             reciprocal_hull,
-            Some(&world.broadphase),
+            Some(ctx.broadphase),
             |triangle, origin| {
                 if origin.is_new() {
-                    polyhedron::forget(world, a, hull, b, surface, triangle.feature);
+                    polyhedron::forget(poly_features, a, hull, b, surface, triangle.feature);
                 }
-                match polyhedron::query_surface(world, a, hull, b, surface, triangle, true, origin == QueryOrigin::Invalid) {
+                match polyhedron::query_surface(ctx, poly_features, poly_serial, a, hull, b, surface, triangle, true, origin == QueryOrigin::Invalid) {
                     Err(super::poly_query::QueryFailure::Intrusion(_)) if !a.fixed && !a.sleeping && b.fixed => {
                         // get_all_near_mindists temporarily sets the waking
                         // core to GET_MINDIST. inter_penetration applies
@@ -657,10 +828,10 @@ impl Lifecycle<Triangle> {
                         if origin != QueryOrigin::Revival {
                             let delta = super::mindist_rescue::against_terminal_triangle(
                                 a.motion.core_position,
-                                b.object_pose(world.clock.time_seconds),
+                                b.object_pose(ctx.time_seconds),
                                 triangle.vertices,
-                                world.gravity,
-                                world.psi,
+                                ctx.gravity,
+                                ctx.psi,
                             );
                             rescues.push((a.id, delta));
                         }
@@ -685,16 +856,36 @@ impl Lifecycle<Triangle> {
     fn next_listener(&mut self, side: usize) -> Option<(f32, u64, u32, Triangle)> {
         let limit = self.clocks[side].next;
         if self.listeners.is_none() && self.entries.len() < 8 {
-            return self.entries.iter().filter_map(|(&f, e)| {
-                e.hull.filter(|keys| keys[side] < limit)
-                    .map(|keys| (keys[side], e.order, f, e.geometry))
-            }).min_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
+            let mut best: Option<(f32, u64, u32, Triangle)> = None;
+            self.entries.for_each(|f, e| {
+                if let Some(keys) = e.hull
+                    && keys[side] < limit
+                {
+                    let candidate = (keys[side], e.order, f, e.geometry);
+                    let better = best.is_none_or(|cur| {
+                        candidate.0.total_cmp(&cur.0)
+                            .then(cur.1.cmp(&candidate.1))
+                            .then(candidate.2.cmp(&cur.2))
+                            .is_lt()
+                    });
+                    if better {
+                        best = Some(candidate);
+                    }
+                }
+            });
+            return best;
         }
         let queues = self.listeners.get_or_insert_with(|| Box::new(std::array::from_fn(|side| {
-            self.entries.iter().filter_map(|(&feature, e)| {
-                let key = e.hull?[side];
-                (!key.is_nan()).then_some(HullListener { feature, key, order: e.order })
-            }).collect()
+            let mut heap = BinaryHeap::with_capacity(self.entries.len());
+            self.entries.for_each(|feature, e| {
+                if let Some(keys) = e.hull {
+                    let key = keys[side];
+                    if !key.is_nan() {
+                        heap.push(HullListener { feature, key, order: e.order });
+                    }
+                }
+            });
+            heap
         })));
         // Changing a child increments its serial. Old listeners can be
         // discarded when they reach the head, even after a parent rescan.
@@ -844,8 +1035,17 @@ impl Lifecycle<Triangle> {
                             }
                             // create_exact_mindists (0x10016c44) deletes old children
                             // absent from the new query before attaching new ones.
-                            self.entries
-                                .retain(|f, _| triangles.iter().any(|t| t.feature == *f));
+                            if triangles.len() >= 12 && self.entries.len() >= 12 {
+                                with_feature_scratch(|present| {
+                                    for t in triangles.iter() {
+                                        present.insert(t.feature);
+                                    }
+                                    self.entries.retain(|f, _| present.contains(f));
+                                });
+                            } else {
+                                self.entries
+                                    .retain(|f, _| triangles.iter().any(|t| t.feature == *f));
+                            }
                             active.retain(|(feature, _, _)| self.entries.contains_key(feature));
                             // The compact tree visits its leaves in rank order.
                             for &triangle in triangles.iter().rev() {
@@ -1014,6 +1214,7 @@ pub(super) fn range(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::PhysicsWorld;
     use crate::{
         BodyParameters,
         world::{BodyDefinition, Material, Shape, WorldConfig},
@@ -1117,7 +1318,7 @@ mod tests {
 
         let mut terminal = pending(());
         terminal.update_terminal(
-            &world, world.body(1).unwrap(), world.body(2).unwrap(), true,
+            world.query_context(), world.body(1).unwrap(), world.body(2).unwrap(), true,
             || panic!("the halfspace estimate keeps this query in the hull"),
         );
         // 0x10017f75 stores the quotient as f64 before the product with
@@ -1190,7 +1391,7 @@ mod tests {
         };
         let mut update = |allow, distance| {
             let result = lifecycle.update_terminal(
-                &world, world.body(1).unwrap(), world.body(2).unwrap(), allow,
+                world.query_context(), world.body(1).unwrap(), world.body(2).unwrap(), allow,
                 || Some(Closest { distance, ..near }),
             );
             (result.is_some(), lifecycle.is_exact(0))
