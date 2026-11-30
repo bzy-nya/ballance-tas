@@ -1,6 +1,6 @@
 # 性能基准
 
-本页记录 Apple M4 Pro、macOS 15.7.7 上的 Release 构建测量。2026-11-20 的复测使用 Rust 1.100.0。帧/秒按所处理的模拟输入或测试帧计数，PSI 是物理世界内部的固定步进。GUI 的画面帧间隔另行记录。
+本页记录 Apple M4 Pro、macOS 15.7.7 上的 Release 构建测量。2026-11-30 的复测使用 Rust 1.100.0。帧/秒按所处理的模拟输入或测试帧计数，PSI 是物理世界内部的固定步进。GUI 的画面帧间隔另行记录。
 
 所有命令均从仓库根目录运行。比较构建时交替运行同一负载，先核对输入数、状态或观测哈希，以及能取得的 PSI 步数和接触计数，再比较吞吐。[一致性检测](consistency.md#一致性检测)
 
@@ -8,14 +8,14 @@
 
 ### 合成物理负载
 
-`world_benchmark` 在每个测试帧内计时世界推进和动态刚体矩阵读取。普通凸体使用 8 顶点立方体，密集凸体使用 128 顶点凸包。两种凸体负载都包含一个活动凸体和一个固定凸体。
+2026-11-30 复测。`world_benchmark` 在每个测试帧内计时世界推进和动态刚体矩阵读取。普通凸体使用 8 顶点立方体，密集凸体使用 128 顶点凸包。两种凸体负载都包含一个活动凸体和一个固定凸体。
 
 | 合成负载 | 每组帧数 | 组数 | 中位吞吐（帧/秒） | 每帧耗时（μs） |
 | --- | ---: | ---: | ---: | ---: |
-| 球与固定三角网格 | 96,000 | 3 | 497,030 | 2.01 |
-| 普通凸体 | 96,000 | 3 | 189,683 | 5.27 |
-| 密集凸体 | 96,000 | 3 | 200,934 | 4.98 |
-| 密集凸体长跑 | 160,000 | 5 | 201,018 | 4.97 |
+| 球与固定三角网格 | 96,000 | 3 | 1,154,772 | 0.87 |
+| 普通凸体 | 96,000 | 3 | 270,963 | 3.69 |
+| 密集凸体 | 96,000 | 3 | 303,387 | 3.30 |
+| 密集凸体长跑 | 160,000 | 5 | 303,206 | 3.30 |
 
 ```sh
 cargo run --release --offline -p ballance-tas --example world_benchmark -- 96000
@@ -25,16 +25,14 @@ cargo run --release --offline -p ballance-tas --example world_benchmark -- 16000
 
 ### 实际关卡物理阶段
 
-`physics_benchmark` 对 Env_A 回放窗口计时，包含物理管理器、碰撞回调和场景姿态同步。脚本、资源加载、起播和观测序列化在计时窗外。每个窗口重复三次。下表为 2026-11-21 用 Rust 1.100.0 复测的结果。
+`physics_benchmark` 对 Env_A 回放窗口计时，包含物理管理器、碰撞回调和场景姿态同步。脚本、资源加载、起播和观测序列化在计时窗外。每个窗口重复三次。下表为 2026-11-30 用 Rust 1.100.0 复测的结果。
 
 | 关卡窗口 | 每次输入数 | 每次 PSI 步数 | 中位吞吐（帧/秒） | 单帧 P95（ms） | 最大活跃动态刚体数 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| HS01，从输入 900 起 | 1,600 | 880 | 104,786 | 0.031 | 1 |
-| HS12，从输入 33,000 起 | 3,500 | 1,925 | 2,418 | 1.121 | 37 |
+| HS01，从输入 900 起 | 1,600 | 880 | 141,679 | 0.025 | 1 |
+| HS12，从输入 33,000 起 | 3,500 | 1,925 | 3,007 | 0.935 | 37 |
 
-P95 按三轮的全部输入统计。2026-11-21 优化前用相同命令测得的三轮中位数为 HS01 53,906 帧/秒、HS12 1,643 帧/秒。优化前后，每轮窗口的观测 SHA-256 均相同，最大接触数分别为 25 和 98。HS01 达到 100,000 帧/秒目标。HS12 的中位吞吐为目标 5,000 帧/秒的 48.4%，每输入平均约 414 μs，目标预算为 200 μs。
-
-同一 HS12 窗口启用 `physics-profile` 后，3,500 个输入的物理管理器耗时中位数为 1,477 ms。其中接触检测为 181 ms，检测后的接触响应为 591 ms，最早碰撞事件查询为 418 ms。三轮的 PSI 步数、最大接触数及观测哈希均与常规 Release 构建一致。
+HS12 窗口启用 `physics-profile` 后，3,500 个输入的物理管理器耗时中位数为 1,169.55 ms。其中接触检测为 141.35 ms，检测后的接触响应为 526.74 ms，最早碰撞事件查询为 280.63 ms。
 
 ```sh
 cargo run --release --offline -p ballance-tas --example physics_benchmark -- \
@@ -45,22 +43,22 @@ cargo run --release --offline -p ballance-tas --example physics_benchmark -- \
 
 ### 物理组件耗时
 
-2026-11-22 用分项计时构建，重复运行上面的 HS01 Env_A 1,600 输入窗口三次。下表为各计时点累计耗时的中位数。三次的逐帧观测哈希、PSI 步数都与本节常规构建的存档结果一致。
+2026-11-30 用分项计时构建，重复运行上面的 HS01 Env_A 1,600 输入窗口三次。下表为各计时点累计耗时的中位数。三次的逐帧观测哈希、PSI 步数与各组件调用次数都与本节常规构建一致。
 
 | 物理组件 | 调用次数 | 累计耗时（ms） |
 | --- | ---: | ---: |
-| 物理管理器合计 | 1,600 | 18.50 |
-| 世界推进 | 1,600 | 16.54 |
-| 碰撞与持续接触通知 | 1,600 | 0.51 |
-| 场景姿态同步 | 1,600 | 1.31 |
-| PSI 阶段 | 880 | 4.83 |
-| 更新最近距离查询 | 962 | 5.32 |
-| 筛选下一次碰撞事件 | 2,562 | 3.43 |
-| 接触求解合计 | 948 | 4.11 |
-| 接触检测 | 948 | 1.36 |
-| 接触检测后处理（含响应） | 948 | 2.66 |
+| 物理管理器合计 | 1,600 | 11.82 |
+| 世界推进 | 1,600 | 11.15 |
+| 碰撞与持续接触通知 | 1,600 | 0.30 |
+| 场景姿态同步 | 1,600 | 0.25 |
+| PSI 阶段 | 880 | 3.05 |
+| 更新最近距离查询 | 962 | 4.05 |
+| 筛选下一次碰撞事件 | 2,562 | 2.10 |
+| 接触求解合计 | 948 | 2.67 |
+| 接触检测 | 948 | 0.88 |
+| 接触检测后处理（含响应） | 948 | 1.74 |
 
-各计时点有包含关系。世界推进约占物理管理器耗时的 89%，包括 PSI、碰撞查询和接触求解。 [物理实现](physics.md)
+各计时点有包含关系。世界推进约占物理管理器耗时的 94.3%，包括 PSI、碰撞查询和接触求解。 
 
 启用 `physics-profile` 后，JSON 的 `component_summary` 给出每个组件的累计耗时中位数（`median_total_ms`）和各次调用数（`calls_per_run`）。每次测量的明细在 `runs[].component_timings` 中。
 
@@ -74,12 +72,14 @@ cargo run --release --offline -p ballance-tas --features physics-profile \
 
 ### 无界面整关回放
 
-2026-11-21 在关卡原生组装改造前，用常规 Release 构建测量 SR01 `e51759cef1e6`。Virtools 和 `ballance-runtime` 各预热一次后交替测量五次。每次均处理 20,587 个输入后通关，回放事件、首个球状态、计时激活时的球状态与末帧球状态一致。回放循环计入脚本、物理和观测，资源加载、实例构造和起播在计时窗外。
+2026-11-30 用常规 Release 构建复测 SR01 `e51759cef1e6`。Virtools 和 `ballance-runtime` 各预热一次后交替测量五次。每次均处理 20,587 个输入后通关，回放事件、首个球状态、计时激活时的球状态与末帧球状态一致。回放循环计入脚本、物理和观测，资源加载、实例构造和起播在计时窗外。
 
-| 运行方式 | 回放循环中位数（ms） | 实测范围（ms） | 回放吞吐（帧/秒） |
-| --- | ---: | ---: | ---: |
-| Virtools | 2,807.53 | 2,786.27–3,150.96 | 7,333 |
-| `ballance-runtime` | 820.33 | 796.50–834.01 | 25,096 |
+| 运行方式 | 资源加载（ms） | 回放循环中位数（ms） | 实测范围（ms） | 回放吞吐（帧/秒） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Virtools | 253.05 | 1,872.92 | 1,860.60–1,927.64 | 10,992 |
+| `ballance-runtime` | 248.66 | 320.53 | 315.92–322.15 | 64,227 |
+
+`ballance-runtime` 的中位吞吐为同构建 Virtools 的 5.84 倍。
 
 ```sh
 # 移去末尾的 --ballance-runtime 即可测默认 Virtools
@@ -90,7 +90,7 @@ cargo run --release --offline -p ballance-tas --example rust_replay -- \
 
 ### 关卡前缀与资源加载
 
-另一次 `level_benchmark` 用默认 Virtools 回放 SR02 `a0c50cf0d1b4` 的前 1,000 输入，共三次。资源与录制加载耗时 266.29 ms，重建实例的中位数为 4.36 ms，回放中位吞吐为 3,127 帧/秒。
+2026-11-30 复测 `level_benchmark`，用默认 Virtools 回放 SR02 `a0c50cf0d1b4` 的前 1,000 输入，共三次。资源与录制加载耗时 270.28 ms，重建实例的中位数为 3.57 ms，回放中位吞吐为 4,881 帧/秒。
 
 ```sh
 cargo run --release --offline -p ballance-tas --example level_benchmark -- \
@@ -99,42 +99,44 @@ cargo run --release --offline -p ballance-tas --example level_benchmark -- \
 
 ### 运行时组件耗时
 
-2026-11-21 用 Release 构建和 `runtime-profile` 对照 SR01 `e51759cef1e6`。两种运行时均使用无界面默认配置，`ballance-runtime` 启用了 Level_01 原生组装。各预热一次后交替测量五次，每次处理 20,587 个输入后通关，回放事件与所核对的球状态一致。表中为每次回放累计墙钟耗时的算术平均值。资源加载、起播和帧末观测收集在八个帧阶段之外。
+2026-11-30 用 Release 构建和 `runtime-profile` 对照 SR01 `e51759cef1e6`。两种运行时均使用无界面默认配置，`ballance-runtime` 启用了 Level_01 原生组装。各预热一次后交替测量五次，每次处理 20,587 个输入后通关，回放事件与所核对的球状态一致。表中为每次回放累计墙钟耗时的算术平均值。资源加载、起播和帧末观测收集在八个帧阶段之外。
 
 | 帧阶段 | Virtools（ms） | `ballance-runtime`（ms） |
 | --- | ---: | ---: |
-| 帧内资源初始化 | 0.34 | 0.35 |
-| 设备和媒体采样 | 2.48 | 6.68 |
-| 状态转移与激活 | 2.55 | 1.89 |
-| 脚本与机关执行 | 2,121.70 | 259.03 |
-| 消息投递 | 4.64 | 4.66 |
-| 物理推进与宿主回调 | 356.00 | 337.57 |
-| 应用宿主命令 | 1.16 | 0.43 |
-| 清理销毁对象 | 10.65 | 10.17 |
+| 帧内资源初始化 | 0.35 | 0.34 |
+| 设备和媒体采样 | 2.14 | 0.43 |
+| 状态转移与激活 | 2.33 | 0.60 |
+| 脚本与机关执行 | 1,603.57 | 59.41 |
+| 消息投递 | 3.21 | 2.01 |
+| 物理推进与宿主回调 | 291.17 | 263.66 |
+| 应用宿主命令 | 0.66 | 0.39 |
+| 清理销毁对象 | 7.69 | 6.13 |
 
-`ballance-runtime` 的八个阶段合计 620.78 ms，其中物理推进与宿主回调占 54.4%。脚本与机关执行比同批测量的 Virtools 少 87.8%。
+`ballance-runtime` 的八个阶段合计 332.96 ms，其中物理推进与宿主回调占 79.2%。
 
-「脚本与机关执行」涵盖顶层入口耗时，以及入口计时区间之外的活动入口查询、派发和计时登记等工作。下面先在每次回放里合并同名实例并计算入口小计，再用阶段总耗时减去入口小计，得到阶段内其余耗时。各项按同一批样本取平均值，「其他顶层入口」包含显示时的舍入差额，使明细能直接加总。 [阶段与入口计时](../virtools-runtime/src/session.rs) · [原生机关派发](../virtools-runtime/src/session/mechanisms.rs)
+「脚本与机关执行」涵盖顶层入口耗时，以及入口计时区间之外的活动入口查询、派发和计时登记等工作。下面先在每次回放里合并同名实例并计算入口小计，再用阶段总耗时减去入口小计，得到阶段内其余耗时。各项按同一批样本取平均值，「其他顶层入口」包含显示时的舍入差额，使明细能直接加总。 [阶段与入口计时](../ballance-runtime/src/runtime/mod.rs) · [原生机关派发](../ballance-runtime/src/runtime/tick.rs)
 
 | 「脚本与机关执行」明细 | Virtools（ms） | `ballance-runtime`（ms） |
 | --- | ---: | ---: |
-| `Gameplay_Ingame` | 371.52 | 90.66 |
-| `Gameplay_Energy` | 206.48 | 4.86 |
-| `Gameplay_Events` | 66.90 | 8.95 |
-| `Event_handler` | 144.85 | 4.00 |
-| `Levelinit_build` | 110.57 | 61.96 |
-| `Loading_Manager` | 16.47 | 17.13 |
-| `P_Extra_Point_MF Script` | 127.64 | 30.55 |
-| 奖励小球粒子脚本（`P_Extra_Point_Frame1 script` 至 `P_Extra_Point_Frame6 script`） | 251.47 | 0.03 |
-| `Sound_Manager` | 263.47 | 0.00 |
-| `Music_Manager` | 99.26 | 0.00 |
-| `Gameplay_Sky`、`Ball_Shadow` 和 `P_Extra_Life Anim Script` | 252.01 | 0.00 |
-| 其他顶层入口（两边各 30 个名称） | 126.59 | 32.23 |
-| **顶层入口小计** | **2,037.23** | **250.37** |
-| 阶段内其余耗时 | 84.47 | 8.66 |
-| **脚本与机关执行合计** | **2,121.70** | **259.03** |
+| `Gameplay_Ingame` | 317.11 | 5.94 |
+| `Gameplay_Energy` | 103.13 | 2.77 |
+| `Gameplay_Events` | 62.86 | 0.84 |
+| `Event_handler` | 81.29 | 0.07 |
+| `Levelinit_build` | 80.38 | 14.93 |
+| `Loading_Manager` | 32.02 | 20.58 |
+| `P_Extra_Point_MF Script` | 82.69 | 5.41 |
+| 奖励小球粒子脚本（`P_Extra_Point_Frame1 script` 至 `P_Extra_Point_Frame6 script`） | 223.67 | 0.01 |
+| `Sound_Manager` | 207.77 | 0.00 |
+| `Music_Manager` | 70.86 | 0.00 |
+| `Gameplay_Sky`、`Ball_Shadow` 和 `P_Extra_Life Anim Script` | 181.75 | 0.00 |
+| 其他顶层入口（两边各 30 个名称） | 107.36 | 5.15 |
+| **顶层入口小计** | **1,550.89** | **55.70** |
+| 阶段内其余耗时 | 52.68 | 3.71 |
+| **脚本与机关执行合计** | **1,603.57** | **59.41** |
 
-JSON 的 `runtime_profile.phases` 中，`run_mechanisms` 是阶段合计。`runtime_profile.scripts` 列出全部顶层入口，按 `name` 合并同名实例即可得到各组耗时。 [无界面配置](../ballance-tas/src/environment.rs)
+2026-11-30 同步开启 `BALLANCE_RUNTIME_DETAIL_PROFILE=1` 单测：`depth_scan`（20,476 次）已降至 0.45 ms，`ball_scan`（19,653 次）已降至 1.12 ms；SR01 前 1,200 帧的 `Levelinit_build`（98 次调用，5 次中位数）已从早期 61.33 ms 降至 14.12 ms（范围 13.83–15.55 ms）。
+
+JSON 的 `runtime_profile.phases` 中，`run_gameplay` 是关卡逻辑的阶段合计。此处早期报告中该项名为 `run_mechanisms`。`runtime_profile.scripts` 列出全部顶层入口，按 `name` 合并同名实例即可得到各组耗时。 [无界面配置](../ballance-tas/src/environment.rs)
 
 ```sh
 # Virtools
@@ -187,115 +189,102 @@ BALLANCE_RUNTIME_DETAIL_PROFILE=1 \
   --ballance-runtime
 ```
 
-### 奖励点小球状态机
+### 无头并行搜索与 PGO 构建（2026-11-30）
 
-另用 SR01 `e51759cef1e6` 配对比较改动前后的无界面 `ballance-runtime`。两组使用 `runtime-profile`，各预热一次后交替测量五对。每次处理 20,587 个输入后通关，回放事件和所核对的球状态一致。
+2026-11-30 在 Apple Silicon ARM64 上以 HS01 `6f53e941c213`（23,250 输入帧）测量原生无头搜索链路。标准 `--release` 默认启用 Thin LTO 与热 crate 单代码生成单元（`codegen-units = 1`）；最高吞吐使用工作区 `--profile perf`（Fat LTO + `panic = "abort"`）配合 [PGO 构建脚本](../tools/build_pgo.sh)（`-C target-cpu=native` + `llvm-profdata`）。
 
-| 测量项 | 改动前中位数（ms） | 改动后中位数（ms） |
+`search_replay rules` 在常驻进程内预热 1 轮后连续回放 5 轮完整 HS01（含冷加载与起播），取中位数；`branch_probe` 从输入 4,390 的 `SimulationCheckpoint<SearchTracker>` 跨线程并行评估 16 条完整后缀（16 × 18,860 帧）以及 200 次 `restore_checkpoint + 1 step` 的恢复延迟。全部优化经 13 关 35-TAS `native_checkpoint`（21/21，含第 12 关 UFO 结局）与 HS01 Env_A `physics_benchmark` 观测哈希 `7434867b3fc9207d2ecacafb88df9a4c06e87f3b2936972e552ac3762bd16c2c` 核对一致。
+
+| 测量项 | `--release`（Thin LTO） | `--profile perf` + PGO（Native CPU） |
 | --- | ---: | ---: |
-| `P_Extra_Point_MF Script`（四个实例累计） | 69.01 | 32.19 |
-| 脚本与机关执行 | 298.57 | 264.71 |
-| 带插桩的整关回放 | 878.69 | 839.82 |
+| `search_replay rules`（5 次中位数，23,250 帧） | 389.9 ms（59,624 帧/秒） | 383.2 ms（60,669 帧/秒，最低 376.3 ms） |
+| `branch_probe` 1 线程（16 × 18,860 帧） | 4.209 s（71,696 帧/秒） | 3.880 s（77,782 帧/秒） |
+| `branch_probe` 4 线程（16 × 18,860 帧） | 1.087 s（277,595 帧/秒） | 1.008 s（299,442 帧/秒） |
+| `branch_probe` 8 线程（16 × 18,860 帧） | 0.555 s（543,601 帧/秒） | 0.517 s（583,232 帧/秒） |
+| `restore_checkpoint` 200× + 1 步（1 线程） | 6.79 ms（0.0339 ms/次） | 7.08 ms（0.0354 ms/次） |
+| `restore_checkpoint` 200× + 1 步（8 线程） | 5.93 ms（0.0297 ms/次） | 6.68 ms（0.0334 ms/次） |
 
-四个奖励点累计执行 60,316 次，其中 54,519 次直接推进控制器或距离检查的倒计时，120,474 次小球更新只写入世界平移。主入口耗时下降 53.4%，五对样本均下降。这份录制主要覆盖绕转和距离检查。另一份 SR01 的定向测试覆盖散开、拾取和逐帧计分。 [奖励点实现](ballance-runtime.md#奖励分数与生命)
+在 `x86_64` 主机上，还可向脚本传递 `--features x87-native` 以在关键 PC64 运算中使用硬件 x87 指令。 [构建配置](../Cargo.toml) · [并行搜索示例](../ballance-tas/examples/branch_probe.rs)
 
 ```sh
-# 对改动前后的源码分别运行
-cargo run --release --offline -p ballance-tas --features runtime-profile \
-  --example rust_replay -- \
-  assets fixtures/tas/SR01_e51759cef1e6.tas 1 - 30000 skip-opening until-finish \
-  --ballance-runtime
+# 构建 PGO + Fat LTO + native CPU 二进制
+tools/build_pgo.sh
 
-cargo test --release --offline -p ballance-tas --test original_game \
-  rust_sr01_reward_satellite_pickup_matches_virtools -- --exact
+# 在 x86_64 上额外启用硬件 x87 后端
+tools/build_pgo.sh --features x87-native
+
+# 运行 8 线程并行分支搜索示例
+target/perf/examples/branch_probe fixtures/tas/HS01_6f53e941c213.tas 4390 --threads 8
 ```
 
-### Level_01 场景组装
+## 存储与恢复回放状态
 
-在无界面 `ballance-runtime` 中，用同一个 Release 插桩构建交替回放 SR01 的前 1,200 个输入。对照使用一份未部署 `Level_01.assembly.json` 的资产副本。各预热一次再测量五次，比较 `Levelinit_build` 入口 98 次调用的累计墙钟耗时。加载完成、开始计时的帧及核对的球状态一致。
+2026-11-30 使用 `checkpoint_benchmark`（常规 `--release` 构建，Rust 1.100.0，Apple M4 Pro）测量原生 `SimulationCheckpoint<SearchTracker>` 的存储、就地恢复、长距回滚、实例克隆与多线程并发恢复耗时。每组场景重复 3 轮取中位数，并在计时外校验：从检查点恢复后连续推进 200 帧的全场刚体位姿、速度、休眠状态与帧事件 SHA-256 与未中断运行完全一致（HS01 `d5febf651711500d...`，HS12 `8500cc919bfa8c44...`）。
 
-| 关卡加载方式 | 累计耗时中位数（ms） | 实测范围（ms） |
-| --- | ---: | ---: |
-| 场景包机关表 | 61.68 | 56.06–81.75 |
-| Rust 组装器 | 61.33 | 52.36–67.34 |
+测量选取两类代表性负载：
+- **HS01（Level_01，输入 4,390）**：常规单球场景（46 个刚体、1 个活跃动态刚体、26 个持续接触）。
+- **HS12（Level_12，输入 34,000）**：复杂多刚体场景（97 个刚体、28 个活跃动态刚体、84 个持续接触）。
 
-这组样本的波动超过了中位数差异。计时窗口仍包含实例复制、物理注册和媒体准备。下面的回放在第 1,200 个输入停止，并在 JSON 中输出入口计时。 [组装器实现](ballance-runtime.md#level_01-场景组装)
+### 单线程存储、恢复与克隆
+
+单次测量先预热，再统计 500 次操作（长距回滚为推进 200 帧后执行 50 次恢复）的延迟分位数与平均吞吐。
+
+| 场景 | 操作 | P50（μs） | P95（μs） | 吞吐（次/秒） |
+| --- | --- | ---: | ---: | ---: |
+| HS01（输入 4,390） | 存储检查点 `checkpoint()` | 28.5 | 33.6 | 34,751 |
+| HS01（输入 4,390） | 前进 1 帧后就地恢复 `restore_checkpoint()` | 20.8 | 23.7 | 47,368 |
+| HS01（输入 4,390） | 前进 200 帧后回滚 `restore_checkpoint()` | 20.8 | 32.7 | 43,753 |
+| HS01（输入 4,390） | 克隆新实例 `clone_simulation()` | 27.2 | 32.2 | 35,792 |
+| HS12（输入 34,000） | 存储检查点 `checkpoint()` | 51.8 | 59.6 | 18,845 |
+| HS12（输入 34,000） | 前进 1 帧后就地恢复 `restore_checkpoint()` | 52.9 | 61.2 | 18,678 |
+| HS12（输入 34,000） | 前进 200 帧后回滚 `restore_checkpoint()` | 144.8 | 196.7 | 6,415 |
+| HS12（输入 34,000） | 克隆新实例 `clone_simulation()` | 52.2 | 58.8 | 18,883 |
+
+得益于物理宽相碰撞包围盒、运行时脚本实例与场景页的 `Arc` 写时复制（CoW）共享以及就地复用容器缓冲，HS01 前进 200 帧后的回滚耗时与 1 帧恢复基本持平（约 20.8 μs，仅占 200 帧推进均值 0.91 ms 的 2.5%）。HS12 在推进 200 帧期间有大量活跃刚体、接触映射与场景页发生写时复制，回滚耗时升至 144.8 μs，仍仅占对应 200 帧推进均值 93.92 ms 的 0.17%。
+
+### 多线程并发恢复
+
+各工作线程预先通过 `clone_simulation()` 创建线程局部实例，在栅栏同步后共享同一份只读 `Send + Sync` 检查点，合计执行 800 次 `restore_checkpoint() + step_headless()`（1 步），最后校验全部线程末态哈希一致。
+
+| 线程数 | HS01 墙钟耗时（μs/次） | HS01 聚合吞吐（次/秒） | HS12 墙钟耗时（μs/次） | HS12 聚合吞吐（次/秒） |
+| --- | ---: | ---: | ---: | ---: |
+| 1 线程 | 29.4 | 33,974 | 360.6 | 2,773 |
+| 4 线程 | 9.8 | 101,713 | 107.3 | 9,317 |
+| 8 线程 | 9.7 | 102,927 | 63.5 | 15,760 |
+
+HS01 单步推进极短，8 线程紧密循环恢复同一检查点时受共享 `Arc` 原子引用计数争用限制，吞吐在 4 线程（约 10.2 万次/秒）附近趋于饱和；而在包含长后缀模拟的实际分支搜索中（见上节 `branch_probe`），8 线程仍呈接近线性的 7.5 倍扩展。HS12 单步计算更重，8 线程下 `restore + 1 步` 达到 5.68 倍扩展（15,760 次/秒）。 [检查点基准示例](../ballance-tas/examples/checkpoint_benchmark.rs) · [核心 API：原生帧末检查点](core-api.md#原生帧末检查点与并行搜索)
 
 ```sh
-cargo run --release --offline -p ballance-tas --features runtime-profile \
-  --example rust_replay -- \
-  assets fixtures/tas/SR01_e51759cef1e6.tas 1 - 1200 skip-opening --ballance-runtime
-```
+cargo run --release --offline -p ballance-tas --example checkpoint_benchmark -- \
+  Level_01 fixtures/tas/HS01_6f53e941c213.tas 4390 500 200
 
-### v2 关卡包
-
-2026-11-22 在同一个 Release 构建中对照 Level_01 的 v1 资产和 v2 关卡包。各预热一次，再交替测量五对。资源加载从读取场景包开始，到 Core 建立资源目录和物理缓存为止。首次加载时内存里没有已绑定的共享包，系统文件缓存已预热。尺寸含 v1 组装 JSON 或 v2 共享包。规则文件相同。
-
-| 项目 | v1 | v2 |
-| --- | ---: | ---: |
-| 资产磁盘大小 | 3.94 MB | 2.49 MB |
-| 解压后数据大小 | 28.61 MB | 14.56 MB |
-| 首次加载中位数 | 201.49 ms | 79.22 ms |
-
-保留共享目录后，再加载 Level_01 的中位数为 19.60 ms。另导出 Level_02，可复用同一个共享包及已绑定的 `Gameplay` 资源。
-
-同一批构建还用 SR01 的前 1,200 个输入对照 `Levelinit_build`，两种格式的加载完成、关卡开始、计时启用帧及核对的球状态一致。入口累计耗时中位数从 125.15 ms 变为 91.32 ms，五对样本中有两对更快，装配耗时仍随样本波动。 [组装与包格式](ballance-runtime.md#原生场景包与机关状态机)
-
-```sh
-cargo run --release --offline -p ballance-core --example native_pack_benchmark -- \
-  /path/to/v1-assets assets 1
-
-cargo run --release --offline -p ballance-tas --features runtime-profile \
-  --example rust_replay -- \
-  assets fixtures/tas/SR01_e51759cef1e6.tas 1 - 1200 skip-opening --ballance-runtime
+cargo run --release --offline -p ballance-tas --example checkpoint_benchmark -- \
+  Level_12 fixtures/tas/HS12_02b04d02b259.tas 34000 500 200
 ```
 
 ## GUI 与渲染
 
-### Player 窗口帧率
+GUI 性能测量分为三层：无 GPU 依赖的 CPU 画面准备与起播剖析、无窗口干扰的离屏 Metal GPU 渲染基准，以及含交换链与垂直同步的实际窗口采集。渲染端仅在变换、投影或可见性实际变化时写回 Bevy 组件，并复用相同内容的粒子 GPU 网格资源。
 
-2026-11-23 在 Apple M4 Pro 上测量 Metal 窗口约 80 FPS 的现象。下表是接入垂直同步开关后的 Virtools 主菜单历史对照。两次都选取聚焦窗口的稳定片段，3D 视口为 2,400 × 1,800 像素，垂直同步和软件帧率上限均关闭。耗时是主线程和渲染线程的墙钟计时。
+### 画面准备的 CPU 耗时与起播
 
-| 测量项 | 相机改动前 | 复用 3D 画面的实验版本 |
-| --- | ---: | ---: |
-| 窗口循环吞吐（帧/秒） | 82.7 | 80.5 |
-| 渲染提交中位数（ms） | 0.98 | 0.72 |
-| 主线程帧耗时中位数（ms） | 1.10 | 0.98 |
-| 获取交换链图像中位数（ms） | 6.21 | 6.72 |
-
-复用 3D 画面的实验缩短了提交耗时，整窗口吞吐仍受交换链等待限制。采样在 `CAMetalLayer::nextDrawable` 中看到等待，Metal 日志确认关闭垂直同步后启用了 `Immediate`。240 FPS 上限下的一段聚焦主菜单实测约 81 FPS。相机改动前约 364 FPS 的录档取自进入主菜单前的启动画面。缺少接入垂直同步开关前同一主菜单的采样，无法用这些数据定位当初跌幅的触发改动。
-
-另一轮使用 `ballance-runtime` 的双缓冲实验在聚焦主菜单测得 214.9 FPS，获取交换链图像的中位数为 0.72 ms。独立 Metal 探针里开启垂直同步后，双缓冲一轮后半段约为 60 FPS，三缓冲一轮约为 120 FPS。当前恢复原相机渲染路径和默认缓冲数量。恢复后的主菜单吞吐与 240 FPS 上限尚未重测。
-
-```sh
-BALLANCE_PLAYER_FRAME_PROFILE=/tmp/ballance-player-unlimited.jsonl \
-BALLANCE_PLAYER_PROFILE_LIMIT=0 \
-  cargo run --release --offline -p ballance-player
-
-BALLANCE_PLAYER_FRAME_PROFILE=/tmp/ballance-player-240.jsonl \
-BALLANCE_PLAYER_PROFILE_LIMIT=240 \
-  cargo run --release --offline -p ballance-player
-```
-
-### 画面准备的 CPU 耗时
-
-在 Apple M4 Pro 上用 `profile_presentation` 从 HS01 输入 900 开始回放，以 60 Hz 驱动更新，丢弃前 30 帧后统计 300 次显示更新。测试含模拟和渲染提交前的 CPU 准备。下表保留了按组件拆分的一轮测量。
+2026-11-30 在 Apple M4 Pro（Release 构建）上运行 `profile_presentation`，从 HS01 输入 900 起以 60 Hz 驱动默认回放（每显示帧约推进 4 个输入），预热 30 帧后统计 300 帧稳态数据。场景共 345 个网格实体，每帧平均仅发生 2.0 次变换写回。
 
 | 组件 | P50（ms） | P95（ms） |
 | --- | ---: | ---: |
-| 回放模拟 | 0.447 | 0.923 |
-| 场景与网格同步 | 0.422 | 0.539 |
-| Sprite | 0.030 | 0.040 |
-| 粒子 | 0.013 | 0.023 |
-| 天空 | 0.004 | 0.015 |
-| 灯光 | 0.002 | 0.006 |
-| 相机 | 0.001 | 0.005 |
-| 音频状态同步 | 0.001 | 0.004 |
-| UI | 0.005 | 0.022 |
-| 绘图准备合计 | 0.480 | 0.641 |
-| 含模拟总计 | 0.936 | 1.521 |
+| 场景与网格同步 | 0.236 | 0.271 |
+| Sprite | 0.015 | 0.020 |
+| UI（egui） | 0.014 | 0.025 |
+| 粒子 | 0.012 | 0.019 |
+| 天空 | 0.006 | 0.011 |
+| 灯光 | 0.002 | 0.003 |
+| 音频状态同步 | 0.002 | 0.004 |
+| 相机 | 0.001 | 0.003 |
+| **绘图准备合计（不含模拟）** | **0.289** | **0.350** |
+| 回放模拟（默认 Virtools，约 4 输入/帧） | 2.785 | 3.771 |
+| **含模拟总计** | **3.079** | **4.164** |
 
-`profile_startup` 的一轮历史测量中，HS01 重建约 4.38 ms，起播期间单次更新最长 26.91 ms，起播后的前 30 个输入中最长一次为 34.08 ms。
+同日 `profile_startup`（7 ms/帧工作预算）测得：HS01 重建实例耗时 4.14 ms，起播阶段单次更新峰值 23.32 ms，起播后前 30 个输入单次更新峰值 22.54 ms。
 
 ```sh
 cargo test --release --offline -p ballance-client --features gui --lib \
@@ -305,67 +294,51 @@ cargo test --release --offline -p ballance-client --features gui --lib \
   gui::benchmark::profile_startup -- --ignored --nocapture
 ```
 
-### 离屏 GPU 绘制
+### 离屏 Metal GPU 绘制
 
-在同一台 Apple M4 Pro 上以 Metal 绘制 1,280 × 960 的 HS01 视口。按不透明、Alpha 测试和半透明的原有顺序在同一个 GPU 绘制通道中提交网格，避免通道之间重复读写颜色和深度缓冲区。天空可将多重采样颜色直接解析到视口纹理，省掉一次全屏拷贝。关卡相机独立清除深度，并按原有 Alpha 合成规则绘制到天空之上。Vulkan 使用 Bevy 通用通道。
+2026-11-30 在 Apple M4 Pro 上运行 `profile_gpu_lifecycle`，不创建系统窗口，直接驱动 Metal 渲染管线。优化后的 Metal 融合通道按不透明、Alpha 测试与半透明原顺序在同一绘制通道内提交 3D 网格，并将天空多重采样颜色直接解析到视口纹理，避免通道间重复读写颜色/深度缓冲；关卡相机独立清除深度并按原 Alpha 合成规则绘制于天空之上（Vulkan 后端使用 Bevy 通用通道）。
 
-每套运行时分别做两组交替测量，两种 Metal 路径使用同一版场景同步。单帧 P50 取预热后的 180 次绘制，再取两轮的中位数。吞吐固定在输入 1,320 的画面，实际绘制 240 帧，每 8 帧等待一次 GPU 完成。测试范围包括场景同步、渲染准备、提交和 GPU 绘制。窗口呈现、界面合成和垂直同步另有独立采样。
+每项配置交替测量两轮取中位数。单帧延迟取预热后 180 帧的 P50；连续吞吐固定在输入 1,320 的画面绘制 240 帧（每 8 帧等待一次 GPU 完成），覆盖场景同步、渲染准备、命令提交与 GPU 执行。`ballance-runtime` 已支持全部 13 关，下表同时覆盖 HS01 与 SR10 原生关卡。
 
-| 运行时 | 测量项 | Bevy 通用通道 | 优化后的 Metal 通道 |
-| --- | --- | ---: | ---: |
-| Virtools | 场景同步到提交 P50（ms） | 3.093 | 2.948 |
-| Virtools | 场景同步到 GPU 完成 P50（ms） | 5.766 | 5.568 |
-| Virtools | 吞吐（帧/秒） | 300.6 | 328.8 |
-| `ballance-runtime` | 场景同步到提交 P50（ms） | 3.046 | 3.012 |
-| `ballance-runtime` | 场景同步到 GPU 完成 P50（ms） | 5.726 | 5.612 |
-| `ballance-runtime` | 吞吐（帧/秒） | 306.1 | 322.4 |
+| 关卡与视口 | 运行时 | 绘制通道 | 同步到提交 P50（ms） | 同步到 GPU 完成 P50（ms） | 连续吞吐（帧/秒） |
+| --- | --- | --- | ---: | ---: | ---: |
+| HS01，1,280 × 960 | `ballance-runtime` | Bevy 通用通道 | 2.240 | 3.720 | 472.2 |
+| HS01，1,280 × 960 | `ballance-runtime` | 优化 Metal 融合通道 | 2.131 | 3.495 | 502.5 |
+| HS01，1,280 × 960 | Virtools | Bevy 通用通道 | 2.276 | 3.688 | 478.3 |
+| HS01，1,280 × 960 | Virtools | 优化 Metal 融合通道 | 2.237 | 3.851 | 524.4 |
+| HS01，2,560 × 1,920 | `ballance-runtime` | 优化 Metal 融合通道 | 2.107 | 4.616 | 544.7 |
+| SR10，1,280 × 960 | `ballance-runtime` | 优化 Metal 融合通道 | 2.162 | 3.611 | 529.8 |
 
-HS01 在两套运行时下的五个回放观测逐字节一致。截图仅出现通用通道两次采样之间也有的微小波动，单通道最大差值为 2/255。SR10 在 Virtools 下的五个截图与观测逐字节一致。本地 `ballance-runtime` 资源包涵盖 Level 01。
+启用 `BALLANCE_GPU_BENCH_DIAGNOSTICS=1` 后，Metal 绘制通道首尾时间戳（输入 1,320，32 次采样）显示纯 GPU 绘制时间远低于 CPU 渲染提交与同步开销：
 
-```sh
-BALLANCE_GPU_BENCH_STOCK_PASSES=1 \
-BALLANCE_GPU_BENCH_OUT=/tmp/ballance-gpu-stock.json \
-BALLANCE_GPU_BENCH_CAPTURES=/tmp/ballance-gpu-stock \
-  cargo test --release --offline -p ballance-client --features gui --lib \
-  gui::benchmark::profile_gpu_lifecycle -- --ignored --nocapture
+| 视口 | 天空通道 GPU 中位数（ms） | 世界通道 GPU 中位数（ms） | 有效读数（天空 / 世界） |
+| --- | ---: | ---: | --- |
+| 1,280 × 960 | 0.065 | 0.093 | 31–32 / 8–16（共 32 次） |
+| 2,560 × 1,920 | 0.221 | 0.398 | 32 / 23–25（共 32 次） |
 
-BALLANCE_GPU_BENCH_OUT=/tmp/ballance-gpu-fused.json \
-BALLANCE_GPU_BENCH_CAPTURES=/tmp/ballance-gpu-fused \
-  cargo test --release --offline -p ballance-client --features gui --lib \
-  gui::benchmark::profile_gpu_lifecycle -- --ignored --nocapture
-```
-
-两条命令默认使用 Virtools。两次都加 `BALLANCE_GPU_BENCH_NATIVE=1` 可对照 `ballance-runtime`。输出目录包含输入 160、480、900、1,320 和 2,200 的 RGBA 像素和回放观测。使用 Virtools 时，指定 `BALLANCE_GPU_BENCH_LEVEL=10` 和 `BALLANCE_GPU_BENCH_TAS="$PWD/fixtures/tas/SR10_911644d21ff8.tas"` 可用同样的方式检查 SR10。
-
-### 渲染分阶段诊断
-
-在 Apple M4 Pro 的 HS01 离屏测量中，1,280 × 960 视口的渲染准备和提交区段中位数分别约为 0.66 和 0.53 ms。准备阶段包含渲染队列与 GPU 绑定等 CPU 工作。提交阶段是 CPU 墙钟计时。
-
-GPU 阶段用 Metal 绘制通道首尾的时间戳测量。固定在 HS01 输入 1,320 时，1,280 × 960 下天空绘制的中位耗时约 0.28 ms。2,560 × 1,920 下的两轮诊断中，天空绘制的中位数为 0.76 至 1.00 ms，关卡绘制为 1.25 至 1.66 ms。两轮高分辨率关卡采样分别取得 29 和 26 个有效读数，每轮共 32 次。低分辨率的关卡样本有效读数较少。报告用 `null` 标记无效时间戳，GPU 通道计时单独跑在吞吐测量之后。
-
-游戏相机和天空相机只在变换或投影实际变化时写回 Bevy。奖励精灵和粒子只在变换或可见性变化时更新实体组件，粒子网格内容相同时复用 GPU 上的资源。
-
-HS01 的 Virtools 离屏对照保留了上节的 Metal 绘制通道。每个分辨率交替测量两组，吞吐取两轮的中位数。
-
-| 视口 | 优化前（帧/秒） | 优化后（帧/秒） | 提升 |
-| --- | ---: | ---: | ---: |
-| 1,280 × 960 | 323.1 | 333.2 | 3.1% |
-| 2,560 × 1,920 | 304.7 | 324.5 | 6.5% |
-
-提升来自固定回放输入、连续提交的吞吐测量。逐帧等待 GPU 完成的测试尚未观察到稳定降幅。HS01 在两套运行时下以及 SR10 在 Virtools 下的回放观测均逐字节一致。截图中可见的少量色阶波动也出现在此前的渲染对照中。
+低分辨率下极短通道的 GPU 时间戳偶尔被驱动标记为无效（报告中记为 `null`）；2,560 × 1,920 下的完整 GPU 渲染合计约 0.62 ms。
 
 ```sh
-BALLANCE_GPU_BENCH_SCALE=2 \
+# HS01 1,280×960：ballance-runtime + 优化 Metal 融合通道 + GPU 通道时间戳
+BALLANCE_GPU_BENCH_NATIVE=1 \
 BALLANCE_GPU_BENCH_DIAGNOSTICS=1 \
-BALLANCE_GPU_BENCH_TRACE=/tmp/ballance-gpu-stages.jsonl \
-BALLANCE_GPU_BENCH_OUT=/tmp/ballance-gpu-stages.json \
+BALLANCE_GPU_BENCH_OUT=/tmp/ballance-gpu-native-1x.json \
+  cargo test --release --offline -p ballance-client --features gui --lib \
+  gui::benchmark::profile_gpu_lifecycle -- --ignored --nocapture
+
+# 对照 Bevy 通用通道（加 BALLANCE_GPU_BENCH_STOCK_PASSES=1）或 2,560×1,920（加 BALLANCE_GPU_BENCH_SCALE=2）
+# 测试其他关卡（如 SR10）：指定 BALLANCE_GPU_BENCH_LEVEL=10 与 BALLANCE_GPU_BENCH_TAS
+BALLANCE_GPU_BENCH_NATIVE=1 \
+BALLANCE_GPU_BENCH_LEVEL=10 \
+BALLANCE_GPU_BENCH_TAS="$PWD/fixtures/tas/SR10_911644d21ff8.tas" \
+BALLANCE_GPU_BENCH_OUT=/tmp/ballance-gpu-sr10.json \
   cargo test --release --offline -p ballance-client --features gui --lib \
   gui::benchmark::profile_gpu_lifecycle -- --ignored --nocapture
 ```
 
 ### 实际窗口采集
 
-以下来自 SR12 的 GUI 掉帧诊断，窗口目标为 1,780 × 1,547，取窗口聚焦、起播完成后的 2 倍速回放样本。诊断保留掉帧或回放积压周围的片段，主线程有 759 个样本，各渲染区段有 756 至 758 个样本。主线程与渲染线程可并行，区段的分位数不能相加。
+真实桌面窗口受交换链排队（macOS 上主要体现为 `CAMetalLayer::nextDrawable` 等待）与垂直同步策略制约，帧间隔不能直接由离屏吞吐推算。以下为 SR12 在 120 Hz 显示器聚焦窗口（1,780 × 1,547）以 2 倍速回放时的实测分阶段样本（主线程 759 帧，各渲染区段 756–758 帧；主线程与渲染线程并行，各区段分位数不可直接相加）：
 
 | 区段 | P50（ms） | P95（ms） |
 | --- | ---: | ---: |
@@ -380,11 +353,22 @@ BALLANCE_GPU_BENCH_OUT=/tmp/ballance-gpu-stages.json \
 | 管线编译区段 | 0.031 | 0.039 |
 | 渲染提交区段 | 0.984 | 1.177 |
 
-获取交换链图像是该样本中最大的渲染线程等待区段。这些时间来自 CPU 墙钟，包含提交和呈现过程中的等待。GPU 执行时间需要单独采集。
+在 120 Hz VSync 下，单帧周期为 8.33 ms，主线程与渲染提交合计仅约 2–3 ms，因此约 6 ms 的「获取交换链图像阶段」主要是 VSync 节拍空等，而非算力消耗。
+
+针对交换链排队与控帧策略，客户端现已按 VSync 状态区分配置：
+- **动态交换链缓冲深度**：开启 VSync（`PresentMode::Fifo`）使用 `desired_maximum_frame_latency = 2`（三缓冲，3 个 drawable），抗偶发抖动不掉档；关闭 VSync（`PresentMode::AutoNoVsync` → Metal `Immediate`）自动切换为 `desired_maximum_frame_latency = 1`（双缓冲，2 个 drawable），并在 macOS Metal 的 `ExtractSchedule`（主线程且渲染线程空闲时）同步更新 `CAMetalLayer.maximumDrawableCount`，避免 WindowServer 三缓冲回收阻塞并减少 1 帧输入到显示延迟。 [窗口与 Metal 缓冲同步](../ballance-client/src/gui/mod.rs)
+- **VSync 感知软件控帧**：开启 VSync 且软件帧率上限不低于当前显示器刷新率时，自动跳过主线程 `thread::sleep`，消除软件限帧与 `nextDrawable()` 的双重等待和相位拍频；仅当软件上限低于刷新率或关闭 VSync 时才启用软件控帧。 [帧率控制](../ballance-client/src/gui/frame_rates.rs)
+
+需要针对本机显示器刷新率、无 VSync 吞吐或掉帧现象诊断时，可通过 `--profile` 或 `BALLANCE_PLAYER_FRAME_PROFILE` 导出逐帧 JSONL 剖析日志：
 
 ```sh
-# macOS GUI 实际窗口采集
+# ballance-tas-gui 实际窗口采集（可加 --ballance-runtime）
 cargo run --release --offline -p ballance-tas --features gui --bin ballance-tas-gui -- \
   --assets assets --renderer metal --tas fixtures/tas/SR12_9354091d7b91.tas \
-  --play --profile replay.jsonl
+  --play --profile /tmp/replay-profile.jsonl
+
+# ballance-player 实际窗口采集（PROFILE_LIMIT=0 表示关闭软件帧率上限）
+BALLANCE_PLAYER_FRAME_PROFILE=/tmp/ballance-player.jsonl \
+BALLANCE_PLAYER_PROFILE_LIMIT=0 \
+  cargo run --release --offline -p ballance-player
 ```

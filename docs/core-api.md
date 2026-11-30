@@ -40,8 +40,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | --- | --- |
 | `step(&input)` | 执行一帧，成功后 `next_frame()` 加一。 |
 | `step_with_observation(&input, ObservationMode::Gameplay)` | 执行同样的帧推进，采集球状态、关卡状态和事件，省去输入副本和刚体列表。 |
+| `step_headless(&input)` | 仅推进脚本与物理而不构造帧末 `Observation`，适合高吞吐无头搜索；按需再调用 `sample_gameplay(&input)` 采集当前帧摘要。 |
 | `step_batch(inputs, sink)` | 接受 `InputFrame` 或其引用的迭代器，逐帧执行同一个 `step`，每帧成功后调用一次 `sink`。 |
-| `observation()` | 借用最近成功完成的观测。首帧完成前或实例失效后返回 `None`。 |
+| `observation()` | 借用最近成功完成的观测。首帧完成前、`step_headless` 后未采样或实例失效后返回 `None`。 |
 
 批量回调返回 `ControlFlow::Break(())` 时，已经交给回调的这一帧计入结果，下一份输入留在迭代器中。检查点、死亡和通关由调用端用回调判断。`BatchReport` 给出完成帧数 `processed_frames`、输入时长总和 `simulation_ms` 和是否提前停止 `interrupted`。Core 逐帧推进，调用端可以独立控制播放速度和绘制频率。
 
@@ -86,7 +87,8 @@ Core 的实时观测会提供 `input` 和 `world`。导入只采集玩家球的�
 ## 加载资源并选择运行时
 
 - `resources::load(root, guest_directory)` 同时准备场景资源和游戏可见文件，并返回填好虚拟系统的 `SimulationConfig`。仓库里的游戏资源以 `b".."` 作为游戏内的资产路径。
-- `ResourcePack::load(root)` 从目录读取 NMO/CMO。自带资源字节的调用端可用 `ResourcePack::decode`，传入相对路径和原始字节。场景命名冲突或路径无效会报错。
+- `ResourcePack::load(root)` 在启用 `virtools` 时从目录读取 NMO/CMO。自带资源字节的调用端可用 `ResourcePack::decode`，传入相对路径和原始字节。场景命名冲突或路径无效会报错。
+- `ResourcePack::load_native_level(root, level)` 加载原生关卡和共享包。`Simulation::runtime_state()` 提供当前后端的场景、参数和帧号。启用 `virtools` 时，旧调用方仍可通过 `session()` 访问这套只读接口。
 - `SimulationConfig` 可指定入口、物理环境和虚拟系统，也可按调用场景设置显示脚本、粒子和音效。其他游戏可见文件可挂载到 `config.system.files`。游戏写入作用于实例的内存副本。
 
 多个实例可以共享以 `Arc` 保存的场景定义和初始文件字节。每个实例独立持有场景对象、参数、脚本执行状态、虚拟系统、物理世界和时钟。并行调用端可以在各工作线程上用共享资源包分别构造实例。`simulation.identity()` 提供资源哈希、游戏文件指纹与配置，方便记录和核对复现条件。
@@ -95,7 +97,7 @@ Core 的实时观测会提供 `input` 和 `world`。导入只采集玩家球的�
 
 `BmlCompatibility::with_tas_startup` 接收关卡编号和 SR 计时器版本。启动时由兼容层自动选关，在 `OnPreLoadLevel` 建立起播锚点，恢复 Env_A 菜单预热对应的运动检查状态，并在随后一帧的物理阶段结束后重置计时。调用端提交启动用的空输入，直到 `ready()` 为真，然后从录制的第 0 帧开始提交输入。已有的宿主帧间隔可通过 `tas_support::startup_input` 转成空输入。
 
-默认的 `GameplayRuntime::Virtools` 执行原版行为图。`GameplayRuntime::Rules` 需要对应关卡的原生规则和场景包，当前仓库提供 Level_01。调用方需要用同一个 `runtime` 加载资产和配置兼容扩展。 [原生运行时与资产](ballance-runtime.md)
+默认的 `GameplayRuntime::Virtools` 执行原版行为图。`GameplayRuntime::Rules` 加载原生规则与关卡包，仓库已提供 Level_01 至 Level_13 全部 13 关的原生包。调用方需要用同一个 `runtime` 加载资产和配置兼容扩展；无头搜索场景可使用 `SimulationConfig::headless_search()`（或 `with_headless_search()`）关闭纯表现脚本、粒子、HUD 绑定与音频开销，同时保持玩法和物理的比特级确定性。 [原生运行时与资产](ballance-runtime.md)
 
 下面以启用了 Player `SkipOpening` 的录制为例，在构造实例前应用对应的资源补丁。
 
@@ -123,7 +125,7 @@ fn start_tas(
 }
 ```
 
-在命令行回放或 TAS Studio 中，`--ballance-runtime` 启用规则模式。该模式的报告记录 `control_flow = rules`、`scheduler = state_machines`，以及规则和场景包的 SHA-256。与原版逐帧比较时，使用参考包对应的资产、启动环境和录制输入。 [一致性检测](consistency.md#一致性检测)
+在命令行回放或 TAS Studio 中，`--ballance-runtime` 启用原生运行时。报告记录 `control_flow = native`、`scheduler = state_machines` 和关卡包的 SHA-256。与原版逐帧比较时，使用参考包对应的资产、启动环境和录制输入。 [一致性检测](consistency.md#一致性检测)
 
 ## 显式场景与扩展
 
@@ -158,13 +160,21 @@ BML 兼容层默认执行原版 `PlayMinion`。使用 `with_play_minion_mode` �
 
 改写要求一条即时入边，输出为空或直达父图输出。含惰性参数运算、外部引用、延迟连边或额外分支的节点沿用原执行。改写保留其余节点的调度顺序与对象 ID。原版 `Balls` 和 `Sound` 中有 20 个节点符合条件。`replay-level`、`reference_replay`、`rust_replay` 的报告记录所选模式、拦截次数和改写节点数。
 
+## 原生帧末检查点与并行搜索
+
+启用 Core 的 `ballance-runtime` feature 后，原生 `Simulation` 可以用 `checkpoint()` 保存帧末状态，并用 `restore_checkpoint()` 原地回到该帧。检查点（`SimulationCheckpoint<H>`）在 `H: Send + Sync` 时本身满足 `Send + Sync`，不持有 `Rc`/`RefCell` 或求解器互斥锁：只读场景定义、静态表、碰撞表面与未修改的页/脚本槽位通过 `Arc` 写时复制共享，未改动数据在恢复时按 `Arc::ptr_eq` 直接跳过。
+
+多线程搜索（例如 Rayon 工作池）可共享同一份 `&SimulationCheckpoint<H>`：每个工作线程首次用 `clone_simulation()` 实例化独立 `Simulation`，后续分支直接复用该实例并调用 `restore_checkpoint()`（约 34 μs/次）。只需恢复一次时，可以消费检查点并调用 `into_simulation()` 省去第二次复制。搭配轻量的 `Copy + Send + Sync` 钩子 `tas_support::SearchTracker`（通过 `FrameEventFlags` 位掩码无分配跟踪检查点、通关与 SR 计时）与 `step_headless()`，可在不牺牲逐帧一致性的前提下进行高吞吐分支推演。
+
+这套接口目前用于内存恢复。JSON `dump()` / `load()` 仍待实现，外部物理驱动暂不支持检查点。 [Simulation 检查点](../ballance-core/src/simulation.rs) · [搜索跟踪器](../ballance-core/src/tas_support/search.rs) · [并行分支示例](../ballance-tas/examples/branch_probe.rs) · [HS01 恢复一致性测试](../ballance-tas/tests/native_checkpoint.rs)
+
 ## 工作区分工
 
 | crate | 负责内容 |
 | --- | --- |
 | `ballance-core` | 游戏资源准备、单帧模拟、物理、观测及 BML/TASSupport 兼容。 |
-| `virtools-runtime` | NMO/CMO 解码，场景、参数与行为图执行。 |
-| `ballance-runtime` | 编译后的关卡规则、帧计划与机关状态机。 |
+| `virtools-runtime` | 读取 NMO/CMO，按原始图语义执行脚本，提供离线转换器使用的原图分析。 |
+| `ballance-runtime` | 执行预编译关卡，管理活跃机关、参数、游戏时钟和场景数据。 |
 | `ballance-tas` | 录制编解码、播放节奏、轨迹比较与 TAS Studio。 |
 | `ballance-client` | 共用的桌面窗口、输入采集、渲染与音频。 |
 | `ballance-player` | 独立游戏播放器、菜单与设置。 |

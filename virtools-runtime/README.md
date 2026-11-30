@@ -1,6 +1,8 @@
 # virtools-runtime
 
-纯 Rust、无渲染的 Virtools 资源与行为图运行时。`ballance-core` 单向依赖本 crate；本 crate 不依赖 Ballance、TAS、GUI 或物理求解器。
+本 crate 解码原版 NMO/CMO。`Session` 保存原版场景实例、参数、消息和执行队列，按保存的节点优先级、端口和延迟连线推进各个行为图。Core 默认通过 `virtools` feature 选择这个后端。 [图执行器](src/behavior/mod.rs) · [跨场景调度](src/session.rs)
+
+`ballance-host` 提供对象、变换、参数和物理宿主回调的公共类型。Virtools 自己创建并持有场景和参数上下文。需要生成原生关卡包时，`tools/transfer` 读取这里解码出的图，编译为原生程序并写出关卡包。 [原版导入器](src/assets/scene.rs) · [宿主接口](../ballance-core/host/src/host.rs) · [离线编译器](../tools/transfer/src/compiler/mod.rs)
 
 模块划分：
 

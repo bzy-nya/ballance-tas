@@ -4,17 +4,19 @@
 
 当前已建立 Rust API、TAS 输入编解码、回放驱动、SR 计时算术和轨迹验证工具。功能性多物体世界支持旋转、碰撞、持续接触/摩擦、球铰、固定/铰链/滑轨及弹簧。31 份 Env_A TAS 已通过原版全场物理和玩家球回放对照。
 
-本机安装内容与第 13 关 SuDu 补丁已合入 [assets](assets/README.md)，共 426 份文件、152,479,076 字节，包含 Level 1～13 的 52 份 NMO/CMO，以及纹理、音效、音乐、教程和帮助素材。`Simulation` 使用原始场景 Session，节点和参数句柄从资源结构解析。物理实现见[物理模拟](docs/physics.md)，与原版的对照范围及验收要求见[一致性说明](docs/consistency.md)。
+本机安装内容与第 13 关 SuDu 补丁已合入 [assets](assets/README.md)，共 426 份文件、152,479,076 字节，包含 Level 1～13 的 52 份 NMO/CMO，以及纹理、音效、音乐、教程和帮助素材。`Simulation` 按所选后端执行原版行为图或加载关卡包并调用 Rust 实现的玩法。物理实现见[物理模拟](docs/physics.md)，与原版的对照范围及验收要求见[一致性说明](docs/consistency.md)。
 
 ## Rust workspace
 
 - `ballance-core/`：共享资源加载和模拟内核，提供 `Simulation::new`、`step` 与等价的 `step_batch`；每次消费一个原始 dt 的输入帧。
+- `ballance-host` 定义两个后端交给 Core 和客户端的场景、参数、帧输入及宿主回调。每个运行实例单独持有这些数据。 [宿主接口](ballance-core/host/src/host.rs)
 - `ballance-physics/`：独立的刚体世界与求解器，提供碰撞、约束、物理时钟和外部 `PhysicsDriver` 接口。Core 将关卡操作转换为物理调用。 [物理模拟](docs/physics.md)
-- `ballance-runtime/`：编译关卡流程、图调度与规则。Level_01 的运行清单和程序在 [assets/runtime](assets/runtime/README.md)，Core 提供场景与物理宿主。
+- `ballance-runtime/` 实现原生游戏逻辑。`Runtime` 推进每一帧，`game` 管理从启动到结算的流程，`level` 组装并运行当前地图。 [运行时结构](docs/ballance-runtime.md) · [13 关的原生资源](assets/runtime/README.md)
 - `ballance-client/`：播放器和 TAS Studio 共用的桌面客户端。由 `gui` feature 启用 Bevy 渲染、桌面窗口、设备输入、音频和场景快照交接。
 - [`ballance-player/`](ballance-player/README.md)：独立游戏播放器，管理游戏循环、菜单、设置和语言资源。编译时可选择原始 Virtools 行为图或 `ballance-runtime`。
 - [`ballance-tas/`](ballance-tas/README.md)：TAS 回放驱动、时钟、录制编解码及轨迹对照工具。启用 `gui` 时通过 `ballance-client` 提供回放和编辑界面。
-- [`virtools-runtime/`](virtools-runtime/README.md)：通用 NMO/CMO 解析、对象上下文和行为图执行。core 单向依赖它，输入和额外节点通过宿主接口接入；没有 TAS、GUI 或物理求解器依赖。目前仍是执行子集。
+- [`virtools-runtime/`](virtools-runtime/README.md)：读取 NMO/CMO，按原版节点优先级、端口和延迟连线执行行为图。
+- `tools/transfer/` 从原版场景提取对象、资源引用和玩法参数，生成 `ballance-runtime` 的关卡包。 [转换器](tools/transfer/src/compiler/mod.rs)
 
 ## 使用
 
@@ -80,10 +82,22 @@ Player 把实时设备输入交给 Core。TAS Studio 在工作线程按录制推
 cargo run -p ballance-player --release
 
 # 使用 ballance-runtime 的关卡规则和场景包
-cargo run -p ballance-player --release --features ballance-runtime
+cargo run -p ballance-player --release --no-default-features --features ballance-runtime
 ```
 
-两种模式共用 Core 的 Rust 物理。仓库目前提供 Level_01 的原生规则包，其余关卡可用默认的 Virtools 模式游玩。 [原生关卡资产](assets/runtime/README.md)
+Core 的 `virtools` 和 `ballance-runtime` feature 分别引入对应的执行器。两种 Player 构建共用场景宿主接口和 Rust 物理。仓库已提供 Level 1～13 全部 13 关的原生规则与场景包。 [原生关卡资产](assets/runtime/README.md)
+
+### 高吞吐无头搜索与 PGO 构建
+
+工作区提供 `--profile perf`（Fat LTO + `codegen-units = 1` + `panic = "abort"`）和自动化 PGO 脚本，用于构建无头回放与多线程并行搜索工具（`search_replay`、`branch_probe`）。在 `x86_64` 平台上还可附加 `--features x87-native` 启用硬件 x87 PC64 路径。 [性能基准](docs/benchmark.md#无头并行搜索与-pgo-构建2026-11-30) · [PGO 脚本](tools/build_pgo.sh)
+
+```bash
+# 构建 PGO + Fat LTO + native CPU 搜索二进制
+tools/build_pgo.sh
+
+# 使用 8 线程并行评估 HS01 分支
+target/perf/examples/branch_probe fixtures/tas/HS01_6f53e941c213.tas 4390 --threads 8
+```
 
 ### 启动 TAS Studio
 
