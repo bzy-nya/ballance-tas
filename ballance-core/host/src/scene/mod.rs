@@ -273,6 +273,10 @@ pub struct SceneContext {
     object_lookup_revision: u64,
     object_lookup_epoch: u64,
     resources_epoch: u64,
+    visual_instance_id: u64,
+    visual_revision: u64,
+    visual_full_revision: u64,
+    visual_dirty_log: Vec<(u64, u32)>,
 }
 
 /// Thread-safe, cache-free snapshot of `SceneContext` state for cross-thread checkpoints.
@@ -373,6 +377,10 @@ impl SceneSnapshot {
             object_lookup_revision: self.object_lookup_revision,
             object_lookup_epoch: self.object_lookup_epoch,
             resources_epoch: self.resources_epoch,
+            visual_instance_id: next_layout_epoch(),
+            visual_revision: 1,
+            visual_full_revision: 1,
+            visual_dirty_log: Vec::new(),
         }
     }
 
@@ -393,6 +401,10 @@ pub struct PresentationSnapshot {
     pub emitters: BTreeMap<u32, crate::scene::particles::Emitter>,
     pub environment: BTreeMap<String, crate::assets::parameter::Value>,
     pub data_array_binding_revision: u64,
+    visual_instance_id: u64,
+    visual_revision: u64,
+    visual_full_revision: u64,
+    visual_dirty_log: Vec<(u64, u32)>,
 }
 
 const _: fn() = || {
@@ -440,6 +452,14 @@ impl PresentationSnapshot {
             emitters: self.emitters,
             environment: self.environment,
             data_array_binding_revision: self.data_array_binding_revision,
+            visual_instance_id: if self.visual_instance_id != 0 {
+                self.visual_instance_id
+            } else {
+                next_layout_epoch()
+            },
+            visual_revision: self.visual_revision.max(1),
+            visual_full_revision: self.visual_full_revision.max(1),
+            visual_dirty_log: self.visual_dirty_log,
             ..SceneContext::default()
         }
     }
@@ -492,10 +512,73 @@ impl Default for SceneContext {
             object_lookup_revision: 0,
             object_lookup_epoch: next_layout_epoch(),
             resources_epoch: next_resources_epoch(),
+            visual_instance_id: next_layout_epoch(),
+            visual_revision: 1,
+            visual_full_revision: 1,
+            visual_dirty_log: Vec::new(),
         }
     }
 }
 impl SceneContext {
+    #[inline]
+    pub fn visual_instance_id(&self) -> u64 {
+        self.visual_instance_id
+    }
+
+    #[inline]
+    pub fn visual_revision(&self) -> u64 {
+        self.visual_revision
+    }
+
+    #[inline]
+    pub fn visual_full_revision(&self) -> u64 {
+        self.visual_full_revision
+    }
+
+    #[inline]
+    pub fn visual_dirty_since(&self, since: u64) -> impl Iterator<Item = u32> + '_ {
+        let start = self.visual_dirty_log.partition_point(|&(rev, _)| rev <= since);
+        self.visual_dirty_log[start..].iter().map(|&(_, id)| id)
+    }
+
+    #[inline]
+    pub fn note_visual_dirty(&mut self, id: u32) {
+        self.visual_revision = self.visual_revision.wrapping_add(1).max(1);
+        if self.headless_presentation {
+            return;
+        }
+        if let Some(last) = self.visual_dirty_log.last_mut()
+            && last.1 == id
+        {
+            last.0 = self.visual_revision;
+            return;
+        }
+        if self.visual_dirty_log.len() >= 2048 {
+            // Compact duplicates keeping only the latest revision per unique id.
+            let mut latest = std::collections::HashMap::<u32, u64>::with_capacity(256);
+            for &(rev, entry_id) in &self.visual_dirty_log {
+                latest.insert(entry_id, rev);
+            }
+            latest.insert(id, self.visual_revision);
+            self.visual_dirty_log.clear();
+            if latest.len() > 1024 {
+                self.visual_full_revision = self.visual_full_revision.wrapping_add(1).max(1);
+            } else {
+                self.visual_dirty_log
+                    .extend(latest.into_iter().map(|(entry_id, rev)| (rev, entry_id)));
+                self.visual_dirty_log.sort_unstable_by_key(|&(rev, _)| rev);
+            }
+        } else {
+            self.visual_dirty_log.push((self.visual_revision, id));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn note_visual_full_dirty(&mut self) {
+        self.visual_revision = self.visual_revision.wrapping_add(1).max(1);
+        self.visual_full_revision = self.visual_full_revision.wrapping_add(1).max(1);
+        self.visual_dirty_log.clear();
+    }
     /// Capture a thread-safe snapshot of live scene state without lazy caches.
     pub fn snapshot(&self) -> SceneSnapshot {
         SceneSnapshot {
@@ -551,6 +634,7 @@ impl SceneContext {
             self.resources_epoch = snapshot.resources_epoch;
         }
         self.objects.restore_from(&snapshot.objects);
+        self.note_visual_full_dirty();
         self.children.restore_from(&snapshot.children);
         self.local_matrices.restore_from(&snapshot.local_matrices);
         let inverses = self.matrix_inverses.get_mut();
@@ -664,6 +748,10 @@ impl SceneContext {
             render_bindings: self.render_bindings.clone(),
             environment: self.environment.clone(),
             data_array_binding_revision: self.data_array_binding_revision,
+            visual_instance_id: self.visual_instance_id,
+            visual_revision: self.visual_revision,
+            visual_full_revision: self.visual_full_revision,
+            visual_dirty_log: self.visual_dirty_log.clone(),
             ..SceneContext::default()
         }
     }
@@ -689,6 +777,10 @@ impl SceneContext {
             emitters: self.emitters.clone(),
             environment: self.environment.clone(),
             data_array_binding_revision: self.data_array_binding_revision,
+            visual_instance_id: self.visual_instance_id,
+            visual_revision: self.visual_revision,
+            visual_full_revision: self.visual_full_revision,
+            visual_dirty_log: self.visual_dirty_log.clone(),
         }
     }
 
@@ -750,6 +842,7 @@ impl SceneContext {
             return Err(Error("resource namespace already loaded".into()));
         }
         self.data_array_binding_revision = self.data_array_binding_revision.wrapping_add(1);
+        self.note_visual_full_dirty();
         self.object_lookup_revision = self.object_lookup_revision.wrapping_add(1);
         self.object_lookup_epoch = next_layout_epoch();
         self.resources_epoch = next_resources_epoch();
@@ -1011,8 +1104,14 @@ impl SceneContext {
     pub fn object_mut(&mut self, id: u32) -> Result<&mut ContextObject> {
         // Data-array metadata can affect resolved query bindings. Cell and
         // schema edits use `tables` and are validated separately by readers.
-        if self.objects.get(&id).is_some_and(|o| o.class == 52) {
-            self.data_array_binding_revision = self.data_array_binding_revision.wrapping_add(1);
+        if let Some(o) = self.objects.get(&id) {
+            if o.class == 52 {
+                self.data_array_binding_revision =
+                    self.data_array_binding_revision.wrapping_add(1);
+            }
+            if o.matrix.is_some() || matches!(o.class, 30 | 31 | 32) {
+                self.note_visual_dirty(id);
+            }
         }
         self.objects
             .get_mut(&id)
@@ -1056,6 +1155,7 @@ impl SceneContext {
             lookup.insert_object(id, class, &name, &[]);
             lookup.revision = Some(self.object_lookup_revision);
         }
+        let is_visual = matrix.is_some() || matches!(class, 30 | 31 | 32);
         self.objects.insert(
             id,
             Arc::new(ContextObject {
@@ -1080,6 +1180,9 @@ impl SceneContext {
                 properties: BTreeMap::new(),
             }),
         );
+        if is_visual {
+            self.note_visual_dirty(id);
+        }
         if class == 52 {
             self.tables.insert(
                 id,
@@ -1257,6 +1360,15 @@ impl SceneContext {
         }
         let prev_lookup_rev = self.object_lookup_revision;
         self.data_array_binding_revision = self.data_array_binding_revision.wrapping_add(1);
+        for &id in ids {
+            if self
+                .objects
+                .get(&id)
+                .is_some_and(|o| o.matrix.is_some() || matches!(o.class, 30 | 31 | 32))
+            {
+                self.note_visual_dirty(id);
+            }
+        }
         self.object_lookup_revision = self.object_lookup_revision.wrapping_add(1);
         self.object_lookup_epoch = next_layout_epoch();
         let lookup = self.object_lookup.get_mut();
@@ -1761,6 +1873,7 @@ impl SceneContext {
             let copy = (mesh.clone(), mapping.to_vec());
             self.generated_meshes.insert(id, copy);
         }
+        self.note_visual_dirty(id);
         Ok(&mut self.generated_meshes.get_mut(&id).unwrap().0)
     }
     pub fn scroll_uvs(&mut self, mesh: u32, offset: [f32; 2]) -> Result<()> {
@@ -1847,6 +1960,7 @@ impl SceneContext {
             children.retain(|c| *c != id);
         }
         Arc::make_mut(self.objects.get_mut(&id).unwrap()).parent = parent;
+        self.note_visual_dirty(id);
         self.local_matrices.remove(&id);
         self.cache_local_matrix(id)?;
         if let Some(parent) = parent {
@@ -2010,8 +2124,13 @@ impl SceneContext {
             if slot.parent.is_none() && !has_children {
                 // A root leaf's local frame is its world frame. A later reparent
                 // or child attachment can recover the frame from the live pose.
-                Arc::make_mut(slot).matrix = Some(matrix);
-                self.local_matrices.remove(&id);
+                if slot.matrix != Some(matrix) {
+                    Arc::make_mut(slot).matrix = Some(matrix);
+                    self.local_matrices.remove(&id);
+                    self.note_visual_dirty(id);
+                } else {
+                    self.local_matrices.remove(&id);
+                }
                 return Ok(());
             }
             slot.parent
@@ -2075,6 +2194,7 @@ impl SceneContext {
         };
         self.local_matrices.insert(id, local);
         Arc::make_mut(self.objects.get_mut(&id).unwrap()).matrix = Some(matrix);
+        self.note_visual_dirty(id);
         if !has_children {
             return Ok(());
         }
@@ -2083,36 +2203,43 @@ impl SceneContext {
             stack[0] = id;
             let mut stack_len = 1usize;
             let mut overflow = Vec::new();
-            let children_map = &self.children;
-            let local_matrices = &self.local_matrices;
-            let objects = &mut self.objects;
-            while let Some(parent) = if !overflow.is_empty() {
-                overflow.pop()
-            } else if stack_len > 0 {
-                stack_len -= 1;
-                Some(stack[stack_len])
-            } else {
-                None
-            } {
-                let current = objects
-                    .get(&parent)
-                    .ok_or_else(|| Error(format!("unknown runtime object {parent}")))?
-                    .matrix
-                    .ok_or_else(|| Error("object has no entity transform".into()))?;
-                if let Some(children) = children_map.get(&parent) {
-                    for &child in children {
-                        if let Some(local) = local_matrices.get(&child).copied() {
-                            Arc::make_mut(objects.get_mut(&child).unwrap()).matrix =
-                                Some(multiply(local, current));
-                            if stack_len < stack.len() {
-                                stack[stack_len] = child;
-                                stack_len += 1;
-                            } else {
-                                overflow.push(child);
+            let mut dirty_children = Vec::new();
+            {
+                let children_map = &self.children;
+                let local_matrices = &self.local_matrices;
+                let objects = &mut self.objects;
+                while let Some(parent) = if !overflow.is_empty() {
+                    overflow.pop()
+                } else if stack_len > 0 {
+                    stack_len -= 1;
+                    Some(stack[stack_len])
+                } else {
+                    None
+                } {
+                    let current = objects
+                        .get(&parent)
+                        .ok_or_else(|| Error(format!("unknown runtime object {parent}")))?
+                        .matrix
+                        .ok_or_else(|| Error("object has no entity transform".into()))?;
+                    if let Some(children) = children_map.get(&parent) {
+                        for &child in children {
+                            if let Some(local) = local_matrices.get(&child).copied() {
+                                Arc::make_mut(objects.get_mut(&child).unwrap()).matrix =
+                                    Some(multiply(local, current));
+                                dirty_children.push(child);
+                                if stack_len < stack.len() {
+                                    stack[stack_len] = child;
+                                    stack_len += 1;
+                                } else {
+                                    overflow.push(child);
+                                }
                             }
                         }
                     }
                 }
+            }
+            for child in dirty_children {
+                self.note_visual_dirty(child);
             }
         } else {
             let children_map = &self.children;
@@ -2200,6 +2327,7 @@ impl SceneContext {
             let mut restored = saved.object;
             restored.activity = active;
             self.objects.insert(id, Arc::new(restored));
+            self.note_visual_dirty(id);
             self.local_matrices.remove(&id);
             if let Some(matrix) = saved.local_matrix {
                 self.local_matrices.insert(id, matrix);

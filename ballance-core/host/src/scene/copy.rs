@@ -309,6 +309,7 @@ impl SceneContext {
             }
             self.objects.insert(new, Arc::new(object));
         }
+        self.note_visual_full_dirty();
         {
             let lookup = self.object_lookup.get_mut();
             if lookup.revision == Some(prev_lookup_rev) {

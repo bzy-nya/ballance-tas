@@ -71,12 +71,7 @@ pub(super) fn execute(
             let Some(mesh) = scene.object(target)?.current_mesh else {
                 return Ok(Some(BlockResult::Done));
             };
-            if !scene.generated_meshes.contains_key(&mesh) {
-                let (data, map) = scene.mesh(mesh)?;
-                let data = (data.clone(), map.to_vec());
-                scene.generated_meshes.insert(mesh, data);
-            }
-            let mesh = &mut scene.generated_meshes.get_mut(&mesh).unwrap().0;
+            let mesh = scene.mesh_mut(mesh)?;
             mesh.uvs.resize(mesh.positions.len(), [0.0; 2]);
             for ((vertex, normal), uv) in
                 mesh.positions.iter().zip(&mesh.normals).zip(&mut mesh.uvs)
@@ -196,16 +191,11 @@ pub(super) fn execute(
                     retry: false,
                 }));
             };
-            if !scene.generated_meshes.contains_key(&mesh) {
-                let (data, map) = scene.mesh(mesh)?;
-                let data = (data.clone(), map.to_vec());
-                scene.generated_meshes.insert(mesh, data);
-            }
             let colors: [f32; 4] = diffuse
                 .float_values()?
                 .try_into()
                 .map_err(|_| Error("invalid prelit color".into()))?;
-            let data = &mut scene.generated_meshes.get_mut(&mesh).unwrap().0;
+            let data = scene.mesh_mut(mesh)?;
             data.flags |= 0x80;
             data.colors.resize(data.positions.len(), colors);
             data.colors.fill(colors);
@@ -241,12 +231,7 @@ pub(super) fn execute(
                 ));
             }
             let mut scene = r.scene.borrow_mut();
-            if !scene.generated_meshes.contains_key(&target) {
-                let (data, map) = scene.mesh(target)?;
-                let data = (data.clone(), map.to_vec());
-                scene.generated_meshes.insert(target, data);
-            }
-            let mesh = &mut scene.generated_meshes.get_mut(&target).unwrap().0;
+            let mesh = scene.mesh_mut(target)?;
             if let Some(first) = mesh.uvs.first() {
                 let delta = [
                     scroll[0] - (first[0] as i32) as f32,
@@ -439,12 +424,7 @@ pub(super) fn execute(
             let saved = c.local_value(0)?.float_values()?;
             let mut time = c.local_value(1)?.float()?;
             let mut scene = r.scene.borrow_mut();
-            if !scene.generated_meshes.contains_key(&target) {
-                let (data, map) = scene.mesh(target)?;
-                let data = (data.clone(), map.to_vec());
-                scene.generated_meshes.insert(target, data);
-            }
-            let mesh = &mut scene.generated_meshes.get_mut(&target).unwrap().0;
+            let mesh = scene.mesh_mut(target)?;
             let count = mesh.uvs.len();
             if count == 0 || saved.len() < count * 2 {
                 return Ok(Some(BlockResult::Fault {
