@@ -43,6 +43,25 @@ codegen-units = 1
 [profile.release.package.ballance-runtime]
 codegen-units = 1
 
+# Fast optimized profile for iterative development and benchmarking (no LTO, 16 CGU, incremental).
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+
+[profile.fast.package.ballance-physics]
+codegen-units = 16
+
+[profile.fast.package.ballance-core]
+codegen-units = 16
+
+[profile.fast.package.ballance-host]
+codegen-units = 16
+
+[profile.fast.package.ballance-runtime]
+codegen-units = 16
+
 # Maximum-throughput profile for TAS search workers and benchmarks.
 # Pair with `RUSTFLAGS="-C target-cpu=native"` or `tools/build_pgo.sh`.
 [profile.perf]
