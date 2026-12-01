@@ -6,6 +6,7 @@ description = "Rigid-body simulation and external solver interface for Ballance"
 publish = false
 
 [features]
+default = ["x87-native"]
 physics-profile = []
 x87-native = []
 

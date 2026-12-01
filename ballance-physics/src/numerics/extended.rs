@@ -415,7 +415,14 @@ pub(crate) fn sub_double(a: f64, b: f64) -> Extended {
 
 #[inline]
 pub(crate) fn sub_double_spilled(a: f64, b: f64) -> Extended {
-    subtract_doubles(a, b, true)
+    #[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
+    {
+        return super::x87::sub_double_spilled(a, b);
+    }
+    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+    {
+        subtract_doubles(a, b, true)
+    }
 }
 
 #[inline]

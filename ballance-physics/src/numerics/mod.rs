@@ -179,7 +179,14 @@ pub(super) fn multiply_to_double(a: f64, b: f64) -> f64 {
     } else if (a == 0. && b.is_finite()) || (b == 0. && a.is_finite()) {
         return product;
     }
-    store_double(mul(load(a), load(b)))
+    #[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
+    {
+        x87::mul_double_to_double(a, b)
+    }
+    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+    {
+        store_double(mul(load(a), load(b)))
+    }
 }
 
 /// Certified hardware binary64 evaluation of `store_double(load(a) / load(b))`.
@@ -209,7 +216,14 @@ pub(super) fn div_to_double(a: f64, b: f64) -> f64 {
     } else if a == 0. && b.is_finite() && b != 0. {
         return q;
     }
-    store_double(load(a) / load(b))
+    #[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
+    {
+        x87::div_double_to_double(a, b)
+    }
+    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+    {
+        store_double(load(a) / load(b))
+    }
 }
 
 /// Exact two-double split of a PC64 scalar (`wide == hi + lo` with zero bits
@@ -218,45 +232,62 @@ pub(super) fn div_to_double(a: f64, b: f64) -> f64 {
 #[derive(Clone, Copy)]
 pub(super) struct SplitExtended {
     wide: Extended,
+    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
     hi: f64,
+    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
     lo: f64,
+    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
     fast: bool,
 }
 
 impl SplitExtended {
     #[inline]
     pub(super) fn new(wide: Extended) -> Self {
-        if wide.is_finite() && !wide.is_zero() {
-            let hi = store_double(wide);
-            let hi_exp = hi.abs().to_bits() & 0x7ff0_0000_0000_0000;
-            if (64 << 52..1980 << 52).contains(&hi_exp) {
-                let lo = store_double(sub(wide, load(hi)));
-                if lo.is_finite() {
-                    return Self { wide, hi, lo, fast: true };
+        #[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
+        {
+            Self { wide }
+        }
+        #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+        {
+            if wide.is_finite() && !wide.is_zero() {
+                let hi = store_double(wide);
+                let hi_exp = hi.abs().to_bits() & 0x7ff0_0000_0000_0000;
+                if (64 << 52..1980 << 52).contains(&hi_exp) {
+                    let lo = store_double(sub(wide, load(hi)));
+                    if lo.is_finite() {
+                        return Self { wide, hi, lo, fast: true };
+                    }
                 }
             }
+            Self { wide, hi: 0., lo: 0., fast: false }
         }
-        Self { wide, hi: 0., lo: 0., fast: false }
     }
 
     #[inline]
     pub(super) fn mul_to_double(self, a: f64) -> f64 {
-        if a == 0. && self.wide.is_finite() && !self.wide.is_zero() {
-            return if a.is_sign_negative() ^ self.wide.is_negative() { -0. } else { 0. };
+        #[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
+        {
+            return x87::mul_extended_double_to_double(a, self.wide);
         }
-        if self.fast {
-            let p = a * self.hi;
-            if exact_mul_ok(a, self.hi, p) {
-                let e = a.mul_add(self.hi, -p);
-                let p2 = a * self.lo;
-                let tail = e + p2;
-                let uncertainty = p.abs() * 2.0_f64.powi(-62);
-                if let Some(rounded) = certify_double_sum(p, tail, uncertainty) {
-                    return rounded;
+        #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+        {
+            if a == 0. && self.wide.is_finite() && !self.wide.is_zero() {
+                return if a.is_sign_negative() ^ self.wide.is_negative() { -0. } else { 0. };
+            }
+            if self.fast {
+                let p = a * self.hi;
+                if exact_mul_ok(a, self.hi, p) {
+                    let e = a.mul_add(self.hi, -p);
+                    let p2 = a * self.lo;
+                    let tail = e + p2;
+                    let uncertainty = p.abs() * 2.0_f64.powi(-62);
+                    if let Some(rounded) = certify_double_sum(p, tail, uncertainty) {
+                        return rounded;
+                    }
                 }
             }
+            store_double(mul(load(a), self.wide))
         }
-        store_double(mul(load(a), self.wide))
     }
 }
 
@@ -459,42 +490,56 @@ impl CertifiedDot {
 /// the two ordered additions are also exact before using their hardware result.
 #[inline]
 pub(super) fn dot_single(a: [f32; 3], b: [f32; 3]) -> Extended {
-    let [x, y, z] = std::array::from_fn(|i| f64::from(a[i]) * f64::from(b[i]));
-    let exact_sum = |a: f64, b: f64, sum: f64| {
-        let (large, small) = if a.abs() >= b.abs() { (a, b) } else { (b, a) };
-        sum - large == small
-    };
-    let yz = z + y;
-    if exact_sum(z, y, yz) {
-        let sum = yz + x;
-        if exact_sum(yz, x, sum) && sum.is_finite() {
-            return load(sum);
-        }
-        if yz.is_finite() && x.is_finite() {
-            return add(load(yz), load(x));
-        }
+    #[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
+    {
+        return x87::dot_single(a, b);
     }
-    add(add(mul_single(a[2], b[2]), mul_single(a[1], b[1])), mul_single(a[0], b[0]))
+    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+    {
+        let [x, y, z] = std::array::from_fn(|i| f64::from(a[i]) * f64::from(b[i]));
+        let exact_sum = |a: f64, b: f64, sum: f64| {
+            let (large, small) = if a.abs() >= b.abs() { (a, b) } else { (b, a) };
+            sum - large == small
+        };
+        let yz = z + y;
+        if exact_sum(z, y, yz) {
+            let sum = yz + x;
+            if exact_sum(yz, x, sum) && sum.is_finite() {
+                return load(sum);
+            }
+            if yz.is_finite() && x.is_finite() {
+                return add(load(yz), load(x));
+            }
+        }
+        add(add(mul_single(a[2], b[2]), mul_single(a[1], b[1])), mul_single(a[0], b[0]))
+    }
 }
 
 #[inline]
 pub(super) fn dot_single_xyz(a: [f32; 3], b: [f32; 3]) -> Extended {
-    let [x, y, z] = std::array::from_fn(|i| f64::from(a[i]) * f64::from(b[i]));
-    let exact_sum = |a: f64, b: f64, sum: f64| {
-        let (large, small) = if a.abs() >= b.abs() { (a, b) } else { (b, a) };
-        sum - large == small
-    };
-    let xy = x + y;
-    if exact_sum(x, y, xy) {
-        let sum = xy + z;
-        if exact_sum(xy, z, sum) && sum.is_finite() {
-            return load(sum);
-        }
-        if xy.is_finite() && z.is_finite() {
-            return add(load(xy), load(z));
-        }
+    #[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
+    {
+        return x87::dot_single_xyz(a, b);
     }
-    add(add(mul_single(a[0], b[0]), mul_single(a[1], b[1])), mul_single(a[2], b[2]))
+    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+    {
+        let [x, y, z] = std::array::from_fn(|i| f64::from(a[i]) * f64::from(b[i]));
+        let exact_sum = |a: f64, b: f64, sum: f64| {
+            let (large, small) = if a.abs() >= b.abs() { (a, b) } else { (b, a) };
+            sum - large == small
+        };
+        let xy = x + y;
+        if exact_sum(x, y, xy) {
+            let sum = xy + z;
+            if exact_sum(xy, z, sum) && sum.is_finite() {
+                return load(sum);
+            }
+            if xy.is_finite() && z.is_finite() {
+                return add(load(xy), load(z));
+            }
+        }
+        add(add(mul_single(a[0], b[0]), mul_single(a[1], b[1])), mul_single(a[2], b[2]))
+    }
 }
 
 #[inline]
@@ -548,44 +593,58 @@ pub(super) fn certify_double_sum(sum: f64, tail: f64, uncertainty: f64) -> Optio
 /// `store_double(mul(load(a0), load(b0)) - mul(load(a1), load(b1)))`.
 #[inline]
 pub(super) fn cross2_to_double(a0: f64, b0: f64, a1: f64, b1: f64) -> Option<f64> {
-    let b1_neg = -b1;
-    let p1 = a0 * b0;
-    let p2 = a1 * b1_neg;
-    if !exact_mul_ok(a0, b0, p1) || !exact_mul_ok(a1, b1_neg, p2) {
-        return None;
+    #[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
+    {
+        return Some(x87::cross2_to_double(a0, b0, a1, b1));
     }
-    let e1 = a0.mul_add(b0, -p1);
-    let e2 = a1.mul_add(b1_neg, -p2);
-    let (sum, s_err) = two_sum(p1, p2);
-    let tail = s_err + (e1 + e2);
-    let uncertainty = (p1.abs() + p2.abs() + sum.abs()) * 2.0_f64.powi(-61);
-    certify_double_sum(sum, tail, uncertainty)
+    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+    {
+        let b1_neg = -b1;
+        let p1 = a0 * b0;
+        let p2 = a1 * b1_neg;
+        if !exact_mul_ok(a0, b0, p1) || !exact_mul_ok(a1, b1_neg, p2) {
+            return None;
+        }
+        let e1 = a0.mul_add(b0, -p1);
+        let e2 = a1.mul_add(b1_neg, -p2);
+        let (sum, s_err) = two_sum(p1, p2);
+        let tail = s_err + (e1 + e2);
+        let uncertainty = (p1.abs() + p2.abs() + sum.abs()) * 2.0_f64.powi(-61);
+        certify_double_sum(sum, tail, uncertainty)
+    }
 }
 
 /// Certified hardware binary64 evaluation of
 /// `store_double((mul(load(a[0]), load(b[0])) + mul(load(a[1]), load(b[1]))) + mul(load(a[2]), load(b[2])))`.
 #[inline]
 pub(super) fn dot3_to_double(a: [f64; 3], b: [f64; 3]) -> Option<f64> {
-    let p0 = a[0] * b[0];
-    let p1 = a[1] * b[1];
-    let p2 = a[2] * b[2];
-    if !exact_mul_ok(a[0], b[0], p0)
-        || !exact_mul_ok(a[1], b[1], p1)
-        || !exact_mul_ok(a[2], b[2], p2)
+    #[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
     {
-        return None;
+        return Some(x87::dot3_to_double(a, b));
     }
-    let e0 = a[0].mul_add(b[0], -p0);
-    let e1 = a[1].mul_add(b[1], -p1);
-    let e2 = a[2].mul_add(b[2], -p2);
-    let (s01, t01) = two_sum(p0, p1);
-    if !s01.is_finite() {
-        return None;
+    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+    {
+        let p0 = a[0] * b[0];
+        let p1 = a[1] * b[1];
+        let p2 = a[2] * b[2];
+        if !exact_mul_ok(a[0], b[0], p0)
+            || !exact_mul_ok(a[1], b[1], p1)
+            || !exact_mul_ok(a[2], b[2], p2)
+        {
+            return None;
+        }
+        let e0 = a[0].mul_add(b[0], -p0);
+        let e1 = a[1].mul_add(b[1], -p1);
+        let e2 = a[2].mul_add(b[2], -p2);
+        let (s01, t01) = two_sum(p0, p1);
+        if !s01.is_finite() {
+            return None;
+        }
+        let (sum, t2) = two_sum(s01, p2);
+        let tail = (t01 + t2) + ((e0 + e1) + e2);
+        let uncertainty = (p0.abs() + p1.abs() + p2.abs() + s01.abs() + sum.abs()) * 2.0_f64.powi(-61);
+        certify_double_sum(sum, tail, uncertainty)
     }
-    let (sum, t2) = two_sum(s01, p2);
-    let tail = (t01 + t2) + ((e0 + e1) + e2);
-    let uncertainty = (p0.abs() + p1.abs() + p2.abs() + s01.abs() + sum.abs()) * 2.0_f64.powi(-61);
-    certify_double_sum(sum, tail, uncertainty)
 }
 
 #[inline]
@@ -606,7 +665,14 @@ pub(super) fn add_to_double(a: f64, b: f64) -> f64 {
     } else if (a == 0. && b.is_finite()) || (b == 0. && a.is_finite()) {
         return sum;
     }
-    store_double(add(load(a), load(b)))
+    #[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
+    {
+        x87::add_double_to_double(a, b)
+    }
+    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+    {
+        store_double(add(load(a), load(b)))
+    }
 }
 
 #[inline]
@@ -616,91 +682,126 @@ pub(super) fn sub_to_double(a: f64, b: f64) -> f64 {
 
 #[inline]
 pub(super) fn one_minus_sum_to_double(a: f64, b: f64) -> f64 {
-    if a.is_finite() && b.is_finite() {
-        let (ab, e_ab) = two_sum(a, b);
-        if ab.is_finite() {
-            let (sum, e_s) = two_sum(1.0, -ab);
-            let tail = e_s - e_ab;
-            let uncertainty = (ab.abs() + sum.abs()) * 2.0_f64.powi(-61);
-            if let Some(rounded) = certify_double_sum(sum, tail, uncertainty) {
-                return rounded;
+    #[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
+    {
+        return x87::one_minus_sum_to_double(a, b);
+    }
+    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+    {
+        if a.is_finite() && b.is_finite() {
+            let (ab, e_ab) = two_sum(a, b);
+            if ab.is_finite() {
+                let (sum, e_s) = two_sum(1.0, -ab);
+                let tail = e_s - e_ab;
+                let uncertainty = (ab.abs() + sum.abs()) * 2.0_f64.powi(-61);
+                if let Some(rounded) = certify_double_sum(sum, tail, uncertainty) {
+                    return rounded;
+                }
             }
         }
+        store_double(sub(load(1.0), add(load(a), load(b))))
     }
-    store_double(sub(load(1.0), add(load(a), load(b))))
 }
 
 #[inline]
 pub(super) fn add_mul_to_double(base: f64, a: f64, b: f64) -> f64 {
-    let product = a * b;
-    if exact_mul_ok(a, b, product) && base.is_finite() {
-        let e = a.mul_add(b, -product);
-        let (sum, s_err) = two_sum(base, product);
-        let tail = s_err + e;
-        let uncertainty = (product.abs() + sum.abs()) * 2.0_f64.powi(-61);
-        if let Some(rounded) = certify_double_sum(sum, tail, uncertainty) {
-            return rounded;
-        }
+    #[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
+    {
+        return x87::add_mul_to_double(base, a, b);
     }
-    store_double(add(load(base), mul(load(a), load(b))))
+    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+    {
+        let product = a * b;
+        if exact_mul_ok(a, b, product) && base.is_finite() {
+            let e = a.mul_add(b, -product);
+            let (sum, s_err) = two_sum(base, product);
+            let tail = s_err + e;
+            let uncertainty = (product.abs() + sum.abs()) * 2.0_f64.powi(-61);
+            if let Some(rounded) = certify_double_sum(sum, tail, uncertainty) {
+                return rounded;
+            }
+        }
+        store_double(add(load(base), mul(load(a), load(b))))
+    }
 }
 
 #[inline]
 pub(super) fn sub_mul_to_double(base: f64, a: f64, b: f64) -> f64 {
-    add_mul_to_double(base, -a, b)
+    #[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
+    {
+        return x87::sub_mul_to_double(base, a, b);
+    }
+    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+    {
+        add_mul_to_double(base, -a, b)
+    }
 }
 
 /// Certified hardware binary64 evaluation of
 /// `store_double((load(base) + mul(load(a), load(b))) + load(c))`.
 #[inline]
 pub(super) fn add_mul_add_to_double(base: f64, a: f64, b: f64, c: f64) -> Option<f64> {
-    let p = a * b;
-    if !exact_mul_ok(a, b, p) || !base.is_finite() || !c.is_finite() {
-        return None;
+    #[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
+    {
+        return Some(x87::add_mul_add_to_double(base, a, b, c));
     }
-    let e = a.mul_add(b, -p);
-    let (s1, t1) = two_sum(base, p);
-    if !s1.is_finite() {
-        return None;
+    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+    {
+        let p = a * b;
+        if !exact_mul_ok(a, b, p) || !base.is_finite() || !c.is_finite() {
+            return None;
+        }
+        let e = a.mul_add(b, -p);
+        let (s1, t1) = two_sum(base, p);
+        if !s1.is_finite() {
+            return None;
+        }
+        let (sum, t2) = two_sum(s1, c);
+        let tail = (t1 + t2) + e;
+        let uncertainty = (p.abs() + s1.abs() + sum.abs()) * 2.0_f64.powi(-61);
+        certify_double_sum(sum, tail, uncertainty)
     }
-    let (sum, t2) = two_sum(s1, c);
-    let tail = (t1 + t2) + e;
-    let uncertainty = (p.abs() + s1.abs() + sum.abs()) * 2.0_f64.powi(-61);
-    certify_double_sum(sum, tail, uncertainty)
 }
 
 /// Certified hardware binary64 evaluation of
 /// `store_double(((mul(load(a[0]), load(b[0])) + mul(load(a[1]), load(b[1]))) + mul(load(a[2]), load(b[2]))) + load(c))`.
 #[inline]
 pub(super) fn dot3_add_to_double(a: [f64; 3], b: [f64; 3], c: f64) -> Option<f64> {
-    if !c.is_finite() {
-        return None;
-    }
-    let p0 = a[0] * b[0];
-    let p1 = a[1] * b[1];
-    let p2 = a[2] * b[2];
-    if !exact_mul_ok(a[0], b[0], p0)
-        || !exact_mul_ok(a[1], b[1], p1)
-        || !exact_mul_ok(a[2], b[2], p2)
+    #[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
     {
-        return None;
+        return Some(x87::dot3_add_to_double(a, b, c));
     }
-    let e0 = a[0].mul_add(b[0], -p0);
-    let e1 = a[1].mul_add(b[1], -p1);
-    let e2 = a[2].mul_add(b[2], -p2);
-    let (s01, t01) = two_sum(p0, p1);
-    if !s01.is_finite() {
-        return None;
+    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+    {
+        if !c.is_finite() {
+            return None;
+        }
+        let p0 = a[0] * b[0];
+        let p1 = a[1] * b[1];
+        let p2 = a[2] * b[2];
+        if !exact_mul_ok(a[0], b[0], p0)
+            || !exact_mul_ok(a[1], b[1], p1)
+            || !exact_mul_ok(a[2], b[2], p2)
+        {
+            return None;
+        }
+        let e0 = a[0].mul_add(b[0], -p0);
+        let e1 = a[1].mul_add(b[1], -p1);
+        let e2 = a[2].mul_add(b[2], -p2);
+        let (s01, t01) = two_sum(p0, p1);
+        if !s01.is_finite() {
+            return None;
+        }
+        let (s012, t2) = two_sum(s01, p2);
+        if !s012.is_finite() {
+            return None;
+        }
+        let (sum, t3) = two_sum(s012, c);
+        let tail = ((t01 + t2) + t3) + ((e0 + e1) + e2);
+        let uncertainty =
+            (p0.abs() + p1.abs() + p2.abs() + s01.abs() + s012.abs() + sum.abs()) * 2.0_f64.powi(-60);
+        certify_double_sum(sum, tail, uncertainty)
     }
-    let (s012, t2) = two_sum(s01, p2);
-    if !s012.is_finite() {
-        return None;
-    }
-    let (sum, t3) = two_sum(s012, c);
-    let tail = ((t01 + t2) + t3) + ((e0 + e1) + e2);
-    let uncertainty =
-        (p0.abs() + p1.abs() + p2.abs() + s01.abs() + s012.abs() + sum.abs()) * 2.0_f64.powi(-60);
-    certify_double_sum(sum, tail, uncertainty)
 }
 
 /// Certified hardware binary64 evaluation of `Frame::native_local`:
@@ -711,72 +812,86 @@ pub(super) fn transform_diff_to_double(
     origin: [f64; 3],
     matrix: [[f64; 3]; 3],
 ) -> Option<[f64; 3]> {
-    let mut d = [0.0; 3];
-    let mut ed = [0.0; 3];
-    for k in 0..3 {
-        if !p[k].is_finite() || !origin[k].is_finite() {
-            return None;
-        }
-        let (s, e) = two_sum(p[k], -origin[k]);
-        if !s.is_finite() {
-            return None;
-        }
-        d[k] = s;
-        ed[k] = e;
+    #[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
+    {
+        return Some(x87::transform_diff_to_double(p, origin, matrix));
     }
-    let mut out = [0.0; 3];
-    for i in 0..3 {
-        let r2 = matrix[2][i];
-        let r1 = matrix[1][i];
-        let r0 = matrix[0][i];
-        let p2 = d[2] * r2;
-        let p1 = d[1] * r1;
-        let p0 = d[0] * r0;
-        if !exact_mul_ok(d[2], r2, p2)
-            || !exact_mul_ok(d[1], r1, p1)
-            || !exact_mul_ok(d[0], r0, p0)
-        {
-            return None;
+    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+    {
+        let mut d = [0.0; 3];
+        let mut ed = [0.0; 3];
+        for k in 0..3 {
+            if !p[k].is_finite() || !origin[k].is_finite() {
+                return None;
+            }
+            let (s, e) = two_sum(p[k], -origin[k]);
+            if !s.is_finite() {
+                return None;
+            }
+            d[k] = s;
+            ed[k] = e;
         }
-        let e2 = d[2].mul_add(r2, -p2) + ed[2] * r2;
-        let e1 = d[1].mul_add(r1, -p1) + ed[1] * r1;
-        let e0 = d[0].mul_add(r0, -p0) + ed[0] * r0;
-        let (s21, t21) = two_sum(p2, p1);
-        if !s21.is_finite() {
-            return None;
+        let mut out = [0.0; 3];
+        for i in 0..3 {
+            let r2 = matrix[2][i];
+            let r1 = matrix[1][i];
+            let r0 = matrix[0][i];
+            let p2 = d[2] * r2;
+            let p1 = d[1] * r1;
+            let p0 = d[0] * r0;
+            if !exact_mul_ok(d[2], r2, p2)
+                || !exact_mul_ok(d[1], r1, p1)
+                || !exact_mul_ok(d[0], r0, p0)
+            {
+                return None;
+            }
+            let e2 = d[2].mul_add(r2, -p2) + ed[2] * r2;
+            let e1 = d[1].mul_add(r1, -p1) + ed[1] * r1;
+            let e0 = d[0].mul_add(r0, -p0) + ed[0] * r0;
+            let (s21, t21) = two_sum(p2, p1);
+            if !s21.is_finite() {
+                return None;
+            }
+            let (sum, t0) = two_sum(s21, p0);
+            let tail = (t21 + t0) + ((e2 + e1) + e0);
+            let d_err = (ed[2].abs() * r2.abs() + ed[1].abs() * r1.abs() + ed[0].abs() * r0.abs())
+                * 2.0_f64.powi(-51);
+            let uncertainty =
+                (p2.abs() + p1.abs() + p0.abs() + s21.abs() + sum.abs()) * 2.0_f64.powi(-60) + d_err;
+            out[i] = certify_double_sum(sum, tail, uncertainty)?;
         }
-        let (sum, t0) = two_sum(s21, p0);
-        let tail = (t21 + t0) + ((e2 + e1) + e0);
-        let d_err = (ed[2].abs() * r2.abs() + ed[1].abs() * r1.abs() + ed[0].abs() * r0.abs())
-            * 2.0_f64.powi(-51);
-        let uncertainty =
-            (p2.abs() + p1.abs() + p0.abs() + s21.abs() + sum.abs()) * 2.0_f64.powi(-60) + d_err;
-        out[i] = certify_double_sum(sum, tail, uncertainty)?;
+        Some(out)
     }
-    Some(out)
 }
 
 #[inline]
 pub(super) fn add_scaled_double_f64(value: f64, speed: f32, delta: f64) -> f64 {
-    if (speed == 0. || delta == 0.) && speed.is_finite() && delta.is_finite() && value.is_finite() {
-        if value == 0. {
-            let product_sign = speed.is_sign_negative() ^ delta.is_sign_negative();
-            return if value.is_sign_negative() && product_sign { -0. } else { 0. };
-        }
-        return value;
+    #[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
+    {
+        return x87::add_scaled_double_f64(value, speed, delta);
     }
-    let s = f64::from(speed);
-    let product = s * delta;
-    if exact_mul_ok(s, delta, product) && value.is_finite() {
-        let e = s.mul_add(delta, -product);
-        let (sum, s_err) = two_sum(value, product);
-        let tail = s_err + e;
-        let uncertainty = (product.abs() + sum.abs()) * 2.0_f64.powi(-61);
-        if let Some(rounded) = certify_double_sum(sum, tail, uncertainty) {
-            return rounded;
+    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+    {
+        if (speed == 0. || delta == 0.) && speed.is_finite() && delta.is_finite() && value.is_finite() {
+            if value == 0. {
+                let product_sign = speed.is_sign_negative() ^ delta.is_sign_negative();
+                return if value.is_sign_negative() && product_sign { -0. } else { 0. };
+            }
+            return value;
         }
+        let s = f64::from(speed);
+        let product = s * delta;
+        if exact_mul_ok(s, delta, product) && value.is_finite() {
+            let e = s.mul_add(delta, -product);
+            let (sum, s_err) = two_sum(value, product);
+            let tail = s_err + e;
+            let uncertainty = (product.abs() + sum.abs()) * 2.0_f64.powi(-61);
+            if let Some(rounded) = certify_double_sum(sum, tail, uncertainty) {
+                return rounded;
+            }
+        }
+        store_double(load(value) + load_single(speed) * load(delta))
     }
-    store_double(load(value) + load_single(speed) * load(delta))
 }
 
 #[inline]
@@ -798,47 +913,61 @@ pub(super) fn linear_damping_scale(factor: f64, delta: f64) -> Extended {
 
 #[inline]
 pub(super) fn add_scaled_single(value: f32, speed: f32, delta: f64) -> f32 {
-    // Gravity and controller axes are commonly zero. A finite zero
-    // product needs only its sign, including when the initial speed is -0.
-    if speed == 0. && delta.is_finite() && value.is_finite() {
-        return value + (speed * delta.signum() as f32);
+    #[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
+    {
+        return x87::add_scaled_single(value, speed, delta);
     }
-    if value.is_finite() && speed.is_finite() && delta.is_finite() {
-        let s = f64::from(speed);
-        let p = s * delta;
-        if exact_mul_ok(s, delta, p) {
-            let sum = f64::from(value) + p;
-            if sum.is_finite() {
-                let err = (p.abs() + sum.abs()) * 2.0_f64.powi(-50) + f64::MIN_POSITIVE;
-                let lo = (sum - err) as f32;
-                let hi = (sum + err) as f32;
-                if lo.to_bits() == hi.to_bits() {
-                    return lo;
+    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+    {
+        // Gravity and controller axes are commonly zero. A finite zero
+        // product needs only its sign, including when the initial speed is -0.
+        if speed == 0. && delta.is_finite() && value.is_finite() {
+            return value + (speed * delta.signum() as f32);
+        }
+        if value.is_finite() && speed.is_finite() && delta.is_finite() {
+            let s = f64::from(speed);
+            let p = s * delta;
+            if exact_mul_ok(s, delta, p) {
+                let sum = f64::from(value) + p;
+                if sum.is_finite() {
+                    let err = (p.abs() + sum.abs()) * 2.0_f64.powi(-50) + f64::MIN_POSITIVE;
+                    let lo = (sum - err) as f32;
+                    let hi = (sum + err) as f32;
+                    if lo.to_bits() == hi.to_bits() {
+                        return lo;
+                    }
                 }
             }
         }
+        let product = load_single(speed) * load(delta);
+        store_single(load_single(value) + product)
     }
-    let product = load_single(speed) * load(delta);
-    store_single(load_single(value) + product)
 }
 
 pub(super) fn add_scaled_double(value: f64, speed: f32, delta: Extended) -> f64 {
-    // The position sampler (0x10009daa) multiplies a speed by elapsed
-    // time and adds it to the saved coordinate before FSTP m64. A finite
-    // zero product only affects the sign when the coordinate is also zero.
-    if (speed == 0. || delta.is_zero())
-        && speed.is_finite()
-        && delta.is_finite()
-        && value.is_finite()
+    #[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
     {
-        if value == 0. {
-            let product_sign = speed.is_sign_negative() ^ delta.is_negative();
-            return if value.is_sign_negative() && product_sign { -0. } else { 0. };
-        }
-        return value;
+        return x87::add_scaled_double(value, speed, delta);
     }
-    let product = load_single(speed) * delta;
-    store_double(load(value) + product)
+    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+    {
+        // The position sampler (0x10009daa) multiplies a speed by elapsed
+        // time and adds it to the saved coordinate before FSTP m64. A finite
+        // zero product only affects the sign when the coordinate is also zero.
+        if (speed == 0. || delta.is_zero())
+            && speed.is_finite()
+            && delta.is_finite()
+            && value.is_finite()
+        {
+            if value == 0. {
+                let product_sign = speed.is_sign_negative() ^ delta.is_negative();
+                return if value.is_sign_negative() && product_sign { -0. } else { 0. };
+            }
+            return value;
+        }
+        let product = load_single(speed) * delta;
+        store_double(load(value) + product)
+    }
 }
 
 pub(super) fn finite(vector: [f32; 3]) -> Result<()> {
