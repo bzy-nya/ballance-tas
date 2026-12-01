@@ -1,17 +1,18 @@
-//! TT Sky is a separate camera pass: widened projection, no scene depth, and
-//! no camera translation parallax. Face names come from Levelinit's AllLevel.
+//! TT Sky is rendered in the main 3D view at the reverse-Z far plane with
+//! widened projection and rotation-only parallax. Face names come from
+//! Levelinit's AllLevel.
 use super::{RenderAssets, fixed, scene::SceneView};
 use ballance_core::resources::ResourcePack;
 use ballance_host::assets::{geometry::Mesh as CkMesh, table::Cell};
 use ballance_host::scene::SceneContext;
 use bevy::prelude::*;
 use bevy::{
-    camera::visibility::RenderLayers, image::ImageAddressMode, mesh::Indices,
+    camera::{CameraProjection, visibility::RenderLayers},
+    image::ImageAddressMode,
+    mesh::Indices,
     render::render_resource::PrimitiveTopology,
 };
 
-#[derive(Component)]
-pub struct SkyCamera;
 #[derive(Default)]
 pub struct SkyView {
     entities: Vec<Entity>,
@@ -144,10 +145,9 @@ impl SkyView {
         scene: Option<SkyScene<'_>>,
         viewport_aspect: f32,
         main: Option<(&Transform, &Projection)>,
-        camera: Option<(Mut<Transform>, Mut<Projection>)>,
         commands: &mut Commands,
         assets: RenderAssets<'_>,
-    ) {
+    ) -> Mat4 {
         let RenderAssets {
             meshes,
             materials,
@@ -164,11 +164,11 @@ impl SkyView {
                 commands.entity(entity).despawn();
             }
             self.key.clear();
-            return;
+            return Mat4::IDENTITY;
         };
         let static_settings = settings(pack);
         let Some(Cell::String(prefix)) = fixed::level_cell(pack, level, b"Sky") else {
-            return;
+            return Mat4::IDENTITY;
         };
         let key = format!("{}:{}", assets_path.display(), level);
         let mut live_mesh: Option<&ballance_host::assets::geometry::Mesh> = None;
@@ -212,7 +212,7 @@ impl SkyView {
             owned_fallback = build(s);
             &owned_fallback
         } else {
-            return;
+            return Mat4::IDENTITY;
         };
         if self.key != key || self.mesh.as_ref() != Some(data) {
             for entity in self.entities.drain(..) {
@@ -251,16 +251,13 @@ impl SkyView {
                 mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, data.uvs.clone());
                 mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, data.colors.clone());
                 mesh.insert_indices(Indices::U32(indices));
-                let material = materials.add(fixed::FixedMaterial {
-                    texture,
-                    ..default()
-                });
+                let material = materials.add(fixed::FixedMaterial::sky(texture));
                 let entity = commands
                     .spawn((
                         Mesh3d(meshes.add(mesh)),
                         MeshMaterial3d(material),
                         Transform::IDENTITY,
-                        RenderLayers::layer(1),
+                        RenderLayers::layer(0),
                         bevy::camera::visibility::NoFrustumCulling,
                     ))
                     .id();
@@ -269,11 +266,8 @@ impl SkyView {
             self.key = key;
             self.mesh = Some(data.clone());
         }
-        if let (Some((view, Projection::Perspective(p))), Some((mut sky, mut projection))) =
-            (main, camera)
-        {
-            // Render the sky around the origin with only the view rotation.
-            sky.set_if_neq(Transform::from_rotation(view.rotation));
+        if let Some((view, Projection::Perspective(p))) = main {
+            // Render the sky around the origin with only the view rotation and widened FOV.
             let aspect = viewport_aspect.max(0.1);
             let next = PerspectiveProjection {
                 fov: sky_fov(p.fov, aspect, distortion),
@@ -282,16 +276,9 @@ impl SkyView {
                 far: 200.,
                 ..default()
             };
-            if !matches!(&*projection, Projection::Perspective(p)
-                if p.fov == next.fov
-                    && p.aspect_ratio == next.aspect_ratio
-                    && p.near == next.near
-                    && p.far == next.far
-                    && p.near_clip_plane == next.near_clip_plane)
-            {
-                *projection = Projection::Perspective(next);
-            }
+            return next.get_clip_from_view() * Mat4::from_quat(view.rotation.conjugate());
         }
+        Mat4::IDENTITY
     }
 }
 fn sky_fov(vertical: f32, aspect: f32, distortion: f32) -> f32 {

@@ -26,11 +26,22 @@ pub struct Lamp {
     pub color: Vec4,
     pub attenuation: Vec4,
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
+#[derive(Clone, Copy, Debug, PartialEq, ShaderType)]
 pub struct Lighting {
     pub ambient: Vec4,
     pub lamps: [Lamp; 8],
     pub counts: UVec4,
+    pub sky_clip_from_local: Mat4,
+}
+impl Default for Lighting {
+    fn default() -> Self {
+        Self {
+            ambient: Vec4::ZERO,
+            lamps: [Lamp::default(); 8],
+            counts: UVec4::ZERO,
+            sky_clip_from_local: Mat4::IDENTITY,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, ShaderType)]
 pub struct Surface {
@@ -110,6 +121,16 @@ impl Default for FixedMaterial {
     }
 }
 impl FixedMaterial {
+    pub fn sky(texture: Option<Handle<Image>>) -> Self {
+        let mut material = Self {
+            texture,
+            depth_write: false,
+            depth_compare: 4,
+            ..default()
+        };
+        material.surface.alpha_test.y = 1;
+        material
+    }
     pub fn color_key(&mut self, enabled: bool) {
         self.texture_cutout = enabled;
         if enabled {
@@ -188,6 +209,12 @@ impl bevy::pbr::Material for FixedMaterial {
     }
     fn alpha_mode(&self) -> AlphaMode {
         self.alpha
+    }
+    fn enable_prepass() -> bool {
+        false
+    }
+    fn enable_shadows() -> bool {
+        false
     }
     fn specialize(
         _: &MaterialPipeline,
@@ -426,9 +453,144 @@ impl DrawState {
         }
     }
 }
+#[derive(Component)]
+struct PrewarmMesh;
+
+#[derive(Resource, Default)]
+struct PrewarmFrames(u8);
+
 pub fn install(app: &mut App) {
     embedded_asset!(app, "fixed.wgsl");
-    app.add_plugins(MaterialPlugin::<FixedMaterial>::default());
+    app.add_plugins(MaterialPlugin::<FixedMaterial>::default())
+        .init_resource::<PrewarmFrames>()
+        .add_systems(
+            Startup,
+            spawn_prewarm_pipelines
+                .run_if(resource_exists::<Assets<Mesh>>)
+                .run_if(resource_exists::<Assets<FixedMaterial>>)
+                .run_if(resource_exists::<Assets<ShaderBuffer>>),
+        )
+        .add_systems(
+            PostUpdate,
+            cleanup_prewarm_pipelines.run_if(|frames: Res<PrewarmFrames>| frames.0 <= 2),
+        );
+}
+
+fn prewarm_degenerate_mesh(with_color: bool) -> Mesh {
+    let mut mesh = Mesh::new(
+        bevy::render::render_resource::PrimitiveTopology::TriangleList,
+        bevy::asset::RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0_f32; 3]; 3]);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0_f32, 1.0, 0.0]; 3]);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0_f32; 2]; 3]);
+    if with_color {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![[1.0_f32; 4]; 3]);
+    }
+    mesh.insert_indices(bevy::mesh::Indices::U32(vec![0, 1, 2]));
+    mesh
+}
+
+fn spawn_prewarm_pipelines(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<FixedMaterial>>,
+    mut buffers: ResMut<Assets<ShaderBuffer>>,
+) {
+    if !buffers.contains(LIGHTING_BUFFER.id()) {
+        buffers
+            .insert(LIGHTING_BUFFER.id(), ShaderBuffer::from(Lighting::default()))
+            .unwrap();
+    }
+    let mesh_uv = meshes.add(prewarm_degenerate_mesh(false));
+    let mesh_color = meshes.add(prewarm_degenerate_mesh(true));
+    let variants = [
+        // Opaque world (single- and double-sided)
+        FixedMaterial {
+            double_sided: false,
+            ..default()
+        },
+        FixedMaterial {
+            double_sided: true,
+            ..default()
+        },
+        // Sky (reverse-Z far plane, depth write off)
+        FixedMaterial::sky(None),
+        // Cutout / alpha-tested meshes
+        FixedMaterial {
+            alpha: AlphaMode::Mask(0.0),
+            double_sided: false,
+            ..default()
+        },
+        FixedMaterial {
+            alpha: AlphaMode::Mask(0.0),
+            double_sided: true,
+            ..default()
+        },
+        // Standard alpha blend (fading rewards, translucent tracks, sprites)
+        FixedMaterial {
+            alpha: AlphaMode::Blend,
+            blend: Some([5, 6]),
+            depth_write: false,
+            double_sided: true,
+            ..default()
+        },
+        FixedMaterial {
+            alpha: AlphaMode::Blend,
+            blend: Some([5, 6]),
+            depth_write: false,
+            double_sided: false,
+            ..default()
+        },
+        FixedMaterial {
+            alpha: AlphaMode::Blend,
+            blend: Some([5, 6]),
+            depth_write: true,
+            double_sided: true,
+            ..default()
+        },
+        // Additive particles and glow sprites
+        FixedMaterial {
+            alpha: AlphaMode::Blend,
+            blend: Some([5, 2]),
+            depth_write: false,
+            double_sided: true,
+            ..default()
+        },
+        FixedMaterial {
+            alpha: AlphaMode::Blend,
+            blend: Some([2, 2]),
+            depth_write: false,
+            double_sided: true,
+            ..default()
+        },
+    ];
+    for material in variants {
+        let handle = materials.add(material);
+        for mesh in [&mesh_uv, &mesh_color] {
+            commands.spawn((
+                PrewarmMesh,
+                Mesh3d(mesh.clone()),
+                MeshMaterial3d(handle.clone()),
+                Transform::IDENTITY,
+                Visibility::Visible,
+                bevy::camera::visibility::NoFrustumCulling,
+            ));
+        }
+    }
+}
+
+fn cleanup_prewarm_pipelines(
+    mut frames: ResMut<PrewarmFrames>,
+    mut commands: Commands,
+    query: Query<Entity, With<PrewarmMesh>>,
+) {
+    frames.0 = frames.0.saturating_add(1);
+    if frames.0 >= 2 {
+        for entity in &query {
+            commands.entity(entity).despawn();
+        }
+    }
 }
 fn add(lighting: &mut Lighting, light: Light, matrix: [[f32; 4]; 4], color: Option<[f32; 4]>) {
     let slot = lighting.counts.x as usize;

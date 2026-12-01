@@ -1,7 +1,7 @@
 #import bevy_pbr::{forward_io::Vertex, mesh_functions, mesh_view_bindings::view, view_transformations::position_world_to_clip}
 
 struct Lamp { position: vec4<f32>, direction: vec4<f32>, color: vec4<f32>, attenuation: vec4<f32> }
-struct Lighting { ambient: vec4<f32>, lamps: array<Lamp, 8>, counts: vec4<u32> }
+struct Lighting { ambient: vec4<f32>, lamps: array<Lamp, 8>, counts: vec4<u32>, sky_clip_from_local: mat4x4<f32> }
 struct Surface { diffuse: vec4<f32>, ambient: vec4<f32>, specular: vec4<f32>, emissive: vec4<f32>, settings: vec4<f32>, alpha_test: vec4<u32> }
 @group(#{MATERIAL_BIND_GROUP}) @binding(0) var<uniform> surface: Surface;
 @group(#{MATERIAL_BIND_GROUP}) @binding(1) var color_texture: texture_2d<f32>;
@@ -17,9 +17,17 @@ struct Output {
 @vertex
 fn vertex(in: Vertex) -> Output {
     var out: Output;
-    let world = mesh_functions::get_world_from_local(in.instance_index);
-    let p = mesh_functions::mesh_position_local_to_world(world, vec4<f32>(in.position, 1.));
-    out.position = position_world_to_clip(p.xyz);
+    var p = vec4<f32>(in.position, 1.);
+    if surface.alpha_test.y != 0u {
+        let clip = lighting.sky_clip_from_local * p;
+        // Reverse-Z far plane (z = 0): behind all opaque world geometry,
+        // passing GreaterEqual against the cleared depth buffer.
+        out.position = vec4<f32>(clip.xy, 0., clip.w);
+    } else {
+        let world = mesh_functions::get_world_from_local(in.instance_index);
+        p = mesh_functions::mesh_position_local_to_world(world, p);
+        out.position = position_world_to_clip(p.xyz);
+    }
     out.uv = vec2<f32>(0.);
 #ifdef VERTEX_UVS_A
     out.uv = in.uv;

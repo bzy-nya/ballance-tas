@@ -91,16 +91,24 @@ impl<R: ReplaySource> Player<R> {
             let state = sim.runtime_state();
             let scene_ref = state.scene().borrow();
             let counts = crate::gui::replay::FrameCounts::capture(sim, &scene_ref);
-            let parameters = crate::player::capture_presentation_parameters(&scene_ref, state.parameters());
-            let scene = std::rc::Rc::new(std::cell::RefCell::new(
-                scene_ref.live_presentation_scene(),
-            ));
-            self.presentation = Some(crate::gui::replay::Presentation {
-                scene,
-                parameters,
-                observation: sim.observation().cloned(),
-                counts,
-            });
+            let parameters =
+                crate::player::capture_presentation_parameters(&scene_ref, state.parameters());
+            if let Some(presentation) = self.presentation.as_mut() {
+                scene_ref.sync_live_presentation_into(&mut presentation.scene.borrow_mut());
+                presentation.parameters = parameters;
+                presentation.observation = sim.observation().cloned();
+                presentation.counts = counts;
+            } else {
+                let scene = std::rc::Rc::new(std::cell::RefCell::new(
+                    scene_ref.live_presentation_scene(),
+                ));
+                self.presentation = Some(crate::gui::replay::Presentation {
+                    scene,
+                    parameters,
+                    observation: sim.observation().cloned(),
+                    counts,
+                });
+            }
         } else {
             self.presentation = None;
         }

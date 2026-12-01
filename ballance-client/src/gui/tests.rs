@@ -459,8 +459,13 @@ fn window_switches_presentation_mode_when_screen_sync_changes() {
             .unwrap()
             .desired_maximum_frame_latency
     };
+    let expected_no_vsync_latency = if cfg!(target_os = "macos") {
+        NonZero::new(1)
+    } else {
+        NonZero::new(2)
+    };
     for (sync, expected_mode, expected_latency) in [
-        (false, PresentMode::AutoNoVsync, NonZero::new(1)),
+        (false, PresentMode::AutoNoVsync, expected_no_vsync_latency),
         (true, PresentMode::Fifo, NonZero::new(2)),
     ] {
         app.world_mut()
@@ -1165,4 +1170,108 @@ fn native_runtime_displays_score_hud_matching_virtools() {
             "native score HUD must match Virtools at frame {frame}"
         );
     }
+}
+
+#[test]
+fn fit_viewport_centers_guest_aspect_for_pillarbox_and_letterbox() {
+    let pillar = fit_viewport(2880, 1800, [640., 480.]);
+    assert_eq!(pillar.physical_position, UVec2::new(240, 0));
+    assert_eq!(pillar.physical_size, UVec2::new(2400, 1800));
+
+    let letter = fit_viewport(1200, 1200, [640., 480.]);
+    assert_eq!(letter.physical_position, UVec2::new(0, 150));
+    assert_eq!(letter.physical_size, UVec2::new(1200, 900));
+
+    let exact = fit_viewport(1280, 960, [640., 480.]);
+    assert_eq!(exact.physical_position, UVec2::ZERO);
+    assert_eq!(exact.physical_size, UVec2::new(1280, 960));
+}
+
+#[test]
+fn player_setup_renders_3d_directly_to_primary_window_with_egui_on_view_camera() {
+    let mut g = Gui::empty(Options::default());
+    g.fit_guest_viewport = true;
+    let mut app = App::new();
+    app.insert_non_send(g)
+        .insert_resource(bevy::light::cluster::GlobalClusterSettings {
+            supports_storage_buffers: false,
+            clustered_decals_are_usable: false,
+            gpu_clustering: None,
+            max_uniform_buffer_clusterable_objects: 0,
+            view_cluster_bindings_max_indices: 0,
+        })
+        .init_resource::<bevy_egui::EguiGlobalSettings>()
+        .init_resource::<Assets<Image>>()
+        .add_systems(Startup, setup::<Recording>);
+    app.world_mut().spawn((
+        Window {
+            resolution: bevy::window::WindowResolution::new(2880, 1800),
+            ..Default::default()
+        },
+        PrimaryWindow,
+    ));
+    app.update();
+
+    assert!(
+        app.world().non_send::<Gui>().target.is_none(),
+        "direct swapchain mode must not allocate an offscreen viewport image"
+    );
+    assert_eq!(
+        app.world_mut().query::<&Camera2d>().iter(app.world()).count(),
+        0,
+        "direct swapchain mode must not spawn a separate Camera2d pass"
+    );
+    assert_eq!(
+        app.world_mut().query::<&Camera3d>().iter(app.world()).count(),
+        1,
+        "sky and world must share a single Camera3d view"
+    );
+
+    let mut view_q = app
+        .world_mut()
+        .query_filtered::<(&Camera, Has<bevy_egui::PrimaryEguiContext>), With<ViewCamera>>();
+    let (view, has_egui) = view_q.single(app.world()).unwrap();
+    assert!(has_egui);
+    assert!(matches!(view.clear_color, ClearColorConfig::Custom(_)));
+    assert!(matches!(
+        view.output_mode,
+        CameraOutputMode::Write {
+            blend_state: Some(BlendState::REPLACE),
+            clear_color: ClearColorConfig::Custom(_),
+        }
+    ));
+    assert_eq!(
+        view.viewport
+            .as_ref()
+            .map(|v| (v.physical_position, v.physical_size)),
+        Some((UVec2::new(240, 0), UVec2::new(2400, 1800)))
+    );
+}
+
+#[test]
+fn incremental_live_presentation_sync_tracks_object_mutations_and_deletions() {
+    use ballance_host::scene::SceneContext;
+
+    let mut src = SceneContext::default();
+    let entity = src.create(33, b"Ball".to_vec(), "Level_01", false).unwrap();
+    let hud = src.create(27, b"HudLabel".to_vec(), "Level_01", false).unwrap();
+    let mut dst = src.live_presentation_scene();
+
+    let mut moved = ballance_host::scene::identity();
+    moved[3] = [12.5, 4.0, -8.0, 1.0];
+    src.set_matrix_with_parent_frame(entity, moved, false, None)
+        .unwrap();
+    src.object_mut(hud).unwrap().hidden = true;
+
+    src.sync_live_presentation_into(&mut dst);
+    assert_eq!(dst.object(entity).unwrap().matrix, Some(moved));
+    assert!(dst.object(hud).unwrap().hidden);
+    assert_eq!(dst.visual_revision(), src.visual_revision());
+
+    let mut doomed = std::collections::BTreeSet::new();
+    doomed.insert(hud);
+    src.delete(&doomed);
+    src.sync_live_presentation_into(&mut dst);
+    assert!(dst.object(hud).is_err());
+    assert_eq!(dst.object(entity).unwrap().matrix, Some(moved));
 }

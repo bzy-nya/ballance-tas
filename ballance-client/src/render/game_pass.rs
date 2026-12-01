@@ -1,68 +1,180 @@
-//! Draw Ballance's fixed-function phases without storing and reloading the
-//! multisampled color and depth attachments between opaque and blended meshes.
+//! Draw Ballance's fixed-function phases (sky, opaque, alpha-mask, transparent)
+//! in a single Core3d render pass on a minimal single-threaded Core3d schedule.
 
 use bevy::{
     camera::{CameraOutputMode, NormalizedRenderTarget, Viewport},
     core_pipeline::{
-        Core3d, Core3dSystems,
-        core_3d::{
-            AlphaMask3d, Opaque3d, Transparent3d, main_opaque_pass_3d, main_transparent_pass_3d,
-        },
+        Core3d,
+        core_3d::{AlphaMask3d, Opaque3d, Transparent3d},
         upscaling::upscaling,
     },
-    ecs::schedule::ScheduleCleanupPolicy,
+    ecs::{
+        error::{BevyError, ErrorContext},
+        schedule::{
+            FixedBitSet, MainThreadExecutor, MultiThreadedExecutor, SingleThreadedExecutor,
+            SystemExecutor, SystemSchedule,
+        },
+    },
+    pbr::{
+        clear_indirect_parameters_metadata, early_gpu_preprocess, main_build_indirect_parameters,
+        unpack_bins,
+    },
     prelude::*,
     render::{
-        RenderApp,
+        ExtractSchedule, Render, RenderApp,
         camera::ExtractedCamera,
         diagnostic::RecordDiagnostics,
         render_phase::{ViewBinnedRenderPhases, ViewSortedRenderPhases},
         render_resource::{RenderPassDescriptor, StoreOp},
-        renderer::{RenderContext, ViewQuery},
-        view::{ExtractedView, ViewDepthTexture, ViewTarget},
+        renderer::{RenderContext, RenderGraph, ViewQuery},
+        view::{
+            ExtractedView, ViewDepthTexture, ViewTarget,
+            window::{ExtractedWindows, WindowSurfaces, need_surface_configuration},
+        },
     },
 };
 
 /// The game uses only fixed-function meshes in Core3d, including its sky.
-/// Reuse Bevy's queueing, sorting, GPU instance preparation and output passes.
+/// Replace Bevy's multi-pass PBR/prepass/post-process Core3d schedule with a
+/// minimal single-threaded chain covering GPU indirect prep, one fused 3D pass,
+/// optional Egui overlay pass, and viewport output.
 pub(crate) struct GamePass;
 
 #[cfg(test)]
 #[derive(Resource)]
-pub(crate) struct PassTimestamps(pub wgpu::QuerySet);
+pub(crate) struct PassTimestamps {
+    pub queries: wgpu::QuerySet,
+    pub resolve: wgpu::Buffer,
+    pub inside_encoders: bool,
+}
 
 impl Plugin for GamePass {
     fn build(&self, _app: &mut App) {}
 
     fn finish(&self, app: &mut App) {
-        app.sub_app_mut(RenderApp)
-            .world_mut()
-            .schedule_scope(Core3d, |world, schedule| {
-                let policy = ScheduleCleanupPolicy::RemoveSystemsOnly;
-                schedule
-                    .remove_systems_in_set(main_opaque_pass_3d, world, policy)
-                    .expect("Bevy opaque pass");
-                schedule
-                    .remove_systems_in_set(main_transparent_pass_3d, world, policy)
-                    .expect("Bevy transparent pass");
-                schedule
-                    .remove_systems_in_set(upscaling, world, policy)
-                    .expect("Bevy viewport blit");
-                schedule.add_systems((
-                    draw.in_set(Core3dSystems::MainPass),
-                    upscaling
-                        .run_if(needs_blit)
-                        .after(Core3dSystems::PostProcess),
-                ));
-            });
+        // Ballance has a single 3D view and ~50 batched drawables; running main
+        // and render schedules single-threaded avoids ComputeTaskPool wakeups
+        // and cross-thread synchronization on microsecond systems every frame.
+        if let Some(s) = app.get_schedule_mut(First) {
+            s.set_executor(SingleThreadedExecutor::new());
+        }
+        if let Some(s) = app.get_schedule_mut(PreUpdate) {
+            s.set_executor(SingleThreadedExecutor::new());
+        }
+        if let Some(s) = app.get_schedule_mut(Update) {
+            s.set_executor(SingleThreadedExecutor::new());
+        }
+        if let Some(s) = app.get_schedule_mut(bevy_egui::EguiPrimaryContextPass) {
+            s.set_executor(SingleThreadedExecutor::new());
+        }
+        if let Some(s) = app.get_schedule_mut(PostUpdate) {
+            s.set_executor(SingleThreadedExecutor::new());
+        }
+        if let Some(s) = app.get_schedule_mut(Last) {
+            s.set_executor(SingleThreadedExecutor::new());
+        }
+
+        let mut schedule = Core3d::base_schedule();
+        schedule.set_executor(SingleThreadedExecutor::new());
+        schedule.add_systems(
+            (
+                clear_indirect_parameters_metadata,
+                unpack_bins,
+                early_gpu_preprocess,
+                main_build_indirect_parameters,
+                draw,
+                bevy_egui::render::prepare_egui_pass
+                    .run_if(resource_exists::<bevy_egui::render::systems::EguiRenderData>),
+                bevy_egui::render::egui_pass
+                    .run_if(resource_exists::<bevy_egui::render::systems::EguiRenderData>),
+                upscaling.run_if(needs_blit),
+            )
+                .chain(),
+        );
+        let render_app = app.sub_app_mut(RenderApp);
+        render_app.add_schedule(schedule);
+        if let Some(render) = render_app.get_schedule_mut(Render) {
+            render.set_executor(RenderExecutor::new());
+        }
+        if let Some(graph) = render_app.get_schedule_mut(RenderGraph) {
+            graph.set_executor(SingleThreadedExecutor::new());
+        }
+        if let Some(extract) = render_app.get_schedule_mut(ExtractSchedule) {
+            extract.set_executor(SingleThreadedExecutor::new());
+            extract.set_apply_final_deferred(false);
+        }
     }
 }
 
-fn direct_sky_output(camera: &ExtractedCamera, target: &ViewTarget, msaa: &Msaa) -> bool {
-    // The first camera replaces the entire viewport image with its resolved
-    // sky. With matching formats and extents that resolve can also serve as
-    // the copy. A resize can update the GPU image before the camera size.
-    camera.sorted_camera_index_for_target == 0
+/// Runs the `Render` schedule single-threaded on steady frames, falling back to
+/// Bevy's multi-threaded executor only on frames where macOS/iOS surface
+/// creation/reconfiguration requires dispatching `create_surfaces` (`NonSend`)
+/// onto the main thread via [`MainThreadExecutor`].
+struct RenderExecutor {
+    single: SingleThreadedExecutor,
+    multi: MultiThreadedExecutor,
+}
+
+impl RenderExecutor {
+    fn new() -> Self {
+        Self {
+            single: SingleThreadedExecutor::new(),
+            multi: MultiThreadedExecutor::new(),
+        }
+    }
+}
+
+fn needs_surface_configuration(world: &mut World) -> bool {
+    if !world.contains_resource::<ExtractedWindows>()
+        || !world.contains_resource::<WindowSurfaces>()
+    {
+        return false;
+    }
+    world
+        .run_system_cached(need_surface_configuration)
+        .unwrap_or(true)
+}
+
+impl SystemExecutor for RenderExecutor {
+    fn init(&mut self, schedule: &SystemSchedule) {
+        self.single.init(schedule);
+        self.multi.init(schedule);
+    }
+
+    fn run(
+        &mut self,
+        schedule: &mut SystemSchedule,
+        world: &mut World,
+        skip_systems: Option<&FixedBitSet>,
+        error_handler: fn(BevyError, ErrorContext),
+    ) {
+        let needs_main_thread = cfg!(any(target_os = "macos", target_os = "ios"))
+            && world.contains_resource::<MainThreadExecutor>()
+            && needs_surface_configuration(world);
+        if needs_main_thread {
+            self.multi.run(schedule, world, skip_systems, error_handler);
+        } else {
+            self.single.run(schedule, world, skip_systems, error_handler);
+        }
+    }
+
+    fn set_apply_final_deferred(&mut self, value: bool) {
+        self.single.set_apply_final_deferred(value);
+        self.multi.set_apply_final_deferred(value);
+    }
+}
+
+fn direct_image_resolve(
+    camera: &ExtractedCamera,
+    target: &ViewTarget,
+    msaa: &Msaa,
+    has_egui: bool,
+) -> bool {
+    // When a single MSAA 3D camera renders into an offscreen viewport Image
+    // without Egui overlays attached, resolve directly into the output texture
+    // and skip the redundant upscaling blit pass.
+    !has_egui
+        && camera.sorted_camera_index_for_target == 0
         && matches!(camera.target, Some(NormalizedRenderTarget::Image(_)))
         && matches!(
             camera.output_mode,
@@ -81,9 +193,17 @@ fn direct_sky_output(camera: &ExtractedCamera, target: &ViewTarget, msaa: &Msaa)
             .is_some_and(|(sampled, output)| sampled.size() == output.texture().size())
 }
 
-fn needs_blit(view: ViewQuery<(&ExtractedCamera, &ViewTarget, &Msaa)>) -> bool {
-    let (camera, target, msaa) = view.into_inner();
-    !direct_sky_output(camera, target, msaa)
+fn needs_blit(
+    view: ViewQuery<(
+        &ExtractedCamera,
+        &ViewTarget,
+        &Msaa,
+        Has<bevy_egui::render::EguiCameraView>,
+    )>,
+) -> bool {
+    let (camera, target, msaa, has_egui) = view.into_inner();
+    !matches!(camera.output_mode, CameraOutputMode::Skip)
+        && !direct_image_resolve(camera, target, msaa, has_egui)
 }
 
 fn draw(
@@ -94,6 +214,7 @@ fn draw(
         &ViewTarget,
         &ViewDepthTexture,
         &Msaa,
+        Has<bevy_egui::render::EguiCameraView>,
     )>,
     opaque: Res<ViewBinnedRenderPhases<Opaque3d>>,
     masked: Res<ViewBinnedRenderPhases<AlphaMask3d>>,
@@ -101,7 +222,7 @@ fn draw(
     mut ctx: RenderContext,
 ) {
     let entity = view.entity();
-    let (camera, view, target, depth, msaa) = view.into_inner();
+    let (camera, view, target, depth, msaa, has_egui) = view.into_inner();
     let key = &view.retained_view_entity;
     let (Some(opaque), Some(masked), Some(blended)) =
         (opaque.get(key), masked.get(key), blended.get(key))
@@ -112,36 +233,35 @@ fn draw(
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
     let mut color = target.get_color_attachment();
-    if direct_sky_output(camera, target, msaa) {
-        // Keep the sky's samples for the world camera and mark the output
-        // as written, so the world blit still blends over the resolved sky.
+    if direct_image_resolve(camera, target, msaa, has_egui) {
         color.resolve_target = target
             .out_texture_color_attachment(None)
             .map(|out| out.view);
-    } else if matches!(camera.clear_color, ClearColorConfig::None) && color.resolve_target.is_some()
-    {
-        // The remaining consumer samples the single-sample world resolve.
+        color.ops.store = StoreOp::Discard;
+    } else if color.resolve_target.is_some() {
+        // Only the resolved single-sample main texture is read by Egui/upscaling.
         color.ops.store = StoreOp::Discard;
     }
-    // Both cameras clear depth independently. No post-process reads it.
+    // No post-process reads depth after the fused pass.
     let mut depth = depth.get_attachment(StoreOp::Store);
     if let Some(ops) = &mut depth.depth_ops {
         ops.store = StoreOp::Discard;
     }
-    let label = if matches!(camera.clear_color, ClearColorConfig::None) {
-        "ballance_world"
-    } else {
-        "ballance_sky"
-    };
-    // Metal timestamps are available at pass boundaries even when timestamps
-    // inside render passes are unsupported.
+    let label = "ballance_world";
+    // Prefer encoder-level barrier timestamps (`TIMESTAMP_QUERY_INSIDE_ENCODERS`)
+    // when available: on Apple Silicon Metal TBDR, render-pass endOfFragment
+    // counters can return `MTLCounterErrorValue` on Discard+Resolve passes.
     #[cfg(test)]
-    let timestamp_writes = world.get_resource::<PassTimestamps>().map(|timestamps| {
-        let start = u32::from(label == "ballance_world") * 2;
-        wgpu::RenderPassTimestampWrites {
-            query_set: &timestamps.0,
-            beginning_of_pass_write_index: Some(start),
-            end_of_pass_write_index: Some(start + 1),
+    let timestamp_writes = world.get_resource::<PassTimestamps>().and_then(|timestamps| {
+        if timestamps.inside_encoders {
+            ctx.command_encoder().write_timestamp(&timestamps.queries, 0);
+            None
+        } else {
+            Some(wgpu::RenderPassTimestampWrites {
+                query_set: &timestamps.queries,
+                beginning_of_pass_write_index: Some(0),
+                end_of_pass_write_index: Some(1),
+            })
         }
     });
     let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
@@ -172,4 +292,13 @@ fn draw(
         error!("Ballance transparent phase: {error:?}");
     }
     span.end(&mut pass);
+    drop(pass);
+    #[cfg(test)]
+    if let Some(timestamps) = world.get_resource::<PassTimestamps>() {
+        if timestamps.inside_encoders {
+            ctx.command_encoder().write_timestamp(&timestamps.queries, 1);
+        }
+        ctx.command_encoder()
+            .resolve_query_set(&timestamps.queries, 0..2, &timestamps.resolve, 0);
+    }
 }

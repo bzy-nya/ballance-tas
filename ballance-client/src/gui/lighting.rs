@@ -20,6 +20,7 @@ pub(super) fn sync<R: ReplaySource>(
     let live = scene
         .as_deref()
         .map(|scene| (scene, g.scene_objects.lights.as_slice()));
-    let lighting = fixed::lighting(&player.pack, player.level, live);
+    let mut lighting = fixed::lighting(&player.pack, player.level, live);
+    lighting.sky_clip_from_local = g.sky_clip_from_local;
     fixed::update_lighting(lighting, &mut buffers, &mut previous);
 }

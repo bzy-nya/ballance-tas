@@ -1,13 +1,12 @@
 use super::*;
-pub(super) use crate::render::background::{SkyCamera, SkyView};
+pub(super) use crate::render::background::SkyView;
 use crate::render::{RenderAssets, background};
 
 pub fn sync<R: ReplaySource>(
     trace: Option<Res<super::trace::Trace>>,
     mut g: NonSendMut<Gui<R>>,
     mut commands: Commands,
-    main: Query<(&Transform, &Projection), (With<ViewCamera>, Without<SkyCamera>)>,
-    mut camera: Query<(&mut Transform, &mut Projection), (With<SkyCamera>, Without<ViewCamera>)>,
+    main: Query<(&Transform, &Projection), With<ViewCamera>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<fixed::FixedMaterial>>,
     mut images: ResMut<Assets<Image>>,
@@ -46,12 +45,11 @@ pub fn sync<R: ReplaySource>(
                 .as_deref()
                 .map(|scene| (scene, g.scene_objects.skies.as_slice())),
         });
-    g.sky.sync(
+    g.sky_clip_from_local = g.sky.sync(
         &mut g.view,
         sky,
         g.viewport.width() / g.viewport.height(),
         main.single().ok(),
-        camera.single_mut().ok(),
         &mut commands,
         RenderAssets {
             meshes: &mut meshes,

@@ -103,7 +103,7 @@ pub(super) fn draw<R: ReplaySource>(
         ctx.request_repaint();
     }
     g.set_viewport(viewport, ui_scale);
-    if g.fit_guest_viewport {
+    if g.fit_guest_viewport && g.target.is_some() {
         root.painter()
             .rect_filled(available, 0., egui::Color32::BLACK);
     }

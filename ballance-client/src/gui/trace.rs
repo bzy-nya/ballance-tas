@@ -369,11 +369,26 @@ fn finish<R: ReplaySource>(
     // A render loop can stay smooth while the simulation falls behind its
     // recorded clock. Capture that slowdown even without a long render frame.
     let hitch = render_hitch || lag_ms > 100.;
+    let target_size = g
+        .target
+        .as_ref()
+        .and_then(|h| images.get(h))
+        .map(|i| [i.width(), i.height()])
+        .or_else(|| {
+            g.viewport.is_positive().then(|| {
+                [
+                    (g.viewport.width() * g.ui_scale).round().max(1.) as u32,
+                    (g.viewport.height() * g.ui_scale).round().max(1.) as u32,
+                ]
+            })
+        });
     let mut data = serde_json::json!({
         "mesh_assets": meshes.len(), "material_assets": materials.len(), "image_assets": images.len(),
         "visible_objects": g.view.visible, "audio_sinks": audio.iter().count(),
         "dropped_records": trace.0.dropped.load(Ordering::Relaxed),
-        "target_size": g.target.as_ref().and_then(|h| images.get(h)).map(|i| [i.width(), i.height()]),
+        "target_size": target_size,
+        "direct_swapchain": g.target.is_none(),
+        "msaa": g.msaa.samples(),
         "hitch": hitch, "hitch_threshold_ms": threshold, "interval_ms": interval_ms,
         "render_hitch": render_hitch, "playback_lag_ms": lag_ms,
         "focused": windows.single().ok().map(|w| w.focused),

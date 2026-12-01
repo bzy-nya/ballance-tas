@@ -25,11 +25,12 @@ use ballance_core::{
 };
 pub use bevy;
 use bevy::{
-    camera::RenderTarget,
+    camera::{CameraOutputMode, RenderTarget, Viewport},
     input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll},
     prelude::*,
     render::{
         RenderPlugin,
+        render_resource::BlendState,
         renderer::RenderDevice,
         settings::{Backends, WgpuSettings},
         view::screenshot::{Screenshot, save_to_disk},
@@ -139,6 +140,7 @@ fn create_app<R: ReplaySource>(
         Renderer::Metal => Backends::METAL,
     };
     let profile = options.profile.clone();
+    #[cfg(target_os = "macos")]
     let renderer = options.renderer;
     let mut gui = Gui::<R>::empty(options);
     gui.fit_guest_viewport = window.fit_guest_viewport;
@@ -170,6 +172,12 @@ fn create_app<R: ReplaySource>(
                         ..default()
                     }
                     .into(),
+                    ..default()
+                })
+                .set(bevy::pbr::PbrPlugin {
+                    prepass_enabled: false,
+                    add_default_deferred_lighting_plugin: false,
+                    gltf_enable_standard_materials: false,
                     ..default()
                 }),
         )
@@ -204,9 +212,9 @@ fn create_app<R: ReplaySource>(
     icon::install(&mut app, window.icon_png);
     ui::install::<R>(&mut app);
     fixed::install(&mut app);
+    app.add_plugins(GamePass);
+    #[cfg(target_os = "macos")]
     if renderer == Renderer::Metal {
-        app.add_plugins(GamePass);
-        #[cfg(target_os = "macos")]
         install_metal_drawable_sync(&mut app);
     }
     if let Some(path) = profile {
@@ -283,16 +291,75 @@ fn update_pacing<R: ReplaySource>(
 }
 #[derive(Component)]
 struct ViewCamera;
+fn fit_viewport(physical_width: u32, physical_height: u32, [gw, gh]: [f32; 2]) -> Viewport {
+    let pw = physical_width.max(1);
+    let ph = physical_height.max(1);
+    let gw = gw.max(1.);
+    let gh = gh.max(1.);
+    let scale = (pw as f32 / gw).min(ph as f32 / gh);
+    let vw = (gw * scale).round().clamp(1., pw as f32) as u32;
+    let vh = (gh * scale).round().clamp(1., ph as f32) as u32;
+    Viewport {
+        physical_position: UVec2::new((pw - vw) / 2, (ph - vh) / 2),
+        physical_size: UVec2::new(vw, vh),
+        ..default()
+    }
+}
+fn default_msaa() -> Msaa {
+    match std::env::var("BALLANCE_MSAA")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("0" | "1" | "off" | "none" | "false") => Msaa::Off,
+        Some("2" | "2x") => Msaa::Sample2,
+        Some("4" | "4x") => Msaa::Sample4,
+        _ => Msaa::Sample4,
+    }
+}
 fn setup<R: ReplaySource>(
     mut commands: Commands,
     mut clusters: ResMut<bevy::light::cluster::GlobalClusterSettings>,
     mut egui: ResMut<bevy_egui::EguiGlobalSettings>,
     mut g: NonSendMut<Gui<R>>,
     mut images: ResMut<Assets<Image>>,
+    window: Query<&Window, With<PrimaryWindow>>,
 ) {
     egui.auto_create_primary_context = false;
     // CK materials own their fixed-function lights; clustered PBR lighting is unused.
     clusters.gpu_clustering = None;
+    if g.fit_guest_viewport {
+        // Render sky + 3D world in a single Camera3d directly into the primary
+        // window swapchain using a centered aspect-fitted viewport, and attach
+        // Egui overlays to ViewCamera so there is no intermediate image or blit.
+        g.target = None;
+        let initial_viewport = window
+            .single()
+            .ok()
+            .filter(|w| w.physical_width() > 0 && w.physical_height() > 0)
+            .map(|w| fit_viewport(w.physical_width(), w.physical_height(), g.guest_size));
+        commands.spawn((
+            Camera3d::default(),
+            Camera {
+                order: -1,
+                clear_color: ClearColorConfig::Custom(Color::BLACK),
+                output_mode: CameraOutputMode::Write {
+                    blend_state: Some(BlendState::REPLACE),
+                    clear_color: ClearColorConfig::Custom(Color::BLACK),
+                },
+                viewport: initial_viewport,
+                ..default()
+            },
+            g.msaa,
+            ViewCamera,
+            bevy::core_pipeline::tonemapping::Tonemapping::None,
+            Transform::from_xyz(60., 80., 110.).looking_at(Vec3::ZERO, Vec3::Y),
+            bevy_egui::PrimaryEguiContext,
+        ));
+        return;
+    }
     let target = images.add(Image::new_target_texture(
         1280,
         720,
@@ -303,22 +370,11 @@ fn setup<R: ReplaySource>(
     commands.spawn((
         Camera3d::default(),
         Camera {
-            order: -2,
-            ..default()
-        },
-        RenderTarget::Image(target.clone().into()),
-        background::SkyCamera,
-        bevy::camera::visibility::RenderLayers::layer(1),
-        bevy::core_pipeline::tonemapping::Tonemapping::None,
-        Transform::IDENTITY,
-    ));
-    commands.spawn((
-        Camera3d::default(),
-        Camera {
             order: -1,
-            clear_color: ClearColorConfig::None,
+            clear_color: ClearColorConfig::Custom(Color::BLACK),
             ..default()
         },
+        g.msaa,
         RenderTarget::Image(target.into()),
         ViewCamera,
         bevy::core_pipeline::tonemapping::Tonemapping::None,
@@ -390,6 +446,7 @@ pub struct Gui<R: ReplaySource = NoReplay> {
     fit_guest_viewport: bool,
     pub frame_limit: u32,
     pub sync_to_screen: bool,
+    pub msaa: Msaa,
     pub cursor_visible: bool,
     pub exit_requested: bool,
     loader: Option<mpsc::Receiver<Loaded>>,
@@ -402,6 +459,7 @@ pub struct Gui<R: ReplaySource = NoReplay> {
     particles: particles::ParticleView,
     sprites: sprites::SpriteView,
     sky: background::SkyView,
+    sky_clip_from_local: Mat4,
     frame_rates: frame_rates::FrameRates,
     pub volume: f32,
     guest_size: [f32; 2],
@@ -444,6 +502,7 @@ impl<R: ReplaySource> Gui<R> {
             fit_guest_viewport: false,
             frame_limit: 0,
             sync_to_screen: true,
+            msaa: default_msaa(),
             cursor_visible: true,
             exit_requested: false,
             loader: None,
@@ -456,6 +515,7 @@ impl<R: ReplaySource> Gui<R> {
             particles: particles::ParticleView::default(),
             sprites: sprites::SpriteView::default(),
             sky: background::SkyView::default(),
+            sky_clip_from_local: Mat4::IDENTITY,
             frame_rates: frame_rates::FrameRates::default(),
             volume: 0.7,
             guest_size: [640., 480.],
@@ -496,15 +556,14 @@ impl<R: ReplaySource> Gui<R> {
         self.error = None;
         self.cursor_visible = true;
         let root = self.options.assets.clone();
+        let already_uploaded = self.view.cached_image_keys();
         let (tx, rx) = mpsc::channel();
         self.loader = Some(rx);
         std::thread::spawn(move || {
             let result = load().and_then(|(pack, config)| {
-                Ok(LoadedAssets {
-                    pack,
-                    config,
-                    view: SceneView::new(&root)?,
-                })
+                let mut view = SceneView::new(&root)?;
+                view.predecode_pack_textures(&pack, &already_uploaded);
+                Ok(LoadedAssets { pack, config, view })
             });
             let _ = tx.send(result);
         });
@@ -520,9 +579,10 @@ impl<R: ReplaySource> Gui<R> {
         self.home();
     }
 
-    fn replace_view(&mut self, view: SceneView) {
+    fn replace_view(&mut self, mut view: SceneView) {
         self.audio.forget_sources();
         self.stale_entities.extend(self.view.drain_entities());
+        view.carry_caches_from(&mut self.view);
         self.view = view;
         self.revision += 1;
     }
@@ -901,9 +961,19 @@ fn target_frame_latency(sync_to_screen: bool) -> NonZero<u32> {
         // Triple buffering keeps VSync steady across occasional frame spikes.
         NonZero::new(2).unwrap()
     } else {
-        // Double buffering avoids macOS WindowServer 3-drawable stalls in
-        // Immediate mode and trims one frame of input-to-display latency.
-        NonZero::new(1).unwrap()
+        match std::env::var("BALLANCE_NO_VSYNC_DRAWABLES")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("3") => NonZero::new(2).unwrap(),
+            Some("2") => NonZero::new(1).unwrap(),
+            // On Windows/Linux Vulkan (Immediate/Mailbox), 3 swapchain images
+            // (`latency = 2`) let CPU and GPU overlap cleanly without waiting
+            // on the previous frame; on macOS keep 2 drawables by default.
+            _ if cfg!(target_os = "macos") => NonZero::new(1).unwrap(),
+            _ => NonZero::new(2).unwrap(),
+        }
     }
 }
 
@@ -1195,7 +1265,15 @@ fn camera<R: ReplaySource>(
     buttons: Res<ButtonInput<MouseButton>>,
     motion: Res<AccumulatedMouseMotion>,
     scroll: Res<AccumulatedMouseScroll>,
-    mut camera: Query<(&mut Transform, &mut Projection), With<ViewCamera>>,
+    mut view_camera: Query<
+        (
+            Option<&mut Camera>,
+            &mut Transform,
+            &mut Projection,
+            Option<&mut Msaa>,
+        ),
+        With<ViewCamera>,
+    >,
     mut images: ResMut<Assets<Image>>,
     device: Option<Res<RenderDevice>>,
 ) {
@@ -1203,9 +1281,46 @@ fn camera<R: ReplaySource>(
     let Ok(window) = window.single() else {
         return;
     };
-    let Ok((mut transform, mut projection)) = camera.single_mut() else {
+    let Ok((mut view_cam, mut transform, mut projection, mut view_msaa)) = view_camera.single_mut()
+    else {
         return;
     };
+    if let Some(msaa) = view_msaa.as_deref_mut()
+        && *msaa != g.msaa
+    {
+        *msaa = g.msaa;
+    }
+    if g.fit_guest_viewport && g.target.is_none() {
+        let pw = window.physical_width();
+        let ph = window.physical_height();
+        if pw > 0 && ph > 0 {
+            let vp = fit_viewport(pw, ph, g.guest_size);
+            if let Some(cam) = view_cam.as_deref_mut()
+                && !cam.viewport.as_ref().is_some_and(|v| {
+                    v.physical_position == vp.physical_position
+                        && v.physical_size == vp.physical_size
+                })
+            {
+                cam.viewport = Some(vp.clone());
+            }
+            if !g.viewport.is_positive() {
+                let sf = window.scale_factor().max(1e-3);
+                g.set_viewport(
+                    egui::Rect::from_min_size(
+                        egui::pos2(
+                            vp.physical_position.x as f32 / sf,
+                            vp.physical_position.y as f32 / sf,
+                        ),
+                        egui::vec2(
+                            vp.physical_size.x as f32 / sf,
+                            vp.physical_size.y as f32 / sf,
+                        ),
+                    ),
+                    sf,
+                );
+            }
+        }
+    }
     let rect = g.viewport;
     if rect.is_positive() {
         if let Some(target) = g.target.as_ref() {

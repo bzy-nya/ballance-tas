@@ -150,6 +150,7 @@ pub struct SceneView {
     shared_materials: HashMap<SharedMaterialKey, Handle<FixedMaterial>>,
     geometry_cache: HashMap<(usize, u32), CachedGeometry>,
     images: HashMap<(PathBuf, Option<[u8; 3]>, u8, bool), Handle<Image>>,
+    predecoded: HashMap<(PathBuf, Option<[u8; 3]>, u8, bool), ([u32; 2], Vec<u8>)>,
     movies: HashMap<u32, MovieImage>,
     files: HashMap<String, PathBuf>,
     objects: HashMap<u32, DrawObject>,
@@ -244,6 +245,88 @@ impl SceneView {
             .collect();
         entities.extend(self.static_batches.drain().map(|(_, batch)| batch.entity));
         entities
+    }
+
+    /// Snapshot keys of textures already uploaded to the GPU so background level
+    /// loaders can skip re-decoding shared textures.
+    pub fn cached_image_keys(&self) -> HashSet<(PathBuf, Option<[u8; 3]>, u8, bool)> {
+        self.images.keys().cloned().collect()
+    }
+
+    /// Carry persistent GPU texture and geometry caches from the previous view
+    /// into a newly loaded view so level/menu switches avoid re-decoding and
+    /// re-uploading shared assets.
+    pub fn carry_caches_from(&mut self, previous: &mut Self) {
+        if self.files.is_empty() && !previous.files.is_empty() {
+            self.files = previous.files.clone();
+        }
+        for (key, handle) in previous.images.drain() {
+            self.images.entry(key).or_insert(handle);
+        }
+        for (key, geom) in previous.geometry_cache.drain() {
+            self.geometry_cache.entry(key).or_insert(geom);
+        }
+    }
+
+    /// Pre-decode image files referenced by `pack` on a background thread so the
+    /// first rendered frame of a level does not stall on synchronous disk decode.
+    pub fn predecode_pack_textures(
+        &mut self,
+        pack: &ballance_core::resources::ResourcePack,
+        already_uploaded: &HashSet<(PathBuf, Option<[u8; 3]>, u8, bool)>,
+    ) {
+        let mut to_decode: Vec<(PathBuf, Option<[u8; 3]>, u8, bool)> = Vec::new();
+        let mut seen: HashSet<(PathBuf, Option<[u8; 3]>, u8, bool)> = HashSet::new();
+        for entry in pack.entries() {
+            for texture in entry.scene().presentation.textures.values() {
+                let Some(name) = texture.files.first() else {
+                    continue;
+                };
+                let normalized = String::from_utf8_lossy(name)
+                    .replace('\\', "/")
+                    .to_ascii_lowercase();
+                let key = normalized.trim_start_matches("../");
+                let key = if self.files.contains_key(key) {
+                    key
+                } else if let Some(base) = key.rsplit('/').next() {
+                    base
+                } else {
+                    continue;
+                };
+                let Some(path) = self.files.get(key).cloned() else {
+                    continue;
+                };
+                let cache_key = (
+                    path,
+                    texture.transparent_color,
+                    ImageAddressMode::Repeat as u8,
+                    false,
+                );
+                if !already_uploaded.contains(&cache_key)
+                    && !self.images.contains_key(&cache_key)
+                    && !self.predecoded.contains_key(&cache_key)
+                    && seen.insert(cache_key.clone())
+                {
+                    to_decode.push(cache_key);
+                }
+            }
+        }
+        for cache_key in to_decode {
+            let (ref path, transparent, _, _) = cache_key;
+            let Ok(img) = image::open(path) else {
+                continue;
+            };
+            let mut pixels = img.into_rgba8();
+            if let Some(color) = transparent {
+                for p in pixels.pixels_mut() {
+                    if p.0[..3] == color {
+                        p.0[3] = 0;
+                    }
+                }
+            }
+            let size = [pixels.width(), pixels.height()];
+            self.predecoded.insert(cache_key, (size, pixels.into_raw()));
+        }
     }
     pub fn new(root: &Path) -> Result<Self> {
         fn collect(root: &Path, dir: &Path, files: &mut HashMap<String, PathBuf>) -> Result<()> {
@@ -418,6 +501,11 @@ impl SceneView {
         let key = (path.clone(), transparent, address as u8, premultiplied);
         if let Some(h) = self.images.get(&key) {
             return Some(h.clone());
+        }
+        if let Some((size, raw)) = self.predecoded.remove(&key) {
+            let h = images.add(rgba_image(size, raw, address));
+            self.images.insert(key, h.clone());
+            return Some(h);
         }
         let mut pixels = match image::open(&path) {
             Ok(i) => i.into_rgba8(),
@@ -1397,6 +1485,7 @@ impl SceneView {
                     MeshMaterial3d(material.clone()),
                     Transform::IDENTITY,
                     Visibility::Visible,
+                    bevy::camera::visibility::NoFrustumCulling,
                 ))
                 .id();
             self.static_batches.insert(

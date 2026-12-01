@@ -136,11 +136,6 @@ fn profile_presentation() {
     ));
     app.world_mut()
         .spawn((ViewCamera, Transform::IDENTITY, Projection::default()));
-    app.world_mut().spawn((
-        background::SkyCamera,
-        Transform::IDENTITY,
-        Projection::default(),
-    ));
     let context = app.world_mut().spawn(bevy_egui::PrimaryEguiContext).id();
     let ctx = app
         .world_mut()
@@ -357,11 +352,6 @@ fn profile_lifecycle() {
     app.world_mut().spawn((PrimaryWindow, Window::default()));
     app.world_mut()
         .spawn((ViewCamera, Transform::IDENTITY, Projection::default()));
-    app.world_mut().spawn((
-        background::SkyCamera,
-        Transform::IDENTITY,
-        Projection::default(),
-    ));
     let stages = [
         (
             "scene",
@@ -504,8 +494,7 @@ fn profile_gpu_lifecycle() {
     } else {
         Renderer::Vulkan
     };
-    let fused = renderer == Renderer::Metal
-        && std::env::var_os("BALLANCE_GPU_BENCH_STOCK_PASSES").is_none();
+    let fused = std::env::var_os("BALLANCE_GPU_BENCH_STOCK_PASSES").is_none();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
     let custom_movie = std::env::var_os("BALLANCE_GPU_BENCH_TAS");
     let level = std::env::var("BALLANCE_GPU_BENCH_LEVEL")
@@ -557,6 +546,12 @@ fn profile_gpu_lifecycle() {
                 .into(),
                 ..default()
             })
+            .set(bevy::pbr::PbrPlugin {
+                prepass_enabled: false,
+                add_default_deferred_lighting_plugin: false,
+                gltf_enable_standard_materials: false,
+                ..default()
+            })
             .disable::<bevy::winit::WinitPlugin>()
             .disable::<bevy::render::pipelined_rendering::PipelinedRenderingPlugin>()
             .disable::<bevy::audio::AudioPlugin>(),
@@ -594,27 +589,19 @@ fn profile_gpu_lifecycle() {
             bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
             None,
         ));
+    let msaa = default_msaa();
+    app.world_mut().non_send_mut::<Gui>().msaa = msaa;
     app.world_mut().non_send_mut::<Gui>().target = Some(image.clone());
     app.world_mut().spawn((Window::default(), PrimaryWindow));
     app.world_mut().spawn((
         Camera3d::default(),
         Camera {
-            order: -2,
-            ..default()
-        },
-        RenderTarget::Image(image.clone().into()),
-        background::SkyCamera,
-        bevy::camera::visibility::RenderLayers::layer(1),
-        bevy::core_pipeline::tonemapping::Tonemapping::None,
-        Transform::IDENTITY,
-    ));
-    app.world_mut().spawn((
-        Camera3d::default(),
-        Camera {
             order: -1,
-            clear_color: ClearColorConfig::None,
+            clear_color: ClearColorConfig::Custom(Color::BLACK),
+            output_mode: CameraOutputMode::default(),
             ..default()
         },
+        msaa,
         RenderTarget::Image(image.clone().into()),
         ViewCamera,
         bevy::core_pipeline::tonemapping::Tonemapping::None,
@@ -783,11 +770,11 @@ fn measure_gpu_passes(app: &mut App) -> Vec<[Option<f64>; 2]> {
     }
     let queue = app.world().resource::<RenderQueue>().clone();
     let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
-        label: Some("Ballance sky and world timings"),
+        label: Some("Ballance fused world+sky timings"),
         ty: wgpu::QueryType::Timestamp,
-        count: 4,
+        count: 2,
     });
-    let byte_len = 4 * size_of::<u64>() as u64;
+    let byte_len = 2 * size_of::<u64>() as u64;
     let buffer = |usage| {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
@@ -798,14 +785,19 @@ fn measure_gpu_passes(app: &mut App) -> Vec<[Option<f64>; 2]> {
     };
     let resolve = buffer(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC);
     let readback = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
-    app.sub_app_mut(RenderApp)
-        .insert_resource(PassTimestamps(queries.clone()));
+    let inside_encoders = device
+        .features()
+        .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
+    app.sub_app_mut(RenderApp).insert_resource(PassTimestamps {
+        queries: queries.clone(),
+        resolve: resolve.clone(),
+        inside_encoders,
+    });
     let ms_per_tick = f64::from(queue.get_timestamp_period()) / 1_000_000.;
     let samples = (0..32)
         .map(|_| {
             app.update();
             let mut encoder = device.create_command_encoder(&Default::default());
-            encoder.resolve_query_set(&queries, 0..4, &resolve, 0);
             encoder.copy_buffer_to_buffer(&resolve, 0, &readback, 0, byte_len);
             queue.submit([encoder.finish()]);
             let slice = readback.slice(..);
@@ -815,7 +807,7 @@ fn measure_gpu_passes(app: &mut App) -> Vec<[Option<f64>; 2]> {
             });
             device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             receive.recv().unwrap().unwrap();
-            let times: [u64; 4] = {
+            let times: [u64; 2] = {
                 let mapped = slice.get_mapped_range();
                 std::array::from_fn(|i| {
                     let offset = i * size_of::<u64>();
@@ -829,10 +821,9 @@ fn measure_gpu_passes(app: &mut App) -> Vec<[Option<f64>; 2]> {
             readback.unmap();
             // Drivers can return incomplete pass counters. Keep missing
             // samples distinct from valid pass durations in the report.
-            [(times[0], times[1]), (times[2], times[3])].map(|(start, end)| {
-                (start > 0 && end != u64::MAX && end > start)
-                    .then(|| (end - start) as f64 * ms_per_tick)
-            })
+            let world = (times[0] > 0 && times[1] != u64::MAX && times[1] > times[0])
+                .then(|| (times[1] - times[0]) as f64 * ms_per_tick);
+            [None, world]
         })
         .collect();
     app.sub_app_mut(RenderApp)
