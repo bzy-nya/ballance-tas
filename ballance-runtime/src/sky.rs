@@ -146,6 +146,7 @@ pub(crate) fn update(
         )
         .collect();
     mesh.colors.fill(color);
+    scene.note_visual_dirty(mesh_id);
     scene.object_mut(entity)?.hidden = hidden;
     if hidden {
         return Ok(());

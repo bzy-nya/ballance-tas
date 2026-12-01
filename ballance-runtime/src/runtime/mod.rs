@@ -200,8 +200,15 @@ impl Executors {
             self.slots.truncate(source.slots.len());
         }
         for (dst, src) in self.slots.iter_mut().zip(source.slots.iter()) {
-            match (dst.as_ref(), src.as_ref()) {
+            match (dst.as_mut(), src.as_ref()) {
                 (Some(a), Some(b)) if Arc::ptr_eq(a, b) => continue,
+                (Some(a), Some(b)) => {
+                    if let Some(a_mut) = Arc::get_mut(a) {
+                        a_mut.restore_from(b);
+                    } else {
+                        *a = Arc::clone(b);
+                    }
+                }
                 (None, None) => continue,
                 _ => *dst = src.clone(),
             }

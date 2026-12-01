@@ -106,6 +106,43 @@ pub struct ContextObject {
     pub attributes: BTreeMap<Vec<u8>, Option<u32>>,
     pub properties: BTreeMap<String, crate::assets::parameter::Value>,
 }
+
+impl ContextObject {
+    /// Restore fields in place without reallocating unchanged Strings, Vecs, or BTrees.
+    pub fn restore_from(&mut self, src: &Self) {
+        self.id = src.id;
+        self.ck_id = src.ck_id;
+        if self.resource != src.resource {
+            self.resource.clone_from(&src.resource);
+        }
+        self.local = src.local;
+        if self.name != src.name {
+            self.name.clone_from(&src.name);
+        }
+        self.class = src.class;
+        self.parent = src.parent;
+        self.matrix = src.matrix;
+        self.initial = src.initial;
+        if self.group != src.group {
+            self.group.clone_from(&src.group);
+        }
+        if self.scripts != src.scripts {
+            self.scripts.clone_from(&src.scripts);
+        }
+        self.priority = src.priority;
+        self.current_mesh = src.current_mesh;
+        self.activity = src.activity;
+        self.dynamic = src.dynamic;
+        self.parameter_owner = src.parameter_owner;
+        self.hidden = src.hidden;
+        if self.attributes != src.attributes {
+            self.attributes.clone_from(&src.attributes);
+        }
+        if self.properties != src.properties {
+            self.properties.clone_from(&src.properties);
+        }
+    }
+}
 #[derive(Debug, Clone)]
 pub struct LoadedResource {
     pub source: Arc<SceneResource>,
@@ -633,7 +670,8 @@ impl SceneContext {
             self.resources.clone_from(&snapshot.resources);
             self.resources_epoch = snapshot.resources_epoch;
         }
-        self.objects.restore_from(&snapshot.objects);
+        self.objects
+            .restore_arc_with(&snapshot.objects, ContextObject::restore_from);
         self.note_visual_full_dirty();
         self.children.restore_from(&snapshot.children);
         self.local_matrices.restore_from(&snapshot.local_matrices);
@@ -754,6 +792,55 @@ impl SceneContext {
             visual_dirty_log: self.visual_dirty_log.clone(),
             ..SceneContext::default()
         }
+    }
+
+    /// Incrementally update an existing presentation `SceneContext` in place,
+    /// avoiding per-step `Slots` allocations and cloning of unchanged resources
+    /// and objects. Falls back to `live_presentation_scene()` on structural resets.
+    pub fn sync_live_presentation_into(&self, dst: &mut SceneContext) {
+        let can_incremental = dst.visual_instance_id == self.visual_instance_id
+            && dst.visual_full_revision == self.visual_full_revision
+            && dst.visual_revision <= self.visual_revision
+            && dst.resources.len() == self.resources.len()
+            && dst.fonts.len() == self.fonts.len();
+        if !can_incremental {
+            *dst = self.live_presentation_scene();
+            return;
+        }
+        for id in self.visual_dirty_since(dst.visual_revision) {
+            if let Some(object) = self.objects.get(&id) {
+                if object.matrix.is_some()
+                    || matches!(object.class, 27..=32 | 34..=39)
+                    || self.emitters.contains_key(&id)
+                    || self.entities_2d.contains_key(&id)
+                {
+                    dst.objects.insert(id, Arc::clone(object));
+                }
+            } else {
+                dst.objects.remove(&id);
+            }
+            if let Some(mesh) = self.generated_meshes.get(&id) {
+                dst.generated_meshes.insert(id, mesh.clone());
+            } else if !dst.generated_meshes.is_empty() {
+                dst.generated_meshes.remove(&id);
+            }
+        }
+        if dst.generated_meshes.len() != self.generated_meshes.len() {
+            dst.generated_meshes.clone_from(&self.generated_meshes);
+        }
+        dst.emitters.clone_from(&self.emitters);
+        dst.entities_2d.clone_from(&self.entities_2d);
+        dst.sounds.clone_from(&self.sounds);
+        dst.render_bindings.clone_from(&self.render_bindings);
+        dst.environment.clone_from(&self.environment);
+        dst.system.current_driver = self.system.current_driver;
+        dst.system.current_mode = self.system.current_mode;
+        if dst.data_array_binding_revision != self.data_array_binding_revision {
+            dst.data_array_binding_revision = self.data_array_binding_revision;
+            dst.object_lookup_revision = self.object_lookup_revision;
+        }
+        dst.visual_revision = self.visual_revision;
+        dst.visual_dirty_log.clone_from(&self.visual_dirty_log);
     }
 
     /// Copy scene data used by desktop presentation without transferring the
@@ -1109,7 +1196,11 @@ impl SceneContext {
                 self.data_array_binding_revision =
                     self.data_array_binding_revision.wrapping_add(1);
             }
-            if o.matrix.is_some() || matches!(o.class, 30 | 31 | 32) {
+            if o.matrix.is_some()
+                || matches!(o.class, 27..=32 | 34..=39)
+                || self.emitters.contains_key(&id)
+                || self.entities_2d.contains_key(&id)
+            {
                 self.note_visual_dirty(id);
             }
         }
@@ -1155,7 +1246,7 @@ impl SceneContext {
             lookup.insert_object(id, class, &name, &[]);
             lookup.revision = Some(self.object_lookup_revision);
         }
-        let is_visual = matrix.is_some() || matches!(class, 30 | 31 | 32);
+        let is_visual = matrix.is_some() || matches!(class, 27..=32 | 34..=39);
         self.objects.insert(
             id,
             Arc::new(ContextObject {
@@ -1361,11 +1452,12 @@ impl SceneContext {
         let prev_lookup_rev = self.object_lookup_revision;
         self.data_array_binding_revision = self.data_array_binding_revision.wrapping_add(1);
         for &id in ids {
-            if self
-                .objects
-                .get(&id)
-                .is_some_and(|o| o.matrix.is_some() || matches!(o.class, 30 | 31 | 32))
-            {
+            if self.objects.get(&id).is_some_and(|o| {
+                o.matrix.is_some()
+                    || matches!(o.class, 27..=32 | 34..=39)
+                    || self.emitters.contains_key(&id)
+                    || self.entities_2d.contains_key(&id)
+            }) {
                 self.note_visual_dirty(id);
             }
         }

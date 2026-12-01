@@ -145,6 +145,43 @@ const _: fn() = || {
 };
 
 impl SceneInstance {
+    /// Replace mutable state in place from a checkpointed `SceneInstance`,
+    /// reusing owned `Box` allocations and skipping unchanged `Arc<NativeScene>`
+    /// refcount updates to prevent cross-thread cache-line bouncing.
+    pub(crate) fn restore_from(&mut self, src: &Self) {
+        #[inline]
+        fn restore_opt_box<T: Clone>(dst: &mut Option<Box<T>>, src: &Option<Box<T>>) {
+            match (dst.as_mut(), src.as_ref()) {
+                (Some(d), Some(s)) => (**d).clone_from(s),
+                (None, None) => {}
+                _ => dst.clone_from(src),
+            }
+        }
+        self.status_sprite = src.status_sprite;
+        if !Arc::ptr_eq(&self.resource, &src.resource) {
+            self.resource = Arc::clone(&src.resource);
+        }
+        self.parameters.clone_from(&src.parameters);
+        restore_opt_box(&mut self.mechanism, &src.mechanism);
+        restore_opt_box(&mut self.ball, &src.ball);
+        restore_opt_box(&mut self.level, &src.level);
+        restore_opt_box(&mut self.setup, &src.setup);
+        if self.menu.is_some() || src.menu.is_some() {
+            self.menu.clone_from(&src.menu);
+        }
+        restore_opt_box(&mut self.music, &src.music);
+        restore_opt_box(&mut self.sound, &src.sound);
+        restore_opt_box(&mut self.base, &src.base);
+        restore_opt_box(&mut self.menu_background, &src.menu_background);
+        restore_opt_box(&mut self.opening, &src.opening);
+        if !self.emitters.is_empty() || !src.emitters.is_empty() {
+            self.emitters.clone_from(&src.emitters);
+        }
+        if !self.pending_references.is_empty() || !src.pending_references.is_empty() {
+            self.pending_references.clone_from(&src.pending_references);
+        }
+    }
+
     pub(crate) fn from_scene(
         scene: &SceneContext,
         key: &str,

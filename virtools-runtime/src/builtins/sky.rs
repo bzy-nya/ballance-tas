@@ -155,6 +155,7 @@ pub(super) fn execute(c: &mut BlockContext<'_>, r: &RuntimeContext<'_>) -> Resul
         )
         .collect();
     mesh.colors.fill(color);
+    scene.note_visual_dirty(mesh_id);
     if c.input_active(1)? {
         c.consume_input(1)?;
         c.activate_output(1)?;

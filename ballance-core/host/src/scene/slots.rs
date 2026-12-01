@@ -165,7 +165,9 @@ impl<T: Clone> Slots<T> {
         }
     }
 
-    /// Replace live state in place from `source`, skipping untouched CoW pages via `Arc::ptr_eq`.
+    /// Replace live state in place from `source`, skipping untouched CoW pages via `Arc::ptr_eq`
+    /// and reusing uniquely-owned pages via `Arc::get_mut` to avoid atomic refcount contention
+    /// when multiple worker threads repeatedly restore the same shared checkpoint.
     pub fn restore_from(&mut self, source: &Self) {
         match (self, source) {
             (
@@ -182,8 +184,15 @@ impl<T: Clone> Slots<T> {
                     dst_pages.truncate(src_pages.len());
                 }
                 for (dst, src) in dst_pages.iter_mut().zip(src_pages.iter()) {
-                    match (dst.as_ref(), src.as_ref()) {
+                    match (dst.as_mut(), src.as_ref()) {
                         (Some(a), Some(b)) if Arc::ptr_eq(a, b) => continue,
+                        (Some(a), Some(b)) => {
+                            if let Some(a_mut) = Arc::get_mut(a) {
+                                a_mut.clone_from(b);
+                            } else {
+                                *a = Arc::clone(b);
+                            }
+                        }
                         (None, None) => continue,
                         _ => *dst = src.clone(),
                     }
@@ -198,6 +207,66 @@ impl<T: Clone> Slots<T> {
             (dst, src) => dst.clone_from(src),
         }
     }
+}
+
+impl<T: Clone> Slots<Arc<T>> {
+    /// Restore `Slots<Arc<T>>` in place, reusing both uniquely-owned pages and uniquely-owned
+    /// `Arc<T>` elements via `Arc::get_mut` and skipping unchanged entries via `Arc::ptr_eq`.
+    pub fn restore_arc_with(&mut self, source: &Self, mut restore_item: impl FnMut(&mut T, &T)) {
+        match (self, source) {
+            (
+                Self::Indexed {
+                    pages: dst_pages,
+                    overflow: dst_overflow,
+                },
+                Self::Indexed {
+                    pages: src_pages,
+                    overflow: src_overflow,
+                },
+            ) => {
+                if dst_pages.len() > src_pages.len() {
+                    dst_pages.truncate(src_pages.len());
+                }
+                for (dst, src) in dst_pages.iter_mut().zip(src_pages.iter()) {
+                    match (dst.as_mut(), src.as_ref()) {
+                        (Some(a), Some(b)) if Arc::ptr_eq(a, b) => continue,
+                        (Some(a), Some(b)) => {
+                            if let Some(a_mut) = Arc::get_mut(a) {
+                                for (ds, ss) in a_mut.iter_mut().zip(b.iter()) {
+                                    match (ds.as_mut(), ss.as_ref()) {
+                                        (Some(da), Some(sb)) if Arc::ptr_eq(da, sb) => continue,
+                                        (Some(da), Some(sb)) => {
+                                            if let Some(da_mut) = Arc::get_mut(da) {
+                                                restore_item(da_mut, sb);
+                                            } else {
+                                                *da = Arc::clone(sb);
+                                            }
+                                        }
+                                        (None, None) => continue,
+                                        _ => *ds = ss.clone(),
+                                    }
+                                }
+                            } else {
+                                *a = Arc::clone(b);
+                            }
+                        }
+                        (None, None) => continue,
+                        _ => *dst = src.clone(),
+                    }
+                }
+                if dst_pages.len() < src_pages.len() {
+                    dst_pages.extend(src_pages[dst_pages.len()..].iter().cloned());
+                }
+                if !dst_overflow.is_empty() || !src_overflow.is_empty() {
+                    dst_overflow.clone_from(src_overflow);
+                }
+            }
+            (dst, src) => dst.clone_from(src),
+        }
+    }
+}
+
+impl<T: Clone> Slots<T> {
 
     /// Visit only slots matching a read-only predicate, avoiding unnecessary CoW on untouched pages.
     pub fn mutate_matching(&mut self, mut predicate: impl FnMut(u32, &T) -> bool, mut mutate: impl FnMut(u32, &mut T)) {
