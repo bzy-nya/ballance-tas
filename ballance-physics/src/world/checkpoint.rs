@@ -1,5 +1,5 @@
 //! Restorable Rust solver state. Collision geometry remains shared.
-use super::{Body, EventQueue, FastMap, PhysicsWorld, Result, math::Aabb};
+use super::{Body, EventQueue, FastMap, PhysicsWorld, Result, math::Aabb, motion::MotionCacheSnapshot};
 use crate::Error;
 use std::collections::BTreeMap;
 use std::sync::{
@@ -10,6 +10,9 @@ use std::sync::{
 /// An independent in-memory checkpoint of the native Rust physics solver.
 pub struct PhysicsCheckpoint {
     world: PhysicsWorld,
+    /// Lock-free snapshot of each body's pose caches (aligned with `world.bodies.as_slice()`),
+    /// eliminating cross-thread `Mutex` contention when many workers restore the same checkpoint.
+    body_caches: Vec<MotionCacheSnapshot>,
 }
 
 const _: fn() = || {
@@ -32,6 +35,7 @@ impl PhysicsCheckpoint {
     pub fn try_clone(&self) -> Result<Self> {
         Ok(Self {
             world: self.world.copy_checkpoint_body()?,
+            body_caches: self.body_caches.clone(),
         })
     }
 }
@@ -74,7 +78,12 @@ fn same_unchanged_fixed_body(dst: &Body, src: &Body) -> bool {
         && dst.motion.same_fixed_anchors(&src.motion)
 }
 
-fn restore_body_in_place(dst: &mut Body, src: &Body, pose_time_code: &Arc<AtomicU64>) {
+fn restore_body_in_place(
+    dst: &mut Body,
+    src: &Body,
+    pose_time_code: &Arc<AtomicU64>,
+    cached: Option<MotionCacheSnapshot>,
+) {
     if same_unchanged_fixed_body(dst, src) {
         return;
     }
@@ -105,7 +114,7 @@ fn restore_body_in_place(dst: &mut Body, src: &Body, pose_time_code: &Arc<Atomic
         dst.rebuild_force_order = src.rebuild_force_order;
         dst.movement = src.movement.clone();
         dst.driver_pose.clone_from(&src.driver_pose);
-        dst.motion.restore_from(&src.motion, pose_time_code);
+        dst.motion.restore_from(&src.motion, pose_time_code, cached);
     } else {
         *dst = src.clone();
         dst.motion.rebind_pose_clock(pose_time_code);
@@ -198,9 +207,14 @@ fn restore_vec<T: Clone>(dst: &mut Vec<T>, src: &Vec<T>) {
 impl PhysicsWorld {
     /// Capture the solver at the boundary between physics frames.
     pub fn checkpoint(&self) -> Result<PhysicsCheckpoint> {
-        Ok(PhysicsCheckpoint {
-            world: self.copy_checkpoint_body()?,
-        })
+        let world = self.copy_checkpoint_body()?;
+        let body_caches = world
+            .bodies
+            .as_slice()
+            .iter()
+            .map(|b| b.motion.snapshot_caches())
+            .collect();
+        Ok(PhysicsCheckpoint { world, body_caches })
     }
 
     /// Replace the current Rust solver state in place and retain the checkpoint for reuse.
@@ -225,19 +239,22 @@ impl PhysicsWorld {
                 .zip(src.bodies.as_slice())
                 .all(|(d, s)| d.id == s.id)
         {
-            for (dst_body, src_body) in self
+            for ((dst_body, src_body), &cached) in self
                 .bodies
                 .as_mut_slice()
                 .iter_mut()
                 .zip(src.bodies.as_slice())
+                .zip(checkpoint.body_caches.iter())
             {
-                restore_body_in_place(dst_body, src_body, &self.pose_time_code);
+                restore_body_in_place(dst_body, src_body, &self.pose_time_code, Some(cached));
             }
         } else {
             self.bodies.retain(|id, _| src.bodies.contains_key(id));
-            for (&id, src_body) in src.bodies.iter() {
+            for (idx, src_body) in src.bodies.as_slice().iter().enumerate() {
+                let id = src_body.id;
+                let cached = checkpoint.body_caches.get(idx).copied();
                 if let Some(dst_body) = self.bodies.get_mut(&id) {
-                    restore_body_in_place(dst_body, src_body, &self.pose_time_code);
+                    restore_body_in_place(dst_body, src_body, &self.pose_time_code, cached);
                 } else {
                     let mut cloned = src_body.clone();
                     cloned.motion.rebind_pose_clock(&self.pose_time_code);
@@ -255,6 +272,7 @@ impl PhysicsWorld {
         restore_once_lock(&mut self.friction_systems, &src.friction_systems);
         self.core_vectors.clone_from(&src.core_vectors);
         restore_vec(&mut self.friction_order, &src.friction_order);
+        self.friction_order_dirty = true;
         restore_vec(&mut self.friction_pairs, &src.friction_pairs);
         restore_vec(&mut self.friction_cores, &src.friction_cores);
         restore_btree_set(
@@ -341,6 +359,8 @@ impl PhysicsWorld {
             friction_systems: self.friction_systems.clone(),
             core_vectors: self.core_vectors.clone(),
             friction_order: self.friction_order.clone(),
+            friction_order_index: FastMap::default(),
+            friction_order_dirty: true,
             friction_pairs: self.friction_pairs.clone(),
             friction_cores: self.friction_cores.clone(),
             pending_friction_disconnects: self.pending_friction_disconnects.clone(),
@@ -350,6 +370,7 @@ impl PhysicsWorld {
             friction_gap_energy: self.friction_gap_energy.clone(),
             friction_geometry: self.friction_geometry.clone(),
             pressure_scratch: Default::default(),
+            contact_response_scratch: Default::default(),
             collisions: self.collisions.clone(),
             joints: self.joints.clone(),
             springs: self.springs.clone(),

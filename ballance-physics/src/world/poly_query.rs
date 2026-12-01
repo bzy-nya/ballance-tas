@@ -185,10 +185,12 @@ impl<'a> TopologyView<'a> {
             let corner = |e| self.points[self.edges[self.prev(e)].0];
             let step = |point| difference_double(point, start);
             let direction = step(end);
-            [
+            let wide = [
                 compact_cross(direction, step(corner(edge))),
                 compact_cross(step(corner(self.opposite(edge))), direction),
-            ]
+            ];
+            let double = wide.map(|v| v.map(store_double));
+            EdgeSidePlanes { wide, double }
         };
         match self.edge_geometry.get(edge) {
             Some(cache) => use_planes(cache.side_planes.get_or_init(|| Box::new(calculate()))),
@@ -231,10 +233,14 @@ impl<'a> TopologyView<'a> {
         let cache = self.edge_geometry.get(edge)?;
         // The normal depends on the directed local vertices alone
         // (0x10021280 and 0x10031c92–0x10031cb9).
-        Some(cache.face.get_or_init(|| Box::new(DirectedFace {
-            normal: compact_face_normal(self.face(edge)),
-            inverse_length: OnceLock::new(),
-        })))
+        Some(cache.face.get_or_init(|| {
+            let normal = compact_face_normal(self.face(edge));
+            Box::new(DirectedFace {
+                normal,
+                normal_f64: normal.map(store_double),
+                inverse_length: OnceLock::new(),
+            })
+        }))
     }
 
     fn with_face_plane<T>(&self, edge: usize, use_plane: impl FnOnce(&FacePlane) -> T) -> T {
@@ -305,11 +311,28 @@ impl<'a> TopologyView<'a> {
         }
     }
 
-    fn face_neighbor_gradient(&self, neighbor: usize, direction: [Extended; 3]) -> Option<Extended> {
+    fn face_neighbor_gradient(
+        &self,
+        neighbor: usize,
+        direction_f64: V,
+        direction_wide: &mut Option<[Extended; 3]>,
+    ) -> Option<Extended> {
         // Leave_PF keeps all three vertex differences wide through the
         // first projection. It stores Z as f64 only before the squared
         // length (0x1003117f–0x100311d4).
         let [target, origin] = self.edge_vertices(neighbor);
+        let s0 = target[0] - origin[0];
+        let s1 = target[1] - origin[1];
+        let s2 = target[2] - origin[2];
+        let p2 = s2 * direction_f64[2];
+        let p1 = s1 * direction_f64[1];
+        let p0 = s0 * direction_f64[0];
+        let proj = (p2 + p1) + p0;
+        let mag = p2.abs() + p1.abs() + p0.abs();
+        if proj.is_finite() && mag.is_finite() && proj > mag * (16. * f64::EPSILON) + 1e-100 {
+            return None;
+        }
+        let direction = *direction_wide.get_or_insert_with(|| direction_f64.map(load));
         let step = difference_wide(target, origin);
         let projection = dot_ordered(step, direction, [2, 1, 0]);
         if projection >= load(0.) {
@@ -334,7 +357,11 @@ struct GradientScales {
     face: OnceLock<Extended>,
 }
 
-type EdgeSidePlanes = [[Extended; 3]; 2];
+#[derive(Debug, Clone)]
+struct EdgeSidePlanes {
+    wide: [[Extended; 3]; 2],
+    double: [V; 2],
+}
 
 #[derive(Debug, Clone, Default)]
 struct EdgeGeometry {
@@ -355,6 +382,7 @@ pub(super) struct PointPairSectorEdge {
 #[derive(Debug, Clone)]
 struct DirectedFace {
     normal: [Extended; 3],
+    normal_f64: V,
     inverse_length: OnceLock<Extended>,
 }
 
@@ -413,14 +441,17 @@ impl FaceChecks {
 struct FacePlane {
     normal: V,
     baseline: Extended,
+    baseline_f64: f64,
 }
 
 impl FacePlane {
     fn new(normal: [Extended; 3], origin: V) -> Self {
         let normal = normalize_compact_vector(normal);
+        let baseline = dot_ordered(origin.map(load), normal, [1, 2, 0]);
         Self {
             normal: normal.map(store_double),
-            baseline: dot_ordered(origin.map(load), normal, [1, 2, 0]),
+            baseline,
+            baseline_f64: store_double(baseline),
         }
     }
 }
@@ -543,26 +574,28 @@ impl EdgeProjection {
 
 impl Frame<'_> {
     fn point(&self,e:usize)->V {self.topology.points[self.topology.edges[e].0]}
-    fn edge_direction(&self, edge: usize) -> [Extended; 3] {
-        // IVP_KK_Input writes each local vertex difference to f64 before
-        // the space transform or cross product (0x10020cb1–0x10020ce3,
-        // 0x10020d5d–0x10020d89).
-        let [start, end] = self.topology.edge_vertices(edge);
-        difference_double(end, start)
-    }
 
-    fn edge_direction_in_other_space(&self, edge: usize, other: &Frame<'_>) -> [Extended; 3] {
+    fn edge_direction_in_other_space_f64(&self, edge: usize, other: &Frame<'_>) -> V {
         // transform_vec_other_space (0x10020810) sums Z, Y, X in both
-        // matrices. The world vector stays in x87 until the other-space
-        // components have been computed and stored as doubles.
-        let local = self.edge_direction(edge);
+        // matrices. Try certified double-double composition first; fall back
+        // to exact PC64 only near an f64 rounding midpoint.
+        let [start, end] = self.topology.edge_vertices(edge);
+        let d = [
+            crate::numerics::sub_to_double(end[0], start[0]),
+            crate::numerics::sub_to_double(end[1], start[1]),
+            crate::numerics::sub_to_double(end[2], start[2]),
+        ];
+        if let Some(certified) = transform_vec_between_certified(self.rotation, other.rotation, d) {
+            return certified;
+        }
+        let local = d.map(load);
         let world = self.with_expanded_pose(|pose| {
             pose.rotation.map(|row| dot_ordered(row, local, [2, 1, 0]))
         });
         other.with_expanded_pose(|pose| {
             std::array::from_fn(|i| {
                 let column = pose.rotation.map(|row| row[i]);
-                spill_double(dot_ordered(column, world, [2, 1, 0]))
+                store_double(dot_ordered(column, world, [2, 1, 0]))
             })
         })
     }
@@ -771,9 +804,19 @@ impl Frame<'_> {
         // space (0x10030fd4–0x10030fe0). The point and face projections
         // keep their x87 precision until the signed gap is stored as f32.
         self.topology.with_face_plane(edge, |plane| {
-            let n = plane.normal.map(load);
-            let projection = dot_ordered(point.map(load), n, [2, 0, 1]);
-            (store_single(wide_sub(projection, plane.baseline)), self.native_vector(plane.normal, false))
+            let nf = plane.normal;
+            let p2 = point[2] * nf[2];
+            let p0 = point[0] * nf[0];
+            let p1 = point[1] * nf[1];
+            let gap = ((p2 + p0) + p1) - plane.baseline_f64;
+            let mag = p2.abs() + p0.abs() + p1.abs() + plane.baseline_f64.abs();
+            let err = mag * (16. * f64::EPSILON) + 1e-100;
+            let distance = crate::numerics::certify_single(gap, err).unwrap_or_else(|| {
+                let n = nf.map(load);
+                let projection = dot_ordered(point.map(load), n, [2, 0, 1]);
+                store_single(wide_sub(projection, plane.baseline))
+            });
+            (distance, self.native_vector(nf, false))
         })
     }
 
@@ -787,20 +830,44 @@ impl Frame<'_> {
             _ => {}
         }
 
-        let offset = difference_double(point, self.point(edge));
+        let origin = self.point(edge);
+        let offset_f64 = sub(point, origin);
+        let mut offset_wide = None;
         self.topology.with_edge_side_planes(edge, |planes| {
             // The retail comparison reads both projections after writing
             // them to f64 (0x10033036–0x100330ae).
-            let side = |i| store_double(dot_ordered(offset, planes[i], [2, 1, 0]));
-            let behind = |i| {
-                let value = side(i);
-                value < 0. || value.is_nan()
+            let mut side_sign = |i: usize| -> i8 {
+                let pl = planes.double[i];
+                let p2 = offset_f64[2] * pl[2];
+                let p1 = offset_f64[1] * pl[1];
+                let p0 = offset_f64[0] * pl[0];
+                let s = (p2 + p1) + p0;
+                let mag = p2.abs() + p1.abs() + p0.abs();
+                let margin = mag * (16. * f64::EPSILON) + 1e-100;
+                if s.is_finite() && mag.is_finite() {
+                    if s > margin {
+                        return 1;
+                    }
+                    if s < -margin {
+                        return -1;
+                    }
+                }
+                let offset = *offset_wide.get_or_insert_with(|| difference_double(point, origin));
+                let value = store_double(dot_ordered(offset, planes.wide[i], [2, 1, 0]));
+                if value > 0. {
+                    1
+                } else if value < 0. || value.is_nan() {
+                    -1
+                } else {
+                    0
+                }
             };
             if first {
-                PointEdgeCase::Face(if side(1) > 0. { opposite } else { edge })
-            } else if behind(0) && behind(1) {
+                PointEdgeCase::Face(if side_sign(1) > 0 { opposite } else { edge })
+            } else if side_sign(0) < 0 && side_sign(1) < 0 {
                 PointEdgeCase::Backside
             } else {
+                let offset = offset_wide.unwrap_or_else(|| difference_double(point, origin));
                 PointEdgeCase::Edge(offset)
             }
         })
@@ -841,7 +908,105 @@ fn point_pair_is_separated(a: V, b: V) -> bool {
     dot_ordered(wide, wide, [2, 1, 0]) > load(1e-12)
 }
 
+#[inline]
+fn transform_vec_between_certified(ra: M, rb: M, d: V) -> Option<V> {
+    use crate::numerics::{certify_double_sum, exact_mul_ok, two_sum};
+
+    let mut w_hi = [0.; 3];
+    let mut w_lo = [0.; 3];
+    let mut w_abs = [0.; 3];
+    for r in 0..3 {
+        let row = ra[r];
+        let p2 = row[2] * d[2];
+        let p1 = row[1] * d[1];
+        let p0 = row[0] * d[0];
+        if !exact_mul_ok(row[2], d[2], p2)
+            || !exact_mul_ok(row[1], d[1], p1)
+            || !exact_mul_ok(row[0], d[0], p0)
+        {
+            return None;
+        }
+        let e2 = row[2].mul_add(d[2], -p2);
+        let e1 = row[1].mul_add(d[1], -p1);
+        let e0 = row[0].mul_add(d[0], -p0);
+        let (s21, t21) = two_sum(p2, p1);
+        if !s21.is_finite() {
+            return None;
+        }
+        let (hi, t0) = two_sum(s21, p0);
+        if !hi.is_finite() {
+            return None;
+        }
+        w_hi[r] = hi;
+        w_lo[r] = (t21 + t0) + ((e2 + e1) + e0);
+        w_abs[r] = p2.abs() + p1.abs() + p0.abs() + s21.abs() + hi.abs();
+    }
+    let mut out = [0.; 3];
+    for c in 0..3 {
+        let m2 = rb[2][c];
+        let m1 = rb[1][c];
+        let m0 = rb[0][c];
+        let q2 = m2 * w_hi[2];
+        let q1 = m1 * w_hi[1];
+        let q0 = m0 * w_hi[0];
+        if !exact_mul_ok(m2, w_hi[2], q2)
+            || !exact_mul_ok(m1, w_hi[1], q1)
+            || !exact_mul_ok(m0, w_hi[0], q0)
+        {
+            return None;
+        }
+        let qe2 = m2.mul_add(w_hi[2], -q2) + m2 * w_lo[2];
+        let qe1 = m1.mul_add(w_hi[1], -q1) + m1 * w_lo[1];
+        let qe0 = m0.mul_add(w_hi[0], -q0) + m0 * w_lo[0];
+        let (u21, ut21) = two_sum(q2, q1);
+        if !u21.is_finite() {
+            return None;
+        }
+        let (sum, ut0) = two_sum(u21, q0);
+        let tail = (ut21 + ut0) + ((qe2 + qe1) + qe0);
+        let uncertainty = (m2.abs() * w_abs[2]
+            + m1.abs() * w_abs[1]
+            + m0.abs() * w_abs[0]
+            + q2.abs()
+            + q1.abs()
+            + q0.abs()
+            + u21.abs()
+            + sum.abs())
+            * 2.0_f64.powi(-59);
+        out[c] = certify_double_sum(sum, tail, uncertainty)?;
+    }
+    Some(out)
+}
+
 fn point_pair_plane([a, b]: [V; 2]) -> (f64, V) {
+    let d = sub(a, b);
+    let sq = (d[2] * d[2] + d[1] * d[1]) + d[0] * d[0];
+    if sq > 1e-30 && sq < 1e100 {
+        let dist = sq.sqrt();
+        let inv = 1. / dist;
+        let gap_err = dist * (32. * f64::EPSILON);
+        if let Some(gap) = crate::numerics::certify_single(dist, gap_err) {
+            let mut normal = [0.; 3];
+            let mut ok = true;
+            for i in 0..3 {
+                if a[i].to_bits() == b[i].to_bits() && a[i].is_finite() {
+                    normal[i] = 0.;
+                } else {
+                    let n = d[i] * inv;
+                    let err = n.abs() * (32. * f64::EPSILON) + 1e-100;
+                    if let Some(v) = crate::numerics::certify_single(n, err) {
+                        normal[i] = f64::from(v);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                return (f64::from(gap), normal);
+            }
+        }
+    }
     let delta = difference_wide(a, b);
     let square = dot_ordered(delta, delta, [2, 1, 0]);
     // p_minimize_PP keeps the squared gap and the refined inverse in x87
@@ -1126,10 +1291,12 @@ fn edge_pair_checks(
     let k_to_l = [k, k_frame.topology.next(k)]
         .map(|edge| k_frame.vertex_in_other_space(edge, l_frame));
     let l_points = l_frame.topology.edge_vertices(l);
-    let k_vector = k_frame.edge_direction_in_other_space(k, l_frame);
-    let l_vector = l_frame.edge_direction(l);
-    let kv = k_vector.map(store_double);
-    let lv = l_vector.map(store_double);
+    let kv = k_frame.edge_direction_in_other_space_f64(k, l_frame);
+    let lv = [
+        crate::numerics::sub_to_double(l_points[1][0], l_points[0][0]),
+        crate::numerics::sub_to_double(l_points[1][1], l_points[0][1]),
+        crate::numerics::sub_to_double(l_points[1][2], l_points[0][2]),
+    ];
     const PARALLEL_LIMIT: f64 = 9.999_999_999_999_999e-19;
     // Fast certified binary64 path for non-parallel edge pairs: both edge
     // vectors are already spilled to f64, and the four output checks are f32.
@@ -1193,6 +1360,8 @@ fn edge_pair_checks(
             }
         }
     }
+    let k_vector = kv.map(load);
+    let l_vector = lv.map(load);
     let normal = compact_cross(k_vector, l_vector);
     // IVP_KK_Input and calc_unscaled_KK_vals (0x10020c60, 0x10020e60)
     // compute the bounds in L's space, with f32 results for both endpoints.
@@ -1455,12 +1624,33 @@ fn query_topologies(
                 for (p,m,world) in [(y,x,y_world),(x,y,x_world)] {
                     let f=&frames[m.side];let position=f.native_local(world);
                     let origin = f.point(m.index);
-                    let offset = difference_double(position, origin);
-                    let base = spill_double(dot_ordered(offset, origin.map(load), [2, 1, 0]));
+                    let offset_f64 = sub(position, origin);
+                    let b2 = offset_f64[2] * origin[2];
+                    let b1 = offset_f64[1] * origin[1];
+                    let b0 = offset_f64[0] * origin[0];
+                    let base_f64 = (b2 + b1) + b0;
+                    let base_mag = b2.abs() + b1.abs() + b0.abs();
+                    let mut wide_base: Option<([Extended; 3], Extended)> = None;
                     for neighbor in f.topology.neighbors(m.index) {
                         // p_minimize_PP (0x1003264d–0x100326c9) tests the
                         // unspilled gradient before computing inverse length.
                         let target = f.point(neighbor);
+                        let t0 = offset_f64[0] * target[0];
+                        let t1 = offset_f64[1] * target[1];
+                        let t2 = offset_f64[2] * target[2];
+                        let grad_f64 = ((t0 + t1) + t2) - base_f64;
+                        let mag = t0.abs() + t1.abs() + t2.abs() + base_mag;
+                        if grad_f64.is_finite()
+                            && mag.is_finite()
+                            && grad_f64 < -(mag * (32. * f64::EPSILON) + 1e-100)
+                        {
+                            continue;
+                        }
+                        let (offset, base) = *wide_base.get_or_insert_with(|| {
+                            let offset = difference_double(position, origin);
+                            let base = spill_double(dot_ordered(offset, origin.map(load), [2, 1, 0]));
+                            (offset, base)
+                        });
                         let gradient = wide_sub(dot_ordered(offset, target.map(load), [0, 1, 2]), base);
                         if gradient > load(0.) {
                             let length = f.topology.point_gradient_scale(neighbor);
@@ -1516,11 +1706,11 @@ fn query_topologies(
                     let pf=&frames[p.side];
                     let mut in_point=pf.native_vector(normal,true);
                     if distance<0. {in_point=scale(in_point,-1.);}
-                    let in_point = in_point.map(load);
+                    let mut in_point_wide = None;
                     let mut best=load(0.);
                     let mut selected=None;
                     for neighbor in pf.topology.neighbors(p.index) {
-                        if let Some(gradient) = pf.topology.face_neighbor_gradient(neighbor, in_point)
+                        if let Some(gradient) = pf.topology.face_neighbor_gradient(neighbor, in_point, &mut in_point_wide)
                             && (gradient < best || gradient.is_nan() || best.is_nan())
                         {
                             best = spill_double(gradient);
@@ -1565,14 +1755,31 @@ fn query_topologies(
                             let projection = frame.project_edge(k.index, offset);
                             let world_lot = projection.lot_in_world(frame);
                             let pf = &frames[p.side];
-                            let local_lot = pf.native_vector(world_lot, true).map(load);
+                            let local_lot_f64 = pf.native_vector(world_lot, true);
+                            let mut local_lot_wide = None;
                             let origin = pf.point(p.index);
                             let mut best = spill_double(mul(load(1e-12), spill_double(projection.square)));
                             let mut selected = None;
                             for neighbor in pf.topology.neighbors(p.index) {
                                 // p_minimize_Leave_PK (0x100333c7–0x1003343b)
                                 // compares the signed projection before normalization.
-                                let step = difference_wide(pf.point(neighbor), origin);
+                                let target = pf.point(neighbor);
+                                let d0 = target[0] - origin[0];
+                                let d1 = target[1] - origin[1];
+                                let d2 = target[2] - origin[2];
+                                let p2 = d2 * local_lot_f64[2];
+                                let p1 = d1 * local_lot_f64[1];
+                                let p0 = d0 * local_lot_f64[0];
+                                let a_f64 = (p2 + p1) + p0;
+                                let mag = p2.abs() + p1.abs() + p0.abs();
+                                if a_f64.is_finite()
+                                    && mag.is_finite()
+                                    && a_f64 < -(mag * (16. * f64::EPSILON) + 1e-100)
+                                {
+                                    continue;
+                                }
+                                let local_lot = *local_lot_wide.get_or_insert_with(|| local_lot_f64.map(load));
+                                let step = difference_wide(target, origin);
                                 let angle = dot_ordered(step, local_lot, [2, 1, 0]);
                                 if angle <= load(0.) {
                                     continue;
@@ -1621,17 +1828,27 @@ fn query_topologies(
                     // Leave_KK reuses the rounded cross product and vertices
                     // produced by IVP_KK_Input (0x10020c60).
                     let h = pair.normal;
-                    let h_in_l = h.map(load);
-                    let delta = difference_wide(fl.point(l.index), pair.k_in_l[0]);
-                    let value = store_single(dot_ordered(delta, h_in_l, [1, 2, 0]));
+                    let delta_f64 = sub(fl.point(l.index), pair.k_in_l[0]);
+                    let v1 = delta_f64[1] * h[1];
+                    let v2 = delta_f64[2] * h[2];
+                    let v0 = delta_f64[0] * h[0];
+                    let val_f64 = (v1 + v2) + v0;
+                    let val_err = (v1.abs() + v2.abs() + v0.abs()) * (16. * f64::EPSILON) + 1e-100;
+                    let value = crate::numerics::certify_single(val_f64, val_err).unwrap_or_else(|| {
+                        let delta = difference_wide(fl.point(l.index), pair.k_in_l[0]);
+                        store_single(dot_ordered(delta, h.map(load), [1, 2, 0]))
+                    });
                     let side = usize::from(value.is_sign_negative());
                     let cases=[(opposite(k),l),(k,opposite(l)),(opposite(l),k),(l,opposite(k))];
                     let cached_faces = cases.map(|(face, _)| frames[face.side].topology.cached_directed_face(face.index));
                     let normals = std::array::from_fn::<_, 4, _>(|i| {
                         let face = cases[i].0;
                         cached_faces[i].map_or_else(
-                            || compact_face_normal(frames[face.side].face(face.index)),
-                            |cached| cached.normal,
+                            || {
+                                let n = compact_face_normal(frames[face.side].face(face.index));
+                                (n, n.map(store_double))
+                            },
+                            |cached| (cached.normal, cached.normal_f64),
                         )
                     });
                     let positions=[
@@ -1643,19 +1860,29 @@ fn query_topologies(
                     // Leave_KK reads the reverse flags for the candidate's
                     // QR check and for the backside fallback. Compute each
                     // flag only on its first use, keeping the native dot.
-                    let mut h_in_k = None;
+                    let mut h_in_k: Option<V> = None;
                     let mut reverse_flags = [None; 4];
                     let mut reverse_for = |i: usize| {
                         *reverse_flags[i].get_or_insert_with(|| {
-                            let reference = if i < 2 {
+                            let ref_f64 = if i < 2 {
                                 *h_in_k.get_or_insert_with(|| {
-                                    fk.native_vector(fl.native_vector(h, false), true).map(load)
+                                    fk.native_vector(fl.native_vector(h, false), true)
                                 })
                             } else {
-                                h_in_l
+                                h
                             };
-                            let projection = store_single(dot_ordered(reference, normals[i], [2, 1, 0]));
-                            usize::from(projection.is_sign_negative()) ^ (i >> 1) ^ side
+                            let nf = normals[i].1;
+                            let p2 = ref_f64[2] * nf[2];
+                            let p1 = ref_f64[1] * nf[1];
+                            let p0 = ref_f64[0] * nf[0];
+                            let s = (p2 + p1) + p0;
+                            let margin = (p2.abs() + p1.abs() + p0.abs()) * (16. * f64::EPSILON) + 1e-100;
+                            let neg = if s.is_finite() && margin.is_finite() && s.abs() > margin {
+                                s < 0.
+                            } else {
+                                store_single(dot_ordered(ref_f64.map(load), normals[i].0, [2, 1, 0])).is_sign_negative()
+                            };
+                            usize::from(neg) ^ (i >> 1) ^ side
                         })
                     };
                     let traced_reverse = trace_walk.then(|| std::array::from_fn::<_, 4, _>(&mut reverse_for));
@@ -1664,8 +1891,24 @@ fn query_topologies(
                         let face = cases[i].0;
                         // Leave_KK spills all three differences before
                         // projecting the direction (0x10031c3d–0x10031c7d).
-                        let ds = difference_double(positions[i ^ side], positions[1 ^ (i ^ side)]);
-                        let ns = normals[i];
+                        let pa = positions[i ^ side];
+                        let pb = positions[1 ^ (i ^ side)];
+                        let nf = normals[i].1;
+                        if !trace_walk {
+                            let d0 = pa[0] - pb[0];
+                            let d1 = pa[1] - pb[1];
+                            let d2 = pa[2] - pb[2];
+                            let p1 = d1 * nf[1];
+                            let p2 = d2 * nf[2];
+                            let p0 = d0 * nf[0];
+                            let s = (p1 + p2) + p0;
+                            let margin = (p1.abs() + p2.abs() + p0.abs()) * (16. * f64::EPSILON) + 1e-100;
+                            if s.is_finite() && margin.is_finite() && s > margin {
+                                continue;
+                            }
+                        }
+                        let ds = difference_double(pa, pb);
+                        let ns = normals[i].0;
                         let delta = dot_ordered(ds, ns, [1, 2, 0]);
                         // The retail sign test at 0x10031c81 bypasses both
                         // inverse lengths for a non-descending edge.
@@ -1957,14 +2200,15 @@ mod tests {
             feature: 0,
         };
         let normal = std::f64::consts::FRAC_1_SQRT_2;
-        let direction = [normal, -normal, 0.].map(load);
+        let direction = [normal, -normal, 0.];
         let geometry = TriangleGeometry::default();
         let topology = TopologyView::terminal(&triangle, Some(&geometry));
-        let gradient = topology.face_neighbor_gradient(0, direction).unwrap();
+        let mut wide = None;
+        let gradient = topology.face_neighbor_gradient(0, direction, &mut wide).unwrap();
         // The native projection is negative before normalization. The
         // old binary64 subtraction rounds the X difference to exactly 1.
         assert_eq!(store_double(gradient).to_bits(), 0xbc7f_ff1f_fcef_ea8f);
-        assert_eq!(topology.face_neighbor_gradient(0, direction), Some(gradient));
+        assert_eq!(topology.face_neighbor_gradient(0, direction, &mut wide), Some(gradient));
     }
 
     #[test]
@@ -2013,7 +2257,7 @@ mod tests {
         });
         let [k, l] = &frames;
         assert_eq!(
-            k.edge_direction_in_other_space(0, l).map(|v| store_double(v).to_bits()),
+            k.edge_direction_in_other_space_f64(0, l).map(f64::to_bits),
             [3.0_f64.to_bits(), 0, 0],
         );
         let pair = edge_pair_checks(k, 0, l, 0);
@@ -2030,7 +2274,8 @@ mod tests {
             feature: 0,
         };
         let k = Frame { topology: TopologyView::triangle(&triangle), ..*k };
-        assert_eq!(store_double(k.edge_direction(0)[0]), 1.);
+        let [start, end] = k.topology.edge_vertices(0);
+        assert_eq!(crate::numerics::sub_to_double(end[0], start[0]), 1.);
         assert!(1. - tiny > 1.);
     }
 

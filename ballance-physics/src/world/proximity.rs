@@ -2,6 +2,24 @@
 //! Querying the same face afresh at impact loses the edge that led into it.
 use super::{FastMap, PhysicsWorld, Shape, collision::Triangle, math::*};
 use std::cell::OnceCell;
+/// Per-pair cache of `queries.exact` indices that can still produce a
+/// transition or collision event within the current PSI. Triangles whose
+/// cached roots and face-sector are provably empty are skipped on subsequent
+/// `exact_sphere_mesh_sweep` calls until the pair or PSI changes.
+#[derive(Clone, Default)]
+pub(super) struct SweepActiveCache {
+    pub(super) stamp: (u64, u64, u64, u64, u64),
+    pub(super) active_indices: Vec<usize>,
+    pub(super) valid: bool,
+}
+
+impl SweepActiveCache {
+    #[inline]
+    pub(super) fn invalidate(&mut self) {
+        self.valid = false;
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Queries {
     stamp: Option<super::polyhedron::PairStamp>,
@@ -10,6 +28,8 @@ pub(super) struct Queries {
     /// Compact feature-sorted exact triangles (replaces per-pair `BTreeMap`).
     pub(super) exact: Vec<(u32, u64, Triangle)>,
     pub(super) tracked: FastMap<u32, Tracked>,
+    pub(super) sweep_cache: SweepActiveCache,
+    exact_scratch: Vec<(Triangle, u64)>,
     convex_lifecycle: super::mindist::Lifecycle<()>,
     convex_handles: Option<[super::poly_query::Handle; 2]>,
     convex_event_base: f64,
@@ -171,18 +191,6 @@ impl PhysicsWorld {
         self.sphere_queries.get(&(sphere, mesh))?.tracked.get(&feature)
     }
 
-    pub(super) fn tracked_proximity_mut(
-        &mut self,
-        sphere: u32,
-        mesh: u32,
-        feature: u32,
-    ) -> Option<&mut Tracked> {
-        self.sphere_queries
-            .get_mut(&(sphere, mesh))?
-            .tracked
-            .get_mut(&feature)
-    }
-
     pub(super) fn recheck_sphere_triangle(&mut self, key: super::ContactKey, sector: bool) {
         let Ok(feature) = u32::try_from(key.feature) else {
             return;
@@ -196,6 +204,7 @@ impl PhysicsWorld {
                 tracked.invalidate_predictions();
                 tracked.event_base = self.clock.time_seconds;
                 tracked.sector_recheck = sector;
+                query.sweep_cache.invalidate();
                 if !query.dirty.contains(&feature) {
                     query.dirty.push(feature);
                 }
@@ -329,11 +338,11 @@ impl PhysicsWorld {
     pub(super) fn refresh_proximities(&mut self, _dt: f64) {
         #[cfg(feature = "physics-profile")]
         let _span = super::profiling::span(super::profiling::Component::RefreshProximities);
-        let refresh_stamp = |body: &mut super::Body| {
+        let refresh_stamp = |body: &mut super::Body| -> bool {
             if !body.collision_enabled
                 || ((body.fixed || body.sleeping) && body.query_quiet && body.query_stamp.is_some())
             {
-                return;
+                return false;
             }
             body.query_quiet = body.fixed || body.sleeping;
             body.refresh_collision_speeds();
@@ -341,15 +350,24 @@ impl PhysicsWorld {
             if body.query_stamp.as_ref() != Some(&stamp) {
                 body.query_stamp = Some(stamp);
                 body.query_revision += 1;
+                return true;
             }
+            false
         };
         // Fixed collision cores keep their stamps between registration and
         // changes to their mass center. Visit all bodies only after those edits.
         if std::mem::take(&mut self.fixed_query_stamps_dirty) {
-            self.bodies.values_mut().for_each(refresh_stamp);
+            for body in self.bodies.values_mut() {
+                let id = body.id;
+                if refresh_stamp(body) {
+                    self.event_queue.mark_body_dirty(id);
+                }
+            }
         } else {
-            for id in &self.movable_ids {
-                refresh_stamp(self.bodies.get_mut(id).unwrap());
+            for &id in &self.movable_ids {
+                if refresh_stamp(self.bodies.get_mut(&id).unwrap()) {
+                    self.event_queue.mark_body_dirty(id);
+                }
             }
         }
         self.broadphase.prepare(
@@ -361,6 +379,7 @@ impl PhysicsWorld {
         for id in self.broadphase.drain_clock_updates() {
             if let Some(body) = self.bodies.get_mut(&id) {
                 body.clock_revision += 1;
+                self.event_queue.mark_body_dirty(id);
             }
         }
         // These caches only acquire entries through an overlap delegator.
@@ -383,7 +402,13 @@ impl PhysicsWorld {
             self.caches.convex_compounds.remove(&(a, b));
             self.event_queue.mark_dirty(a, b);
         }
-        let trace = OnceCell::new();
+        let now = self.clock.time_seconds;
+        let psi = self.psi;
+        let horizon = (self.next_psi_nominal - now).max(0.);
+        let bulk_psi = now == self.clock.last_psi_seconds;
+        let trace_window = super::trace::settings()
+            .query
+            .is_some_and(|start| now >= start && now < start + 100.);
         // Only registered collision proxies participate in overlap
         // dispatch (enable_collision_detection_for_object, 0x10017749).
         for id in self.broadphase.spheres() {
@@ -421,14 +446,11 @@ impl PhysicsWorld {
                         ..Queries::default()
                     };
                 }
-                let now = self.clock.time_seconds;
-                let psi = self.psi;
-                let horizon = (self.next_psi_nominal - now).max(0.);
-                let bulk_psi = now == self.clock.last_psi_seconds;
                 let changed = queries.stamp.as_ref() != Some(&stamp);
                 if !changed && !queries.convex_recheck && queries.dirty.is_empty() {
                     continue;
                 }
+                queries.sweep_cache.invalidate();
                 queries.convex_face_root.take();
                 let local_pose = OnceCell::new();
                 let threshold = OnceCell::new();
@@ -460,81 +482,126 @@ impl PhysicsWorld {
                     dirty.sort_unstable();
                 }
                 queries.stamp = Some(stamp);
-                let visits = std::iter::once(None)
-                    .take(usize::from(changed))
-                    .chain(dirty.into_iter().map(|feature| Some(u64::from(feature))));
-                for only in visits {
+                let mut exact = std::mem::take(&mut queries.exact_scratch);
+                let visit_count = usize::from(changed) + dirty.len();
+                for visit_idx in 0..visit_count {
+                    let only = if changed && visit_idx == 0 {
+                        None
+                    } else {
+                        Some(u64::from(dirty[visit_idx - usize::from(changed)]))
+                    };
                     let tracked_map = &mut queries.tracked;
-                    let mut exact=queries.lifecycle.update_with(now,psi,horizon,bulk_psi,sphere,mesh,surface,only,None,Some(&self.broadphase),|triangle,origin| {
-                        use crate::numerics::{load,square_root,store_double};
-                        let &(rotation, center) = local_pose.get_or_init(|| {
-                            let rotation = mesh.orientation_basis();
-                            (rotation, inverse(rotation, sub(sphere.origin(), mesh.origin())))
-                        });
-                        if origin.is_new() {
-                            tracked_map.remove(&triangle.feature);
-                        }
-                        let tracked = tracked_map.entry(triangle.feature).or_insert_with(|| {
-                            Tracked {
-                                feature: Feature::Vertex(0),
-                                serial: 0,
-                                event_base: now,
-                                sector_recheck: false,
-                                last_collision: None,
-                                collision_roots: None,
-                                static_root: None,
-                                face_sector: None,
-                                geometry: None,
+                    queries.lifecycle.update_unit_into(
+                        now,
+                        psi,
+                        horizon,
+                        bulk_psi,
+                        sphere,
+                        mesh,
+                        surface,
+                        only,
+                        None,
+                        Some(&self.broadphase),
+                        &mut exact,
+                        |triangle, origin| {
+                            use crate::numerics::{load, square_root, store_double};
+                            let &(rotation, center) = local_pose.get_or_init(|| {
+                                let rotation = mesh.orientation_basis();
+                                (rotation, inverse(rotation, sub(sphere.origin(), mesh.origin())))
+                            });
+                            if origin.is_new() {
+                                tracked_map.remove(&triangle.feature);
                             }
-                        });
-                        let previous_feature=tracked.feature;
-                        tracked.invalidate_predictions();
-                        let (closest, nearest_feature) = triangle.closest_feature(center);
-                        tracked.feature = tracked.feature.advance_with_closest_feature(
-                            triangle, center, || nearest_feature,
-                        );
-                        if changed {
-                            tracked.sector_recheck = false;
-                        }
-                        tracked.event_base=now;
-                        let radial = sub(center, closest);
-                        let tracing = *trace.get_or_init(|| {
-                            super::trace::settings().query
-                                .is_some_and(|start| now >= start && now < start + 100.)
-                        }) && super::trace::settings().query_features
-                            .as_ref().is_none_or(|features| features.contains(&triangle.feature));
-                        let (distance, normal) = if !tracing {
-                            // Admission alone compares the unspilled gap. A
-                            // binary32 interval entirely on one side of that
-                            // threshold gives the same decision and hull key.
-                            super::ccd::rounded_edge_projection(dot(radial, radial), 1., radial.map(|v| -v), radius)
-                                .filter(|(gap, _)| !origin.is_new() || {
-                                    let limit = *threshold.get_or_init(|| super::mindist::exact_threshold(
-                                        psi, sphere.collision_speeds(), mesh.collision_speeds(),
-                                    ));
-                                    f64::from(gap.next_down()) > limit || f64::from(gap.next_up()) <= limit
+                            let tracked =
+                                tracked_map.entry(triangle.feature).or_insert_with(|| Tracked {
+                                    feature: Feature::Vertex(0),
+                                    serial: 0,
+                                    event_base: now,
+                                    sector_recheck: false,
+                                    last_collision: None,
+                                    collision_roots: None,
+                                    static_root: None,
+                                    face_sector: None,
+                                    geometry: None,
+                                });
+                            let previous_feature = tracked.feature;
+                            tracked.invalidate_predictions();
+                            let (closest, nearest_feature) = triangle.closest_feature(center);
+                            tracked.feature = tracked.feature.advance_with_closest_feature(
+                                triangle,
+                                center,
+                                || nearest_feature,
+                            );
+                            if changed {
+                                tracked.sector_recheck = false;
+                            }
+                            tracked.event_base = now;
+                            let radial = sub(center, closest);
+                            let tracing = trace_window
+                                && super::trace::settings()
+                                    .query_features
+                                    .as_ref()
+                                    .is_none_or(|features| features.contains(&triangle.feature));
+                            let (distance, normal) = if !tracing {
+                                // Admission alone compares the unspilled gap. A
+                                // binary32 interval entirely on one side of that
+                                // threshold gives the same decision and hull key.
+                                super::ccd::rounded_edge_projection(
+                                    dot(radial, radial),
+                                    1.,
+                                    radial.map(|v| -v),
+                                    radius,
+                                )
+                                .filter(|(gap, _)| {
+                                    !origin.is_new() || {
+                                        let limit = *threshold.get_or_init(|| {
+                                            super::mindist::exact_threshold(
+                                                psi,
+                                                sphere.collision_speeds(),
+                                                mesh.collision_speeds(),
+                                            )
+                                        });
+                                        f64::from(gap.next_down()) > limit
+                                            || f64::from(gap.next_up()) <= limit
+                                    }
                                 })
                                 .map(|(gap, normal)| (f64::from(gap), normal))
-                        } else {
-                            None
-                        }.unwrap_or_else(|| {
-                            let delta = radial.map(load);
-                            let square = ((delta[0]*delta[0])+(delta[1]*delta[1]))+(delta[2]*delta[2]);
-                            (store_double(square_root(square)-load(radius)),
-                                super::ccd::normalized_single(radial, square, 4).map(f64::from))
-                        });
-                        if tracing {
-                            eprintln!("SPHERE_QUERY time={now} mesh={} feature={} previous={previous_feature:?} next={:?} center={center:?} distance={distance} vertices={:?}",mesh.id,triangle.feature,tracked.feature,triangle.vertices);
-                        }
-                        let normal = transform(rotation, normal);
-                        super::mindist::QueryUpdate::Closest(distance, Some(normal), ())
-                    });
+                            } else {
+                                None
+                            }
+                            .unwrap_or_else(|| {
+                                let delta = radial.map(load);
+                                let square = ((delta[0] * delta[0]) + (delta[1] * delta[1]))
+                                    + (delta[2] * delta[2]);
+                                (
+                                    store_double(square_root(square) - load(radius)),
+                                    super::ccd::normalized_single(radial, square, 4).map(f64::from),
+                                )
+                            });
+                            if tracing {
+                                eprintln!(
+                                    "SPHERE_QUERY time={now} mesh={} feature={} previous={previous_feature:?} next={:?} center={center:?} distance={distance} vertices={:?}",
+                                    mesh.id,
+                                    triangle.feature,
+                                    tracked.feature,
+                                    triangle.vertices
+                                );
+                            }
+                            let normal = transform(rotation, normal);
+                            super::mindist::QueryUpdate::Closest(distance, Some(normal), ())
+                        },
+                    );
                     queries
                         .exact
                         .retain(|&(f, _, _)| queries.lifecycle.is_exact(f));
-                    exact.sort_by_key(|(_, _, order)| *order);
-                    for (triangle, _, order) in exact {
-                        let previous = match queries.exact.binary_search_by_key(&triangle.feature, |&(f, _, _)| f) {
+                    if exact.len() > 1 {
+                        exact.sort_by_key(|(_, order)| *order);
+                    }
+                    for &(triangle, order) in &exact {
+                        let previous = match queries
+                            .exact
+                            .binary_search_by_key(&triangle.feature, |&(f, _, _)| f)
+                        {
                             Ok(slot) => {
                                 let prev = queries.exact[slot].1;
                                 queries.exact[slot] = (triangle.feature, order, triangle);
@@ -555,6 +622,10 @@ impl PhysicsWorld {
                         }
                     }
                 }
+                exact.clear();
+                queries.exact_scratch = exact;
+                dirty.clear();
+                queries.dirty = dirty;
             }
         }
     }

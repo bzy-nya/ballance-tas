@@ -314,6 +314,7 @@ pub(super) struct Lifecycle<T = Triangle> {
     serial: u64,
     entries: EntryMap<T>,
     exact_refresh: Vec<ExactRefresh>,
+    exact_active: Vec<(u32, f64)>,
     external: bool,
     earliest_hull: Option<[f32; 2]>,
     listeners: Option<Box<[BinaryHeap<HullListener>; 2]>>,
@@ -328,6 +329,7 @@ impl<T> Default for Lifecycle<T> {
             serial: 0,
             entries: EntryMap::Empty,
             exact_refresh: Vec::new(),
+            exact_active: Vec::new(),
             external: false,
             earliest_hull: None,
             listeners: None,
@@ -901,6 +903,285 @@ impl Lifecycle<Triangle> {
         }
         None
     }
+    #[inline]
+    pub fn update_unit_into(
+        &mut self,
+        now: f64,
+        psi: f64,
+        horizon: f64,
+        bulk_psi: bool,
+        a: &Body,
+        b: &Body,
+        surface: &CollisionMesh,
+        only: Option<u64>,
+        reciprocal_hull: Option<&CollisionMesh>,
+        broadphase: Option<&Broadphase>,
+        out: &mut Vec<(Triangle, u64)>,
+        mut query: impl FnMut(&Triangle, QueryOrigin) -> QueryUpdate<()>,
+    ) {
+        out.clear();
+        // No exact children and neither hull manager can dispatch a listener.
+        if only.is_none()
+            && self.earliest_hull.is_some_and(|keys| {
+                (0..2).all(|side| self.clocks[side].next <= keys[side])
+            })
+        {
+            return;
+        }
+        let mut active = std::mem::take(&mut self.exact_active);
+        active.clear();
+        if self.listeners.as_ref().is_some_and(|queues| {
+            queues.iter().any(|q| q.len() > 2 * self.entries.len() + 32)
+        }) {
+            self.listeners = None;
+        }
+        self.earliest_hull = None;
+        let sa = a.collision_speeds();
+        let sb = b.collision_speeds();
+        let threshold = exact_threshold(psi, sa, sb);
+        let initial = !self.started;
+        self.started = true;
+        if only.is_none() && !self.external {
+            for (clock, s) in self.clocks.iter_mut().zip([sa, sb]) {
+                clock.advance(now, horizon, f64::from(s.0) + f64::from(s.2), s.0);
+            }
+        }
+        let first = first_hull_synapse(a, b, broadphase);
+        let mut halfspace_origin = HalfspaceOrigin::new([&a.position, &b.position], now, first);
+        let mut pending = std::mem::take(&mut self.exact_refresh);
+        if let Some(feature) = only {
+            if let Ok(feature) = u32::try_from(feature) {
+                pending.extend(self.entries.get(&feature).and_then(ExactRefresh::from_entry));
+            }
+        } else {
+            pending.extend(self.entries.values().filter_map(ExactRefresh::from_entry));
+            pending.sort_unstable_by_key(|row| {
+                (
+                    std::cmp::Reverse((row.invalid_at.is_some(), row.order)),
+                    row.triangle.feature,
+                )
+            });
+        }
+        active.reserve(pending.len());
+        for ExactRefresh {
+            triangle,
+            invalid_at,
+            ..
+        } in pending.drain(..)
+        {
+            let feature = triangle.feature;
+            if invalid_at.is_some() && (!bulk_psi || invalid_at == Some(now)) {
+                continue;
+            }
+            let origin = if invalid_at.is_some() {
+                QueryOrigin::Invalid
+            } else {
+                QueryOrigin::Retained
+            };
+            match query(&triangle, origin) {
+                QueryUpdate::Closest(distance, normal, ()) => {
+                    self.remember(feature, distance, normal);
+                    let entry = self.entries.get_mut(&feature).unwrap();
+                    if bulk_psi && only.is_none() {
+                        entry.held_for_revival = false;
+                    }
+                    let outside_hull = f64::from(distance as f32) > threshold;
+                    if invalid_at.is_some() || (bulk_psi && only.is_none() && outside_hull) {
+                        self.admit(feature, distance, threshold, a, b, &halfspace_origin);
+                    } else if outside_hull && !entry.held_for_revival {
+                        continue;
+                    }
+                    if self.is_exact(feature) {
+                        active.push((feature, distance));
+                    }
+                }
+                QueryUpdate::Intrusion => {
+                    self.mark_invalid(triangle, now);
+                }
+                QueryUpdate::Unavailable => {}
+            }
+        }
+        self.exact_refresh = pending;
+        if only.is_none() {
+            let sides = hull_callback_sides(a, b, bulk_psi);
+            for side in sides {
+                let mut checked_hull = false;
+                for _ in 0..102 {
+                    let candidate = self.next_listener(side);
+                    let parent = self
+                        .parent
+                        .is_none_or(|key| key[side] < self.clocks[side].next);
+                    if parent
+                        && candidate
+                            .is_none_or(|c| self.parent.is_none_or(|key| key[side] <= c.0))
+                    {
+                        checked_hull |= self.parent.is_some();
+                        let quiet = std::mem::take(&mut self.reviving);
+                        let hold_for_revival = quiet && !bulk_psi;
+                        let range =
+                            if quiet || (initial && self.parent.is_none() && !self.external) {
+                                range(
+                                    a,
+                                    b,
+                                    psi,
+                                    (0., 0., 0., [1., 0., 0.]),
+                                    (0., 0., 0., [1., 0., 0.]),
+                                )
+                            } else {
+                                range(a, b, psi, sa, sb)
+                            };
+                        let (position, matrix) = b.pose_at(now);
+                        let center = inverse(matrix, sub(a.position, position));
+                        let scan = range[0] + range[1];
+                        let hull_admitted = reciprocal_hull.is_none_or(|hull| {
+                            let (origin, matrix) = a.pose_at(now);
+                            let center = inverse(matrix, sub(b.position, origin));
+                            hull.compact_bounds_intersect(center, b.radius() + scan)
+                        });
+                        super::with_triangle_scratch(|triangles| {
+                            if hull_admitted {
+                                surface.query_terminal_sphere_into(
+                                    center,
+                                    a.radius() + scan,
+                                    triangles,
+                                );
+                            }
+                            if triangles.len() >= 12 && self.entries.len() >= 12 {
+                                with_feature_scratch(|present| {
+                                    for t in triangles.iter() {
+                                        present.insert(t.feature);
+                                    }
+                                    self.entries.retain(|f, _| present.contains(f));
+                                });
+                            } else {
+                                self.entries
+                                    .retain(|f, _| triangles.iter().any(|t| t.feature == *f));
+                            }
+                            active.retain(|(feature, _)| self.entries.contains_key(feature));
+                            for &triangle in triangles.iter().rev() {
+                                if self.entries.contains_key(&triangle.feature) {
+                                    continue;
+                                }
+                                let origin = if quiet {
+                                    QueryOrigin::Revival
+                                } else {
+                                    QueryOrigin::New
+                                };
+                                let (distance, normal) = match query(&triangle, origin) {
+                                    QueryUpdate::Closest(distance, normal, ()) => {
+                                        (distance, normal)
+                                    }
+                                    QueryUpdate::Intrusion => {
+                                        self.mark_invalid(triangle, now);
+                                        continue;
+                                    }
+                                    QueryUpdate::Unavailable => continue,
+                                };
+                                self.entries.insert(
+                                    triangle.feature,
+                                    Entry {
+                                        geometry: triangle,
+                                        hull: None,
+                                        order: 0,
+                                        halfspace: None,
+                                        held_for_revival: hold_for_revival,
+                                        invalid_at: None,
+                                    },
+                                );
+                                self.remember(triangle.feature, distance, normal);
+                                if initial || hold_for_revival {
+                                    self.serial += 1;
+                                    self.entries.get_mut(&triangle.feature).unwrap().order =
+                                        self.serial;
+                                } else {
+                                    self.admit(
+                                        triangle.feature,
+                                        distance,
+                                        threshold,
+                                        a,
+                                        b,
+                                        &halfspace_origin,
+                                    );
+                                }
+                                if self.is_exact(triangle.feature) {
+                                    active.push((triangle.feature, distance));
+                                }
+                            }
+                        });
+                        if initial && !hold_for_revival {
+                            active.sort_unstable_by_key(|(feature, _)| {
+                                (std::cmp::Reverse(self.entries[feature].order), *feature)
+                            });
+                            active.retain(|&(feature, distance)| {
+                                if distance > threshold {
+                                    self.admit(
+                                        feature,
+                                        distance,
+                                        threshold,
+                                        a,
+                                        b,
+                                        &halfspace_origin,
+                                    );
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                        }
+                        self.parent = Some(self.watcher_keys(now, range));
+                        continue;
+                    }
+                    let Some((_, _, feature, triangle)) = candidate else {
+                        break;
+                    };
+                    checked_hull = true;
+                    if self.defer(feature, side, [sa, sb], psi, &halfspace_origin) {
+                        continue;
+                    }
+                    match query(&triangle, QueryOrigin::Retained) {
+                        QueryUpdate::Closest(distance, normal, ()) => {
+                            self.remember(feature, distance, normal);
+                            self.admit(feature, distance, threshold, a, b, &halfspace_origin);
+                            if self.is_exact(feature) {
+                                active.push((feature, distance));
+                            }
+                        }
+                        QueryUpdate::Intrusion => {
+                            self.mark_invalid(triangle, now);
+                        }
+                        QueryUpdate::Unavailable => {
+                            self.entries.remove(&feature);
+                        }
+                    }
+                }
+                if checked_hull {
+                    if let Some(broadphase) = broadphase {
+                        broadphase.note_hull_event([a, b][side].id);
+                    } else if !self.external {
+                        self.reset_if_needed(side, now);
+                        halfspace_origin.insertion.take();
+                        halfspace_origin.callback.take();
+                    }
+                }
+            }
+        }
+        if self.external && only.is_none() && active.is_empty() {
+            self.earliest_hull = self.parent.and_then(|parent| {
+                self.entries.values().try_fold(parent, |keys, entry| {
+                    entry.hull.map(|hull| [keys[0].min(hull[0]), keys[1].min(hull[1])])
+                })
+            });
+        }
+        if active.len() > 1 {
+            active.sort_unstable_by_key(|(feature, _)| *feature);
+        }
+        out.extend(active.drain(..).map(|(f, _)| {
+            let e = &self.entries[&f];
+            (e.geometry, e.order)
+        }));
+        self.exact_active = active;
+    }
+
     pub fn update_with<T>(
         &mut self,
         now: f64,

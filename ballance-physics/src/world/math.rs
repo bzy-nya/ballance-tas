@@ -146,9 +146,7 @@ fn diagonal_rotation_preserves_x87_zero_and_subnormal_bits() {
 }
 
 pub(super) fn signed_diagonal_vertex_world(origin: V, matrix: M, point: V) -> V {
-    use crate::numerics::{load, store_double};
-
-    std::array::from_fn(|axis| store_double(load(dot(matrix[axis], point)) + load(origin[axis])))
+    std::array::from_fn(|axis| crate::numerics::add_to_double(dot(matrix[axis], point), origin[axis]))
 }
 
 pub(super) fn compact_vertex_world(origin: V, matrix: M, point: V) -> V {

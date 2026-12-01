@@ -44,7 +44,7 @@ impl SweepClock {
     }
 
     #[inline]
-    fn queued_time(self, time: f64) -> f64 {
+    pub(super) fn queued_time(self, time: f64) -> f64 {
         let psi = self.last_psi_seconds;
         psi + f64::from((time - psi) as f32)
     }
@@ -1235,7 +1235,7 @@ impl CollisionRoots {
         self.len += 1;
     }
 
-    fn as_slice(&self) -> &[CollisionRoot] {
+    pub(super) fn as_slice(&self) -> &[CollisionRoot] {
         &self.roots[..self.len as usize]
     }
 }
@@ -1469,7 +1469,7 @@ pub(super) fn collision_event_sampled(
 
     // The collision branch and the ordinary bracket use an f64 reciprocal
     // (0x10037ba6–0x10037bbf, 0x10037992).
-    let inverse = inverse_deviation(load(speed));
+    let inverse = load(crate::numerics::div_to_double(1., speed));
     let value_wide = load(value);
     if initial > value_wide {
         return raster_search((start, store_double(initial), 0), end, value, inverse, sample);
@@ -1520,9 +1520,11 @@ fn inverse_deviation(speed: E) -> E {
 
 fn raster_time(time: f64, step: E) -> (f64, usize) {
     // The imported __ftol receives the PC64 product directly (0x100379dd).
+    // `ticks` is a small integer (<= 20) and `1.0_f32 / 200.` has 24-bit mantissa,
+    // so their binary64 product is exact in PC64.
     let ticks = mul(step, load(200.)).trunc_to_i32().max(1);
-    let delta = mul(load(f64::from(ticks)), load_single(1.0_f32 / 200.));
-    (store_double(add(load(time), delta)), ticks as usize)
+    let delta = f64::from(ticks) * f64::from(1.0_f32 / 200.);
+    (crate::numerics::add_to_double(time, delta), ticks as usize)
 }
 
 pub(super) fn raster_event(
@@ -1732,7 +1734,7 @@ mod tests {
             true,
         );
         assert!(world.tracked_proximity(2, 1, 0).unwrap().face_sector.is_none());
-        world.tracked_proximity_mut(2, 1, 0).unwrap().feature =
+        world.sphere_queries.get_mut(&(2, 1)).unwrap().tracked.get_mut(&0).unwrap().feature =
             super::super::proximity::Feature::Face(0);
         let face_time = |world: &mut PhysicsWorld, limit, cache_root| {
             let clock = SweepClock::from_world(world);

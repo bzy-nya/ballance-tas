@@ -18,6 +18,15 @@ struct CachedObjectPose {
     pose: (V, M),
 }
 
+/// Lock-free snapshot of a body's interior-mutable pose caches, stored alongside
+/// an immutable `PhysicsCheckpoint` so concurrent restores never contend on
+/// `Mutex::lock()` across threads.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct MotionCacheSnapshot {
+    object_cache: Option<CachedObjectPose>,
+    sampled_pose: Option<(u64, (V, M))>,
+}
+
 #[derive(Debug)]
 struct ObjectPoseCache {
     clock: Arc<AtomicU64>,
@@ -110,7 +119,19 @@ impl Motion {
             && self.publication_basis.map(|(q, _)| q) == other.publication_basis.map(|(q, _)| q)
     }
 
-    pub(super) fn restore_from(&mut self, source: &Self, clock: &Arc<AtomicU64>) {
+    pub(super) fn snapshot_caches(&self) -> MotionCacheSnapshot {
+        MotionCacheSnapshot {
+            object_cache: *self.object_cache.value.lock().unwrap(),
+            sampled_pose: *self.sampled_pose.0.lock().unwrap(),
+        }
+    }
+
+    pub(super) fn restore_from(
+        &mut self,
+        source: &Self,
+        clock: &Arc<AtomicU64>,
+        cached: Option<MotionCacheSnapshot>,
+    ) {
         self.position = source.position;
         self.velocity = source.velocity;
         self.time = source.time;
@@ -125,9 +146,10 @@ impl Motion {
         if !Arc::ptr_eq(&self.object_cache.clock, clock) {
             self.object_cache.clock = Arc::clone(clock);
         }
-        *self.object_cache.value.get_mut().unwrap() = *source.object_cache.value.lock().unwrap();
+        let caches = cached.unwrap_or_else(|| source.snapshot_caches());
+        *self.object_cache.value.get_mut().unwrap() = caches.object_cache;
         self.collision_speeds.0 = source.collision_speeds.0;
-        *self.sampled_pose.0.get_mut().unwrap() = *source.sampled_pose.0.lock().unwrap();
+        *self.sampled_pose.0.get_mut().unwrap() = caches.sampled_pose;
         self.published_sample_time = source.published_sample_time;
     }
 

@@ -8,31 +8,68 @@ use super::{
 use super::poly_query::{QueryFailure, TopologyView};
 use super::motion::CollisionSpeeds;
 use crate::numerics::{
-    Extended, add as wide_add, load, load_single, mul, mul_single, spill_double, square_root, store_double, store_single,
+    Extended, add as wide_add, load, load_single, mul, spill_double, square_root, store_double, store_single,
     sub as wide_sub, sub_double,
 };
 use std::cell::RefCell;
 
 type PosePair = [(V, M); 2];
 
+const RASTER_INLINE_SLOTS: usize = 24;
+
 struct RasterPoses<'a> {
     bodies: [&'a Body; 2],
-    coarse: RefCell<Vec<(usize, PosePair)>>,
+    fixed_poses: [Option<(V, M)>; 2],
+    mask: std::cell::Cell<u32>,
+    inline: RefCell<[std::mem::MaybeUninit<PosePair>; RASTER_INLINE_SLOTS]>,
+    overflow: RefCell<Vec<(usize, PosePair)>>,
 }
 
-impl RasterPoses<'_> {
+impl<'a> RasterPoses<'a> {
+    fn new(bodies: [&'a Body; 2]) -> Self {
+        let fixed_poses = bodies.map(|body| body.fixed.then(|| (body.origin(), body.orientation_basis())));
+        Self {
+            bodies,
+            fixed_poses,
+            mask: std::cell::Cell::new(0),
+            inline: RefCell::new([std::mem::MaybeUninit::uninit(); RASTER_INLINE_SLOTS]),
+            overflow: RefCell::new(Vec::new()),
+        }
+    }
+
+    #[inline]
+    fn evaluate(&self, time: f64) -> PosePair {
+        [
+            self.fixed_poses[0].unwrap_or_else(|| self.bodies[0].pose_at(time)),
+            self.fixed_poses[1].unwrap_or_else(|| self.bodies[1].pose_at(time)),
+        ]
+    }
+
     fn at(&self, time: f64, index: Option<usize>) -> PosePair {
-        let evaluate = || self.bodies.map(|body| body.pose_at(time));
-        let Some(index) = index else { return evaluate(); };
+        let Some(index) = index else { return self.evaluate(time); };
         // The original solvers share caches across feature transitions.
         // A raster index keeps its first pose pair, while the secant samples
         // bypass the raster cache (0x10037a00 and 0x1003783e–0x1003784c).
-        let mut coarse = self.coarse.borrow_mut();
-        if let Some((_, poses)) = coarse.iter().find(|(entry, _)| *entry == index) {
+        if index < RASTER_INLINE_SLOTS {
+            let bit = 1u32 << index;
+            let mask = self.mask.get();
+            if mask & bit != 0 {
+                let inline = self.inline.borrow();
+                // SAFETY: bit `index` in `mask` is only set immediately after
+                // initializing `inline[index]` with a `Copy` `PosePair`.
+                return unsafe { inline[index].assume_init() };
+            }
+            let poses = self.evaluate(time);
+            self.inline.borrow_mut()[index].write(poses);
+            self.mask.set(mask | bit);
+            return poses;
+        }
+        let mut overflow = self.overflow.borrow_mut();
+        if let Some((_, poses)) = overflow.iter().find(|(entry, _)| *entry == index) {
             return *poses;
         }
-        let poses = evaluate();
-        coarse.push((index, poses));
+        let poses = self.evaluate(time);
+        overflow.push((index, poses));
         poses
     }
 }
@@ -763,7 +800,46 @@ pub(super) fn point_face_sample(position: V, face_pose: (V, M), point: V, normal
 }
 
 fn point_face_sample_wide(position: V, face_pose: (V, M), point: V, normal: V) -> Extended {
+    use crate::numerics::{
+        add_mul_add_to_double, add_mul_to_double, dot3_to_double, multiply_to_double, sub_to_double,
+    };
+
     let (face_origin, face_matrix) = face_pose;
+    // Fast certified binary64 path for axes 0 & 1 (which spill both plane_world
+    // and delta to f64) and for all three spilled world-normal components.
+    let row0 = face_matrix[0];
+    let row1 = face_matrix[1];
+    let row2 = face_matrix[2];
+    let n0 = dot3_to_double([row0[0], row0[2], row0[1]], [normal[0], normal[2], normal[1]]);
+    let n1 = dot3_to_double([row1[0], row1[2], row1[1]], [normal[0], normal[2], normal[1]]);
+    let n2 = dot3_to_double([row2[1], row2[0], row2[2]], [normal[1], normal[0], normal[2]]);
+    let p0 = add_mul_add_to_double(
+        add_mul_to_double(multiply_to_double(row0[0], point[0]), row0[1], point[1]),
+        row0[2],
+        point[2],
+        face_origin[0],
+    );
+    let p1 = add_mul_add_to_double(
+        add_mul_to_double(multiply_to_double(row1[0], point[0]), row1[1], point[1]),
+        row1[2],
+        point[2],
+        face_origin[1],
+    );
+    if let (Some(n0), Some(n1), Some(n2), Some(p0), Some(p1)) = (n0, n1, n2, p0, p1) {
+        let d0 = sub_to_double(position[0], p0);
+        let d1 = sub_to_double(position[1], p1);
+        let row2_w = row2.map(load);
+        let pt_w = point.map(load);
+        let plane2 = wide_add(
+            wide_add(wide_add(mul(row2_w[0], pt_w[0]), mul(row2_w[1], pt_w[1])), mul(row2_w[2], pt_w[2])),
+            load(face_origin[2]),
+        );
+        let d2 = wide_sub(load(position[2]), plane2);
+        let x = mul(load(d0), load(n0));
+        let y = mul(load(d1), load(n1));
+        let z = mul(d2, load(n2));
+        return wide_add(wide_add(z, y), x);
+    }
     let point = point.map(load);
     let normal = normal.map(load);
     let [x, y, z] = std::array::from_fn(|axis| {
@@ -838,6 +914,19 @@ fn edge_pair_side([x, y, z]: V, [nx, ny, nz]: V) -> usize {
     // calc_next_event_KK projects onto the f32 contact plane in the
     // mindist, summing Y + Z before X. Zero chooses side 1
     // (0x1002b921–0x1002b98a).
+    let py = ny * y;
+    let pz = nz * z;
+    let px = nx * x;
+    let s = (py + pz) + px;
+    let margin = (py.abs() + pz.abs() + px.abs()) * (16. * f64::EPSILON) + 1e-100;
+    if s.is_finite() && margin.is_finite() {
+        if s < -margin {
+            return 0;
+        }
+        if s > margin {
+            return 1;
+        }
+    }
     let projection = wide_add(wide_add(mul(load(ny), load(y)), mul(load(nz), load(z))),
         mul(load(nx), load(x)));
     if projection < load(0.) { 0 } else { 1 }
@@ -1613,7 +1702,7 @@ fn predict_one<'a>(
             );
             (point_side, local_point, distance)
         });
-        let raster = RasterPoses { bodies, coarse: RefCell::new(Vec::new()) };
+        let raster = RasterPoses::new(bodies);
         let sample = |time, index| {
             let poses = raster.at(time, index);
             if let Some((point_side, local_point, distance)) = &edge {
@@ -1693,12 +1782,24 @@ pub(super) fn projected_speed(a:&Body,b:&Body,normal:V,sa:(f32,f32,f32,[f32;3]),
     // 0x1001797e–0x100179fe multiplies the saved f32 plane and core
     // fields, then adds Z, Y, X at x87 precision. A pair of binary32
     // operands has an exact binary64 product, including subnormals.
-    let sum = |[x, y, z]: [Extended; 3]| wide_add(wide_add(z, y), x);
-    let vectors = [a.velocity, b.velocity, sa.3, sb.3];
     let single = normal.map(|axis| axis as f32);
     let [velocity_a, velocity_b, axis_a, axis_b] = if single.map(f64::from) == normal {
-        vectors.map(|v| sum(std::array::from_fn(|i| mul_single(single[i], v[i]))))
+        let dot_or_zero = |v: [f32; 3]| {
+            if v == [0.; 3] && single.iter().all(|x| x.is_finite()) {
+                load(0.)
+            } else {
+                crate::numerics::dot_single(single, v)
+            }
+        };
+        [
+            dot_or_zero(a.velocity),
+            dot_or_zero(b.velocity),
+            if sa.2 == 0. && sa.3 == [0.; 3] { load(0.) } else { crate::numerics::dot_single(single, sa.3) },
+            if sb.2 == 0. && sb.3 == [0.; 3] { load(0.) } else { crate::numerics::dot_single(single, sb.3) },
+        ]
     } else {
+        let sum = |[x, y, z]: [Extended; 3]| wide_add(wide_add(z, y), x);
+        let vectors = [a.velocity, b.velocity, sa.3, sb.3];
         let normal = normal.map(load);
         vectors.map(|v| sum(std::array::from_fn(|i| mul(normal[i], load_single(v[i])))))
     };
