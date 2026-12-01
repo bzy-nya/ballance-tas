@@ -32,29 +32,36 @@ impl FlatMatrix {
 
     pub(super) fn normalize_and_index(&mut self, scale: SplitExtended) {
         let n = self.stride;
-        let build = n >= 8;
-        if build {
+        let total = n * n;
+        let mut nnz = 0usize;
+        for v in &mut self.data[..total] {
+            if *v != 0. {
+                let scaled = scale.mul_to_double(*v);
+                *v = scaled;
+                nnz += usize::from(scaled != 0.);
+            }
+        }
+        // Only build CSR indices for larger, genuinely sparse matrices (< 50% nonzero).
+        // Dense small contact islands (~97% nonzero) run faster with contiguous slices.
+        if n >= 24 && nnz * 2 < total {
             self.row_nz_offsets.clear();
             self.row_nz_cols.clear();
             self.row_nz_offsets.reserve(n + 1);
+            self.row_nz_cols.reserve(nnz);
             self.row_nz_offsets.push(0);
-        }
-        for r in 0..n {
-            let row = &mut self.data[r * n..(r + 1) * n];
-            for (c, v) in row.iter_mut().enumerate() {
-                if *v != 0. {
-                    let scaled = scale.mul_to_double(*v);
-                    *v = scaled;
-                    if build && scaled != 0. {
+            for r in 0..n {
+                let row = &self.data[r * n..(r + 1) * n];
+                for (c, &v) in row.iter().enumerate() {
+                    if v != 0. {
                         self.row_nz_cols.push(c);
                     }
                 }
-            }
-            if build {
                 self.row_nz_offsets.push(self.row_nz_cols.len());
             }
+            self.has_sparsity = true;
+        } else {
+            self.has_sparsity = false;
         }
-        self.has_sparsity = build;
     }
 
     #[cfg(test)]
@@ -150,12 +157,291 @@ pub(super) fn solve_joint_equalities(matrix: &mut [[f64; 6]], desired: &mut [f64
     eliminate_in_place(matrix, desired, f64::from(1e-9_f32)).is_some()
 }
 
+const NEG_ZERO_BITS: u64 = (-0.0_f64).to_bits();
+
+#[inline(always)]
+pub(super) fn is_clean_f64(v: f64) -> bool {
+    v.is_finite() && v.to_bits() != NEG_ZERO_BITS
+}
+
 #[derive(Default)]
-pub(super) struct WarmPressureScratch {
+pub(super) struct ElimScratch {
     matrix: Vec<f64>,
     rhs: Vec<f64>,
+}
+
+#[derive(Default)]
+pub(super) struct WarmPressureScratch {
+    elim: ElimScratch,
     result: Vec<f64>,
     is_active: Vec<bool>,
+    // Reusable scratch for pure-f64 LU fast rejection.
+    lu: Vec<f64>,
+    x_fast: Vec<f64>,
+    err_buf: Vec<f64>,
+    perm: Vec<usize>,
+    full_err: Vec<f64>,
+}
+
+/// Fast pure-f64 LU with partial pivoting + rigorous O(m^2) componentwise
+/// forward error bound. Returns `true` ONLY when `warm_pressures` is
+/// mathematically guaranteed to return `None` under exact PC64 elimination.
+fn try_fast_reject_warm(
+    a: &FlatMatrix,
+    b: &[f64],
+    active: &[usize],
+    inverse_mass: &impl Fn(usize) -> f32,
+    impulse_scale: f64,
+    gravity: f32,
+    scratch: &mut WarmPressureScratch,
+) -> bool {
+    let m = active.len();
+    if m < 2 || !impulse_scale.is_finite() || impulse_scale < 0. || !gravity.is_finite() {
+        return false;
+    }
+    let lu = &mut scratch.lu;
+    let x_fast = &mut scratch.x_fast;
+    let err_buf = &mut scratch.err_buf;
+    let perm = &mut scratch.perm;
+    lu.clear();
+    lu.reserve(m * m);
+    x_fast.clear();
+    perm.clear();
+    for (k, &row_idx) in active.iter().enumerate() {
+        let bv = b[row_idx];
+        if !bv.is_finite() {
+            return false;
+        }
+        x_fast.push(bv);
+        perm.push(k);
+        let src = &a[row_idx];
+        for &col_idx in active {
+            let v = src[col_idx];
+            if !v.is_finite() {
+                return false;
+            }
+            lu.push(v);
+        }
+    }
+    // Pure f64 Gaussian elimination with partial pivoting (storing L multipliers in lower triangle).
+    let mut max_u = 0.0_f64;
+    for p in 0..m {
+        let mut best = p;
+        let mut best_abs = lu[p * m + p].abs();
+        for i in (p + 1..m).rev() {
+            let v = lu[i * m + p].abs();
+            if v > best_abs {
+                best_abs = v;
+                best = i;
+            }
+        }
+        if best != p {
+            let (lo, hi) = lu.split_at_mut(best * m);
+            lo[p * m..(p + 1) * m].swap_with_slice(&mut hi[..m]);
+            x_fast.swap(p, best);
+            perm.swap(p, best);
+        }
+        let diag = lu[p * m + p];
+        // Stay well away from MATRIX_EPS (1e-9) so PC64 cannot treat the pivot as singular.
+        if !(diag.abs() > 1e-6) || !diag.is_finite() {
+            return false;
+        }
+        if diag.abs() > max_u {
+            max_u = diag.abs();
+        }
+        let inv = 1.0 / diag;
+        let (processed, remaining) = lu.split_at_mut((p + 1) * m);
+        let pivot_row = &processed[p * m + p + 1..(p + 1) * m];
+        let xp = x_fast[p];
+        for (row, x_i) in remaining.chunks_exact_mut(m).zip(&mut x_fast[p + 1..]) {
+            let entry = row[p];
+            if entry.abs() <= MATRIX_EPS {
+                row[p] = 0.;
+                continue;
+            }
+            let mult = entry * inv;
+            row[p] = mult;
+            for (&src, dst) in pivot_row.iter().zip(&mut row[p + 1..m]) {
+                let v = *dst - mult * src;
+                let va = v.abs();
+                if va > max_u {
+                    max_u = va;
+                }
+                *dst = v;
+            }
+            *x_i -= mult * xp;
+        }
+    }
+    // Back-substitution U x = y
+    let mut x_l1 = 0.0_f64;
+    for i in (0..m).rev() {
+        let row = &lu[i * m..(i + 1) * m];
+        let mut s = x_fast[i];
+        for j in i + 1..m {
+            s -= row[j] * x_fast[j];
+        }
+        let xi = s / row[i];
+        if !xi.is_finite() {
+            return false;
+        }
+        x_fast[i] = xi;
+        x_l1 += xi.abs();
+    }
+    if !max_u.is_finite() || !x_l1.is_finite() {
+        return false;
+    }
+
+    // Quick uncertified pre-screen BEFORE paying for O(m^2) residual & error bounds:
+    // On passing calls (~36% of calls), neither active nor inactive constraints fail
+    // in plain f64, so we can bail out immediately without computing error bounds.
+    let min_val = f64::from(0.01_f32) * f64::from(gravity);
+    let mut cand_active = None;
+    for (k, &idx) in active.iter().enumerate() {
+        let im = f64::from(inverse_mass(idx));
+        if !im.is_finite() || im < 0. {
+            return false;
+        }
+        if im * impulse_scale * x_fast[k] < min_val {
+            cand_active = Some(k);
+            break;
+        }
+    }
+    let n = b.len();
+    let tol_factor = f64::from(1e-5_f32);
+    let mut cand_inactive = None;
+    if cand_active.is_none() && m < n {
+        let is_active = &mut scratch.is_active;
+        is_active.resize(n, false);
+        is_active.fill(false);
+        for &idx in active {
+            is_active[idx] = true;
+        }
+        for (index, row) in a.rows().enumerate().take(n) {
+            if is_active[index] {
+                continue;
+            }
+            let bi = b[index];
+            if !bi.is_finite() {
+                return false;
+            }
+            let mut resp = 0.0_f64;
+            for (k, &col) in active.iter().enumerate() {
+                resp += row[col] * x_fast[k];
+            }
+            let tol = bi.abs() * tol_factor;
+            if resp + tol < bi {
+                cand_inactive = Some(index);
+                break;
+            }
+        }
+        if cand_inactive.is_none() {
+            return false;
+        }
+    } else if cand_active.is_none() {
+        return false;
+    }
+
+    // Rigorous O(m^2) componentwise bound on |x_fast - x_pc64|:
+    // Compute residual r = b - A x_fast and bound backward error of both f64 and PC64 solves
+    // (including any entries <= MATRIX_EPS that PC64 elimination may skip).
+    let backward_scale = 32. * (m as f64) * f64::EPSILON;
+    let growth_term = (max_u * backward_scale + 2.0 * MATRIX_EPS) * x_l1;
+    err_buf.clear();
+    err_buf.resize(m, 0.);
+    for i in 0..m {
+        let row_idx = active[i];
+        let src = &a[row_idx];
+        let mut ax = 0.0_f64;
+        let mut abs_ax = 0.0_f64;
+        for (j, &col_idx) in active.iter().enumerate() {
+            let prod = src[col_idx] * x_fast[j];
+            ax += prod;
+            abs_ax += prod.abs();
+        }
+        let res = (b[row_idx] - ax).abs();
+        let db = res + (b[row_idx].abs() + abs_ax) * backward_scale + growth_term + 1e-100;
+        if !db.is_finite() {
+            return false;
+        }
+        err_buf[i] = db;
+    }
+    // Forward bound: (I - |L_strict|) y_err = P delta_b -> y_err[i] = delta_b[perm[i]] + sum_{k<i} |L[i,k]| y_err[k]
+    let full_err = &mut scratch.full_err;
+    full_err.resize(m, 0.);
+    for i in 0..m {
+        let mut s = err_buf[perm[i]];
+        let row = &lu[i * m..i * m + i];
+        for k in 0..i {
+            s += row[k].abs() * full_err[k];
+        }
+        full_err[i] = s;
+    }
+    // Backward bound: |U| x_err = y_err (2x safety factor for bound rounding itself)
+    for i in (0..m).rev() {
+        let row = &lu[i * m..(i + 1) * m];
+        let mut s = full_err[i];
+        for k in i + 1..m {
+            s += row[k].abs() * err_buf[k];
+        }
+        let bound = (s / row[i].abs()) * 2.0;
+        if !bound.is_finite() {
+            return false;
+        }
+        err_buf[i] = bound;
+    }
+    // Check 1: Active velocity_change < minimum?
+    let min_lo = min_val - min_val.abs() * 1e-12 - 1e-15;
+    if let Some(start_k) = cand_active {
+        for (k, &idx) in active.iter().enumerate().skip(start_k) {
+            let im = f64::from(inverse_mass(idx));
+            if !im.is_finite() || im < 0. {
+                return false;
+            }
+            let upper_imp = x_fast[k] + err_buf[k];
+            let upper_dv = im * impulse_scale * upper_imp;
+            let upper_dv_safe = upper_dv + upper_dv.abs() * 1e-12 + 1e-15;
+            if upper_dv_safe < min_lo {
+                return true;
+            }
+        }
+    }
+    // Check 2: Any inactive row provably violates response + tol >= b[index]?
+    if m < n {
+        let is_active = &mut scratch.is_active;
+        if cand_active.is_some() {
+            is_active.resize(n, false);
+            is_active.fill(false);
+            for &idx in active {
+                is_active[idx] = true;
+            }
+        }
+        let start_row = cand_inactive.unwrap_or(0);
+        let dot_eps = f64::from(m as u32 + 4) * f64::EPSILON;
+        for (index, row) in a.rows().enumerate().take(n).skip(start_row) {
+            if is_active[index] {
+                continue;
+            }
+            let bi = b[index];
+            if !bi.is_finite() {
+                return false;
+            }
+            let mut resp = 0.0_f64;
+            let mut resp_err = 0.0_f64;
+            for (k, &col) in active.iter().enumerate() {
+                let coeff = row[col];
+                let p = coeff * x_fast[k];
+                resp += p;
+                resp_err += coeff.abs() * err_buf[k] + p.abs() * dot_eps;
+            }
+            let tol = bi.abs() * tol_factor;
+            let margin = (resp + tol) - bi;
+            let total_err = resp_err + (resp.abs() + tol + bi.abs()) * (8. * f64::EPSILON) + 1e-15;
+            if margin.is_finite() && total_err.is_finite() && margin + total_err < 0. {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(super) fn warm_pressures<'a>(
@@ -167,10 +453,15 @@ pub(super) fn warm_pressures<'a>(
     gravity: f32,
     scratch: &'a mut WarmPressureScratch,
 ) -> Option<&'a [f64]> {
+    if try_fast_reject_warm(a, b, active, &inverse_mass, impulse_scale, gravity, scratch) {
+        return None;
+    }
     // The native solve uses the environment arena for the active matrix
     // and both vectors (0x10036316–0x10036399).
-    let impulses = eliminate_active(a, b, active, MATRIX_EPS, &mut scratch.matrix, &mut scratch.rhs)?;
-    let minimum = mul(load(f64::from(0.01_f32)), load(f64::from(gravity)));
+    let impulses = eliminate_active(a, b, active, MATRIX_EPS, &mut scratch.elim)?;
+    let minimum_f64 = f64::from(0.01_f32) * f64::from(gravity);
+    let min_err = minimum_f64.abs() * (8. * f64::EPSILON) + 1e-100;
+    let mut minimum_wide = None;
     let n = b.len();
     let result = &mut scratch.result;
     result.resize(n, 0.);
@@ -179,9 +470,26 @@ pub(super) fn warm_pressures<'a>(
     is_active.resize(n, false);
     is_active.fill(false);
     for (&index, &impulse) in active.iter().zip(impulses) {
-        let inverse_mass = load(f64::from(inverse_mass(index)));
+        if !impulse.is_finite() {
+            return None;
+        }
+        let im_f32 = inverse_mass(index);
+        let dv = f64::from(im_f32) * impulse_scale * impulse;
+        let dv_err = dv.abs() * (8. * f64::EPSILON) + min_err;
+        if dv.is_finite() && dv_err.is_finite() {
+            if dv + dv_err < minimum_f64 {
+                return None;
+            }
+            if dv - dv_err >= minimum_f64 {
+                result[index] = impulse;
+                is_active[index] = true;
+                continue;
+            }
+        }
+        let minimum = *minimum_wide.get_or_insert_with(|| mul(load(f64::from(0.01_f32)), load(f64::from(gravity))));
+        let inverse_mass = load(f64::from(im_f32));
         let velocity_change = mul(mul(inverse_mass, load(impulse_scale)), load(impulse));
-        if !impulse.is_finite() || velocity_change < minimum {
+        if velocity_change < minimum {
             return None;
         }
         result[index] = impulse;
@@ -189,9 +497,32 @@ pub(super) fn warm_pressures<'a>(
     }
     // The native warm solve tolerates an inactive row's residual in
     // proportion to its requested velocity (0x10033d80).
+    let dot_eps = f64::from(n as u32 + 4) * f64::EPSILON;
+    let tol_factor = f64::from(1e-5_f32);
     for (index, row) in a.rows().enumerate().take(n) {
         if is_active[index] {
             continue;
+        }
+        let bi = b[index];
+        if bi.is_finite() {
+            let mut sum = 0.0_f64;
+            let mut abs_sum = 0.0_f64;
+            for (&c, &imp) in row[..n].iter().zip(result[..n].iter()) {
+                let p = c * imp;
+                sum += p;
+                abs_sum += p.abs();
+            }
+            let tol = bi.abs() * tol_factor;
+            let margin = (sum + tol) - bi;
+            let err = (abs_sum + tol + bi.abs()) * dot_eps + 1e-100;
+            if margin.is_finite() && err.is_finite() {
+                if margin > err {
+                    continue;
+                }
+                if margin < -err {
+                    return None;
+                }
+            }
         }
         let mut dot = CertifiedDot::new();
         if let Some(cols) = a.nonzero_cols(index) {
@@ -203,14 +534,14 @@ pub(super) fn warm_pressures<'a>(
                 dot.push(coefficient, impulse);
             }
         }
-        dot.push(b[index].abs(), f64::from(1e-5_f32));
-        dot.add_scalar(-b[index]);
+        dot.push(bi.abs(), tol_factor);
+        dot.add_scalar(-bi);
         let failed = dot.finish_is_negative().unwrap_or_else(|| {
             let response = row.iter().zip(result.iter()).fold(load(0.), |sum, (&coefficient, &impulse)| {
                 accumulate_product(sum, coefficient, impulse)
             });
-            let tolerance = mul(load(b[index].abs()), load(f64::from(1e-5_f32)));
-            wide_add(response, tolerance) < load(b[index])
+            let tolerance = mul(load(bi.abs()), load(tol_factor));
+            wide_add(response, tolerance) < load(bi)
         });
         if failed {
             return None;
@@ -224,10 +555,10 @@ fn eliminate_active<'a>(
     b: &[f64],
     active: &[usize],
     constraint_epsilon: f64,
-    matrix: &mut Vec<f64>,
-    rhs: &'a mut Vec<f64>,
+    scratch: &'a mut ElimScratch,
 ) -> Option<&'a [f64]> {
     let n = active.len();
+    let ElimScratch { matrix, rhs } = scratch;
     matrix.clear();
     matrix.reserve(n * n);
     rhs.clear();
@@ -275,10 +606,14 @@ fn eliminate_in_place_flat(
             let wide_factor = load(factor);
             let factor_finite = factor.is_finite();
             for (&source, target) in pivot.iter().zip(&mut row[p + 1..n]) {
-                if source == 0. && factor_finite && target.is_finite() && target.to_bits() != (-0.0_f64).to_bits() {
+                if source == 0. && factor_finite && is_clean_f64(*target) {
                     continue;
                 }
-                *target = scaled_entry::<false>(*target, source, factor, wide_factor);
+                *target = if source != 0. && factor != 0. {
+                    scaled_entry_nonzero::<false>(*target, source, factor, wide_factor)
+                } else {
+                    scaled_entry::<false>(*target, source, factor, wide_factor)
+                };
             }
             *desired = scaled_entry::<false>(*desired, desired_pivot, factor, wide_factor);
         }
@@ -398,7 +733,7 @@ fn accumulate_product(sum: Extended, a: f64, b: f64) -> Extended {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn scaled_entry<const SUBTRACT: bool>(
     target: f64,
     source: f64,
@@ -416,7 +751,17 @@ fn scaled_entry<const SUBTRACT: bool>(
             target + source * factor
         };
     }
-    // FastTwoSum and the FMA residual recover the low part of the
+    scaled_entry_nonzero::<SUBTRACT>(target, source, factor, wide_factor)
+}
+
+#[inline(always)]
+fn scaled_entry_nonzero<const SUBTRACT: bool>(
+    target: f64,
+    source: f64,
+    factor: f64,
+    wide_factor: Extended,
+) -> f64 {
+    // Branchless TwoSum and the FMA residual recover the low part of the
     // binary64 multiply-add. Certify its final store away from a midpoint;
     // FMUL and FADD each contribute at most half a PC64 ulp.
     let signed = if SUBTRACT { -source } else { source };
@@ -434,27 +779,61 @@ fn scaled_entry<const SUBTRACT: bool>(
         let uncertainty = (product.abs() + sum.abs()) * 2.0_f64.powi(-62);
         // At an exact power of two the lower neighbor is one binade
         // smaller. Otherwise both neighbors have the current binade's ulp.
-        let binade = rounded.abs().to_bits() & 0x7ff0_0000_0000_0000;
-        let half_ulp = f64::from_bits(binade) * if rounded.abs().to_bits() == binade {
-            2.0_f64.powi(-54)
+        let abs_bits = rounded.abs().to_bits();
+        let binade = abs_bits & 0x7ff0_0000_0000_0000;
+        let shift = if abs_bits == binade {
+            54u64 << 52
         } else {
-            2.0_f64.powi(-53)
+            53u64 << 52
+        };
+        let half_ulp = if binade > shift {
+            f64::from_bits(binade - shift)
+        } else {
+            f64::from_bits(binade)
+                * if abs_bits == binade {
+                    2.0_f64.powi(-54)
+                } else {
+                    2.0_f64.powi(-53)
+                }
         };
         if residual + uncertainty < half_ulp {
             return rounded;
         }
     }
-    let product = mul(load(source), wide_factor);
-    if target == 0. && product.is_finite() && !product.is_zero() {
-        // A nonzero PC64 product is unchanged by adding either sign of
-        // zero. Its final rounding still has to happen at the f64 store.
-        return store_double(if SUBTRACT { -product } else { product });
+    scaled_entry_fallback::<SUBTRACT>(target, source, factor, wide_factor)
+}
+
+#[cold]
+fn scaled_entry_fallback<const SUBTRACT: bool>(
+    target: f64,
+    source: f64,
+    factor: f64,
+    wide_factor: Extended,
+) -> f64 {
+    #[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
+    {
+        let _ = wide_factor;
+        return if SUBTRACT {
+            crate::numerics::sub_mul_to_double(target, source, factor)
+        } else {
+            crate::numerics::add_mul_to_double(target, source, factor)
+        };
     }
-    store_double(if SUBTRACT {
-        wide_sub(load(target), product)
-    } else {
-        wide_add(load(target), product)
-    })
+    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+    {
+        let _ = factor;
+        let product = mul(load(source), wide_factor);
+        if target == 0. && product.is_finite() && !product.is_zero() {
+            // A nonzero PC64 product is unchanged by adding either sign of
+            // zero. Its final rounding still has to happen at the f64 store.
+            return store_double(if SUBTRACT { -product } else { product });
+        }
+        store_double(if SUBTRACT {
+            wide_sub(load(target), product)
+        } else {
+            wide_add(load(target), product)
+        })
+    }
 }
 
 #[cfg(test)]

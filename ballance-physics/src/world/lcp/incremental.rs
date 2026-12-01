@@ -58,9 +58,9 @@ impl ActiveSet {
         desired: &[f64],
         x: &mut [f64],
         residual: &mut [f64],
-        workspace: (&mut [f64], &mut [f64], &mut Vec<f64>, &mut Vec<f64>),
+        workspace: (&mut [f64], &mut [f64], &mut super::ElimScratch),
     ) -> Option<()> {
-        let (rhs, linear, elim_matrix, elim_rhs) = workspace;
+        let (rhs, linear, elim) = workspace;
         loop {
             // full_setup (0x100354e0) tries LU after a deterministic
             // permutation, then reorders by pressure before trying Gaussian.
@@ -87,8 +87,7 @@ impl ActiveSet {
                     desired,
                     &self.order[..self.active],
                     EPS,
-                    elim_matrix,
-                    elim_rhs,
+                    elim,
                 )?);
             }
             x.fill(0.);
@@ -138,9 +137,49 @@ impl ActiveSet {
         // the residual after FSUB (0x10034340–0x10034385). The subsequent
         // comparison of inactive residuals keeps its subtraction in x87.
         let epsilon = load(STABILITY_EPS);
+        let n = x.len();
         let x_all_finite = x.iter().all(|v| v.is_finite());
+        let scale_err = f64::from(n as u32 + 4) * f64::EPSILON;
         self.order.iter().enumerate().all(|(i, &id)| {
             let row = &matrix[id];
+            let d = desired[id];
+            if x_all_finite && d.is_finite() {
+                // Fast contiguous f64 pass: STABILITY_EPS (~1e-4) is ~10^10x larger
+                // than binary64 dot-product rounding error. Fall back to CertifiedDot
+                // / PC64 only when a row lands near STABILITY_EPS or is non-finite.
+                let mut sum = 0.0_f64;
+                let mut abs_sum = 0.0_f64;
+                for (&a, &v) in row[..n].iter().zip(x.iter()) {
+                    let p = a * v;
+                    sum += p;
+                    abs_sum += p.abs();
+                }
+                let stored = sum - d;
+                let err = (abs_sum + d.abs()) * scale_err + 1e-100;
+                if stored.is_finite() && err.is_finite() {
+                    if i < self.active {
+                        let mag = stored.abs();
+                        if mag + err < STABILITY_EPS {
+                            return true;
+                        }
+                        if mag - err > STABILITY_EPS {
+                            return false;
+                        }
+                    } else {
+                        let res = residual[id];
+                        if res.is_finite() {
+                            let diff = (stored - res).abs();
+                            let diff_err = err + (stored.abs() + res.abs()) * (4. * f64::EPSILON);
+                            if diff + diff_err < STABILITY_EPS {
+                                return true;
+                            }
+                            if diff - diff_err > STABILITY_EPS {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
             let mut dot = CertifiedDot::new();
             if let Some(cols) = matrix.nonzero_cols(id).filter(|_| x_all_finite) {
                 for &col in cols.iter().rev() {
@@ -151,12 +190,12 @@ impl ActiveSet {
                     dot.push(a, v);
                 }
             }
-            dot.add_scalar(-desired[id]);
+            dot.add_scalar(-d);
             let stored = dot.finish_double().unwrap_or_else(|| {
                 let response = row.iter().zip(x).rev().fold(load(0.), |sum, (&a, &v)| {
                     super::accumulate_product(sum, a, v)
                 });
-                store_double(response - load(desired[id]))
+                store_double(response - load(d))
             });
             if i < self.active {
                 return !(stored.abs() > STABILITY_EPS);
@@ -219,6 +258,8 @@ struct Basis {
     upper: Vec<f64>,
     stride: usize,
     size: usize,
+    l_nz: Vec<(usize, f64)>,
+    l_clean: Vec<bool>,
 }
 
 fn subtract_row(
@@ -240,15 +281,35 @@ fn subtract_row(
         (&hi[start..n], &mut lo[to * stride + start..to * stride + n])
     };
     for (&source, target) in source.iter().zip(target.iter_mut()) {
-        if source == 0.
-            && factor_finite
-            && target.is_finite()
-            && target.to_bits() != (-0.0_f64).to_bits()
-        {
+        if source == 0. && factor_finite && super::is_clean_f64(*target) {
             continue;
         }
-        *target = super::scaled_entry::<true>(*target, source, factor, factor_wide);
+        *target = if source != 0. && factor != 0. {
+            super::scaled_entry_nonzero::<true>(*target, source, factor, factor_wide)
+        } else {
+            super::scaled_entry::<true>(*target, source, factor, factor_wide)
+        };
     }
+}
+
+#[inline]
+fn subtract_row_sparse(
+    matrix: &mut [f64],
+    stride: usize,
+    to: usize,
+    nz: &[(usize, f64)],
+    factor: f64,
+    factor_wide: crate::numerics::Extended,
+) -> bool {
+    let dst = &mut matrix[to * stride..];
+    let mut clean = true;
+    for &(col, source) in nz {
+        let target = &mut dst[col];
+        let next = super::scaled_entry_nonzero::<true>(*target, source, factor, factor_wide);
+        clean &= super::is_clean_f64(next);
+        *target = next;
+    }
+    clean
 }
 
 fn swap_rows(matrix: &mut [f64], stride: usize, a: usize, b: usize, cols: usize) {
@@ -282,6 +343,8 @@ impl Basis {
     fn rebuild(&mut self, matrix: &super::FlatMatrix, active: &[usize]) -> bool {
         self.size = active.len();
         let stride = self.stride;
+        self.l_clean.clear();
+        self.l_clean.resize(self.size, true);
         for (i, &row) in active.iter().enumerate() {
             let src = &matrix[row];
             let l_row = &mut self.left[i * stride..i * stride + self.size];
@@ -303,14 +366,41 @@ impl Basis {
             if row != pivot {
                 swap_rows(&mut self.upper, stride, pivot, row, self.size);
                 swap_rows(&mut self.left, stride, pivot, row, self.size);
+                self.l_clean.swap(pivot, row);
             }
             if !self.normalize(pivot, false) {
                 return false;
             }
+            // `upper` is ~98% dense in contact islands, so update it directly;
+            // `left` starts as identity (~59% dense overall, <15% at early pivots),
+            // so track nonzero entries of `left[pivot]` once per pivot.
+            self.l_nz.clear();
+            let l_base = pivot * stride;
+            for col in 0..self.size {
+                let v = self.left[l_base + col];
+                if v != 0. {
+                    self.l_nz.push((col, v));
+                }
+            }
             for row in (pivot + 1..self.size).rev() {
                 let factor = self.upper[row * stride + pivot];
                 if factor != 0. {
-                    self.eliminate(pivot, row, factor);
+                    self.upper[row * stride + pivot] = 0.;
+                    subtract_row(&mut self.upper, stride, pivot, row, pivot + 1, self.size, factor);
+                    if factor.is_finite() && self.l_clean[row] {
+                        let factor_wide = load(factor);
+                        self.l_clean[row] = subtract_row_sparse(
+                            &mut self.left,
+                            stride,
+                            row,
+                            &self.l_nz,
+                            factor,
+                            factor_wide,
+                        );
+                    } else {
+                        self.l_clean[row] = false;
+                        subtract_row(&mut self.left, stride, pivot, row, 0, self.size, factor);
+                    }
                 }
             }
         }
@@ -328,16 +418,34 @@ impl Basis {
         if diagonal.abs() < LU_EPS {
             return false;
         }
+        let diag_finite = diagonal.is_finite();
+        let diag_neg = diagonal.is_sign_negative();
         let reciprocal = SplitExtended::new(load(1.) / load(diagonal));
         for value in &mut self.left[base..base + self.size] {
-            *value = reciprocal.mul_to_double(*value);
+            if *value == 0. && diag_finite {
+                *value = if value.is_sign_negative() != diag_neg {
+                    -0.0
+                } else {
+                    0.0
+                };
+            } else {
+                *value = reciprocal.mul_to_double(*value);
+            }
         }
         if left {
             self.left[base + row] = 1.;
         } else {
             self.upper[base + row] = 1.;
             for value in &mut self.upper[base + row + 1..base + self.size] {
-                *value = reciprocal.mul_to_double(*value);
+                if *value == 0. && diag_finite {
+                    *value = if value.is_sign_negative() != diag_neg {
+                        -0.0
+                    } else {
+                        0.0
+                    };
+                } else {
+                    *value = reciprocal.mul_to_double(*value);
+                }
             }
         }
         true
@@ -356,9 +464,10 @@ impl Basis {
         let index = active[row];
         let src_row = &matrix[index];
         let mut row_has_neg_zero = false;
+        let col_finite = active[..row].iter().all(|&j| matrix[j][index].is_finite());
         for (i, &other) in active[..row].iter().enumerate() {
             let l_i = &self.left[i * stride..i * stride + row];
-            self.upper[i * stride + row] = dot_reversed(l_i, |j| matrix[active[j]][index]);
+            self.upper[i * stride + row] = dot_reversed(l_i, col_finite, |j| matrix[active[j]][index]);
             let val = src_row[other];
             row_has_neg_zero |= val.to_bits() == (-0.0_f64).to_bits();
             self.upper[row * stride + i] = val;
@@ -429,8 +538,9 @@ impl Basis {
     }
 
     fn solve(&self, rhs: &[f64], result: &mut [f64]) {
+        let rhs_finite = rhs[..self.size].iter().all(|v| v.is_finite());
         for i in 0..self.size {
-            result[i] = dot_reversed(self.left_row(i), |j| rhs[j]);
+            result[i] = dot_reversed(self.left_row(i), rhs_finite, |j| rhs[j]);
         }
         for i in (0..self.size).rev() {
             let u_tail = &self.upper_row(i)[i + 1..self.size];
@@ -453,10 +563,18 @@ impl Basis {
     }
 }
 
-fn dot_reversed(row: &[f64], values: impl Fn(usize) -> f64) -> f64 {
+fn dot_reversed(row: &[f64], values_finite: bool, values: impl Fn(usize) -> f64) -> f64 {
     let mut dot = CertifiedDot::new();
-    for (i, &a) in row.iter().enumerate().rev() {
-        dot.push(a, values(i));
+    if values_finite {
+        for (i, &a) in row.iter().enumerate().rev() {
+            if a != 0. {
+                dot.push(a, values(i));
+            }
+        }
+    } else {
+        for (i, &a) in row.iter().enumerate().rev() {
+            dot.push(a, values(i));
+        }
     }
     dot.finish_double().unwrap_or_else(|| {
         store_double(row.iter().enumerate().rev().fold(load(0.), |sum, (i, &a)| {
@@ -473,8 +591,7 @@ pub(in crate::world) struct Scratch {
     residual: Vec<f64>,
     work: Vec<f64>,
     seen: Vec<bool>,
-    elim_matrix: Vec<f64>,
-    elim_rhs: Vec<f64>,
+    elim: super::ElimScratch,
 }
 
 pub(super) fn solve<'a>(
@@ -483,7 +600,7 @@ pub(super) fn solve<'a>(
     prior: &[usize],
     scratch: &'a mut Scratch,
 ) -> Option<&'a [f64]> {
-    let Scratch { set, basis, x, residual, work, seen, elim_matrix, elim_rhs } = scratch;
+    let Scratch { set, basis, x, residual, work, seen, elim } = scratch;
     let n = desired.len();
     seen.resize(n, false);
     seen.fill(false);
@@ -577,7 +694,7 @@ pub(super) fn solve<'a>(
                 desired,
                 x,
                 residual,
-                (rhs, linear, elim_matrix, elim_rhs),
+                (rhs, linear, elim),
             )?;
             zero_steps = 0;
             stability_countdown = STABILITY_INTERVAL;
@@ -615,8 +732,7 @@ pub(super) fn solve<'a>(
                     rhs,
                     &set.order[..set.active],
                     EPS,
-                    elim_matrix,
-                    elim_rhs,
+                    elim,
                 ) else {
                     restart_requested = true;
                     continue;
@@ -817,6 +933,7 @@ mod tests {
             upper: vec![1., 0., 0., 0., 1., 0., 0., 0., 1.],
             stride: 3,
             size: 3,
+            ..Default::default()
         };
         assert!(basis.remove(2));
         assert_eq!(basis.size, 2);

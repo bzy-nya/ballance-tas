@@ -1013,28 +1013,23 @@ fn accumulate_normal_matrix_entry_fast(
     let (t21, et1) = two_sum(t2, t1);
     let (t_s, et2) = two_sum(t21, t0);
     let t_err = et1 + et2;
-    let t_abs = t0.abs() + t1.abs() + t2.abs() + t21.abs() + t_s.abs();
+    let t_abs = t0.abs() + t1.abs() + t2.abs();
 
     let (r21, er1) = two_sum(r2, r1);
     let (mut r_s, er2) = two_sum(r21, r0);
     let mut r_err = er1 + er2;
-    let mut r_abs = r0.abs() + r1.abs() + r2.abs() + r21.abs() + r_s.abs();
+    let mut r_abs = r0.abs() + r1.abs() + r2.abs();
 
     if !t_abs.is_finite() || !r_abs.is_finite() {
         return None;
     }
     if spill_rotation {
-        if r_s == 0. && r_err == 0. {
-            r_abs = 0.;
-        } else {
-            r_s = certify_double_sum(r_s, r_err, r_abs * 2.0_f64.powi(-61))?;
-            r_err = 0.;
-            r_abs = 0.;
-        }
+        r_s = certify_double_sum(r_s, r_err, r_abs * 2.0_f64.powi(-59))?;
+        r_err = 0.;
+        r_abs = 0.;
     }
     let (mut term_s, e_tr) = two_sum(t_s, r_s);
     let mut term_err = e_tr + (t_err + r_err);
-    let term_abs = term_s.abs();
     if negate {
         term_s = -term_s;
         term_err = -term_err;
@@ -1048,7 +1043,7 @@ fn accumulate_normal_matrix_entry_fast(
         let (s, e_c) = two_sum(current, term_s);
         (s, e_c + term_err)
     };
-    let uncertainty = (t_abs + r_abs + term_abs + sum.abs()) * 2.0_f64.powi(-60);
+    let uncertainty = (t_abs + r_abs + term_s.abs() + sum.abs()) * 2.0_f64.powi(-58);
     certify_double_sum(sum, tail, uncertainty)
 }
 
@@ -2249,7 +2244,67 @@ pub(super) fn solve_normal_system(
     let matrix = &mut scratch.matrix;
     scratch.desired.resize(n, 0.);
     let desired = &mut scratch.desired[..];
-    for (row, (normal, cores, gap,_)) in infos.iter().enumerate() {
+    for (row, (normal, cores, gap, _)) in infos.iter().enumerate() {
+        let fast_closing = (|| -> Option<f64> {
+            let mut closing = 0.0_f64;
+            for (side, core) in cores.iter().enumerate() {
+                if core.fixed {
+                    continue;
+                }
+                let (ang_s, ang_e) = certified_dot_f32(core.angular, core.normal_cross);
+                let ang_abs = (f64::from(core.angular[0]) * f64::from(core.normal_cross[0])).abs()
+                    + (f64::from(core.angular[1]) * f64::from(core.normal_cross[1])).abs()
+                    + (f64::from(core.angular[2]) * f64::from(core.normal_cross[2])).abs();
+                let ang = if ang_s == 0. && ang_e == 0. {
+                    0.0
+                } else {
+                    certify_double_sum(ang_s, ang_e, ang_abs * 2.0_f64.powi(-59))?
+                };
+                let (vel_s, vel_e) = certified_dot_f32(core.velocity, *normal);
+                let vel_abs = (f64::from(core.velocity[0]) * f64::from(normal[0])).abs()
+                    + (f64::from(core.velocity[1]) * f64::from(normal[1])).abs()
+                    + (f64::from(core.velocity[2]) * f64::from(normal[2])).abs();
+                let (spd_s, e_va) = two_sum(vel_s, ang);
+                let spd_e = vel_e + e_va;
+                let (sum, tail) = if side == 0 {
+                    (spd_s, spd_e)
+                } else {
+                    let (s, e_c) = two_sum(closing, -spd_s);
+                    (s, e_c - spd_e)
+                };
+                let unc = (vel_abs + ang.abs() + spd_s.abs() + sum.abs()) * 2.0_f64.powi(-58);
+                closing = if sum == 0. && tail == 0. && vel_abs == 0. && ang == 0. {
+                    0.0
+                } else {
+                    certify_double_sum(sum, tail, unc)?
+                };
+            }
+            let off_val = f64::from(0.02_f32) - f64::from(*gap);
+            if !off_val.is_finite() {
+                return None;
+            }
+            let (off_s, off_e) = two_sum(f64::from(0.02_f32), -f64::from(*gap));
+            let (term_s, term_e, term_abs) = if off_val < -1e-12 {
+                let p = off_s * f64::from(20.0_f32);
+                if !exact_mul_ok(off_s, f64::from(20.0_f32), p) {
+                    return None;
+                }
+                let ep = off_s.mul_add(f64::from(20.0_f32), -p) + off_e * f64::from(20.0_f32);
+                (p, ep, p.abs())
+            } else if off_val > 1e-12 {
+                (off_s, off_e, off_s.abs())
+            } else {
+                return None;
+            };
+            let (sum, e_s) = two_sum(closing, term_s);
+            let tail = e_s + term_e;
+            let unc = (closing.abs() + term_abs + sum.abs()) * 2.0_f64.powi(-58);
+            certify_double_sum(sum, tail, unc)
+        })();
+        if let Some(val) = fast_closing {
+            desired[row] = val;
+            continue;
+        }
         let mut closing = 0.;
         for (side, core) in cores.iter().enumerate() {
             if core.fixed {
