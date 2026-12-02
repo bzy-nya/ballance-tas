@@ -33,7 +33,10 @@ fn run(args: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
         } else {
             (
                 args,
+                #[cfg(feature = "virtools")]
                 GameplayRuntime::Virtools,
+                #[cfg(not(feature = "virtools"))]
+                GameplayRuntime::Rules,
                 PlayMinionMode::Original,
                 ExtraRewardMode::Simulate,
             )

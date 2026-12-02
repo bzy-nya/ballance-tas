@@ -1,12 +1,12 @@
 [package]
 name = "ballance-core"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 description = "Resource-driven Ballance simulation shared by GUIs, TAS tools and optimizers"
-publish = false
+publish.workspace = true
 
 [features]
-default = ["virtools"]
+default = ["ballance-runtime"]
 virtools = ["dep:virtools-runtime"]
 ballance-runtime = ["dep:ballance-runtime", "dep:serde_json"]
 runtime-profile = ["ballance-runtime?/runtime-profile", "virtools-runtime?/runtime-profile"]
@@ -15,56 +15,35 @@ physics-trace = ["ballance-physics/physics-trace"]
 x87-native = ["ballance-physics/x87-native"]
 
 [dependencies]
-ballance-physics = { path = "../ballance-physics" }
-ballance-host = { path = "host" }
-ballance-runtime = { path = "../ballance-runtime", optional = true }
-virtools-runtime = { path = "../virtools-runtime", optional = true }
-rayon = "1.12.0"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0", features = ["float_roundtrip"], optional = true }
-sha2 = "0.10"
+ballance-physics.workspace = true
+ballance-host.workspace = true
+ballance-runtime = { workspace = true, optional = true }
+virtools-runtime = { workspace = true, optional = true }
+rayon.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, optional = true }
+sha2.workspace = true
+flate2.workspace = true
 
-flate2 = "1.1"
-
-[[example]]
-name = "runtime_probe"
-required-features = ["virtools"]
-
-[[example]]
-name = "animation_inspect"
-required-features = ["virtools"]
-
-[[example]]
-name = "graph_inspect"
-required-features = ["virtools"]
-
-[[example]]
-name = "nmo_inspect"
+[[test]]
+name = "context"
 required-features = ["virtools"]
 
 [[test]]
 name = "level01"
 required-features = ["virtools"]
 
-[[example]]
-name = "scene_inspect"
-required-features = ["virtools"]
-
-[[example]]
-name = "node_census"
-required-features = ["virtools"]
-
 [[test]]
 name = "level_runtime"
 required-features = ["virtools"]
 
-[[example]]
-name = "native_pack_benchmark"
-required-features = ["ballance-runtime"]
+[[test]]
+name = "resources"
+required-features = ["virtools"]
 
 [[test]]
 name = "simulation"
 required-features = ["virtools"]
 
 [dev-dependencies]
-serde_json = { version = "1.0", features = ["float_roundtrip"] }
+serde_json.workspace = true

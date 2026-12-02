@@ -1,18 +1,18 @@
 [package]
 name = "ballance-transfer"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 description = "Offline conversion from Virtools assets to Ballance runtime scenes"
-publish = false
+publish.workspace = true
 
 [[bin]]
 name = "transfer"
 path = "src/main.rs"
 
 [dependencies]
-ballance-host = { path = "../../ballance-core/host" }
-ballance-core = { path = "../../ballance-core", features = ["ballance-runtime"] }
-ballance-runtime = { path = "../../ballance-runtime" }
-virtools-runtime = { path = "../../virtools-runtime" }
-flate2 = "1.1"
-serde_json = "1.0"
+ballance-host.workspace = true
+ballance-core = { workspace = true, features = ["virtools", "ballance-runtime"] }
+ballance-runtime.workspace = true
+virtools-runtime.workspace = true
+flate2.workspace = true
+serde_json.workspace = true

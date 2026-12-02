@@ -360,7 +360,7 @@ impl Workspace {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "virtools"))]
 fn test_gui() -> Gui {
     let pack = ballance_core::resources::ResourcePack::decode([(
         "test.nmo".into(),
@@ -383,7 +383,7 @@ fn test_gui() -> Gui {
     g
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "virtools"))]
 fn wait_for_replay(g: &mut Gui) {
     use std::time::{Duration, Instant};
 
@@ -400,7 +400,7 @@ fn wait_for_replay(g: &mut Gui) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "virtools"))]
 mod tests {
     use super::*;
     #[test]

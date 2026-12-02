@@ -2,30 +2,28 @@
 members = ["ballance-core", "ballance-core/host", "ballance-physics", "ballance-runtime", "ballance-client", "virtools-runtime", "ballance-tas", "ballance-player", "tools/transfer"]
 resolver = "3"
 
-# Keep interactive builds responsive while retaining debug information.
-[profile.dev.package.ballance-core]
-opt-level = 2
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
 
-[profile.dev.package.ballance-host]
-opt-level = 2
+[workspace.dependencies]
+ballance-client = { path = "ballance-client", default-features = false }
+ballance-core = { path = "ballance-core", default-features = false }
+ballance-host = { path = "ballance-core/host" }
+ballance-physics = { path = "ballance-physics" }
+ballance-runtime = { path = "ballance-runtime" }
+virtools-runtime = { path = "virtools-runtime" }
 
-[profile.dev.package.ballance-physics]
-opt-level = 2
-
-[profile.dev.package.ballance-runtime]
-opt-level = 2
-
-[profile.dev.package.virtools-runtime]
-opt-level = 2
-
-[profile.dev.package.rustc_apfloat]
-opt-level = 2
-
-[profile.dev.package.sha2]
-opt-level = 2
-
-[profile.dev.package.miniz_oxide]
-opt-level = 2
+flate2 = "1.1"
+libm = "=0.2.16"
+rayon = "1.12.0"
+rfd = "0.16"
+rustc_apfloat = "0.2.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+sha2 = "0.10"
+tempfile = "3"
 
 # Optimize collision queries and solver kernels together in release builds.
 [profile.release]
@@ -49,18 +47,6 @@ inherits = "release"
 lto = false
 codegen-units = 16
 incremental = true
-
-[profile.fast.package.ballance-physics]
-codegen-units = 16
-
-[profile.fast.package.ballance-core]
-codegen-units = 16
-
-[profile.fast.package.ballance-host]
-codegen-units = 16
-
-[profile.fast.package.ballance-runtime]
-codegen-units = 16
 
 # Maximum-throughput profile for TAS search workers and benchmarks.
 # Pair with `RUSTFLAGS="-C target-cpu=native"` or `tools/build_pgo.sh`.

@@ -6,7 +6,7 @@ mod desktop;
 #[cfg(all(test, feature = "virtools"))]
 mod game_flow_tests;
 mod gameplay;
-#[cfg(feature = "ballance-runtime")]
+#[cfg(all(feature = "ballance-runtime", any(not(feature = "virtools"), test)))]
 mod menu;
 mod player_language;
 mod player_menu;
@@ -14,10 +14,10 @@ mod player_settings;
 mod ui;
 
 fn main() {
-    let runtime = if cfg!(feature = "ballance-runtime") {
-        GameplayRuntime::Rules
-    } else {
+    let runtime = if cfg!(feature = "virtools") {
         GameplayRuntime::Virtools
+    } else {
+        GameplayRuntime::Rules
     };
     let mut options = Options {
         profile: std::env::var_os("BALLANCE_PLAYER_FRAME_PROFILE").map(PathBuf::from),
@@ -29,10 +29,10 @@ fn main() {
         ..Options::default()
     };
     let installation = |assets: &PathBuf| {
-        if cfg!(feature = "ballance-runtime") {
-            assets.join("player/Menu.scene.json.gz").is_file()
-        } else {
+        if cfg!(feature = "virtools") {
             assets.join("base.cmo").is_file()
+        } else {
+            assets.join("player/Menu.scene.json.gz").is_file()
         }
     };
     if let Some(installation) = std::env::current_exe()
@@ -46,11 +46,11 @@ fn main() {
     {
         options.assets = installation;
     }
-    #[cfg(feature = "ballance-runtime")]
+    #[cfg(all(feature = "ballance-runtime", not(feature = "virtools")))]
     {
         let menu = menu::Menu::new(&options.assets);
         desktop::run(options, runtime, Some(Box::new(menu)));
     }
-    #[cfg(not(feature = "ballance-runtime"))]
+    #[cfg(feature = "virtools")]
     desktop::run(options, runtime, None);
 }

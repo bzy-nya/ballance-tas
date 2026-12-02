@@ -1,17 +1,17 @@
 [package]
 name = "ballance-host"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 description = "Scene data and host services shared by Ballance runtime backends"
-publish = false
+publish.workspace = true
 
 [features]
 runtime-profile = []
 
 [dependencies]
-rustc_apfloat = "0.2.3"
-serde = { version = "1.0", features = ["derive", "rc"] }
-sha2 = "0.10"
+rustc_apfloat.workspace = true
+serde = { workspace = true, features = ["rc"] }
+sha2.workspace = true
 
 [dev-dependencies]
-serde_json = "1.0"
+serde_json.workspace = true

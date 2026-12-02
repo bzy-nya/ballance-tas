@@ -328,9 +328,12 @@ fn repeated_gui_label_preserves_the_last_consumed_input() {
 }
 
 #[test]
+#[ignore = "requires local/research/physics-rt/physics-rt-map.json"]
 fn decoded_fields_match_the_pinned_mapping_catalog() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../local/research/physics-rt/physics-rt-map.json");
     let catalog: serde_json::Value =
-        serde_json::from_str(include_str!("../../tests/fixtures/physics-rt-map.json")).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(catalog["binary"]["sha256"], super::RETAIL_SHA256);
     let core = catalog["structures"]
         .as_array()

@@ -1,7 +1,9 @@
 pub use ballance_core::resources::player_hotfix::skip_opening;
 use ballance_core::{Result, resources::ResourcePack};
+#[cfg(feature = "virtools")]
 use virtools_runtime::query::Query;
 
+#[cfg(feature = "virtools")]
 pub(crate) fn bypass_screen_mode_test(pack: &mut ResourcePack) -> Result<()> {
     // Player 0.3.3 (0x407d50–0x408035) removes Delayer -> Change
     // ScreenMode and redirects both Time Settings outputs to its target.
@@ -63,4 +65,11 @@ pub(crate) fn bypass_screen_mode_test(pack: &mut ResourcePack) -> Result<()> {
             Ok(())
         },
     )
+}
+
+#[cfg(not(feature = "virtools"))]
+pub(crate) fn bypass_screen_mode_test(_pack: &mut ResourcePack) -> Result<()> {
+    Err(ballance_core::Error(
+        "Env_A screen mode hotfix requires the ballance-tas/virtools feature".into(),
+    ))
 }

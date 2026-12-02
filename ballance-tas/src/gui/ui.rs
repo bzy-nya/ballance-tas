@@ -306,7 +306,7 @@ pub(super) fn draw_studio_panels(
         });
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "virtools"))]
 mod tests {
     use super::*;
     use crate::tas::Button;

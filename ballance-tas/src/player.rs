@@ -81,7 +81,10 @@ impl Player {
             generation: 0,
             #[cfg(all(feature = "gui", test))]
             skip_test_startup: false,
+            #[cfg(feature = "virtools")]
             gameplay_runtime: GameplayRuntime::Virtools,
+            #[cfg(not(feature = "virtools"))]
+            gameplay_runtime: GameplayRuntime::Rules,
             replay_pack: None,
             simulation: None,
             movie: None,
@@ -374,7 +377,11 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
         let movie =
             Recording::decode(include_bytes!("../../fixtures/tas/SR01_e51759cef1e6.tas")).unwrap();
-        for runtime in [GameplayRuntime::Virtools, GameplayRuntime::Rules] {
+        #[cfg(feature = "virtools")]
+        let runtimes = [GameplayRuntime::Virtools, GameplayRuntime::Rules];
+        #[cfg(not(feature = "virtools"))]
+        let runtimes = [GameplayRuntime::Rules];
+        for runtime in runtimes {
             let (pack, config) =
                 crate::environment::load_for_runtime(&root, b"..", 1, runtime).unwrap();
             let mut player = Player::new(pack, config)

@@ -248,7 +248,10 @@ pub fn split_gameplay_runtime(
     use ballance_core::runtime::GameplayRuntime;
     match args.split_last() {
         Some((flag, rest)) if flag == "--ballance-runtime" => (rest, GameplayRuntime::Rules),
+        #[cfg(feature = "virtools")]
         _ => (args, GameplayRuntime::Virtools),
+        #[cfg(not(feature = "virtools"))]
+        _ => (args, GameplayRuntime::Rules),
     }
 }
 

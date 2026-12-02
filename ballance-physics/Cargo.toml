@@ -1,9 +1,9 @@
 [package]
 name = "ballance-physics"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 description = "Rigid-body simulation and external solver interface for Ballance"
-publish = false
+publish.workspace = true
 
 [features]
 default = ["x87-native"]
@@ -12,11 +12,11 @@ physics-trace = []
 x87-native = []
 
 [dependencies]
-libm = "=0.2.16"
-rayon = "1.12.0"
-rustc_apfloat = "0.2.3"
-serde = { version = "1.0", features = ["derive"] }
-sha2 = "0.10"
+libm.workspace = true
+rayon.workspace = true
+rustc_apfloat.workspace = true
+serde.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
-serde_json = { version = "1.0", features = ["float_roundtrip"] }
+serde_json.workspace = true

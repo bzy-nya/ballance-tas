@@ -155,7 +155,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let mut first_active = None;
     let mut last = None;
     #[cfg(feature = "runtime-profile")]
-    virtools_runtime::profiling::start();
+    ballance_host::profiling::start();
     for (frame, input) in movie
         .inputs(KeyBindings::default(), semantics)
         .take(limit)
@@ -239,7 +239,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     trace.flush()?;
     let host_ms = start.elapsed().as_secs_f64() * 1000.0;
     #[cfg(feature = "runtime-profile")]
-    let runtime_profile = virtools_runtime::profiling::finish();
+    let runtime_profile = ballance_host::profiling::finish();
     let success = finished || (!until_finish && checkpoint);
     let report = serde_json::json!({"success":success,"until_finish":until_finish,"checkpoint":checkpoint,"finished":finished,"game_over":game_over,
         "level":level,"tas":args[1],"keyboard":format!("{semantics:?}"),"startup_frames":startup_frames,"startup_ms":startup_ms,

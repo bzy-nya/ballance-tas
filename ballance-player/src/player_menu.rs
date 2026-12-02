@@ -19,7 +19,10 @@ pub trait PlayerMenu {
     fn reopen(&mut self);
 }
 
-#[cfg_attr(not(feature = "ballance-runtime"), allow(dead_code))]
+#[cfg_attr(
+    any(not(feature = "ballance-runtime"), feature = "virtools"),
+    allow(dead_code)
+)]
 pub enum PlayerMenuClick {
     Forward,
     Consume,
