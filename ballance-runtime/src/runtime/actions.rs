@@ -199,6 +199,11 @@ impl<'host, R: Host> ActionHost<'host, R> {
             scene: self.scene,
             parameters: self.parameters,
         })?;
+        {
+            let scene = self.scene.borrow();
+            self.progress.sync_bindings(&scene, self.parameters);
+            self.settings.sync_bindings(&scene, self.parameters);
+        }
         for (id, reset) in start {
             self.request(id, true, reset, false)?;
         }

@@ -60,6 +60,8 @@ pub fn run(options: Options) {
 struct Workspace {
     startup_movie: Option<PathBuf>,
     initial_level: Option<u8>,
+    loaded_level: Option<u8>,
+    pending_reload_movie: Option<(Recording, Option<PathBuf>)>,
     autoplay: bool,
     gameplay_runtime: GameplayRuntime,
     screenshot_frame: Option<usize>,
@@ -83,7 +85,14 @@ enum Action {
 
 impl Frontend<Recording> for Workspace {
     fn start(&mut self, g: &mut Gui) {
-        self.load_assets(g);
+        if self.initial_level.is_none()
+            && let Some(path) = self.startup_movie.as_deref()
+            && let Some(level) = self.catalog_level_for_path(path)
+        {
+            self.initial_level = Some(level);
+        }
+        let level = self.initial_level.unwrap_or(1);
+        self.load_assets_for_level(g, level);
     }
 
     fn assets_loaded(&mut self, g: &mut Gui, assets: LoadedAssets) -> Result<()> {
@@ -94,14 +103,19 @@ impl Frontend<Recording> for Workspace {
             let player = Player::new(pack, config).with_gameplay_runtime(runtime);
             replay::run(player, channel);
         }))?;
-        g.install_assets(assets, self.initial_level.unwrap_or(1));
-        if let Some(path) = self.startup_movie.clone() {
+        let level = self.loaded_level.or(self.initial_level).unwrap_or(1);
+        g.install_assets(assets, level);
+        if let Some((movie, path)) = self.pending_reload_movie.take() {
+            self.install_opened_movie(g, movie, path, Some(level))?;
+            return Ok(());
+        }
+        if let Some(path) = self.startup_movie.take() {
             self.open_movie(g, path)?;
         }
         if self.autoplay && g.player.as_ref().is_some_and(|p| p.movie.is_some()) {
             g.playback(PlaybackAction::Start)?;
         }
-        if let Some(frame) = self.screenshot_frame {
+        if let Some(frame) = self.screenshot_frame.take() {
             g.playback(PlaybackAction::Seek(frame))?;
         }
         Ok(())
@@ -137,13 +151,35 @@ impl Frontend<Recording> for Workspace {
 }
 
 impl Workspace {
-    fn load_assets(&self, g: &mut Gui) {
+    fn load_assets_for_level(&mut self, g: &mut Gui, level: u8) {
+        self.loaded_level = Some(level);
         let root = g.options.assets.clone();
-        let level = self.initial_level.unwrap_or(1);
         let runtime = self.gameplay_runtime;
         g.load_assets_with(false, move || {
             crate::environment::load_for_runtime(&root, b"..", level, runtime)
         });
+    }
+
+    fn needs_level_pack_reload(&self, target_level: u8) -> bool {
+        self.gameplay_runtime == GameplayRuntime::Rules
+            && self
+                .loaded_level
+                .is_some_and(|loaded| loaded != target_level)
+    }
+
+    fn catalog_level_for_path(&self, path: &Path) -> Option<u8> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        let limit = crate::tas::MAX_RECORD_BYTES + 65_536;
+        let file = std::fs::File::open(path).ok()?;
+        let mut bytes = Vec::new();
+        file.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() > limit {
+            return None;
+        }
+        self.catalog
+            .get(&format!("{:x}", Sha256::digest(&bytes)))
+            .copied()
     }
 
     fn shortcut(&mut self, g: &mut Gui, keys: &ButtonInput<KeyCode>) -> Result<()> {
@@ -170,8 +206,17 @@ impl Workspace {
         if !matches!(action, PlaybackAction::Pause | PlaybackAction::Home) {
             self.apply_frame_draft(g)?;
         }
-        if matches!(action, PlaybackAction::Level(_)) {
+        if let PlaybackAction::Level(level) = action {
             self.timeline = Default::default();
+            if self.needs_level_pack_reload(level) {
+                self.pending_reload_movie = g
+                    .player
+                    .as_ref()
+                    .and_then(|p| p.movie.clone())
+                    .map(|movie| (movie, g.movie_path.clone()));
+                self.load_assets_for_level(g, level);
+                return Ok(());
+            }
         }
         if matches!(action, PlaybackAction::Step)
             && let Some(target) = g.player.as_ref().and_then(|p| p.seek_target)
@@ -189,11 +234,20 @@ impl Workspace {
                     .pick_folder()
                     && self.confirm_movie_change(g)?
                 {
+                    let level = g
+                        .player
+                        .as_ref()
+                        .map(|p| p.level)
+                        .or(self.loaded_level)
+                        .or(self.initial_level)
+                        .unwrap_or(1);
                     g.options.assets = path;
                     g.movie_path = None;
+                    self.pending_reload_movie = None;
+                    self.startup_movie = None;
                     self.editor = editor::Editor::default();
                     self.timeline = Default::default();
-                    self.load_assets(g);
+                    self.load_assets_for_level(g, level);
                 }
             }
             Action::Movie => {
@@ -278,8 +332,25 @@ impl Workspace {
             .catalog
             .get(&format!("{:x}", Sha256::digest(&bytes)))
             .copied();
+        if let Some(target_level) = level
+            && self.needs_level_pack_reload(target_level)
+        {
+            self.pending_reload_movie = Some((movie, Some(path)));
+            self.load_assets_for_level(g, target_level);
+            return Ok(());
+        }
+        self.install_opened_movie(g, movie, Some(path), level)
+    }
+
+    fn install_opened_movie(
+        &mut self,
+        g: &mut Gui,
+        movie: Recording,
+        path: Option<PathBuf>,
+        level: Option<u8>,
+    ) -> Result<()> {
         g.open_recording(movie, level)?;
-        g.movie_path = Some(path);
+        g.movie_path = path;
         let opened = self.editor.open;
         self.editor = editor::Editor::default();
         self.editor.open = opened;

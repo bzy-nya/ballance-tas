@@ -219,9 +219,18 @@ impl ScorePage {
                 .map(|v| v.as_int())
                 .transpose()
         };
-        let set = |s: &mut SceneContext, id: Option<u32>, col, value: i32| -> Result<()> {
-            if let Some(table) = id.and_then(|n| s.tables.get_mut(&n)) {
-                table.set_cell(0, col, &Value::integer(value), ctx.parameters)?;
+        let set = |s: &mut SceneContext,
+                   progress: &mut crate::LevelProgress,
+                   id: Option<u32>,
+                   col,
+                   value: i32|
+         -> Result<()> {
+            if let Some(n) = id
+                && let Some(table) = s.tables.get_mut(&n)
+            {
+                let v = Value::integer(value);
+                table.set_cell(0, col, &v, ctx.parameters)?;
+                progress.on_table_write(n, 0, col, &v);
             }
             Ok(())
         };
@@ -309,7 +318,7 @@ impl ScorePage {
             for (i, v) in self.final_parts.into_iter().enumerate() {
                 self.number(d, i, v, p)?;
             }
-            set(&mut s, energy, 0, 0)?;
+            set(&mut s, game.progress, energy, 0, 0)?;
             self.remaining_time = 0;
             self.cleanup = LifeCleanup::Start;
             self.stage = Stage::Wait(0.);
@@ -356,7 +365,7 @@ impl ScorePage {
         }
         if let Stage::FadeOut(t) = self.stage {
             self.stage = if d.fade(true, t + dt, &mut s, game.key, p)? {
-                set(&mut s, level, 5, self.shown[3])?;
+                set(&mut s, game.progress, level, 5, self.shown[3])?;
                 Stage::Close
             } else {
                 Stage::FadeOut(t + dt)

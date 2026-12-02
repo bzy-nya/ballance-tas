@@ -618,6 +618,7 @@ impl SimulationHooks for BmlCompatibility {
         Ok(())
     }
     fn before_scripts(&mut self, frame: FrameContext<'_>) -> Result<()> {
+        self.events.clear();
         if self.startup.is_tas_startup()
             && !self.font_atlas_registered
             && self.level_owner.is_some()
