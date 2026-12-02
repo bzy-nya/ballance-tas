@@ -72,9 +72,28 @@ pub(super) fn draw<R: ReplaySource>(
     if !cache.style_initialized {
         ctx.set_visuals(egui::Visuals::dark());
         let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
-        style.visuals.panel_fill = egui::Color32::from_rgb(19, 25, 34);
+        style.visuals.panel_fill = egui::Color32::from_rgb(17, 23, 32);
+        style.visuals.window_fill = egui::Color32::from_rgb(20, 27, 38);
+        style.visuals.extreme_bg_color = egui::Color32::from_rgb(12, 17, 24);
+        style.visuals.faint_bg_color = egui::Color32::from_rgb(24, 32, 44);
         style.visuals.selection.bg_fill = egui::Color32::from_rgb(24, 96, 96);
-        style.spacing.item_spacing = egui::vec2(8., 8.);
+        style.visuals.selection.stroke =
+            egui::Stroke::new(1., egui::Color32::from_rgb(129, 229, 205));
+        style.visuals.widgets.noninteractive.bg_stroke =
+            egui::Stroke::new(1., egui::Color32::from_rgb(36, 47, 61));
+        style.visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(29, 39, 52);
+        style.visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(29, 39, 52);
+        style.visuals.widgets.inactive.bg_stroke =
+            egui::Stroke::new(1., egui::Color32::from_rgb(48, 62, 79));
+        style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(40, 54, 72);
+        style.visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(40, 54, 72);
+        style.visuals.widgets.hovered.bg_stroke =
+            egui::Stroke::new(1., egui::Color32::from_rgb(90, 126, 146));
+        style.visuals.widgets.active.bg_fill = egui::Color32::from_rgb(30, 82, 86);
+        style.visuals.widgets.active.bg_stroke =
+            egui::Stroke::new(1., egui::Color32::from_rgb(129, 229, 205));
+        style.spacing.item_spacing = egui::vec2(8., 7.);
+        style.spacing.button_padding = egui::vec2(8., 4.);
         ctx.set_style_of(egui::Theme::Dark, style);
         cache.style_initialized = true;
     }
@@ -119,21 +138,25 @@ pub(super) fn draw<R: ReplaySource>(
         );
         if !g.fit_guest_viewport {
             let painter = root.painter().with_clip_rect(g.viewport);
-            let position = g.viewport.min + egui::vec2(8., 8.);
             let label = g.frame_rates.label();
-            painter.text(
-                position + egui::vec2(1., 1.),
-                egui::Align2::LEFT_TOP,
-                &label,
-                egui::FontId::monospace(16.),
-                egui::Color32::BLACK,
-            );
-            painter.text(
-                position,
-                egui::Align2::LEFT_TOP,
+            let galley = painter.layout_no_wrap(
                 label,
-                egui::FontId::monospace(16.),
-                egui::Color32::WHITE,
+                egui::FontId::monospace(13.),
+                egui::Color32::from_rgb(225, 234, 242),
+            );
+            let origin = g.viewport.min + egui::vec2(10., 10.);
+            let pill = egui::Rect::from_min_size(origin, galley.size() + egui::vec2(14., 8.));
+            painter.rect(
+                pill,
+                5.,
+                egui::Color32::from_rgba_unmultiplied(13, 18, 26, 185),
+                egui::Stroke::new(1., egui::Color32::from_rgba_unmultiplied(70, 90, 112, 130)),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(
+                origin + egui::vec2(7., 4.),
+                galley,
+                egui::Color32::from_rgb(225, 234, 242),
             );
         }
     }
@@ -154,6 +177,8 @@ pub(super) fn draw<R: ReplaySource>(
         frontend.0.draw_viewport(&mut root, &mut g);
     }
     g.keyboard_captured = ctx.egui_wants_keyboard_input();
+    g.pointer_captured = ctx.egui_wants_pointer_input();
+    g.pointer_dragging_ui = ctx.egui_is_using_pointer();
     Ok(())
 }
 

@@ -3,7 +3,7 @@ use ballance_core::{Result, SimulationConfig, resources::ResourcePack, runtime::
 use ballance_host::scene::system::{DisplayDriver, DisplayMode};
 use std::path::Path;
 
-pub use ballance_core::resources::{load, load_for_runtime};
+pub use ballance_core::resources::{load, load_custom_level_for_runtime, load_for_runtime};
 
 /// Restore the startup inputs of the original Env_A Player.
 pub fn apply_reference_environment(

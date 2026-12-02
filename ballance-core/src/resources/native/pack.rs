@@ -306,10 +306,19 @@ fn common(directory: &Path, key: [u8; 32]) -> Result<Arc<Catalog>> {
 
 pub(super) fn load(runtime: &Path, level: u8) -> Result<ResourcePack> {
     let path = runtime.join(filename(level));
-    let bytes = fs::read(&path).map_err(|error| Error(format!("{}: {error}", path.display())))?;
+    let (pack, loaded_level) = load_file(runtime, &path)?;
+    if loaded_level != level {
+        return Err(Error("invalid native map pack".into()));
+    }
+    Ok(pack)
+}
+
+pub(super) fn load_file(runtime: &Path, path: &Path) -> Result<(ResourcePack, u8)> {
+    let bytes = fs::read(path).map_err(|error| Error(format!("{}: {error}", path.display())))?;
     let (directory, surfaces) =
         decode(&bytes).map_err(|error| Error(format!("{}: {error}", path.display())))?;
-    if directory.level != level
+    let level = directory.level;
+    if !(1..=13).contains(&level)
         || directory.scenes.len() != 1
         || !directory.scenes[0]
             .namespace
@@ -321,20 +330,27 @@ pub(super) fn load(runtime: &Path, level: u8) -> Result<ResourcePack> {
         .shared
         .ok_or_else(|| Error("missing shared catalog digest".into()))?;
     validate_map(&directory.scenes[0])?;
-    let common = common(runtime, key)?;
+    let shared_dir = path
+        .parent()
+        .filter(|dir| dir.join(SHARED_FILENAME).is_file())
+        .unwrap_or(runtime);
+    let common = common(shared_dir, key)?;
     let map = directory.scenes;
     let mut resources = (*common).clone();
     resources.extend(bind_entries(map)?);
-    Ok(ResourcePack {
-        resources,
-        native_sha256: Some(format!("{:x}", Sha256::digest(&bytes))),
-        native_preparations: 0,
-        inertia_cache: Arc::new(
-            InertiaCache::from_image(directory.inertia).map_err(physics_error)?,
-        ),
-        surface_cache: SurfaceCache::load(surfaces)?,
-        _shared_catalog: Some(common),
-    })
+    Ok((
+        ResourcePack {
+            resources,
+            native_sha256: Some(format!("{:x}", Sha256::digest(&bytes))),
+            native_preparations: 0,
+            inertia_cache: Arc::new(
+                InertiaCache::from_image(directory.inertia).map_err(physics_error)?,
+            ),
+            surface_cache: SurfaceCache::load(surfaces)?,
+            _shared_catalog: Some(common),
+        },
+        level,
+    ))
 }
 
 #[cfg(test)]

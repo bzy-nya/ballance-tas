@@ -80,6 +80,12 @@ impl ResourcePack {
         pack::load(&root.join("runtime"), number)
     }
 
+    /// Load a custom native `.pack` map bundle, resolving `shared.pack` from either
+    /// the bundle's directory or `<root>/runtime`. Returns `(pack, level_slot)`.
+    pub fn load_native_pack_file(root: &Path, pack_path: &Path) -> Result<(Self, u8)> {
+        pack::load_file(&root.join("runtime"), pack_path)
+    }
+
     /// Standalone desktop menu resources, without a game level.
     pub fn load_menu_assets(root: &Path) -> Result<Self> {
         let path = root.join("player/Menu.scene.json.gz");

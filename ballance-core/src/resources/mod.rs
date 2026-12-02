@@ -74,6 +74,103 @@ pub fn load_for_runtime(
     }
 }
 
+/// Load a user-selected custom level file (`.pack` in native runtime, or `.nmo` in Virtools runtime).
+/// Returns the prepared pack, simulation config, and the level slot (`1..=13`) it occupies.
+pub fn load_custom_level_for_runtime(
+    root: &Path,
+    guest_directory: &[u8],
+    level_path: &Path,
+    runtime: GameplayRuntime,
+) -> Result<(ResourcePack, SimulationConfig, u8)> {
+    let ext = level_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("pack") => {
+            #[cfg(not(feature = "ballance-runtime"))]
+            {
+                let _ = (root, guest_directory, runtime);
+                Err(Error(
+                    "native .pack levels require the ballance-runtime feature".into(),
+                ))
+            }
+            #[cfg(feature = "ballance-runtime")]
+            {
+                let (pack, system) = rayon::join(
+                    || ResourcePack::load_native_pack_file(root, level_path),
+                    || ResourcePack::guest_system(root, guest_directory),
+                );
+                let (pack, slot) = pack?;
+                Ok((
+                    pack,
+                    SimulationConfig {
+                        system: system?,
+                        ..Default::default()
+                    },
+                    slot,
+                ))
+            }
+        }
+        Some("nmo") => {
+            if runtime == GameplayRuntime::Rules {
+                return Err(Error(
+                    "Native runtime loads .pack level bundles (convert .nmo with ballance-transfer, or build with --features virtools)"
+                        .into(),
+                ));
+            }
+            #[cfg(not(feature = "virtools"))]
+            {
+                let _ = (root, guest_directory);
+                Err(Error(
+                    "original .nmo levels require the virtools feature".into(),
+                ))
+            }
+            #[cfg(feature = "virtools")]
+            {
+                let (mut pack, config) = load(root, guest_directory)?;
+                let slot = level_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| {
+                        let lower = s.to_ascii_lowercase();
+                        lower.strip_prefix("level_")?.parse::<u8>().ok()
+                    })
+                    .filter(|n| (1..=13).contains(n))
+                    .unwrap_or(1);
+                let bytes = std::fs::read(level_path)
+                    .map_err(|e| Error(format!("{}: {e}", level_path.display())))?;
+                let sha256 = format!("{:x}", Sha256::digest(&bytes));
+                let scene = Arc::new(
+                    virtools_runtime::assets::scene::decode(&bytes)
+                        .map_err(|error| Error(format!("{}: {error}", level_path.display())))?,
+                );
+                let namespace = format!("Level_{slot:02}");
+                let key = namespace.to_ascii_lowercase();
+                let path = pack
+                    .resources
+                    .get(&key)
+                    .map(|existing| existing.path.clone())
+                    .unwrap_or_else(|| format!("3D Entities/Level/{namespace}.NMO"));
+                pack.resources.insert(
+                    key,
+                    Resource {
+                        namespace,
+                        path,
+                        sha256,
+                        backend: ResourceBackend::Original(scene),
+                        preparations: Vec::new(),
+                    },
+                );
+                Ok((pack, config, slot))
+            }
+        }
+        _ => Err(Error(
+            "Unsupported level file (expected .pack level bundle or .nmo map)".into(),
+        )),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Resource {
     pub namespace: String,

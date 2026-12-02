@@ -1,5 +1,6 @@
 //! TAS Studio panels and recording document lifecycle.
 mod editor;
+mod reference;
 mod replay;
 mod timeline;
 mod ui;
@@ -10,9 +11,14 @@ use ballance_client::gui::{
     self as desktop, DeviceInput, Frontend, LoadedAssets, PlaybackAction, WindowOptions, egui,
 };
 pub use ballance_client::gui::{Options as DesktopOptions, Renderer};
-use ballance_core::{Error, Result, runtime::GameplayRuntime};
+use ballance_core::{
+    Error, Result, SimulationConfig, resources::ResourcePack, runtime::GameplayRuntime,
+};
 use desktop::{ButtonInput, KeyCode, RenderAdapterInfo};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 type Gui = desktop::Gui<Recording>;
 type DesktopPlayer = ballance_client::player::Player<Recording>;
@@ -30,6 +36,7 @@ pub struct Options {
     pub autoplay: bool,
     pub gameplay_runtime: GameplayRuntime,
     pub tas: Option<PathBuf>,
+    pub reference: Option<PathBuf>,
     /// Rebuild and pause at this input frame before taking the screenshot.
     pub screenshot_frame: Option<usize>,
 }
@@ -37,10 +44,12 @@ pub struct Options {
 pub fn run(options: Options) {
     let mut workspace = Workspace {
         startup_movie: options.tas,
+        startup_reference: options.reference,
         initial_level: options.level,
         autoplay: options.autoplay,
         gameplay_runtime: options.gameplay_runtime,
         screenshot_frame: options.screenshot_frame,
+        saved_volume: 0.7,
         ..Default::default()
     };
     workspace.scan_library();
@@ -56,27 +65,62 @@ pub fn run(options: Options) {
     );
 }
 
+#[derive(Clone)]
+struct LibraryEntry {
+    path: PathBuf,
+    canonical: Option<PathBuf>,
+    name: String,
+    level: Option<u8>,
+    frames: Option<u64>,
+    frame_rate: Option<u64>,
+    authors: Vec<String>,
+}
+
+#[derive(Clone)]
+struct CustomLevel {
+    name: String,
+    path: PathBuf,
+    slot: u8,
+}
+
 #[derive(Default)]
 struct Workspace {
     startup_movie: Option<PathBuf>,
+    startup_reference: Option<PathBuf>,
     initial_level: Option<u8>,
     loaded_level: Option<u8>,
+    custom_levels: Vec<CustomLevel>,
+    active_custom_level: Option<usize>,
+    pending_custom_level: Option<usize>,
     pending_reload_movie: Option<(Recording, Option<PathBuf>)>,
     autoplay: bool,
     gameplay_runtime: GameplayRuntime,
     screenshot_frame: Option<usize>,
-    library: Vec<PathBuf>,
+    library: Vec<LibraryEntry>,
+    library_filter: String,
+    filter_current_level: bool,
     catalog: std::collections::HashMap<String, u8>,
+    current_movie_canonical: Option<PathBuf>,
+    saved_volume: f32,
+    scan_pack: Option<ResourcePack>,
+    scan_config: Option<SimulationConfig>,
+    scanner: timeline::MarkerScanner,
+    reference: reference::ReferenceTrack,
     editor: editor::Editor,
     timeline: timeline::Timeline,
 }
 
 enum Action {
-    Assets,
+    AddCustomLevel,
+    SelectCustomLevel(usize),
+    RemoveCustomLevel(usize),
     Movie,
     NewMovie,
     SaveMovie { save_as: bool },
-    SetEditing(bool),
+    PickReference,
+    SetReference(PathBuf),
+    ClearReference,
+    SetKeyCapture(bool),
     Speed(f64),
     Edit(editor::Edit),
     Open(PathBuf),
@@ -85,6 +129,9 @@ enum Action {
 
 impl Frontend<Recording> for Workspace {
     fn start(&mut self, g: &mut Gui) {
+        if self.saved_volume <= 0. {
+            self.saved_volume = g.volume.max(0.7);
+        }
         if self.initial_level.is_none()
             && let Some(path) = self.startup_movie.as_deref()
             && let Some(level) = self.catalog_level_for_path(path)
@@ -99,18 +146,38 @@ impl Frontend<Recording> for Workspace {
         let pack = Player::prepare_replay_pack(assets.pack.clone())?;
         let config = assets.config.clone();
         let runtime = self.gameplay_runtime;
+        self.scan_pack = Some(pack.clone());
+        self.scan_config = Some(config.clone());
         g.start_replay_worker(Box::new(move |channel| {
             let player = Player::new(pack, config).with_gameplay_runtime(runtime);
             replay::run(player, channel);
         }))?;
-        let level = self.loaded_level.or(self.initial_level).unwrap_or(1);
+        let mut level = self.loaded_level.or(self.initial_level).unwrap_or(1);
+        if let Some(custom_idx) = self.pending_custom_level.take() {
+            if let Some(slot) =
+                (1..=13).find(|lvl| assets.pack.resource(&format!("Level_{lvl:02}")).is_ok())
+            {
+                level = slot;
+                if let Some(entry) = self.custom_levels.get_mut(custom_idx) {
+                    entry.slot = slot;
+                }
+            }
+            self.active_custom_level = Some(custom_idx);
+            self.loaded_level = Some(level);
+        }
         g.install_assets(assets, level);
         if let Some((movie, path)) = self.pending_reload_movie.take() {
             self.install_opened_movie(g, movie, path, Some(level))?;
+            self.rescan_reference(g);
             return Ok(());
         }
         if let Some(path) = self.startup_movie.take() {
             self.open_movie(g, path)?;
+        }
+        if let Some(ref_path) = self.startup_reference.take() {
+            self.open_reference(g, ref_path)?;
+        } else if self.reference.is_active() {
+            self.rescan_reference(g);
         }
         if self.autoplay && g.player.as_ref().is_some_and(|p| p.movie.is_some()) {
             g.playback(PlaybackAction::Start)?;
@@ -122,6 +189,15 @@ impl Frontend<Recording> for Workspace {
     }
 
     fn draw(&mut self, root: &mut egui::Ui, g: &mut Gui, adapter: Option<&RenderAdapterInfo>) {
+        let mut updated = self.scanner.poll(&mut self.timeline);
+        updated |= self.reference.poll();
+        if updated {
+            root.ctx().request_repaint();
+        }
+        if self.scanner.is_active() || self.reference.is_scanning() {
+            root.ctx().request_repaint_after(Duration::from_millis(40));
+        }
+        self.sync_ghost_ball(g);
         let mut actions = Vec::new();
         ui::draw_studio_panels(root, g, self, adapter, &mut actions);
         if !actions.is_empty() {
@@ -132,9 +208,17 @@ impl Frontend<Recording> for Workspace {
                 g.error = Some(error.to_string());
             }
         }
+        self.sync_ghost_ball(g);
+    }
+
+    fn draw_viewport(&mut self, root: &mut egui::Ui, g: &mut Gui) {
+        ui::draw_viewport_hud(root, g, self);
     }
 
     fn tick(&mut self, g: &mut Gui, input: DeviceInput<'_>) -> Result<()> {
+        self.scanner.poll(&mut self.timeline);
+        self.reference.poll();
+        self.sync_ghost_ball(g);
         if input.focused {
             self.shortcut(g, input.keys)?;
         }
@@ -151,7 +235,23 @@ impl Frontend<Recording> for Workspace {
 }
 
 impl Workspace {
+    fn active_level_label(&self, level: u8) -> String {
+        if let Some(idx) = self.active_custom_level
+            && let Some(custom) = self.custom_levels.get(idx)
+        {
+            return custom.name.clone();
+        }
+        format!("Level {level:02}")
+    }
+
     fn load_assets_for_level(&mut self, g: &mut Gui, level: u8) {
+        self.scanner.cancel();
+        self.reference.cancel_scan();
+        g.ghost_ball = None;
+        self.scan_pack = None;
+        self.scan_config = None;
+        self.active_custom_level = None;
+        self.pending_custom_level = None;
         self.loaded_level = Some(level);
         let root = g.options.assets.clone();
         let runtime = self.gameplay_runtime;
@@ -160,11 +260,123 @@ impl Workspace {
         });
     }
 
+    fn load_custom_level(&mut self, g: &mut Gui, index: usize) {
+        let Some(entry) = self.custom_levels.get(index).cloned() else {
+            return;
+        };
+        self.scanner.cancel();
+        self.reference.cancel_scan();
+        g.ghost_ball = None;
+        self.scan_pack = None;
+        self.scan_config = None;
+        self.pending_custom_level = Some(index);
+        self.pending_reload_movie = g
+            .player
+            .as_ref()
+            .and_then(|p| p.movie.clone())
+            .map(|movie| (movie, g.movie_path.clone()));
+        self.timeline.reset_markers();
+        let root = g.options.assets.clone();
+        let runtime = self.gameplay_runtime;
+        let path = entry.path;
+        g.load_assets_with(false, move || {
+            let (pack, config, _slot) =
+                crate::environment::load_custom_level_for_runtime(&root, b"..", &path, runtime)?;
+            Ok((pack, config))
+        });
+    }
+
+    fn rescan_reference(&mut self, g: &Gui) {
+        let (Some(pack), Some(config), Some(player)) =
+            (&self.scan_pack, &self.scan_config, &g.player)
+        else {
+            return;
+        };
+        if self.reference.is_active() {
+            self.reference.rescan(
+                pack.clone(),
+                config.clone(),
+                self.gameplay_runtime,
+                player.level,
+            );
+        }
+    }
+
+    fn open_reference(&mut self, g: &mut Gui, path: PathBuf) -> Result<()> {
+        use std::io::Read;
+        let limit = crate::tas::MAX_RECORD_BYTES + 65_536;
+        let file = std::fs::File::open(&path).map_err(|e| Error(e.to_string()))?;
+        let mut bytes = Vec::new();
+        file.take(limit as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| Error(e.to_string()))?;
+        if bytes.len() > limit {
+            return Err(Error(
+                "Reference file exceeds the supported TAS recording size".into(),
+            ));
+        }
+        let movie = Recording::decode(&bytes)?;
+        self.reference.set_recording(path, movie);
+        self.rescan_reference(g);
+        self.sync_ghost_ball(g);
+        Ok(())
+    }
+
+    pub(super) fn current_ref_sample(&self, g: &Gui) -> Option<reference::RefSample> {
+        if !self.reference.is_active() {
+            return None;
+        }
+        let p = g.player.as_ref()?;
+        let cursor = p.seek_target.unwrap_or(p.cursor);
+        let displayed = self.timeline.displayed_frame(cursor);
+        let time_ms = self.timeline.time_ms_at(displayed);
+        self.reference.sample_at_time(time_ms)
+    }
+
+    fn sync_ghost_ball(&self, g: &mut Gui) {
+        g.ghost_ball = self
+            .current_ref_sample(g)
+            .map(|sample| sample.to_ghost_ball(self.reference.alpha));
+    }
+
+    pub(super) fn start_marker_scan(&mut self, g: &Gui) {
+        let (Some(pack), Some(config), Some(player)) =
+            (&self.scan_pack, &self.scan_config, &g.player)
+        else {
+            return;
+        };
+        let Some(movie) = player.movie.clone() else {
+            self.scanner.cancel();
+            return;
+        };
+        self.scanner.start(
+            pack.clone(),
+            config.clone(),
+            self.gameplay_runtime,
+            player.level,
+            movie,
+        );
+    }
+
     fn needs_level_pack_reload(&self, target_level: u8) -> bool {
-        self.gameplay_runtime == GameplayRuntime::Rules
-            && self
-                .loaded_level
-                .is_some_and(|loaded| loaded != target_level)
+        self.active_custom_level.is_some()
+            || (self.gameplay_runtime == GameplayRuntime::Rules
+                && self
+                    .loaded_level
+                    .is_some_and(|loaded| loaded != target_level))
+    }
+
+    fn is_active_library_entry(&self, g: &Gui, entry: &LibraryEntry) -> bool {
+        if g.movie_path.as_ref() == Some(&entry.path) {
+            return true;
+        }
+        if let (Some(current), Some(candidate)) = (
+            self.current_movie_canonical.as_ref(),
+            entry.canonical.as_ref(),
+        ) {
+            return current == candidate;
+        }
+        false
     }
 
     fn catalog_level_for_path(&self, path: &Path) -> Option<u8> {
@@ -183,14 +395,45 @@ impl Workspace {
     }
 
     fn shortcut(&mut self, g: &mut Gui, keys: &ButtonInput<KeyCode>) -> Result<()> {
+        let cmd_or_ctrl = keys.pressed(KeyCode::SuperLeft)
+            || keys.pressed(KeyCode::SuperRight)
+            || keys.pressed(KeyCode::ControlLeft)
+            || keys.pressed(KeyCode::ControlRight);
+        if cmd_or_ctrl && keys.just_pressed(KeyCode::KeyS) {
+            if g.player.as_ref().is_some_and(|p| p.movie.is_some()) {
+                let save_as = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+                self.save_movie(g, save_as)?;
+            }
+            return Ok(());
+        }
+
+        let is_playing = g.player.as_ref().is_some_and(|p| p.playing);
+        let has_movie = g.player.as_ref().is_some_and(|p| p.movie.is_some());
+        let cursor = g
+            .player
+            .as_ref()
+            .map_or(0, |p| p.seek_target.unwrap_or(p.cursor));
+
         let action = if keys.just_pressed(KeyCode::F5) {
-            Some(PlaybackAction::Start)
+            Some(if is_playing {
+                PlaybackAction::Pause
+            } else {
+                PlaybackAction::Start
+            })
         } else if keys.just_pressed(KeyCode::F6) {
             Some(PlaybackAction::Pause)
-        } else if keys.just_pressed(KeyCode::F7) {
+        } else if keys.just_pressed(KeyCode::F7) || keys.just_pressed(KeyCode::Period) {
             Some(PlaybackAction::Step)
+        } else if keys.just_pressed(KeyCode::Comma) && has_movie && cursor > 0 {
+            Some(PlaybackAction::Seek(cursor - 1))
         } else if keys.just_pressed(KeyCode::Home) {
             Some(PlaybackAction::Home)
+        } else if !self.editor.key_capture && has_movie && keys.just_pressed(KeyCode::Space) {
+            Some(if is_playing {
+                PlaybackAction::Pause
+            } else {
+                PlaybackAction::Start
+            })
         } else {
             None
         };
@@ -207,7 +450,7 @@ impl Workspace {
             self.apply_frame_draft(g)?;
         }
         if let PlaybackAction::Level(level) = action {
-            self.timeline = Default::default();
+            self.timeline.reset_markers();
             if self.needs_level_pack_reload(level) {
                 self.pending_reload_movie = g
                     .player
@@ -223,31 +466,67 @@ impl Workspace {
         {
             return g.playback(PlaybackAction::Seek(target + 1));
         }
-        g.playback(action)
+        g.playback(action)?;
+        if matches!(action, PlaybackAction::Level(_)) {
+            self.start_marker_scan(g);
+            self.rescan_reference(g);
+        }
+        Ok(())
     }
 
     fn apply(&mut self, g: &mut Gui, action: Action) -> Result<()> {
         match action {
-            Action::Assets => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_directory(&g.options.assets)
-                    .pick_folder()
-                    && self.confirm_movie_change(g)?
+            Action::AddCustomLevel => {
+                let mut dialog = rfd::FileDialog::new();
+                #[cfg(feature = "virtools")]
                 {
-                    let level = g
-                        .player
-                        .as_ref()
-                        .map(|p| p.level)
-                        .or(self.loaded_level)
-                        .or(self.initial_level)
-                        .unwrap_or(1);
-                    g.options.assets = path;
-                    g.movie_path = None;
-                    self.pending_reload_movie = None;
-                    self.startup_movie = None;
-                    self.editor = editor::Editor::default();
-                    self.timeline = Default::default();
-                    self.load_assets_for_level(g, level);
+                    dialog = dialog.add_filter("Ballance Level", &["pack", "nmo"]);
+                }
+                #[cfg(not(feature = "virtools"))]
+                {
+                    dialog = dialog.add_filter("Ballance Level Pack", &["pack"]);
+                }
+                if let Some(path) = dialog.pick_file() {
+                    let existing = self.custom_levels.iter().position(|c| c.path == path);
+                    let index = if let Some(idx) = existing {
+                        idx
+                    } else {
+                        let name = path
+                            .file_stem()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                        self.custom_levels.push(CustomLevel {
+                            name,
+                            path,
+                            slot: 1,
+                        });
+                        self.custom_levels.len() - 1
+                    };
+                    self.load_custom_level(g, index);
+                }
+            }
+            Action::SelectCustomLevel(index) => {
+                self.load_custom_level(g, index);
+            }
+            Action::RemoveCustomLevel(index) => {
+                if index < self.custom_levels.len() {
+                    let was_active = self.active_custom_level == Some(index);
+                    self.custom_levels.remove(index);
+                    self.active_custom_level = match self.active_custom_level {
+                        Some(active) if active == index => None,
+                        Some(active) if active > index => Some(active - 1),
+                        other => other,
+                    };
+                    if was_active {
+                        let fallback = self.loaded_level.unwrap_or(1);
+                        self.pending_reload_movie = g
+                            .player
+                            .as_ref()
+                            .and_then(|p| p.movie.clone())
+                            .map(|movie| (movie, g.movie_path.clone()));
+                        self.load_assets_for_level(g, fallback);
+                    }
                 }
             }
             Action::Movie => {
@@ -262,15 +541,26 @@ impl Workspace {
             Action::SaveMovie { save_as } => {
                 self.save_movie(g, save_as)?;
             }
-            Action::SetEditing(editing) => {
-                if editing {
-                    if g.player.as_ref().is_some_and(|p| p.playing) {
-                        g.playback(PlaybackAction::Pause)?;
-                    }
-                } else {
-                    self.apply_frame_draft(g)?;
+            Action::PickReference => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Ballance TAS", &["tas"])
+                    .pick_file()
+                {
+                    self.open_reference(g, path)?;
                 }
-                self.editor.open = editing;
+            }
+            Action::SetReference(path) => {
+                self.open_reference(g, path)?;
+            }
+            Action::ClearReference => {
+                self.reference.clear();
+                g.ghost_ball = None;
+            }
+            Action::SetKeyCapture(enabled) => {
+                if enabled && g.player.as_ref().is_some_and(|p| p.playing) {
+                    g.playback(PlaybackAction::Pause)?;
+                }
+                self.editor.key_capture = enabled;
             }
             Action::Speed(speed) => g.replay_speed(speed)?,
             Action::Edit(edit) => self.edit_movie(g, edit)?,
@@ -280,33 +570,79 @@ impl Workspace {
         g.error = None;
         Ok(())
     }
+
     fn scan_library(&mut self) {
         self.catalog.clear();
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/tas");
-        self.library = std::fs::read_dir(&root)
+        struct ManifestMeta {
+            level: Option<u8>,
+            frames: Option<u64>,
+            frame_rate: Option<u64>,
+            authors: Vec<String>,
+        }
+        let mut by_file = std::collections::HashMap::<String, ManifestMeta>::new();
+        if let Ok(bytes) = std::fs::read(root.join("manifest.json"))
+            && let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Some(records) = manifest["records"].as_array()
+        {
+            for record in records {
+                let level = record["level"]
+                    .as_str()
+                    .and_then(|s| s.strip_prefix("Level_"))
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .filter(|level| (1..=13).contains(level));
+                if let (Some(sha256), Some(level)) = (record["sha256"].as_str(), level) {
+                    self.catalog.insert(sha256.to_owned(), level);
+                }
+                if let Some(file) = record["file"].as_str() {
+                    let authors = record["authors"]
+                        .as_array()
+                        .map(|list| {
+                            list.iter()
+                                .filter_map(|v| v.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    by_file.insert(
+                        file.to_owned(),
+                        ManifestMeta {
+                            level,
+                            frames: record["frames"].as_u64(),
+                            frame_rate: record["frame_rate"].as_u64(),
+                            authors,
+                        },
+                    );
+                }
+            }
+        }
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(&root)
             .into_iter()
             .flatten()
             .flatten()
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("tas")))
             .collect();
-        self.library.sort();
-        if let Ok(bytes) = std::fs::read(root.join("manifest.json"))
-            && let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&bytes)
-            && let Some(records) = manifest["records"].as_array()
-        {
-            for record in records {
-                if let Some(sha256) = record["sha256"].as_str()
-                    && let Some(level) = record["level"]
-                        .as_str()
-                        .and_then(|s| s.strip_prefix("Level_"))
-                        .and_then(|s| s.parse::<u8>().ok())
-                    && (1..=13).contains(&level)
-                {
-                    self.catalog.insert(sha256.to_owned(), level);
+        paths.sort();
+        self.library = paths
+            .into_iter()
+            .map(|path| {
+                let name = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                let meta = by_file.get(&name);
+                LibraryEntry {
+                    canonical: std::fs::canonicalize(&path).ok(),
+                    path,
+                    name,
+                    level: meta.and_then(|m| m.level),
+                    frames: meta.and_then(|m| m.frames),
+                    frame_rate: meta.and_then(|m| m.frame_rate),
+                    authors: meta.map(|m| m.authors.clone()).unwrap_or_default(),
                 }
-            }
-        }
+            })
+            .collect();
     }
 
     fn open_movie(&mut self, g: &mut Gui, path: PathBuf) -> Result<()> {
@@ -349,13 +685,17 @@ impl Workspace {
         path: Option<PathBuf>,
         level: Option<u8>,
     ) -> Result<()> {
+        let frames = movie.frames().to_vec();
         g.open_recording(movie, level)?;
+        self.current_movie_canonical = path.as_deref().and_then(|p| std::fs::canonicalize(p).ok());
         g.movie_path = path;
-        let opened = self.editor.open;
+        let key_capture = self.editor.key_capture;
         self.editor = editor::Editor::default();
-        self.editor.open = opened;
+        self.editor.key_capture = key_capture;
         self.timeline = Default::default();
+        self.timeline.sync_frames(&frames);
         g.home();
+        self.start_marker_scan(g);
         Ok(())
     }
 }

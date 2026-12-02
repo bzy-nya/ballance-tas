@@ -269,6 +269,49 @@ fn pacing_app() -> App {
 }
 
 #[test]
+fn panel_edge_resize_or_ui_pointer_capture_keeps_game_camera() {
+    let mut g = Gui::empty(Options::default());
+    g.viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640., 480.));
+    g.pointer_captured = true;
+    let mut app = App::new();
+    app.insert_non_send(g)
+        .init_resource::<Assets<Image>>()
+        .init_resource::<ButtonInput<MouseButton>>()
+        .init_resource::<AccumulatedMouseMotion>()
+        .init_resource::<AccumulatedMouseScroll>()
+        .add_systems(Update, camera::<Recording>);
+    let mut window = Window::default();
+    window.set_cursor_position(Some(Vec2::new(2., 100.)));
+    let window = app.world_mut().spawn((window, PrimaryWindow)).id();
+    app.world_mut().spawn((
+        ViewCamera,
+        Transform::from_xyz(60., 80., 110.).looking_at(Vec3::ZERO, Vec3::Y),
+        Projection::default(),
+    ));
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .press(MouseButton::Left);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .clear();
+    app.world_mut()
+        .resource_mut::<AccumulatedMouseMotion>()
+        .delta = Vec2::new(24., 0.);
+    app.world_mut()
+        .get_mut::<Window>(window)
+        .unwrap()
+        .set_cursor_position(Some(Vec2::new(26., 100.)));
+    app.update();
+    let g = app.world().non_send::<Gui>();
+    assert!(
+        g.game_camera,
+        "resizing a panel must not detach game camera"
+    );
+    assert!(g.follow);
+}
+
+#[test]
 fn left_drag_pans_only_when_the_gesture_starts_in_the_viewport() {
     let mut g = Gui::empty(Options::default());
     g.viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640., 480.));

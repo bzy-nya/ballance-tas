@@ -142,6 +142,23 @@ struct BatchedObject {
     partial_unbatched: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct GhostBall {
+    /// Native CK 4x4 world matrix (row-major `[row][col]`).
+    pub world_matrix: [[f32; 4]; 4],
+    /// Ball object name in `Balls` (e.g. `Ball_Wood`, `Ball_Stone`, `Ball_Paper`).
+    pub kind: Option<String>,
+    /// Opacity in `0.0..=1.0`.
+    pub alpha: f32,
+}
+
+struct GhostDraw {
+    key: String,
+    alpha_bits: u32,
+    entities: Vec<Entity>,
+    materials: Vec<Handle<FixedMaterial>>,
+}
+
 #[derive(Component)]
 pub struct GameMesh;
 #[derive(Default)]
@@ -170,6 +187,7 @@ pub struct SceneView {
     generated: HashMap<u32, CachedGeneratedMesh>,
     live_materials: HashMap<AssetId<FixedMaterial>, LiveMaterial>,
     live_materials_by_source: HashMap<u32, Vec<AssetId<FixedMaterial>>>,
+    ghost: Option<GhostDraw>,
     frame: u64,
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -244,6 +262,9 @@ impl SceneView {
             .flat_map(|(_, object)| object.entities)
             .collect();
         entities.extend(self.static_batches.drain().map(|(_, batch)| batch.entity));
+        if let Some(ghost) = self.ghost.take() {
+            entities.extend(ghost.entities);
+        }
         entities
     }
 
@@ -742,6 +763,11 @@ impl SceneView {
                 commands.entity(entity).despawn();
             }
         }
+        if let Some(ghost) = self.ghost.take() {
+            for entity in ghost.entities {
+                commands.entity(entity).despawn();
+            }
+        }
         for (_, batch) in self.static_batches.drain() {
             commands.entity(batch.entity).despawn();
         }
@@ -1128,6 +1154,135 @@ impl SceneView {
                 list.retain(|&entry| entry != id);
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync_ghost_ball(
+        &mut self,
+        ghost: Option<&GhostBall>,
+        balls: Option<&Arc<SceneResource>>,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        materials: &mut Assets<FixedMaterial>,
+        images: &mut Assets<Image>,
+    ) {
+        let Some(ghost) = ghost else {
+            if let Some(existing) = self.ghost.take() {
+                for entity in existing.entities {
+                    commands.entity(entity).despawn();
+                }
+            }
+            return;
+        };
+        let key = ghost.kind.as_deref().unwrap_or("Ball_Wood").to_owned();
+        let alpha = ghost.alpha.clamp(0.05, 0.95);
+        let pose = transform(ghost.world_matrix);
+
+        if let Some(existing) = &mut self.ghost {
+            if existing.key.eq_ignore_ascii_case(&key) {
+                if existing.alpha_bits != alpha.to_bits() {
+                    for handle in &existing.materials {
+                        if let Some(mut mat) = materials.get_mut(handle) {
+                            mat.surface.diffuse.w = alpha;
+                        }
+                    }
+                    existing.alpha_bits = alpha.to_bits();
+                }
+                for &entity in &existing.entities {
+                    commands.entity(entity).insert(pose);
+                }
+                return;
+            }
+            for entity in existing.entities.drain(..) {
+                commands.entity(entity).despawn();
+            }
+            self.ghost = None;
+        }
+
+        let authored_parts = balls.and_then(|source| {
+            let target = key.as_bytes();
+            let entity_id = source
+                .objects
+                .iter()
+                .enumerate()
+                .find(|(idx, o)| {
+                    o.name.eq_ignore_ascii_case(target)
+                        && source.entities.contains_key(&(*idx as u32))
+                })
+                .or_else(|| {
+                    source.objects.iter().enumerate().find(|(idx, o)| {
+                        o.name.eq_ignore_ascii_case(b"Ball_Wood")
+                            && source.entities.contains_key(&(*idx as u32))
+                    })
+                })
+                .map(|(idx, _)| idx as u32)?;
+            let mesh_id = source.entities.get(&entity_id)?.current_mesh?;
+            let parts = self.parts(
+                "Balls", source, mesh_id, None, None, meshes, materials, images,
+            );
+            (!parts.is_empty()).then_some(parts)
+        });
+
+        let mut spawned_entities = Vec::new();
+        let mut spawned_materials = Vec::new();
+        if let Some(parts) = authored_parts {
+            for (mesh_handle, base_mat_handle) in parts {
+                let mut mat = materials.get(&base_mat_handle).cloned().unwrap_or_default();
+                let d = mat.surface.diffuse;
+                mat.surface.diffuse = Vec4::new(
+                    (d.x * 0.72 + 0.20).min(1.),
+                    (d.y * 0.88 + 0.14).min(1.),
+                    (d.z * 0.95 + 0.25).min(1.),
+                    alpha,
+                );
+                mat.surface.emissive += Vec4::new(0.08, 0.24, 0.34, 0.);
+                mat.alpha = AlphaMode::Blend;
+                mat.blend = Some([5, 6]);
+                mat.depth_write = false;
+                mat.double_sided = false;
+                let mat_handle = materials.add(mat);
+                let entity = commands
+                    .spawn((
+                        GameMesh,
+                        Mesh3d(mesh_handle),
+                        MeshMaterial3d(mat_handle.clone()),
+                        pose,
+                        Visibility::Visible,
+                    ))
+                    .id();
+                spawned_entities.push(entity);
+                spawned_materials.push(mat_handle);
+            }
+        } else {
+            let mesh_handle = meshes.add(Sphere::new(2.0));
+            let mut mat = FixedMaterial::default();
+            mat.surface.diffuse = Vec4::new(0.45, 0.88, 1.0, alpha);
+            mat.surface.emissive = Vec4::new(0.14, 0.36, 0.48, 0.);
+            mat.surface.settings.y = 0.;
+            mat.alpha = AlphaMode::Blend;
+            mat.blend = Some([5, 6]);
+            mat.depth_write = false;
+            mat.double_sided = false;
+            let mat_handle = materials.add(mat);
+            let entity = commands
+                .spawn((
+                    GameMesh,
+                    Mesh3d(mesh_handle),
+                    MeshMaterial3d(mat_handle.clone()),
+                    pose,
+                    Visibility::Visible,
+                ))
+                .id();
+            spawned_entities.push(entity);
+            spawned_materials.push(mat_handle);
+        }
+
+        self.ghost = Some(GhostDraw {
+            key,
+            alpha_bits: alpha.to_bits(),
+            entities: spawned_entities,
+            materials: spawned_materials,
+        });
     }
 
     pub(crate) fn sync_live(

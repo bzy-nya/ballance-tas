@@ -18,7 +18,8 @@ const KEY_BINDINGS: [(Button, &[KeyCode]); 9] = [
 
 #[derive(Default)]
 pub(super) struct Editor {
-    pub(super) open: bool,
+    /// When enabled, physical keys toggle buttons on the selected frame while paused.
+    pub(super) key_capture: bool,
     dirty: bool,
     index: usize,
     draft: Option<TasFrame>,
@@ -36,17 +37,28 @@ impl Editor {
         self.dirty || self.draft.is_some()
     }
 
-    fn frame_index(cursor: usize, count: usize) -> usize {
+    pub(super) fn has_draft(&self) -> bool {
+        self.draft.is_some()
+    }
+
+    pub(super) fn discard_draft(&mut self) {
+        self.draft = None;
+    }
+
+    pub(super) fn frame_index(cursor: usize, count: usize) -> usize {
         cursor.saturating_sub(1).min(count - 1)
     }
 
     pub(super) fn can_edit(&self, player: &DesktopPlayer) -> bool {
-        self.open
-            && player.movie.is_some()
+        player.movie.is_some()
             && !player.playing
             && !player.starting
             && !player.transport_pending
             && player.seek_target.is_none()
+    }
+
+    pub(super) fn can_capture_keys(&self, player: &DesktopPlayer) -> bool {
+        self.key_capture && self.can_edit(player)
     }
 
     fn selected_frame(&mut self, recording: &Recording, cursor: usize) -> TasFrame {
@@ -65,7 +77,7 @@ impl Editor {
     }
 
     pub(super) fn capture_keys(&mut self, player: &DesktopPlayer, keys: &ButtonInput<KeyCode>) {
-        if !self.can_edit(player) {
+        if !self.can_capture_keys(player) {
             return;
         }
         let toggled = KEY_BINDINGS.iter().fold(0, |bits, (button, bindings)| {
@@ -88,60 +100,200 @@ impl Editor {
         ui: &mut egui::Ui,
         recording: &Recording,
         cursor: usize,
+        can_edit: bool,
         actions: &mut Vec<Action>,
     ) {
-        let count = recording.frames().len();
+        let frames = recording.frames();
+        let count = frames.len();
         let mut frame = self.selected_frame(recording, cursor);
-        if let Some(keys) = widgets::keyboard(ui, None, Some(frame.keys)) {
-            frame.keys = keys;
-        }
-        let mut millis = frame.delta.millis();
-        ui.horizontal(|ui| {
-            ui.label("Frame duration");
-            if ui
-                .add(
-                    egui::DragValue::new(&mut millis)
-                        .range(0.0..=f32::MAX)
-                        .speed(0.05)
-                        .max_decimals(9)
-                        .suffix(" ms"),
-                )
-                .changed()
-                && let Ok(delta) = DeltaTime::from_millis(millis)
-            {
-                frame.delta = delta;
-            }
-        });
+        let edited_index = self.index;
+        let original = frames[edited_index];
 
-        self.set_draft(recording, frame);
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(self.draft.is_some(), egui::Button::new("Apply"))
-                .clicked()
-            {
-                actions.push(Action::Edit(Edit::Apply));
+        // Compact 5-frame tape showing immediate context around the active frame.
+        draw_frame_tape(ui, frames, edited_index, self.draft, actions);
+        ui.add_space(4.);
+
+        ui.add_enabled_ui(can_edit, |ui| {
+            if let Some(keys) = widgets::keyboard(ui, None, Some(frame.keys), Some(original.keys)) {
+                frame.keys = keys;
             }
-            if ui
-                .add_enabled(self.draft.is_some(), egui::Button::new("Reset"))
-                .clicked()
-            {
-                self.draft = None;
-            }
+            ui.add_space(4.);
+
+            let mut millis = frame.delta.millis();
+            let hz = if millis > 0. { 1000.0 / millis } else { 0.0 };
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("dt").color(widgets::MUTED))
+                    .on_hover_text("Frame duration in milliseconds");
+                let changed = ui
+                    .add(
+                        egui::DragValue::new(&mut millis)
+                            .range(0.0..=f32::MAX)
+                            .speed(0.05)
+                            .min_decimals(2)
+                            .max_decimals(6)
+                            .suffix(" ms"),
+                    )
+                    .changed();
+                if changed && let Ok(delta) = DeltaTime::from_millis(millis) {
+                    frame.delta = delta;
+                }
+                ui.label(
+                    egui::RichText::new(format!("{hz:.0} Hz"))
+                        .small()
+                        .monospace()
+                        .color(widgets::MUTED),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    for preset in [120.0_f32, 60.0_f32] {
+                        let is_preset = (hz - preset).abs() < 0.25;
+                        let button =
+                            egui::Button::new(egui::RichText::new(format!("{preset:.0}")).small())
+                                .selected(is_preset)
+                                .min_size(egui::vec2(28., 20.));
+                        if ui
+                            .add(button)
+                            .on_hover_text(format!("Set frame duration to {preset:.0} Hz"))
+                            .clicked()
+                            && let Ok(delta) = DeltaTime::from_hz(preset)
+                        {
+                            frame.delta = delta;
+                        }
+                    }
+                });
+            });
+
+            self.set_draft(recording, frame);
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                let can_insert = count < MAX_RECORD_BYTES / 8;
+                if ui
+                    .add_enabled(can_insert, egui::Button::new("+ Blank"))
+                    .on_hover_text("Insert a blank 60 Hz frame after this frame")
+                    .clicked()
+                {
+                    actions.push(Action::Edit(Edit::Insert));
+                }
+                if ui
+                    .add_enabled(can_insert, egui::Button::new("Duplicate"))
+                    .on_hover_text("Duplicate this frame immediately after it")
+                    .clicked()
+                {
+                    actions.push(Action::Edit(Edit::Duplicate));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let del_text = if count > 1 {
+                        egui::RichText::new("Delete").color(widgets::DANGER)
+                    } else {
+                        egui::RichText::new("Delete")
+                    };
+                    if ui
+                        .add_enabled(count > 1, egui::Button::new(del_text))
+                        .on_hover_text("Delete this frame from the recording")
+                        .clicked()
+                    {
+                        actions.push(Action::Edit(Edit::Delete));
+                    }
+                });
+            });
         });
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            let can_insert = count < MAX_RECORD_BYTES / 8;
-            for (enabled, label, edit) in [
-                (can_insert, "Insert blank after", Edit::Insert),
-                (can_insert, "Duplicate", Edit::Duplicate),
-                (count > 1, "Delete", Edit::Delete),
-            ] {
-                if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
-                    actions.push(Action::Edit(edit));
+    }
+}
+
+fn draw_frame_tape(
+    ui: &mut egui::Ui,
+    frames: &[TasFrame],
+    active_index: usize,
+    draft: Option<TasFrame>,
+    actions: &mut Vec<Action>,
+) {
+    let count = frames.len();
+    let window = 3usize.min(count);
+    let max_start = count.saturating_sub(window);
+    let start = active_index.saturating_sub(window / 2).min(max_start);
+    let end = (start + window).min(count);
+
+    egui::Frame::new()
+        .fill(egui::Color32::from_rgb(14, 19, 27))
+        .stroke(egui::Stroke::new(1., widgets::CARD_BORDER))
+        .corner_radius(5.)
+        .inner_margin(egui::Margin::symmetric(5, 3))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 1.;
+            for idx in start..end {
+                let is_active = idx == active_index;
+                let frame = if is_active {
+                    draft.unwrap_or(frames[idx])
+                } else {
+                    frames[idx]
+                };
+                let row_bg = if is_active {
+                    if draft.is_some() {
+                        egui::Color32::from_rgb(56, 46, 30)
+                    } else {
+                        egui::Color32::from_rgb(24, 58, 60)
+                    }
+                } else {
+                    egui::Color32::TRANSPARENT
+                };
+                let (rect, response) = ui
+                    .allocate_exact_size(egui::vec2(ui.available_width(), 17.), egui::Sense::CLICK);
+                let fill = if response.hovered() && !is_active {
+                    egui::Color32::from_rgb(28, 38, 52)
+                } else {
+                    row_bg
+                };
+                ui.painter().rect_filled(rect, 3., fill);
+                let num_color = if is_active {
+                    if draft.is_some() {
+                        widgets::AMBER
+                    } else {
+                        widgets::ACCENT
+                    }
+                } else {
+                    widgets::MUTED
+                };
+                let prefix = if is_active { "▶" } else { " " };
+                ui.painter().text(
+                    egui::pos2(rect.left() + 4., rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    format!("{prefix}#{:<6}", idx + 1),
+                    egui::FontId::monospace(10.5),
+                    num_color,
+                );
+                let keys_str = widgets::format_buttons(frame.keys);
+                let keys_color = if frame.keys.0 == 0 {
+                    widgets::MUTED.gamma_multiply(0.6)
+                } else if is_active && draft.is_some() {
+                    widgets::AMBER
+                } else {
+                    egui::Color32::from_rgb(212, 224, 236)
+                };
+                ui.painter().text(
+                    egui::pos2(rect.left() + 68., rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    keys_str,
+                    egui::FontId::proportional(10.5),
+                    keys_color,
+                );
+                ui.painter().text(
+                    egui::pos2(rect.right() - 4., rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    format!("{:.1}ms", frame.delta.millis()),
+                    egui::FontId::monospace(10.),
+                    widgets::MUTED,
+                );
+                if response
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!("Jump to Frame #{}", idx + 1))
+                    .clicked()
+                    && !is_active
+                {
+                    actions.push(Action::Playback(PlaybackAction::Seek(idx + 1)));
                 }
             }
         });
-    }
 }
 
 impl Workspace {
@@ -149,14 +301,20 @@ impl Workspace {
         if !self.confirm_movie_change(g)? {
             return Ok(());
         }
-        g.open_recording(Recording::new(vec![blank_frame()])?, None)?;
+        let movie = Recording::new(vec![blank_frame()])?;
+        let frames = movie.frames().to_vec();
+        g.open_recording(movie, None)?;
         g.movie_path = None;
+        self.current_movie_canonical = None;
+        let key_capture = self.editor.key_capture;
         self.editor = Editor {
-            open: true,
+            key_capture,
             dirty: true,
             ..Default::default()
         };
         self.timeline = Default::default();
+        self.timeline.sync_frames(&frames);
+        self.start_marker_scan(g);
         Ok(())
     }
 
@@ -227,10 +385,15 @@ impl Workspace {
         movie.replace_frames(range, frame)?;
         let count = movie.frames().len();
         self.timeline.invalidate_after(first_change);
+        self.timeline.sync_frames(movie.frames());
         self.editor.index = selected.min(count - 1);
         self.editor.dirty = true;
         let target = p.seek_target.unwrap_or(p.cursor).min(count);
-        g.change_recording(first_change, target)
+        let result = g.change_recording(first_change, target);
+        if result.is_ok() {
+            self.start_marker_scan(g);
+        }
+        result
     }
 
     /// Returns false when the chooser was cancelled.
@@ -280,6 +443,7 @@ impl Workspace {
             Ok(())
         };
         save().map_err(|error| Error(format!("Could not save {}: {error}", path.display())))?;
+        self.current_movie_canonical = std::fs::canonicalize(&path).ok();
         g.movie_path = Some(path);
         self.editor.dirty = false;
         Ok(())
@@ -315,7 +479,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn physical_keys_edit_the_input_that_produced_the_current_observation() {
+    fn physical_keys_only_edit_when_key_capture_is_enabled() {
         let mut g = test_gui();
         let mut workspace = Workspace::default();
         g.open_recording(
@@ -334,7 +498,16 @@ mod tests {
         wait_for_replay(&mut g);
         let observed = g.player.as_ref().unwrap().observation().unwrap().clone();
 
-        workspace.apply(&mut g, Action::SetEditing(true)).unwrap();
+        // With key capture disabled by default, physical arrow keys must not mutate the frame.
+        let mut keys = ButtonInput::default();
+        keys.press(KeyCode::ArrowUp);
+        workspace.shortcut(&mut g, &keys).unwrap();
+        assert!(!workspace.editor.has_draft());
+
+        // Enabling key capture routes physical keys to the input that produced the observation.
+        workspace
+            .apply(&mut g, Action::SetKeyCapture(true))
+            .unwrap();
         assert_eq!(g.player.as_ref().unwrap().observation(), Some(&observed));
         let mut keys = ButtonInput::default();
         keys.press(KeyCode::ArrowUp);
@@ -351,6 +524,25 @@ mod tests {
             Buttons(0x8000_0000 | Button::Up as u32 | Button::Shift as u32)
         );
         assert_eq!(player.seek_target, Some(2));
+    }
+
+    #[test]
+    fn space_toggles_playback_when_key_capture_is_off() {
+        let mut g = test_gui();
+        let mut workspace = Workspace::default();
+        workspace.apply(&mut g, Action::NewMovie).unwrap();
+        wait_for_replay(&mut g);
+        assert!(!g.player.as_ref().unwrap().playing);
+
+        let mut keys = ButtonInput::default();
+        keys.press(KeyCode::Space);
+        workspace.shortcut(&mut g, &keys).unwrap();
+        assert!(g.player.as_ref().unwrap().playing);
+
+        let mut keys = ButtonInput::default();
+        keys.press(KeyCode::Space);
+        workspace.shortcut(&mut g, &keys).unwrap();
+        assert!(!g.player.as_ref().unwrap().playing);
     }
 
     #[test]

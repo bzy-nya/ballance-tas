@@ -44,6 +44,7 @@ pub use bevy::{
 pub use bevy_egui::egui;
 use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass};
 pub use devices::DeviceInput;
+pub use scene::GhostBall;
 use scene::{SceneView, VisualObject};
 use std::{
     num::NonZero,
@@ -470,6 +471,8 @@ pub struct Gui<R: ReplaySource = NoReplay> {
     target: Option<Handle<Image>>,
     target_id: Option<egui::TextureId>,
     keyboard_captured: bool,
+    pointer_captured: bool,
+    pointer_dragging_ui: bool,
     camera_drag: Option<CameraDrag>,
     center: Vec3,
     yaw: f32,
@@ -477,6 +480,7 @@ pub struct Gui<R: ReplaySource = NoReplay> {
     distance: f32,
     pub follow: bool,
     pub game_camera: bool,
+    pub ghost_ball: Option<GhostBall>,
     live_view: bool,
     pub revision: u64,
     stale_entities: Vec<Entity>,
@@ -526,6 +530,8 @@ impl<R: ReplaySource> Gui<R> {
             target: None,
             target_id: None,
             keyboard_captured: false,
+            pointer_captured: false,
+            pointer_dragging_ui: false,
             camera_drag: None,
             center: Vec3::ZERO,
             yaw: 0.45,
@@ -533,6 +539,7 @@ impl<R: ReplaySource> Gui<R> {
             distance: 100.,
             follow: true,
             game_camera: true,
+            ghost_ball: None,
             live_view: false,
             revision: 0,
             stale_entities: Vec::new(),
@@ -633,6 +640,10 @@ impl<R: ReplaySource> Gui<R> {
 
     pub fn is_loading(&self) -> bool {
         self.loader.is_some()
+    }
+
+    pub fn is_live_view(&self) -> bool {
+        self.live_view
     }
 
     pub fn visible_entities(&self) -> usize {
@@ -1233,6 +1244,15 @@ fn render_scene<R: ReplaySource>(
             &mut images,
         );
     }
+    let balls = p.pack.resource("Balls").ok();
+    g.view.sync_ghost_ball(
+        g.ghost_ball.as_ref(),
+        balls.as_ref(),
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        &mut images,
+    );
 }
 fn capture<R: ReplaySource>(mut g: NonSendMut<Gui<R>>, mut commands: Commands) {
     if g.options.screenshot.is_some()
@@ -1356,13 +1376,20 @@ fn camera<R: ReplaySource>(
     }
     let cursor = window.cursor_position();
     let over_viewport = !g.fit_guest_viewport
+        && !g.pointer_captured
         && cursor.is_some_and(|p| {
-            rect.contains(egui::pos2(
+            let inner = if rect.width() > 16. && rect.height() > 16. {
+                rect.shrink(6.)
+            } else {
+                rect
+            };
+            inner.contains(egui::pos2(
                 p.x * window.scale_factor() / g.ui_scale,
                 p.y * window.scale_factor() / g.ui_scale,
             ))
         });
     if !window.focused
+        || g.pointer_dragging_ui
         || g.camera_drag
             .is_some_and(|drag| !buttons.pressed(drag.button))
     {

@@ -1,7 +1,7 @@
 use ballance_core::runtime::GameplayRuntime;
 use ballance_tas::gui::{Options, Renderer, run};
 
-const USAGE: &str = "ballance-tas-gui [--assets DIR] [--tas FILE] [--level 1..13] [--ballance-runtime] [--play] [--renderer vulkan|metal] [--screenshot FILE.png] [--screenshot-frame FRAME] [--exit-after-screenshot] [--profile OUTPUT.jsonl]";
+const USAGE: &str = "ballance-tas-gui [--assets DIR] [--tas FILE] [--ref FILE] [--level 1..13] [--ballance-runtime] [--play] [--renderer vulkan|metal] [--screenshot FILE.png] [--screenshot-frame FRAME] [--exit-after-screenshot] [--profile OUTPUT.jsonl]";
 
 fn options() -> Result<Option<Options>, String> {
     let mut options = Options::default();
@@ -11,6 +11,7 @@ fn options() -> Result<Option<Options>, String> {
         match arg.as_str() {
             "--assets" => options.desktop.assets = value()?.into(),
             "--tas" => options.tas = Some(value()?.into()),
+            "--ref" => options.reference = Some(value()?.into()),
             "--level" => {
                 let level = value()?.parse().map_err(|_| "--level needs 1..13")?;
                 if !(1..=13).contains(&level) {
