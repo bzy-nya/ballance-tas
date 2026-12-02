@@ -79,6 +79,40 @@ pub struct CameraState {
     pub projection_matrix: Matrix4,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContactFeature {
+    Face,
+    Edge,
+    Vertex,
+    Polyhedron,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BallContact {
+    pub partner: EntityId,
+    pub partner_name: String,
+    pub feature: ContactFeature,
+    pub point: Vec3,
+    /// Unit surface normal oriented from the contact surface toward the ball.
+    pub normal: Vec3,
+    pub penetration: f32,
+    pub normal_impulse: f32,
+    pub friction_impulse: Vec3,
+    pub friction: f32,
+    pub elasticity: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BallImpact {
+    pub partner: EntityId,
+    pub partner_name: String,
+    pub point: Vec3,
+    /// Unit impact normal oriented from the struck surface toward the ball.
+    pub normal: Vec3,
+    pub relative_velocity: Vec3,
+    pub normal_speed: f32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorldState {
     /// Absent until the authored game data arrays are available.
@@ -86,6 +120,12 @@ pub struct WorldState {
     /// Dynamic bodies sorted by stable entity ID. Empty in gameplay-only samples.
     pub bodies: Vec<BodyState>,
     pub camera: Option<CameraState>,
+    /// Active persistent contacts involving the player ball. Empty in gameplay-only samples.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ball_contacts: Vec<BallContact>,
+    /// Discrete impacts resolved on this input frame involving the player ball.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ball_impacts: Vec<BallImpact>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

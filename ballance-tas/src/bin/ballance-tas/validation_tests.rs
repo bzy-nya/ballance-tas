@@ -197,6 +197,8 @@ fn timing_inputs_events_and_dynamic_bodies_are_compared() {
                 sleeping: false,
             }],
             camera: None,
+            ball_contacts: Vec::new(),
+            ball_impacts: Vec::new(),
         });
     }
     let restored = Trace::from_json(&reference.to_json().unwrap()).unwrap();

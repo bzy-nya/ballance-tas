@@ -2,9 +2,14 @@
 use std::{collections::BTreeMap, fmt::Write};
 
 use super::{
-    BallState, BodyState, LevelState, Observation, ObservationMode, SamplePhase, WorldState,
+    BallContact, BallImpact, BallState, BodyState, ContactFeature, LevelState, Observation,
+    ObservationMode, SamplePhase, WorldState,
 };
-use crate::{Error, Result, input::InputFrame, physics::world::PhysicsWorld};
+use crate::{
+    Error, Result,
+    input::InputFrame,
+    physics::world::{ContactRegion, PhysicsWorld},
+};
 use ballance_host::{
     assets::{
         parameter::Value,
@@ -259,6 +264,8 @@ impl ObservationCache {
             level: None,
             bodies: Vec::new(),
             camera: None,
+            ball_contacts: Vec::new(),
+            ball_impacts: Vec::new(),
         });
         world.camera = None;
         if let Some((_, sector, score, lives)) = level_values {
@@ -292,7 +299,113 @@ impl ObservationCache {
         }
         if mode == ObservationMode::Gameplay {
             world.bodies.clear();
+            world.ball_contacts.clear();
+            world.ball_impacts.clear();
             return Ok(());
+        }
+        world.ball_contacts.clear();
+        world.ball_impacts.clear();
+        if let Some(ball_id) = ball_entity {
+            let ball_pos = observation
+                .ball
+                .as_ref()
+                .map(|b| b.position)
+                .unwrap_or([0.; 3]);
+            let orient_normal = |point: [f32; 3], raw: [f64; 3]| -> [f32; 3] {
+                let mut n = [raw[0] as f32, raw[1] as f32, raw[2] as f32];
+                let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                if len > 1e-6 {
+                    n[0] /= len;
+                    n[1] /= len;
+                    n[2] /= len;
+                }
+                let to_ball = [
+                    ball_pos[0] - point[0],
+                    ball_pos[1] - point[1],
+                    ball_pos[2] - point[2],
+                ];
+                if n[0] * to_ball[0] + n[1] * to_ball[1] + n[2] * to_ball[2] < 0. {
+                    n = [-n[0], -n[1], -n[2]];
+                }
+                n
+            };
+            let partner_name = |id: u32| -> String {
+                scene
+                    .object(id)
+                    .map(|o| String::from_utf8_lossy(&o.name).into_owned())
+                    .unwrap_or_else(|_| format!("#{id}"))
+            };
+            for contact in physics.contacts() {
+                let partner = if contact.key.a == ball_id {
+                    contact.key.b
+                } else if contact.key.b == ball_id {
+                    contact.key.a
+                } else {
+                    continue;
+                };
+                let point = [
+                    contact.point[0] as f32,
+                    contact.point[1] as f32,
+                    contact.point[2] as f32,
+                ];
+                let normal = orient_normal(point, contact.normal);
+                let feature = match contact.key.region {
+                    ContactRegion::Face => ContactFeature::Face,
+                    ContactRegion::Edge(_) => ContactFeature::Edge,
+                    ContactRegion::Vertex(_) => ContactFeature::Vertex,
+                    ContactRegion::Polyhedron { .. } => ContactFeature::Polyhedron,
+                };
+                let (friction, elasticity) = physics
+                    .body(partner)
+                    .map(|b| (b.material.friction, b.material.elasticity))
+                    .unwrap_or((0., 0.));
+                world.ball_contacts.push(BallContact {
+                    partner,
+                    partner_name: partner_name(partner),
+                    feature,
+                    point,
+                    normal,
+                    penetration: contact.penetration as f32,
+                    normal_impulse: contact.normal_impulse as f32,
+                    friction_impulse: [
+                        contact.friction_impulse[0] as f32,
+                        contact.friction_impulse[1] as f32,
+                        contact.friction_impulse[2] as f32,
+                    ],
+                    friction,
+                    elasticity,
+                });
+            }
+            for impact in physics.collisions() {
+                let partner = if impact.a == ball_id {
+                    impact.b
+                } else if impact.b == ball_id {
+                    impact.a
+                } else {
+                    continue;
+                };
+                let point = [
+                    impact.point[0] as f32,
+                    impact.point[1] as f32,
+                    impact.point[2] as f32,
+                ];
+                let normal = orient_normal(point, impact.normal);
+                let rel = [
+                    impact.relative_velocity[0] as f32,
+                    impact.relative_velocity[1] as f32,
+                    impact.relative_velocity[2] as f32,
+                ];
+                let normal_speed =
+                    (rel[0] * normal[0] + rel[1] * normal[1] + rel[2] * normal[2]).abs();
+                world.ball_impacts.push(BallImpact {
+                    partner,
+                    partner_name: partner_name(partner),
+                    point,
+                    normal,
+                    relative_velocity: rel,
+                    normal_speed,
+                });
+            }
         }
         // Reuse body slots in stable ID order. Sleeping alone is not a dirty
         // flag: scripts and parent transforms can still move those bodies.

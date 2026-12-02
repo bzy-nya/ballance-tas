@@ -50,6 +50,7 @@ pub fn run(options: Options) {
         gameplay_runtime: options.gameplay_runtime,
         screenshot_frame: options.screenshot_frame,
         saved_volume: 0.7,
+        show_contacts_3d: true,
         ..Default::default()
     };
     workspace.scan_library();
@@ -102,6 +103,7 @@ struct Workspace {
     catalog: std::collections::HashMap<String, u8>,
     current_movie_canonical: Option<PathBuf>,
     saved_volume: f32,
+    show_contacts_3d: bool,
     scan_pack: Option<ResourcePack>,
     scan_config: Option<SimulationConfig>,
     scanner: timeline::MarkerScanner,

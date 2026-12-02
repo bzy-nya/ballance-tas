@@ -2,6 +2,10 @@
 
 # Ballance TAS
 
+<p align="center">
+  <img src="docs/assets/tas-studio.png" width="92%" alt="Ballance TAS Studio — Level 01 实机回放、三维运动观测与时间轴界面" />
+</p>
+
 纯 Rust 打造的 Ballance 确定性物理与模拟内核、现代桌面端，以及高吞吐并行 TAS 搜索平台
 
 ![Rust](https://img.shields.io/badge/Rust-2024-DEA584?style=flat-square&logo=rust&logoColor=white)
@@ -20,10 +24,6 @@
 | :---: | :---: | :---: | :---: | :---: |
 | `31 / 31` Env_A | `27×` vs Virtools | `126 万+` 帧/秒 | `6.1 μs` 恢复 / `54.5 KiB` | `1,100+` FPS |
 | 97 万+ 帧逐位一致 | SR01 脚本 1603→59 ms | HS01 物理 15.5 万帧/秒 | 8 线程 `58 万+` 帧/秒 | Windows / macOS / Linux |
-
-<p align="center">
-  <img src="docs/assets/tas-studio.png" width="92%" alt="Ballance TAS Studio — Level 01 实机回放、三维运动观测与时间轴界面" />
-</p>
 
 ## 核心特性
 

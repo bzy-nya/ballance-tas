@@ -461,6 +461,7 @@ pub struct Gui<R: ReplaySource = NoReplay> {
     sprites: sprites::SpriteView,
     sky: background::SkyView,
     sky_clip_from_local: Mat4,
+    view_clip_from_world: Option<Mat4>,
     frame_rates: frame_rates::FrameRates,
     pub volume: f32,
     guest_size: [f32; 2],
@@ -520,6 +521,7 @@ impl<R: ReplaySource> Gui<R> {
             sprites: sprites::SpriteView::default(),
             sky: background::SkyView::default(),
             sky_clip_from_local: Mat4::IDENTITY,
+            view_clip_from_world: None,
             frame_rates: frame_rates::FrameRates::default(),
             volume: 0.7,
             guest_size: [640., 480.],
@@ -644,6 +646,25 @@ impl<R: ReplaySource> Gui<R> {
 
     pub fn is_live_view(&self) -> bool {
         self.live_view
+    }
+
+    /// Project a native CK world point (`[x, y, z]`) into viewport UI coordinates.
+    pub fn project_world_point(&self, ck_pos: [f32; 3]) -> Option<egui::Pos2> {
+        let rect = self.viewport;
+        if !rect.is_positive() {
+            return None;
+        }
+        let clip_from_world = self.view_clip_from_world?;
+        let p = scene::position(ck_pos);
+        let clip = clip_from_world * p.extend(1.0);
+        if clip.w <= 1e-4 {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        Some(egui::pos2(
+            rect.left() + (ndc.x * 0.5 + 0.5) * rect.width(),
+            rect.top() + (0.5 - ndc.y * 0.5) * rect.height(),
+        ))
     }
 
     pub fn visible_entities(&self) -> usize {
@@ -1492,6 +1513,13 @@ fn camera<R: ReplaySource>(
     {
         (p.fov, p.near, p.far) = lens;
     }
+    g.view_clip_from_world = if rect.is_positive() {
+        let aspect = (rect.width() / rect.height()).max(0.1);
+        let proj = Mat4::perspective_rh(lens.0, aspect, lens.1, lens.2);
+        Some(proj * view.to_matrix().inverse())
+    } else {
+        None
+    };
 }
 fn authored_view<R: ReplaySource>(
     g: &Gui<R>,
