@@ -96,7 +96,7 @@ impl SceneContext {
         // 0x24034dd7. Copy creates objects in its bucket order (0x2401ce56).
         let mut bucket_count = object_ids::INITIAL_DEPENDENCY_BUCKETS;
         for (_, original) in object_ids::dependency_order(insertion_order, &mut bucket_count) {
-            let (new, ck_id) = self.object_ids.register()?;
+            let (new, ck_id) = Arc::make_mut(&mut self.object_ids).register()?;
             handles.push(new);
             ck_ids.insert(original, ck_id);
         }
@@ -212,10 +212,8 @@ impl SceneContext {
                 if let Some(existing) = class_names.get_mut(&object.class) {
                     for other_name in existing.iter() {
                         if let Some(suffix) = other_name.strip_prefix(base.as_slice()) {
-                            let digits_len = suffix
-                                .iter()
-                                .take_while(|b| b.is_ascii_digit())
-                                .count();
+                            let digits_len =
+                                suffix.iter().take_while(|b| b.is_ascii_digit()).count();
                             let n = std::str::from_utf8(&suffix[..digits_len])
                                 .ok()
                                 .and_then(|s| s.parse::<i32>().ok())

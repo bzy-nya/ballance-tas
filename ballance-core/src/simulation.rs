@@ -525,7 +525,7 @@ impl<H: SimulationHooks> Simulation<H> {
         &mut self,
         addresses: std::collections::BTreeMap<Vec<u8>, u32>,
     ) {
-        self.physics.sphere_addresses = addresses;
+        self.physics.sphere_addresses = addresses.into();
     }
     pub fn physics_world(&self) -> &PhysicsWorld {
         &self.physics.world
@@ -609,7 +609,10 @@ impl<H: SimulationHooks> Simulation<H> {
     /// Resolve an authored object in a particular scene instance to its live ID.
     pub fn instance_entity(&self, instance: &str, local: u32) -> Result<u32> {
         self.check_valid()?;
-        self.runtime_state().scene().borrow().resolve(instance, local)
+        self.runtime_state()
+            .scene()
+            .borrow()
+            .resolve(instance, local)
     }
     /// Request an attached script to start or stop at the next script phase.
     pub fn set_script_active(&mut self, script: u32, active: bool, reset: bool) -> Result<()> {
@@ -809,10 +812,15 @@ impl<H: SimulationHooks> ballance_host::host::Services for CombinedHost<'_, H> {
     ) -> Result<()> {
         self.physics.listen_impacts(handle, body)
     }
-    fn listen_roll_contacts(&mut self, handle:u32, body:Option<u32>, delays:[f32;2])->Result<()> {
-        self.physics.listen_roll_contacts(handle,body,delays)
+    fn listen_roll_contacts(
+        &mut self,
+        handle: u32,
+        body: Option<u32>,
+        delays: [f32; 2],
+    ) -> Result<()> {
+        self.physics.listen_roll_contacts(handle, body, delays)
     }
-    fn take_roll_contacts(&mut self, handle:u32)->Vec<(usize,bool)> {
+    fn take_roll_contacts(&mut self, handle: u32) -> Vec<(usize, bool)> {
         self.physics.take_roll_contacts(handle)
     }
     fn take_impact(&mut self, handle: u32) -> Option<(usize, f32)> {
@@ -827,8 +835,8 @@ impl<H: SimulationHooks> ballance_host::host::Services for CombinedHost<'_, H> {
     ) -> Result<()> {
         self.physics.impulse_at(id, position, direction, magnitude)
     }
-    fn set_physics_globals(&mut self, gravity: [f32;3], time_factor:f32) -> Result<()> {
-        self.physics.set_physics_globals(gravity,time_factor)
+    fn set_physics_globals(&mut self, gravity: [f32; 3], time_factor: f32) -> Result<()> {
+        self.physics.set_physics_globals(gravity, time_factor)
     }
     fn mechanism_body(
         &mut self,

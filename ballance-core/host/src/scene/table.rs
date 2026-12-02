@@ -332,11 +332,11 @@ impl Table {
 /// Untouched static tables (localization, key catalog, high scores, reset points)
 /// share immutable `Arc<Table>` storage across checkpoints and restores.
 #[derive(Debug, Clone, Default)]
-pub struct TableMap(std::collections::BTreeMap<u32, std::sync::Arc<Table>>);
+pub struct TableMap(std::sync::Arc<std::collections::BTreeMap<u32, std::sync::Arc<Table>>>);
 
 impl TableMap {
     pub fn new() -> Self {
-        Self(std::collections::BTreeMap::new())
+        Self(std::sync::Arc::new(std::collections::BTreeMap::new()))
     }
 
     pub fn get(&self, id: &u32) -> Option<&Table> {
@@ -344,17 +344,27 @@ impl TableMap {
     }
 
     pub fn get_mut(&mut self, id: &u32) -> Option<&mut Table> {
-        self.0.get_mut(id).map(std::sync::Arc::make_mut)
+        if !self.0.contains_key(id) {
+            return None;
+        }
+        std::sync::Arc::make_mut(&mut self.0)
+            .get_mut(id)
+            .map(std::sync::Arc::make_mut)
     }
 
     pub fn insert(&mut self, id: u32, table: Table) -> Option<Table> {
-        self.0
+        std::sync::Arc::make_mut(&mut self.0)
             .insert(id, std::sync::Arc::new(table))
             .map(|t| (*t).clone())
     }
 
     pub fn remove(&mut self, id: &u32) -> Option<Table> {
-        self.0.remove(id).map(|t| (*t).clone())
+        if !self.0.contains_key(id) {
+            return None;
+        }
+        std::sync::Arc::make_mut(&mut self.0)
+            .remove(id)
+            .map(|t| (*t).clone())
     }
 
     pub fn contains_key(&self, id: &u32) -> bool {
@@ -378,7 +388,9 @@ impl TableMap {
     }
 
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Table> {
-        self.0.values_mut().map(std::sync::Arc::make_mut)
+        std::sync::Arc::make_mut(&mut self.0)
+            .values_mut()
+            .map(std::sync::Arc::make_mut)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&u32, &Table)> {
@@ -386,7 +398,9 @@ impl TableMap {
     }
 
     pub fn retain(&mut self, mut f: impl FnMut(&u32, &Table) -> bool) {
-        self.0.retain(|id, t| f(id, t));
+        if !self.0.is_empty() {
+            std::sync::Arc::make_mut(&mut self.0).retain(|id, t| f(id, t));
+        }
     }
 
     /// Mutate only tables matching a read-only predicate so untouched static tables stay CoW-shared.
@@ -395,50 +409,26 @@ impl TableMap {
         mut predicate: impl FnMut(u32, &Table) -> bool,
         mut mutate: impl FnMut(u32, &mut Table),
     ) {
-        for (&id, table) in self.0.iter_mut() {
-            if predicate(id, table) {
+        let matched: Vec<u32> = self
+            .0
+            .iter()
+            .filter_map(|(&id, table)| predicate(id, table).then_some(id))
+            .collect();
+        if matched.is_empty() {
+            return;
+        }
+        let map = std::sync::Arc::make_mut(&mut self.0);
+        for id in matched {
+            if let Some(table) = map.get_mut(&id) {
                 mutate(id, std::sync::Arc::make_mut(table));
             }
         }
     }
 
-    /// Replace live tables in place from `source`, skipping untouched `Arc<Table>` entries via
-    /// `Arc::ptr_eq` and reusing uniquely-owned tables via `Arc::get_mut` to avoid cross-thread
-    /// atomic refcount contention on shared checkpoints.
+    /// Replace live tables in place from `source`, skipping untouched `Arc` maps via `Arc::ptr_eq`.
     pub fn restore_from(&mut self, source: &Self) {
-        if self.0.len() == source.0.len()
-            && self
-                .0
-                .keys()
-                .zip(source.0.keys())
-                .all(|(a, b)| a == b)
-        {
-            for (dst, src) in self.0.values_mut().zip(source.0.values()) {
-                if !std::sync::Arc::ptr_eq(dst, src) {
-                    if let Some(dst_mut) = std::sync::Arc::get_mut(dst) {
-                        dst_mut.clone_from(src);
-                    } else {
-                        *dst = src.clone();
-                    }
-                }
-            }
-            return;
-        }
-        self.0.retain(|id, _| source.0.contains_key(id));
-        for (&id, src) in &source.0 {
-            match self.0.get_mut(&id) {
-                Some(dst) if std::sync::Arc::ptr_eq(dst, src) => {}
-                Some(dst) => {
-                    if let Some(dst_mut) = std::sync::Arc::get_mut(dst) {
-                        dst_mut.clone_from(src);
-                    } else {
-                        *dst = src.clone();
-                    }
-                }
-                None => {
-                    self.0.insert(id, src.clone());
-                }
-            }
+        if !std::sync::Arc::ptr_eq(&self.0, &source.0) {
+            self.0 = std::sync::Arc::clone(&source.0);
         }
     }
 }

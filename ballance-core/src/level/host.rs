@@ -22,9 +22,9 @@ use ballance_host::{
     host::{Host, Lifecycle, Movement, RejectHost, RuntimeContext, Services},
     scene::{SceneContext, parameters::ParameterGraph, point, vector},
 };
-use std::cell::RefCell;
 use ballance_physics::compatibility::*;
 use callback::CallbackBinding;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 #[derive(Debug, Clone, Copy)]
 enum CallbackKind {
@@ -80,28 +80,31 @@ struct PhysicsProfiler {
 }
 pub(crate) struct LevelHost {
     pub world: PhysicsWorld,
-    pub(crate) sphere_addresses: BTreeMap<Vec<u8>, u32>,
+    pub(crate) sphere_addresses: ballance_host::scene::CowMap<Vec<u8>, u32>,
     pending: Vec<Pending>,
-    handles: BTreeMap<u32, Handle>,
+    handles: ballance_host::scene::CowMap<u32, Handle>,
     surfaces: std::sync::Arc<BTreeMap<Vec<u8>, Shape>>,
     #[cfg(feature = "ballance-runtime")]
     pub(crate) surface_cache: Option<std::sync::Arc<SurfaceCache>>,
-    listeners: BTreeMap<u32, collision::Listener>,
-    continuous: BTreeMap<u32, collision::Continuous>,
-    contact_attrs: (u64, std::collections::HashMap<u32, (Option<u32>, Option<u32>)>),
+    listeners: ballance_host::scene::CowMap<u32, collision::Listener>,
+    continuous: ballance_host::scene::CowMap<u32, collision::Continuous>,
+    contact_attrs: (
+        u64,
+        std::collections::HashMap<u32, (Option<u32>, Option<u32>)>,
+    ),
     commands: Vec<ballance_host::host::Command>,
     profiler: PhysicsProfiler,
 }
 #[cfg(feature = "ballance-runtime")]
 pub(crate) struct LevelHostSnapshot {
     world: crate::physics::world::PhysicsCheckpoint,
-    sphere_addresses: BTreeMap<Vec<u8>, u32>,
+    sphere_addresses: ballance_host::scene::CowMap<Vec<u8>, u32>,
     pending: Vec<Pending>,
-    handles: BTreeMap<u32, Handle>,
+    handles: ballance_host::scene::CowMap<u32, Handle>,
     surfaces: std::sync::Arc<BTreeMap<Vec<u8>, Shape>>,
     surface_cache: Option<std::sync::Arc<SurfaceCache>>,
-    listeners: BTreeMap<u32, collision::Listener>,
-    continuous: BTreeMap<u32, collision::Continuous>,
+    listeners: ballance_host::scene::CowMap<u32, collision::Listener>,
+    continuous: ballance_host::scene::CowMap<u32, collision::Continuous>,
     commands: Vec<ballance_host::host::Command>,
     profiler: PhysicsProfiler,
 }
@@ -184,15 +187,12 @@ impl LevelHost {
         self.world
             .restore_checkpoint(&snapshot.world)
             .map_err(physics_error)?;
-        if !self.sphere_addresses.is_empty() || !snapshot.sphere_addresses.is_empty() {
-            self.sphere_addresses.clone_from(&snapshot.sphere_addresses);
-        }
+        self.sphere_addresses
+            .restore_from(&snapshot.sphere_addresses);
         if !self.pending.is_empty() || !snapshot.pending.is_empty() {
             self.pending.clone_from(&snapshot.pending);
         }
-        if !self.handles.is_empty() || !snapshot.handles.is_empty() {
-            self.handles.clone_from(&snapshot.handles);
-        }
+        self.handles.restore_from(&snapshot.handles);
         if !std::sync::Arc::ptr_eq(&self.surfaces, &snapshot.surfaces) {
             self.surfaces = snapshot.surfaces.clone();
         }
@@ -201,12 +201,8 @@ impl LevelHost {
             (None, None) => {}
             _ => self.surface_cache = snapshot.surface_cache.clone(),
         }
-        if !self.listeners.is_empty() || !snapshot.listeners.is_empty() {
-            self.listeners.clone_from(&snapshot.listeners);
-        }
-        if !self.continuous.is_empty() || !snapshot.continuous.is_empty() {
-            self.continuous.clone_from(&snapshot.continuous);
-        }
+        self.listeners.restore_from(&snapshot.listeners);
+        self.continuous.restore_from(&snapshot.continuous);
         self.contact_attrs.0 = u64::MAX;
         if !self.contact_attrs.1.is_empty() {
             self.contact_attrs.1.clear();
@@ -222,14 +218,14 @@ impl LevelHost {
     pub fn new(config: WorldConfig) -> Result<Self> {
         Ok(Self {
             world: PhysicsWorld::new(config).map_err(physics_error)?,
-            sphere_addresses: BTreeMap::new(),
+            sphere_addresses: ballance_host::scene::CowMap::new(),
             pending: vec![],
-            handles: BTreeMap::new(),
+            handles: ballance_host::scene::CowMap::new(),
             surfaces: std::sync::Arc::default(),
             #[cfg(feature = "ballance-runtime")]
             surface_cache: None,
-            listeners: BTreeMap::new(),
-            continuous: BTreeMap::new(),
+            listeners: ballance_host::scene::CowMap::new(),
+            continuous: ballance_host::scene::CowMap::new(),
             contact_attrs: (u64::MAX, std::collections::HashMap::new()),
             commands: Vec::new(),
             profiler: PhysicsProfiler::default(),
@@ -238,14 +234,14 @@ impl LevelHost {
     pub fn with_world(world: PhysicsWorld) -> Self {
         Self {
             world,
-            sphere_addresses: BTreeMap::new(),
+            sphere_addresses: ballance_host::scene::CowMap::new(),
             pending: vec![],
-            handles: BTreeMap::new(),
+            handles: ballance_host::scene::CowMap::new(),
             surfaces: std::sync::Arc::default(),
             #[cfg(feature = "ballance-runtime")]
             surface_cache: None,
-            listeners: BTreeMap::new(),
-            continuous: BTreeMap::new(),
+            listeners: ballance_host::scene::CowMap::new(),
+            continuous: ballance_host::scene::CowMap::new(),
             contact_attrs: (u64::MAX, std::collections::HashMap::new()),
             commands: vec![],
             profiler: PhysicsProfiler::default(),
@@ -414,7 +410,10 @@ impl LevelHost {
         self.listeners.insert(
             handle,
             collision::Listener {
-                receiver: collision::Receiver::Sound { filter_material: filter.material.is_some(), hit: None },
+                receiver: collision::Receiver::Sound {
+                    filter_material: filter.material.is_some(),
+                    hit: None,
+                },
                 target: body,
                 min: filter.min_speed,
                 max: filter.max_speed,
@@ -553,20 +552,40 @@ impl ballance_host::host::Services for LevelHost {
         }
         Ok(())
     }
-    fn listen_roll_contacts(&mut self, handle: u32, target: Option<u32>, delays: [f32; 2]) -> Result<()> {
-        let Some(target)=target else {return self.clear(handle)};
-        if self.world.body(target).is_ok() && !self.has_handle(handle)
-            && !self.continuous.values().any(|c| c.target==target) {
-            self.continuous.insert(handle,collision::Continuous{
-                target,start:delays[0],end:delays[1], groups:vec![Default::default();3],counts:vec![0;3],
-                sound_changes:Some(Vec::new()),
-            });
+    fn listen_roll_contacts(
+        &mut self,
+        handle: u32,
+        target: Option<u32>,
+        delays: [f32; 2],
+    ) -> Result<()> {
+        let Some(target) = target else {
+            return self.clear(handle);
+        };
+        if self.world.body(target).is_ok()
+            && !self.has_handle(handle)
+            && !self.continuous.values().any(|c| c.target == target)
+        {
+            self.continuous.insert(
+                handle,
+                collision::Continuous {
+                    target,
+                    start: delays[0],
+                    end: delays[1],
+                    groups: vec![Default::default(); 3],
+                    counts: vec![0; 3],
+                    sound_changes: Some(Vec::new()),
+                },
+            );
             self.handles.insert(handle, Handle::Contact);
         }
         Ok(())
     }
-    fn take_roll_contacts(&mut self, handle:u32) -> Vec<(usize,bool)> {
-        self.continuous.get_mut(&handle).and_then(|c| c.sound_changes.as_mut()).map(std::mem::take).unwrap_or_default()
+    fn take_roll_contacts(&mut self, handle: u32) -> Vec<(usize, bool)> {
+        self.continuous
+            .get_mut(&handle)
+            .and_then(|c| c.sound_changes.as_mut())
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
     fn take_impact(&mut self, handle: u32) -> Option<(usize, f32)> {
         match &mut self.listeners.get_mut(&handle)?.receiver {
@@ -589,8 +608,10 @@ impl ballance_host::host::Services for LevelHost {
             .impulse(id, position.map(f64::from), impulse)
             .map_err(physics_error)
     }
-    fn set_physics_globals(&mut self, gravity: [f32;3], time_factor:f32) -> Result<()> {
-        self.world.set_globals(gravity,time_factor).map_err(physics_error)
+    fn set_physics_globals(&mut self, gravity: [f32; 3], time_factor: f32) -> Result<()> {
+        self.world
+            .set_globals(gravity, time_factor)
+            .map_err(physics_error)
     }
     fn mechanism_body(
         &mut self,
@@ -768,7 +789,12 @@ impl ballance_host::host::Services for LevelHost {
         }
         Ok(())
     }
-    fn destroyed(&mut self, objects: &[u32], _: &RefCell<SceneContext>, _: &ParameterGraph) -> Result<()> {
+    fn destroyed(
+        &mut self,
+        objects: &[u32],
+        _: &RefCell<SceneContext>,
+        _: &ParameterGraph,
+    ) -> Result<()> {
         for &id in objects {
             self.clear(id)?;
             self.remove_body(id)?;

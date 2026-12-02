@@ -38,6 +38,7 @@ pub struct Message {
     pub values: Vec<Value>,
 }
 
+pub mod cow;
 pub mod database;
 pub mod media;
 pub mod operation;
@@ -49,6 +50,7 @@ pub mod system;
 pub mod table;
 pub mod timing;
 pub mod value;
+pub use cow::{CowMap, CowVec};
 pub use order::sort_objects;
 use slots::Slots;
 pub use table::TableMap;
@@ -188,7 +190,10 @@ impl ObjectLookup {
     fn insert_object(&mut self, id: u32, class: u32, name: &[u8], scripts: &[u32]) {
         if let Some(entries) = self.by_name.get_mut(name) {
             let pos = entries.partition_point(|&(existing, _)| existing < id);
-            if entries.get(pos).is_some_and(|&(existing, _)| existing == id) {
+            if entries
+                .get(pos)
+                .is_some_and(|&(existing, _)| existing == id)
+            {
                 entries[pos] = (id, class);
             } else {
                 entries.insert(pos, (id, class));
@@ -247,7 +252,10 @@ impl ObjectLookup {
         }
         if let Some(entries) = self.by_name.get_mut(new_name) {
             let pos = entries.partition_point(|&(existing, _)| existing < id);
-            if entries.get(pos).is_some_and(|&(existing, _)| existing == id) {
+            if entries
+                .get(pos)
+                .is_some_and(|&(existing, _)| existing == id)
+            {
                 entries[pos] = (id, class);
             } else {
                 entries.insert(pos, (id, class));
@@ -265,25 +273,25 @@ struct RuntimeBehaviorParameters {
 
 #[derive(Clone, Debug)]
 pub struct SceneContext {
-    pub resources: BTreeMap<String, LoadedResource>,
+    pub resources: CowMap<String, LoadedResource>,
     objects: Slots<Arc<ContextObject>>,
     children: Slots<Vec<u32>>,
     local_matrices: Slots<Matrix>,
     matrix_inverses: RefCell<BTreeMap<u32, (Matrix, Matrix)>>,
     saved_mesh_bounds: RefCell<Slots<[f32; 6]>>,
     pub tables: TableMap,
-    pub generated_meshes: BTreeMap<u32, (crate::assets::geometry::Mesh, Vec<u32>)>,
-    pub messages: Vec<Vec<u8>>,
+    pub generated_meshes: CowMap<u32, (crate::assets::geometry::Mesh, Vec<u32>)>,
+    pub messages: CowVec<Vec<u8>>,
     pub system: crate::scene::system::VirtualSystem,
     pub(crate) exit_requested: bool,
     pub database: crate::scene::database::DatabaseManager,
     pub timing: crate::scene::timing::TimeSettings,
     pub toolbox_timer: crate::scene::timing::ToolboxTimer,
-    pub sounds: BTreeMap<u32, crate::scene::media::Sound>,
-    pub(crate) wave_timelines: BTreeMap<u32, crate::scene::media::WaveTimeline>,
+    pub sounds: CowMap<u32, crate::scene::media::Sound>,
+    pub(crate) wave_timelines: CowMap<u32, crate::scene::media::WaveTimeline>,
     pub(crate) wave_audio: bool,
     pub sound_instances: Vec<crate::scene::media::SoundInstance>,
-    pub emitters: BTreeMap<u32, crate::scene::particles::Emitter>,
+    pub emitters: CowMap<u32, crate::scene::particles::Emitter>,
     pub(crate) particle_mode: crate::scene::particles::ParticleMode,
     pub point_emitter_mesh: Option<u32>,
     pub planar_emitter_mesh: Option<u32>,
@@ -293,18 +301,18 @@ pub struct SceneContext {
     held_keys: [u64; 4],
     pub(crate) pressed_keys: [u64; 4],
     pub(crate) first_buffered_key_press: Option<u8>,
-    pub entities_2d: BTreeMap<u32, crate::assets::entity2d::Entity2d>,
-    pub animations: BTreeMap<u32, Arc<crate::assets::animation::Animation>>,
-    pub environment: BTreeMap<String, crate::assets::parameter::Value>,
+    pub entities_2d: CowMap<u32, crate::assets::entity2d::Entity2d>,
+    pub animations: CowMap<u32, Arc<crate::assets::animation::Animation>>,
+    pub environment: CowMap<String, crate::assets::parameter::Value>,
     pub diagnostics: Vec<(String, u32, Vec<u8>)>,
-    pub fonts: Vec<Font>,
+    pub fonts: CowVec<Font>,
     pub(crate) hud_render_bindings: bool,
     pub(crate) headless_presentation: bool,
-    pub render_bindings: BTreeMap<(String, u32), RenderBinding>,
+    pub render_bindings: CowMap<(String, u32), RenderBinding>,
     live_initial: Arc<BTreeMap<u32, LiveInitialState>>,
     structured_parameters: Arc<BTreeMap<u32, Vec<Option<u32>>>>,
     behavior_parameters: Arc<BTreeMap<u32, RuntimeBehaviorParameters>>,
-    object_ids: object_ids::ObjectIds,
+    object_ids: Arc<object_ids::ObjectIds>,
     data_array_binding_revision: u64,
     object_lookup: RefCell<ObjectLookup>,
     object_lookup_revision: u64,
@@ -319,23 +327,23 @@ pub struct SceneContext {
 /// Thread-safe, cache-free snapshot of `SceneContext` state for cross-thread checkpoints.
 #[derive(Clone, Debug)]
 pub struct SceneSnapshot {
-    resources: BTreeMap<String, LoadedResource>,
+    resources: CowMap<String, LoadedResource>,
     objects: Slots<Arc<ContextObject>>,
     children: Slots<Vec<u32>>,
     local_matrices: Slots<Matrix>,
     tables: TableMap,
-    generated_meshes: BTreeMap<u32, (crate::assets::geometry::Mesh, Vec<u32>)>,
-    messages: Vec<Vec<u8>>,
+    generated_meshes: CowMap<u32, (crate::assets::geometry::Mesh, Vec<u32>)>,
+    messages: CowVec<Vec<u8>>,
     system: crate::scene::system::VirtualSystem,
     exit_requested: bool,
     database: crate::scene::database::DatabaseManager,
     timing: crate::scene::timing::TimeSettings,
     toolbox_timer: crate::scene::timing::ToolboxTimer,
-    sounds: BTreeMap<u32, crate::scene::media::Sound>,
-    wave_timelines: BTreeMap<u32, crate::scene::media::WaveTimeline>,
+    sounds: CowMap<u32, crate::scene::media::Sound>,
+    wave_timelines: CowMap<u32, crate::scene::media::WaveTimeline>,
     wave_audio: bool,
     sound_instances: Vec<crate::scene::media::SoundInstance>,
-    emitters: BTreeMap<u32, crate::scene::particles::Emitter>,
+    emitters: CowMap<u32, crate::scene::particles::Emitter>,
     particle_mode: crate::scene::particles::ParticleMode,
     point_emitter_mesh: Option<u32>,
     planar_emitter_mesh: Option<u32>,
@@ -344,18 +352,18 @@ pub struct SceneSnapshot {
     held_keys: [u64; 4],
     pressed_keys: [u64; 4],
     first_buffered_key_press: Option<u8>,
-    entities_2d: BTreeMap<u32, crate::assets::entity2d::Entity2d>,
-    animations: BTreeMap<u32, Arc<crate::assets::animation::Animation>>,
-    environment: BTreeMap<String, crate::assets::parameter::Value>,
+    entities_2d: CowMap<u32, crate::assets::entity2d::Entity2d>,
+    animations: CowMap<u32, Arc<crate::assets::animation::Animation>>,
+    environment: CowMap<String, crate::assets::parameter::Value>,
     diagnostics: Vec<(String, u32, Vec<u8>)>,
-    fonts: Vec<Font>,
+    fonts: CowVec<Font>,
     hud_render_bindings: bool,
     headless_presentation: bool,
-    render_bindings: BTreeMap<(String, u32), RenderBinding>,
+    render_bindings: CowMap<(String, u32), RenderBinding>,
     live_initial: Arc<BTreeMap<u32, LiveInitialState>>,
     structured_parameters: Arc<BTreeMap<u32, Vec<Option<u32>>>>,
     behavior_parameters: Arc<BTreeMap<u32, RuntimeBehaviorParameters>>,
-    object_ids: object_ids::ObjectIds,
+    object_ids: Arc<object_ids::ObjectIds>,
     data_array_binding_revision: u64,
     object_lookup_revision: u64,
     object_lookup_epoch: u64,
@@ -430,13 +438,13 @@ impl SceneSnapshot {
 /// Excludes simulation tables, object allocators, script parameters, and `RefCell` caches.
 #[derive(Clone, Debug, Default)]
 pub struct PresentationSnapshot {
-    pub resources: BTreeMap<String, LoadedResource>,
+    pub resources: CowMap<String, LoadedResource>,
     pub objects: BTreeMap<u32, ContextObject>,
-    pub generated_meshes: BTreeMap<u32, (crate::assets::geometry::Mesh, Vec<u32>)>,
+    pub generated_meshes: CowMap<u32, (crate::assets::geometry::Mesh, Vec<u32>)>,
     pub system: crate::scene::system::VirtualSystem,
-    pub sounds: BTreeMap<u32, crate::scene::media::Sound>,
-    pub emitters: BTreeMap<u32, crate::scene::particles::Emitter>,
-    pub environment: BTreeMap<String, crate::assets::parameter::Value>,
+    pub sounds: CowMap<u32, crate::scene::media::Sound>,
+    pub emitters: CowMap<u32, crate::scene::particles::Emitter>,
+    pub environment: CowMap<String, crate::assets::parameter::Value>,
     pub data_array_binding_revision: u64,
     visual_instance_id: u64,
     visual_revision: u64,
@@ -507,25 +515,25 @@ impl Default for SceneContext {
             live_initial: Arc::default(),
             structured_parameters: Arc::default(),
             behavior_parameters: Arc::default(),
-            resources: BTreeMap::new(),
+            resources: CowMap::new(),
             objects: Slots::indexed(),
             children: Slots::indexed(),
             local_matrices: Slots::indexed(),
             matrix_inverses: RefCell::default(),
             saved_mesh_bounds: RefCell::new(Slots::indexed()),
             tables: TableMap::new(),
-            generated_meshes: BTreeMap::new(),
-            messages: vec![b"OnClick".to_vec(), b"OnDblClick".to_vec()],
+            generated_meshes: CowMap::new(),
+            messages: CowVec::from(vec![b"OnClick".to_vec(), b"OnDblClick".to_vec()]),
             system: Default::default(),
             exit_requested: false,
             database: Default::default(),
             timing: Default::default(),
             toolbox_timer: Default::default(),
-            sounds: BTreeMap::new(),
-            wave_timelines: BTreeMap::new(),
+            sounds: CowMap::new(),
+            wave_timelines: CowMap::new(),
             wave_audio: true,
             sound_instances: Vec::new(),
-            emitters: BTreeMap::new(),
+            emitters: CowMap::new(),
             particle_mode: Default::default(),
             point_emitter_mesh: None,
             planar_emitter_mesh: None,
@@ -535,15 +543,15 @@ impl Default for SceneContext {
             held_keys: [0; 4],
             pressed_keys: [0; 4],
             first_buffered_key_press: None,
-            entities_2d: BTreeMap::new(),
-            animations: BTreeMap::new(),
-            environment: BTreeMap::new(),
+            entities_2d: CowMap::new(),
+            animations: CowMap::new(),
+            environment: CowMap::new(),
             diagnostics: Vec::new(),
-            fonts: Vec::new(),
+            fonts: CowVec::new(),
             hud_render_bindings: true,
             headless_presentation: false,
-            render_bindings: BTreeMap::new(),
-            object_ids: Default::default(),
+            render_bindings: CowMap::new(),
+            object_ids: Arc::default(),
             data_array_binding_revision: 0,
             object_lookup: RefCell::default(),
             object_lookup_revision: 0,
@@ -574,7 +582,9 @@ impl SceneContext {
 
     #[inline]
     pub fn visual_dirty_since(&self, since: u64) -> impl Iterator<Item = u32> + '_ {
-        let start = self.visual_dirty_log.partition_point(|&(rev, _)| rev <= since);
+        let start = self
+            .visual_dirty_log
+            .partition_point(|&(rev, _)| rev <= since);
         self.visual_dirty_log[start..].iter().map(|&(_, id)| id)
     }
 
@@ -666,10 +676,8 @@ impl SceneContext {
     /// Replace live state in place from a reusable snapshot, keeping warm caches
     /// when the restored snapshot shares the same object layout epoch.
     pub fn restore_snapshot(&mut self, snapshot: &SceneSnapshot) {
-        if self.resources_epoch != snapshot.resources_epoch {
-            self.resources.clone_from(&snapshot.resources);
-            self.resources_epoch = snapshot.resources_epoch;
-        }
+        self.resources.restore_from(&snapshot.resources);
+        self.resources_epoch = snapshot.resources_epoch;
         self.objects
             .restore_arc_with(&snapshot.objects, ContextObject::restore_from);
         self.note_visual_full_dirty();
@@ -684,30 +692,21 @@ impl SceneContext {
             self.saved_mesh_bounds.get_mut().clear();
         }
         self.tables.restore_from(&snapshot.tables);
-        if !self.generated_meshes.is_empty() || !snapshot.generated_meshes.is_empty() {
-            self.generated_meshes.clone_from(&snapshot.generated_meshes);
-        }
-        if self.messages != snapshot.messages {
-            self.messages.clone_from(&snapshot.messages);
-        }
+        self.generated_meshes
+            .restore_from(&snapshot.generated_meshes);
+        self.messages.restore_from(&snapshot.messages);
         self.system.restore_from(&snapshot.system);
         self.exit_requested = snapshot.exit_requested;
         self.database.restore_from(&snapshot.database);
         self.timing.clone_from(&snapshot.timing);
         self.toolbox_timer.clone_from(&snapshot.toolbox_timer);
-        if !self.sounds.is_empty() || !snapshot.sounds.is_empty() {
-            self.sounds.clone_from(&snapshot.sounds);
-        }
-        if !self.wave_timelines.is_empty() || !snapshot.wave_timelines.is_empty() {
-            self.wave_timelines.clone_from(&snapshot.wave_timelines);
-        }
+        self.sounds.restore_from(&snapshot.sounds);
+        self.wave_timelines.restore_from(&snapshot.wave_timelines);
         self.wave_audio = snapshot.wave_audio;
         if !self.sound_instances.is_empty() || !snapshot.sound_instances.is_empty() {
             self.sound_instances.clone_from(&snapshot.sound_instances);
         }
-        if !self.emitters.is_empty() || !snapshot.emitters.is_empty() {
-            self.emitters.clone_from(&snapshot.emitters);
-        }
+        self.emitters.restore_from(&snapshot.emitters);
         self.particle_mode = snapshot.particle_mode;
         self.point_emitter_mesh = snapshot.point_emitter_mesh;
         self.planar_emitter_mesh = snapshot.planar_emitter_mesh;
@@ -716,28 +715,16 @@ impl SceneContext {
         self.held_keys = snapshot.held_keys;
         self.pressed_keys = snapshot.pressed_keys;
         self.first_buffered_key_press = snapshot.first_buffered_key_press;
-        if !self.entities_2d.is_empty() || !snapshot.entities_2d.is_empty() {
-            self.entities_2d.clone_from(&snapshot.entities_2d);
-        }
-        if !self.animations.is_empty() || !snapshot.animations.is_empty() {
-            self.animations.clone_from(&snapshot.animations);
-        }
-        if (!self.environment.is_empty() || !snapshot.environment.is_empty())
-            && self.environment != snapshot.environment
-        {
-            self.environment.clone_from(&snapshot.environment);
-        }
+        self.entities_2d.restore_from(&snapshot.entities_2d);
+        self.animations.restore_from(&snapshot.animations);
+        self.environment.restore_from(&snapshot.environment);
         if !self.diagnostics.is_empty() || !snapshot.diagnostics.is_empty() {
             self.diagnostics.clone_from(&snapshot.diagnostics);
         }
-        if !self.fonts.is_empty() || !snapshot.fonts.is_empty() {
-            self.fonts.clone_from(&snapshot.fonts);
-        }
+        self.fonts.restore_from(&snapshot.fonts);
         self.hud_render_bindings = snapshot.hud_render_bindings;
         self.headless_presentation = snapshot.headless_presentation;
-        if !self.render_bindings.is_empty() || !snapshot.render_bindings.is_empty() {
-            self.render_bindings.clone_from(&snapshot.render_bindings);
-        }
+        self.render_bindings.restore_from(&snapshot.render_bindings);
         if !Arc::ptr_eq(&self.live_initial, &snapshot.live_initial) {
             self.live_initial = snapshot.live_initial.clone();
         }
@@ -747,8 +734,8 @@ impl SceneContext {
         if !Arc::ptr_eq(&self.behavior_parameters, &snapshot.behavior_parameters) {
             self.behavior_parameters = snapshot.behavior_parameters.clone();
         }
-        if self.object_ids != snapshot.object_ids {
-            self.object_ids.clone_from(&snapshot.object_ids);
+        if !Arc::ptr_eq(&self.object_ids, &snapshot.object_ids) {
+            self.object_ids = snapshot.object_ids.clone();
         }
         self.data_array_binding_revision = snapshot.data_array_binding_revision;
         if layout_changed {
@@ -874,7 +861,7 @@ impl SceneContext {
     /// Register the CK identities of the player renderer's private objects.
     /// Their presentation state is supplied by the host.
     pub fn initialize_player_renderer(&mut self) -> Result<()> {
-        self.object_ids.initialize_player_renderer()
+        Arc::make_mut(&mut self.object_ids).initialize_player_renderer()
     }
 
     /// Whether an authored behavior has asked the host player to exit.
@@ -975,11 +962,11 @@ impl SceneContext {
                 mapping.push(id);
                 ck_ids.push(self.objects[&id].ck_id);
             } else {
-                let (id, ck_id) = self.object_ids.register()?;
+                let (id, ck_id) = Arc::make_mut(&mut self.object_ids).register()?;
                 if resource.lifecycle.level == Some(index as u32) {
                     // CKLevel creates the embedded scene before the next
                     // file slot (CK2.dll 0x2402c90e and 0x2402c9cb).
-                    self.object_ids.register_ck_id()?;
+                    Arc::make_mut(&mut self.object_ids).register_ck_id()?;
                 }
                 // Reserve file-slot identities even for graph objects
                 // removed by resource preparation.
@@ -1096,7 +1083,9 @@ impl SceneContext {
                     if let Cell::Parameter(Some(id)) = cell
                         && let Some(parameter) = self.objects.get_mut(id)
                     {
-                        Arc::make_mut(parameter).parameter_owner.get_or_insert(table_id);
+                        Arc::make_mut(parameter)
+                            .parameter_owner
+                            .get_or_insert(table_id);
                     }
                 }
             }
@@ -1193,8 +1182,7 @@ impl SceneContext {
         // schema edits use `tables` and are validated separately by readers.
         if let Some(o) = self.objects.get(&id) {
             if o.class == 52 {
-                self.data_array_binding_revision =
-                    self.data_array_binding_revision.wrapping_add(1);
+                self.data_array_binding_revision = self.data_array_binding_revision.wrapping_add(1);
             }
             if o.matrix.is_some()
                 || matches!(o.class, 27..=32 | 34..=39)
@@ -1220,7 +1208,7 @@ impl SceneContext {
         self.data_array_binding_revision = self.data_array_binding_revision.wrapping_add(1);
         self.object_lookup_revision = self.object_lookup_revision.wrapping_add(1);
         self.object_lookup_epoch = next_layout_epoch();
-        let (id, ck_id) = self.object_ids.register()?;
+        let (id, ck_id) = Arc::make_mut(&mut self.object_ids).register()?;
         if !self.headless_presentation {
             if class == 25 {
                 self.sounds.insert(id, Default::default());
@@ -1395,7 +1383,7 @@ impl SceneContext {
     ) {
         let objects = &self.objects;
         let structured = &self.structured_parameters;
-        self.object_ids.release_batch(
+        Arc::make_mut(&mut self.object_ids).release_batch(
             ids.flat_map(|id| {
                 std::iter::once(id)
                     .chain(structured.get(&id).into_iter().flatten().flatten().copied())
@@ -1566,7 +1554,11 @@ impl SceneContext {
                     || object.parameter_owner.is_some_and(|id| ids.contains(&id))
                     || object.group.iter().any(|id| ids.contains(id))
                     || object.scripts.iter().any(|id| ids.contains(id))
-                    || object.attributes.values().flatten().any(|id| ids.contains(id))
+                    || object
+                        .attributes
+                        .values()
+                        .flatten()
+                        .any(|id| ids.contains(id))
                     || object.properties.values().any(|v| v.references_any(ids))
             },
             |_, slot| {
@@ -2409,8 +2401,7 @@ impl SceneContext {
                 self.object_lookup_epoch = next_layout_epoch();
             }
             if is_table {
-                self.data_array_binding_revision =
-                    self.data_array_binding_revision.wrapping_add(1);
+                self.data_array_binding_revision = self.data_array_binding_revision.wrapping_add(1);
             }
             if self.object(id)?.matrix.is_some() {
                 self.set_parent(id, saved.object.parent)?;
@@ -2546,32 +2537,53 @@ impl SceneContext {
         if !self.wave_audio && !self.wave_timelines.is_empty() {
             // Play-finished outputs still use the simulated WavePlayer
             // clock. Idle sounds and paused cues do not advance.
-            for (&id, timeline) in &mut self.wave_timelines {
-                if timeline.playing
-                    && !timeline.paused
-                    && let Some(sound) = self.sounds.get(&id)
-                {
-                    timeline.advance(delta, sound.duration_ms, sound.pitch);
+            if self.wave_timelines.iter().any(|(&id, timeline)| {
+                timeline.playing && !timeline.paused && self.sounds.contains_key(&id)
+            }) {
+                let sounds = &self.sounds;
+                for (&id, timeline) in self.wave_timelines.iter_mut() {
+                    if timeline.playing
+                        && !timeline.paused
+                        && let Some(sound) = sounds.get(&id)
+                    {
+                        timeline.advance(delta, sound.duration_ms, sound.pitch);
+                    }
                 }
             }
-            for (&id, sound) in &mut self.sounds {
-                if sound.playing && !sound.paused && !self.wave_timelines.contains_key(&id) {
-                    sound.advance(delta);
+            if self.sounds.iter().any(|(&id, sound)| {
+                sound.playing && !sound.paused && !self.wave_timelines.contains_key(&id)
+            }) {
+                let timelines = &self.wave_timelines;
+                for (&id, sound) in self.sounds.iter_mut() {
+                    if sound.playing && !sound.paused && !timelines.contains_key(&id) {
+                        sound.advance(delta);
+                    }
                 }
             }
         } else if self.wave_timelines.is_empty() {
-            for sound in self.sounds.values_mut() {
-                sound.advance(delta);
+            if self.sounds.values().any(|s| s.playing && !s.paused) {
+                for sound in self.sounds.values_mut() {
+                    sound.advance(delta);
+                }
             }
         } else {
-            for (&id, sound) in &mut self.sounds {
-                if let Some(timeline) = self.wave_timelines.get_mut(&id) {
-                    timeline.advance(delta, sound.duration_ms, sound.pitch);
-                    if self.wave_audio {
-                        sound.set_timeline(*timeline);
+            let any_active = self.sounds.iter().any(|(&id, sound)| {
+                self.wave_timelines
+                    .get(&id)
+                    .map_or(sound.playing && !sound.paused, |t| t.playing && !t.paused)
+            });
+            if any_active {
+                let wave_audio = self.wave_audio;
+                let timelines = self.wave_timelines.make_mut();
+                for (&id, sound) in self.sounds.iter_mut() {
+                    if let Some(timeline) = timelines.get_mut(&id) {
+                        timeline.advance(delta, sound.duration_ms, sound.pitch);
+                        if wave_audio {
+                            sound.set_timeline(*timeline);
+                        }
+                    } else {
+                        sound.advance(delta);
                     }
-                } else {
-                    sound.advance(delta);
                 }
             }
         }

@@ -24,7 +24,10 @@ pub(super) struct Listener {
     pub time: f64,
 }
 fn contact_attr_params(
-    cache: &mut (u64, std::collections::HashMap<u32, (Option<u32>, Option<u32>)>),
+    cache: &mut (
+        u64,
+        std::collections::HashMap<u32, (Option<u32>, Option<u32>)>,
+    ),
     scene: &SceneContext,
     other: u32,
 ) -> Result<(Option<u32>, Option<u32>)> {
@@ -41,7 +44,9 @@ fn contact_attr_params(
         (None, None)
     } else {
         (
-            attrs.get(b"Coll Detection ID".as_slice()).and_then(|id| *id),
+            attrs
+                .get(b"Coll Detection ID".as_slice())
+                .and_then(|id| *id),
             attrs
                 .get(b"Continuous Contact ID".as_slice())
                 .and_then(|id| *id),
@@ -60,10 +65,17 @@ impl LevelHost {
         if self.listeners.is_empty() || self.world.collisions().is_empty() {
             return Ok(());
         }
+        if !self.world.collisions().iter().any(|event| {
+            self.listeners
+                .values()
+                .any(|listener| listener.target == event.a || listener.target == event.b)
+        }) {
+            return Ok(());
+        }
         let scene = scene.borrow();
         let mut fired = std::collections::BTreeSet::new();
         for event in self.world.collisions() {
-            for (&id, listener) in &mut self.listeners {
+            for (&id, listener) in self.listeners.iter_mut() {
                 let (other, sign) = if listener.target == event.a {
                     (event.b, 1.0)
                 } else if listener.target == event.b {
@@ -159,12 +171,11 @@ impl LevelHost {
         }
         let scene = scene.borrow();
         let now = self.world.progress().time_seconds;
-        for (&behavior, listener) in &mut self.continuous {
+        for (&behavior, listener) in self.continuous.iter_mut() {
             let counts = &mut listener.counts;
             counts.fill(0);
             for &other in self.world.contact_partners(listener.target) {
-                let (_, cont_param) =
-                    contact_attr_params(&mut self.contact_attrs, &scene, other)?;
+                let (_, cont_param) = contact_attr_params(&mut self.contact_attrs, &scene, other)?;
                 let index = cont_param
                     .map(|id| p.read(id)?.as_int())
                     .transpose()?
