@@ -1,15 +1,15 @@
 //! Closest finite features for convex ledges against triangle ledges.
+use super::motion::CollisionSpeeds;
+use super::poly_query::{QueryFailure, TopologyView};
 use super::{
-    Body, ContactKey, ContactRegion, FastMap, PhysicsWorld, QueryCaches, QueryContext,
-    ScheduledEvent, Shape,
+    Body, ContactKey, ContactRegion, CowFastMap, CowFlatMap, FastMap, PhysicsWorld, QueryCaches,
+    QueryContext, ScheduledEvent, Shape,
     collision::{CollisionMesh, Triangle},
     math::*,
 };
-use super::poly_query::{QueryFailure, TopologyView};
-use super::motion::CollisionSpeeds;
 use crate::numerics::{
-    Extended, add as wide_add, load, load_single, mul, spill_double, square_root, store_double, store_single,
-    sub as wide_sub, sub_double,
+    Extended, add as wide_add, load, load_single, mul, spill_double, square_root, store_double,
+    store_single, sub as wide_sub, sub_double,
 };
 use std::cell::RefCell;
 
@@ -27,7 +27,10 @@ struct RasterPoses<'a> {
 
 impl<'a> RasterPoses<'a> {
     fn new(bodies: [&'a Body; 2]) -> Self {
-        let fixed_poses = bodies.map(|body| body.fixed.then(|| (body.origin(), body.orientation_basis())));
+        let fixed_poses = bodies.map(|body| {
+            body.fixed
+                .then(|| (body.origin(), body.orientation_basis()))
+        });
         Self {
             bodies,
             fixed_poses,
@@ -46,7 +49,9 @@ impl<'a> RasterPoses<'a> {
     }
 
     fn at(&self, time: f64, index: Option<usize>) -> PosePair {
-        let Some(index) = index else { return self.evaluate(time); };
+        let Some(index) = index else {
+            return self.evaluate(time);
+        };
         // The original solvers share caches across feature transitions.
         // A raster index keeps its first pose pair, while the secant samples
         // bypass the raster cache (0x10037a00 and 0x1003783e–0x1003784c).
@@ -87,7 +92,7 @@ pub(super) struct Queue {
 }
 #[derive(Clone)]
 enum LedgeLifecycle {
-    Surface(super::mindist::Lifecycle),
+    Surface(Box<super::mindist::Lifecycle>),
     Terminal(super::mindist::Lifecycle<()>),
 }
 impl Queue {
@@ -125,21 +130,11 @@ impl Queue {
 /// a broadphase overlap ends instead of scanning all cached pairs world-wide.
 #[derive(Clone, Default)]
 pub(super) struct PolyQueueMap {
-    entries: FastMap<LedgePair, Queue>,
-    by_bodies: FastMap<(u32, u32), Vec<LedgePair>>,
+    entries: CowFastMap<LedgePair, Queue>,
+    by_bodies: std::sync::Arc<FastMap<(u32, u32), Vec<LedgePair>>>,
 }
 
 impl PolyQueueMap {
-    #[inline]
-    pub(super) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.entries.clear();
-        self.by_bodies.clear();
-    }
-
     #[inline]
     pub(super) fn get(&self, pair: &LedgePair) -> Option<&Queue> {
         self.entries.get(pair)
@@ -161,28 +156,25 @@ impl PolyQueueMap {
         pair: LedgePair,
         make: impl FnOnce() -> Queue,
     ) -> &mut Queue {
-        use std::collections::hash_map::Entry;
-        match self.entries.entry(pair) {
-            Entry::Occupied(occ) => occ.into_mut(),
-            Entry::Vacant(vac) => {
-                self.by_bodies
-                    .entry((pair.bodies[0], pair.bodies[1]))
-                    .or_default()
-                    .push(pair);
-                vac.insert(make())
-            }
+        if !self.entries.contains_key(&pair) {
+            std::sync::Arc::make_mut(&mut self.by_bodies)
+                .entry((pair.bodies[0], pair.bodies[1]))
+                .or_default()
+                .push(pair);
         }
+        self.entries.get_or_insert_with(pair, make)
     }
 
     #[inline]
     pub(super) fn remove(&mut self, pair: &LedgePair) -> Option<Queue> {
         let removed = self.entries.remove(pair)?;
-        if let Some(list) = self.by_bodies.get_mut(&(pair.bodies[0], pair.bodies[1])) {
+        let by_bodies = std::sync::Arc::make_mut(&mut self.by_bodies);
+        if let Some(list) = by_bodies.get_mut(&(pair.bodies[0], pair.bodies[1])) {
             if let Some(pos) = list.iter().position(|p| p == pair) {
                 list.swap_remove(pos);
             }
             if list.is_empty() {
-                self.by_bodies.remove(&(pair.bodies[0], pair.bodies[1]));
+                by_bodies.remove(&(pair.bodies[0], pair.bodies[1]));
             }
         }
         Some(removed)
@@ -190,7 +182,10 @@ impl PolyQueueMap {
 
     #[inline]
     pub(super) fn remove_bodies(&mut self, a: u32, b: u32) {
-        if let Some(pairs) = self.by_bodies.remove(&(a, b)) {
+        if !self.by_bodies.contains_key(&(a, b)) {
+            return;
+        }
+        if let Some(pairs) = std::sync::Arc::make_mut(&mut self.by_bodies).remove(&(a, b)) {
             for pair in pairs {
                 self.entries.remove(&pair);
             }
@@ -199,19 +194,16 @@ impl PolyQueueMap {
 
     pub(super) fn retain_body_not(&mut self, id: u32) {
         self.entries.retain(|pair, _| !pair.contains(id));
-        self.by_bodies.retain(|&(a, b), _| a != id && b != id);
+        if !self.by_bodies.is_empty() && self.by_bodies.keys().any(|&(a, b)| a == id || b == id) {
+            std::sync::Arc::make_mut(&mut self.by_bodies).retain(|&(a, b), _| a != id && b != id);
+        }
     }
 
     pub(super) fn restore_from(&mut self, src: &Self) {
-        if self.is_empty() && src.is_empty() {
-            return;
+        self.entries.restore_from(&src.entries);
+        if !std::sync::Arc::ptr_eq(&self.by_bodies, &src.by_bodies) {
+            self.by_bodies = std::sync::Arc::clone(&src.by_bodies);
         }
-        if src.is_empty() {
-            self.clear();
-            return;
-        }
-        self.entries.clone_from(&src.entries);
-        self.by_bodies.clone_from(&src.by_bodies);
     }
 }
 
@@ -228,21 +220,11 @@ impl std::ops::Index<&LedgePair> for PolyQueueMap {
 /// cleanup when a broadphase overlap ends.
 #[derive(Clone, Default)]
 pub(super) struct PolyFeatureMap {
-    entries: FastMap<(LedgePair, u32), Tracked>,
-    by_bodies: FastMap<(u32, u32), Vec<(LedgePair, u32)>>,
+    entries: CowFlatMap<(LedgePair, u32), Tracked>,
+    by_bodies: std::sync::Arc<FastMap<(u32, u32), Vec<(LedgePair, u32)>>>,
 }
 
 impl PolyFeatureMap {
-    #[inline]
-    pub(super) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.entries.clear();
-        self.by_bodies.clear();
-    }
-
     #[inline]
     pub(super) fn get(&self, key: &(LedgePair, u32)) -> Option<&Tracked> {
         self.entries.get(key)
@@ -252,7 +234,7 @@ impl PolyFeatureMap {
     pub(super) fn insert(&mut self, key: (LedgePair, u32), value: Tracked) -> Option<Tracked> {
         let prev = self.entries.insert(key, value);
         if prev.is_none() {
-            self.by_bodies
+            std::sync::Arc::make_mut(&mut self.by_bodies)
                 .entry((key.0.bodies[0], key.0.bodies[1]))
                 .or_default()
                 .push(key);
@@ -263,12 +245,13 @@ impl PolyFeatureMap {
     #[inline]
     pub(super) fn remove(&mut self, key: &(LedgePair, u32)) -> Option<Tracked> {
         let removed = self.entries.remove(key)?;
-        if let Some(list) = self.by_bodies.get_mut(&(key.0.bodies[0], key.0.bodies[1])) {
+        let by_bodies = std::sync::Arc::make_mut(&mut self.by_bodies);
+        if let Some(list) = by_bodies.get_mut(&(key.0.bodies[0], key.0.bodies[1])) {
             if let Some(pos) = list.iter().position(|k| k == key) {
                 list.swap_remove(pos);
             }
             if list.is_empty() {
-                self.by_bodies.remove(&(key.0.bodies[0], key.0.bodies[1]));
+                by_bodies.remove(&(key.0.bodies[0], key.0.bodies[1]));
             }
         }
         Some(removed)
@@ -276,7 +259,10 @@ impl PolyFeatureMap {
 
     #[inline]
     pub(super) fn remove_bodies(&mut self, a: u32, b: u32) {
-        if let Some(keys) = self.by_bodies.remove(&(a, b)) {
+        if !self.by_bodies.contains_key(&(a, b)) {
+            return;
+        }
+        if let Some(keys) = std::sync::Arc::make_mut(&mut self.by_bodies).remove(&(a, b)) {
             for key in keys {
                 self.entries.remove(&key);
             }
@@ -285,19 +271,16 @@ impl PolyFeatureMap {
 
     pub(super) fn retain_body_not(&mut self, id: u32) {
         self.entries.retain(|(pair, _), _| !pair.contains(id));
-        self.by_bodies.retain(|&(a, b), _| a != id && b != id);
+        if !self.by_bodies.is_empty() && self.by_bodies.keys().any(|&(a, b)| a == id || b == id) {
+            std::sync::Arc::make_mut(&mut self.by_bodies).retain(|&(a, b), _| a != id && b != id);
+        }
     }
 
     pub(super) fn restore_from(&mut self, src: &Self) {
-        if self.is_empty() && src.is_empty() {
-            return;
+        self.entries.restore_from(&src.entries);
+        if !std::sync::Arc::ptr_eq(&self.by_bodies, &src.by_bodies) {
+            self.by_bodies = std::sync::Arc::clone(&src.by_bodies);
         }
-        if src.is_empty() {
-            self.clear();
-            return;
-        }
-        self.entries.clone_from(&src.entries);
-        self.by_bodies.clone_from(&src.by_bodies);
     }
 }
 
@@ -309,13 +292,19 @@ impl std::ops::Index<&(LedgePair, u32)> for PolyFeatureMap {
         &self.entries[key]
     }
 }
-#[derive(Clone,Copy)]
-pub(super) struct Tracked {pub handles:[super::poly_query::Handle;2],pub serial:u64}
+#[derive(Clone, Copy)]
+pub(super) struct Tracked {
+    pub handles: [super::poly_query::Handle; 2],
+    pub serial: u64,
+}
 /// Feature handles and admission queues belong to a pair of immutable ledges,
 /// not merely two scene objects. Compound objects contain multiple ledges.
 /// These addresses are instance-local cache identities, never event priorities.
-#[derive(Clone,Copy,PartialEq,Eq,PartialOrd,Ord,Hash)]
-pub(super) struct LedgePair { bodies:[u32;2], ledges:[usize;2] }
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct LedgePair {
+    bodies: [u32; 2],
+    ledges: [usize; 2],
+}
 impl LedgePair {
     #[cfg(test)]
     pub(super) fn new(a: &Body, b: &Body) -> Self {
@@ -323,11 +312,16 @@ impl LedgePair {
     }
     pub(super) fn from_leaves(bodies: [u32; 2], leaves: [&Shape; 2]) -> Self {
         let address = |leaf: &Shape| match leaf {
-            Shape::Convex(mesh) | Shape::TriangleMesh(mesh) => std::sync::Arc::as_ptr(mesh) as usize,
+            Shape::Convex(mesh) | Shape::TriangleMesh(mesh) => {
+                std::sync::Arc::as_ptr(mesh) as usize
+            }
             Shape::Sphere(_) => 0,
             Shape::Compound(_) => unreachable!("polyhedron query requires individual mesh leaves"),
         };
-        Self { bodies, ledges: leaves.map(address) }
+        Self {
+            bodies,
+            ledges: leaves.map(address),
+        }
     }
     pub(super) fn from_meshes(bodies: [u32; 2], meshes: [Option<&CollisionMesh>; 2]) -> Self {
         Self {
@@ -335,10 +329,18 @@ impl LedgePair {
             ledges: meshes.map(|mesh| mesh.map_or(0, |m| m as *const CollisionMesh as usize)),
         }
     }
-    pub fn contains(self,id:u32)->bool {self.bodies.contains(&id)}
+    pub fn contains(self, id: u32) -> bool {
+        self.bodies.contains(&id)
+    }
     pub(super) fn ledges_for(a: u32, b: u32) -> std::ops::RangeInclusive<Self> {
         let bodies = [a, b];
-        Self { bodies, ledges: [0; 2] }..=Self { bodies, ledges: [usize::MAX; 2] }
+        Self {
+            bodies,
+            ledges: [0; 2],
+        }..=Self {
+            bodies,
+            ledges: [usize::MAX; 2],
+        }
     }
 }
 pub(super) fn sphere_convex(
@@ -349,7 +351,10 @@ pub(super) fn sphere_convex(
     hull: &CollisionMesh,
     publish: bool,
 ) -> Option<super::poly_query::Handle> {
-    let key = (LedgePair::from_meshes([sphere.id, body.id], [None, Some(hull)]), 0);
+    let key = (
+        LedgePair::from_meshes([sphere.id, body.id], [None, Some(hull)]),
+        0,
+    );
     let previous = caches.poly_features.get(&key).copied();
     let (_, handles) = super::poly_query::point_convex(
         sphere,
@@ -359,11 +364,10 @@ pub(super) fn sphere_convex(
         ctx.time_seconds,
     )?;
     if publish {
-        let serial = previous.map_or_else(
-            || caches.next_serial(),
-            |entry| entry.serial,
-        );
-        caches.poly_features.insert(key, Tracked { handles, serial });
+        let serial = previous.map_or_else(|| caches.next_serial(), |entry| entry.serial);
+        caches
+            .poly_features
+            .insert(key, Tracked { handles, serial });
     }
     Some(handles[1])
 }
@@ -386,12 +390,16 @@ struct SphereConvexChild {
 impl SphereCompound {
     #[inline]
     fn child(&self, key: usize) -> Option<&SphereConvexChild> {
-        self.children.iter().find_map(|(k, v)| (*k == key).then_some(v))
+        self.children
+            .iter()
+            .find_map(|(k, v)| (*k == key).then_some(v))
     }
 
     #[inline]
     fn child_mut(&mut self, key: usize) -> Option<&mut SphereConvexChild> {
-        self.children.iter_mut().find_map(|(k, v)| (*k == key).then_some(v))
+        self.children
+            .iter_mut()
+            .find_map(|(k, v)| (*k == key).then_some(v))
     }
 
     #[inline]
@@ -406,6 +414,11 @@ impl SphereCompound {
         if let Some(pos) = self.children.iter().position(|(k, _)| *k == key) {
             self.children.swap_remove(pos);
         }
+    }
+
+    pub fn is_current(&self, ctx: QueryContext<'_>, sphere: &Body, body: &Body) -> bool {
+        let stamp = stamp(ctx, sphere, body);
+        self.stamp.as_ref() == Some(&stamp) && self.children.iter().all(|(_, child)| !child.recheck)
     }
 
     pub fn update(
@@ -435,7 +448,9 @@ impl SphereCompound {
         let (origin, basis) = body.pose_at(now);
         let center = inverse(basis, sub(sphere.position, origin));
         for shape in leaves {
-            let Shape::Convex(mesh) = shape else { continue; };
+            let Shape::Convex(mesh) = shape else {
+                continue;
+            };
             let key = std::sync::Arc::as_ptr(mesh) as usize;
             if let Some(scan) = scan {
                 if mesh.compact_bounds_intersect(center, radius + scan) {
@@ -444,24 +459,28 @@ impl SphereCompound {
                     self.remove_child(key);
                 }
             }
-            let Some(child) = self.child_mut(key) else { continue; };
+            let Some(child) = self.child_mut(key) else {
+                continue;
+            };
             if !motion_changed && !child.recheck {
                 continue;
             }
             child.recheck = false;
-            child.lifecycle.update_terminal(ctx, sphere, body, true, || {
-                let (mut closest, handles) = super::poly_query::point_convex(
-                    sphere,
-                    body,
-                    mesh,
-                    child.last.map(|(handles, _, _)| handles),
-                    now,
-                )?;
-                child.last = Some((handles, closest.b, now));
-                closest.distance -= radius;
-                closest.plane = Some(unit(sub(closest.points[0], closest.points[1])));
-                Some(closest)
-            });
+            child
+                .lifecycle
+                .update_terminal(ctx, sphere, body, true, || {
+                    let (mut closest, handles) = super::poly_query::point_convex(
+                        sphere,
+                        body,
+                        mesh,
+                        child.last.map(|(handles, _, _)| handles),
+                        now,
+                    )?;
+                    child.last = Some((handles, closest.b, now));
+                    closest.distance -= radius;
+                    closest.plane = Some(unit(sub(closest.points[0], closest.points[1])));
+                    Some(closest)
+                });
             if child.lifecycle.is_exact(0) {
                 child.exact_order.get_or_insert_with(|| {
                     let s = *poly_serial;
@@ -476,7 +495,9 @@ impl SphereCompound {
 
     pub fn edge(&self, mesh: &CollisionMesh) -> Option<[V; 2]> {
         let child = self.child(mesh as *const CollisionMesh as usize)?;
-        let (_, Feature::Edge(edge), _) = child.last? else { return None; };
+        let (_, Feature::Edge(edge), _) = child.last? else {
+            return None;
+        };
         Some(edge)
     }
 
@@ -489,7 +510,9 @@ impl SphereCompound {
         limit: f64,
     ) -> Option<ScheduledEvent> {
         let child = self.child(mesh as *const CollisionMesh as usize)?;
-        let ([_, handle], Feature::Point(_), base) = child.last? else { return None; };
+        let ([_, handle], Feature::Point(_), base) = child.last? else {
+            return None;
+        };
         if !child.lifecycle.is_exact(0) {
             return None;
         }
@@ -497,7 +520,8 @@ impl SphereCompound {
     }
 
     pub fn exact_face(&self, mesh: &CollisionMesh) -> Option<(super::poly_query::Handle, f64)> {
-        self.exact_feature(mesh).filter(|(handle, _)| handle.kind == 2)
+        self.exact_feature(mesh)
+            .filter(|(handle, _)| handle.kind == 2)
     }
 
     pub fn exact_feature(&self, mesh: &CollisionMesh) -> Option<(super::poly_query::Handle, f64)> {
@@ -516,7 +540,8 @@ impl SphereCompound {
         let child = self.child(mesh as *const CollisionMesh as usize)?;
         let order = child.exact_order?;
         let (previous, _, _) = child.last?;
-        let (_, handles) = super::poly_query::point_convex(sphere, body, mesh, Some(previous), now)?;
+        let (_, handles) =
+            super::poly_query::point_convex(sphere, body, mesh, Some(previous), now)?;
         Some((handles[1], order))
     }
 
@@ -529,7 +554,8 @@ impl SphereCompound {
     ) -> Option<super::poly_query::Handle> {
         let child = self.child_mut(mesh as *const CollisionMesh as usize)?;
         let (previous, _, _) = child.last?;
-        let (closest, handles) = super::poly_query::point_convex(sphere, body, mesh, Some(previous), now)?;
+        let (closest, handles) =
+            super::poly_query::point_convex(sphere, body, mesh, Some(previous), now)?;
         child.last = Some((handles, closest.b, now));
         Some(handles[1])
     }
@@ -550,12 +576,16 @@ pub(super) fn rechecked_compound_sphere_impact(
     let mut leaves = Vec::new();
     body.shape.leaves(&mut leaves);
     let mesh = leaves.into_iter().find_map(|shape| match shape {
-        Shape::Convex(mesh) if std::sync::Arc::as_ptr(mesh) as usize == pair.ledges[1] => Some(mesh),
+        Shape::Convex(mesh) if std::sync::Arc::as_ptr(mesh) as usize == pair.ledges[1] => {
+            Some(mesh)
+        }
         _ => None,
     })?;
     // simulate_time_event (0x100181c4) recalculates the triggering mindist
     // before testing its gap. The child ledge can move to an incident face.
-    let handle = world.caches.sphere_compounds
+    let handle = world
+        .caches
+        .sphere_compounds
         .get_mut(&(sphere.id, body.id))?
         .recheck_impact(sphere, body, mesh, world.clock.time_seconds)?;
     Some(ContactKey {
@@ -566,11 +596,21 @@ pub(super) fn rechecked_compound_sphere_impact(
 
 #[derive(Clone, Default)]
 pub(super) struct ConvexCompound {
+    owner: Option<u32>,
     watcher: super::mindist::Lifecycle<()>,
-    pub(super) pairs: std::collections::BTreeSet<LedgePair>,
+    pub(super) pairs: std::sync::Arc<std::collections::BTreeSet<LedgePair>>,
 }
 
 impl ConvexCompound {
+    pub fn is_current(&self, ctx: QueryContext<'_>, a: &Body, b: &Body) -> bool {
+        let (owner, other) = if ctx.broadphase.pair_owner(a.id, b.id) == Some(b.id) {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        self.owner == Some(owner.id) && self.watcher.compound_is_current(ctx, owner, other)
+    }
+
     pub fn update(
         &mut self,
         ctx: QueryContext<'_>,
@@ -586,6 +626,20 @@ impl ConvexCompound {
         } else {
             (a, b)
         };
+        if self.owner.is_some_and(|prev| prev != owner.id) {
+            for pair in self.pairs.iter() {
+                if poly_queue
+                    .remove(pair)
+                    .is_some_and(|queue| queue.invalid_terminal)
+                {
+                    invalid_convex.remove(pair);
+                }
+                poly_features.remove(&(*pair, 0));
+            }
+            self.pairs = std::sync::Arc::default();
+            self.watcher = super::mindist::Lifecycle::default();
+        }
+        self.owner = Some(owner.id);
         let Some(range) = self.watcher.compound_scan_range(ctx, owner, other) else {
             return &self.pairs;
         };
@@ -599,28 +653,41 @@ impl ConvexCompound {
             let visitor = bodies[1 - side];
             let (origin, basis) = body.object_pose(ctx.time_seconds);
             let center = compact_vector(basis, sub(visitor.position, origin), true);
-            leaves[side].iter().filter_map(|shape| {
-                let Shape::Convex(mesh) = shape else { return None; };
-                // With both single-ledge arguments null the original scans
-                // both surface roots, even when one has a single leaf.
-                // create_exact_mindists: 0x100167ac and 0x100168d1.
-                mesh.compact_bounds_intersect(center, visitor.radius() + range)
-                    .then(|| std::sync::Arc::as_ptr(mesh) as usize)
-            }).collect::<Vec<_>>()
+            leaves[side]
+                .iter()
+                .filter_map(|shape| {
+                    let Shape::Convex(mesh) = shape else {
+                        return None;
+                    };
+                    // With both single-ledge arguments null the original scans
+                    // both surface roots, even when one has a single leaf.
+                    // create_exact_mindists: 0x100167ac and 0x100168d1.
+                    mesh.compact_bounds_intersect(center, visitor.radius() + range)
+                        .then(|| std::sync::Arc::as_ptr(mesh) as usize)
+                })
+                .collect::<Vec<_>>()
         });
         let mut pairs = std::collections::BTreeSet::new();
         for &first in &admitted[0] {
             for &second in &admitted[1] {
-                pairs.insert(LedgePair { bodies: [a.id, b.id], ledges: [first, second] });
+                pairs.insert(LedgePair {
+                    bodies: [a.id, b.id],
+                    ledges: [first, second],
+                });
             }
         }
         for pair in self.pairs.difference(&pairs) {
-            if poly_queue.remove(pair).is_some_and(|queue| queue.invalid_terminal) {
+            if poly_queue
+                .remove(pair)
+                .is_some_and(|queue| queue.invalid_terminal)
+            {
                 invalid_convex.remove(pair);
             }
             poly_features.remove(&(*pair, 0));
         }
-        self.pairs = pairs;
+        if *self.pairs != pairs {
+            self.pairs = std::sync::Arc::new(pairs);
+        }
         &self.pairs
     }
 }
@@ -634,11 +701,20 @@ pub(super) fn sphere_point_event(
     limit: f64,
 ) -> Option<ScheduledEvent> {
     let (elapsed, collision) = super::ccd::moving_hull_point_event(
-        world, sphere, body, mesh.topology(), handle.edge, base, limit,
+        world,
+        sphere,
+        body,
+        mesh.topology(),
+        handle.edge,
+        base,
+        limit,
     )?;
     let feature = (handle.edge / 3) as u32;
     Some(ScheduledEvent {
-        poly_query: Some((LedgePair::from_meshes([sphere.id, body.id], [None, Some(mesh)]), feature)),
+        poly_query: Some((
+            LedgePair::from_meshes([sphere.id, body.id], [None, Some(mesh)]),
+            feature,
+        )),
         elapsed,
         queued: ((world.clock.time_seconds + elapsed) - world.clock.last_psi_seconds) as f32,
         updated: base,
@@ -679,7 +755,12 @@ impl CoreStamp {
             velocity: body.velocity.map(f32::to_bits),
             angular_velocity: body.motion.core_angular().map(f32::to_bits),
             orientation: body.motion.next_orientation().map(f64::to_bits),
-            fixed_pose: body.fixed.then(|| (body.origin().map(f64::to_bits), body.orientation.map(f64::to_bits))),
+            fixed_pose: body.fixed.then(|| {
+                (
+                    body.origin().map(f64::to_bits),
+                    body.orientation.map(f64::to_bits),
+                )
+            }),
         }
     }
 }
@@ -692,10 +773,15 @@ pub(super) fn stamp(ctx: QueryContext<'_>, a: &Body, b: &Body) -> PairStamp {
     }
 }
 
-pub(super) fn consume(world:&mut PhysicsWorld,event:ScheduledEvent,rejected:bool) {
-    let Some((pair,feature))=event.poly_query else {return;};
+pub(super) fn consume(world: &mut PhysicsWorld, event: ScheduledEvent, rejected: bool) {
+    let Some((pair, feature)) = event.poly_query else {
+        return;
+    };
     if pair.ledges[0] == 0 && pair.ledges[1] != 0 {
-        if let Some(compound) = world.caches.sphere_compounds.get_mut(&(pair.bodies[0], pair.bodies[1]))
+        if let Some(compound) = world
+            .caches
+            .sphere_compounds
+            .get_mut(&(pair.bodies[0], pair.bodies[1]))
             && let Some(child) = compound.child_mut(pair.ledges[1])
         {
             child.recheck = true;
@@ -704,8 +790,12 @@ pub(super) fn consume(world:&mut PhysicsWorld,event:ScheduledEvent,rejected:bool
         }
         return;
     }
-    let Some(queue)=world.caches.poly_queue.get_mut(&pair)else {return;};
-    queue.events.retain(|(_,queued)|queued.key.feature!=u64::from(feature)||queued.queued!=event.queued);
+    let Some(queue) = world.caches.poly_queue.get_mut(&pair) else {
+        return;
+    };
+    queue.events.retain(|(_, queued)| {
+        queued.key.feature != u64::from(feature) || queued.queued != event.queued
+    });
     // Even a rejected impact can leave an exact mindist. It is rescheduled
     // with the longer retry delay, while sector changes use the short delay.
     if rejected || !event.collision {
@@ -714,11 +804,11 @@ pub(super) fn consume(world:&mut PhysicsWorld,event:ScheduledEvent,rejected:bool
     world.event_queue.mark_dirty(pair.bodies[0], pair.bodies[1]);
 }
 
-#[derive(Debug,Clone,Copy)]
+#[derive(Debug, Clone, Copy)]
 pub(super) enum Feature {
     Point(V),
-    Edge([V;2]),
-    Face([V;3]),
+    Edge([V; 2]),
+    Face([V; 3]),
 }
 impl Feature {
     pub fn same_geometry(self, other: Self) -> bool {
@@ -731,63 +821,158 @@ impl Feature {
         }
     }
 }
-#[derive(Debug,Clone,Copy)]
+#[derive(Debug, Clone, Copy)]
 pub(super) struct Closest {
     pub a: Feature,
     pub b: Feature,
-    pub points: [V;2],
+    pub points: [V; 2],
     pub distance: f64,
-    pub first:usize,
-    pub plane:Option<V>,
+    pub first: usize,
+    pub plane: Option<V>,
 }
-pub(super) fn region(query:&Closest,hull:&CollisionMesh,triangle:&Triangle)->ContactRegion {
-    region_between(query,&hull.vertices,hull.triangles(),&triangle.vertices,&[*triangle])
+pub(super) fn region(query: &Closest, hull: &CollisionMesh, triangle: &Triangle) -> ContactRegion {
+    region_between(
+        query,
+        &hull.vertices,
+        hull.triangles(),
+        &triangle.vertices,
+        &[*triangle],
+    )
 }
-pub(super) fn convex_region(query:&Closest,a:&CollisionMesh,b:&CollisionMesh)->ContactRegion {
-    region_between(query,&a.vertices,a.triangles(),&b.vertices,b.triangles())
+pub(super) fn convex_region(
+    query: &Closest,
+    a: &CollisionMesh,
+    b: &CollisionMesh,
+) -> ContactRegion {
+    region_between(
+        query,
+        &a.vertices,
+        a.triangles(),
+        &b.vertices,
+        b.triangles(),
+    )
 }
-fn region_between(query:&Closest,vertices_a:&[V],faces_a:&[Triangle],vertices_b:&[V],faces_b:&[Triangle])->ContactRegion {
-    fn code(feature:Feature,vertices:&[V],faces:&[Triangle])->u64 {
-        let vertex=|p|vertices.iter().position(|&v|v==p).expect("feature vertex belongs to ledge") as u64;
+fn region_between(
+    query: &Closest,
+    vertices_a: &[V],
+    faces_a: &[Triangle],
+    vertices_b: &[V],
+    faces_b: &[Triangle],
+) -> ContactRegion {
+    fn code(feature: Feature, vertices: &[V], faces: &[Triangle]) -> u64 {
+        let vertex = |p| {
+            vertices
+                .iter()
+                .position(|&v| v == p)
+                .expect("feature vertex belongs to ledge") as u64
+        };
         match feature {
-            Feature::Point(p)=>vertex(p),
-            Feature::Edge([a,b])=> {let (a,b)=(vertex(a),vertex(b));(1<<62)|(a.min(b)<<16)|a.max(b)},
-            Feature::Face(v)=> {
-                let matches=|t:&&Triangle,reverse:bool|(0..3).any(|offset|(0..3).all(|i|v[i]==t.vertices[(offset+if reverse {3-i}else{i})%3]));
-                let (face,side)=if let Some(t)=faces.iter().find(|t|matches(t,false)) {(t,0)}else {(faces.iter().find(|t|matches(t,true)).expect("face belongs to ledge"),1<<61)};
-                (2<<62)|side|u64::from(face.feature)
-            },
+            Feature::Point(p) => vertex(p),
+            Feature::Edge([a, b]) => {
+                let (a, b) = (vertex(a), vertex(b));
+                (1 << 62) | (a.min(b) << 16) | a.max(b)
+            }
+            Feature::Face(v) => {
+                let matches = |t: &&Triangle, reverse: bool| {
+                    (0..3).any(|offset| {
+                        (0..3).all(|i| {
+                            v[i] == t.vertices[(offset + if reverse { 3 - i } else { i }) % 3]
+                        })
+                    })
+                };
+                let (face, side) = if let Some(t) = faces.iter().find(|t| matches(t, false)) {
+                    (t, 0)
+                } else {
+                    (
+                        faces
+                            .iter()
+                            .find(|t| matches(t, true))
+                            .expect("face belongs to ledge"),
+                        1 << 61,
+                    )
+                };
+                (2 << 62) | side | u64::from(face.feature)
+            }
         }
     }
-    ContactRegion::Polyhedron {a:code(query.a,vertices_a,faces_a),b:code(query.b,vertices_b,faces_b)}
+    ContactRegion::Polyhedron {
+        a: code(query.a, vertices_a, faces_a),
+        b: code(query.b, vertices_b, faces_b),
+    }
 }
 pub(super) fn evaluate((pa, ra): (V, M), (pb, rb): (V, M), fa: Feature, fb: Feature) -> Closest {
-    let wa=|p|add(pa,transform(ra,p));
-    let wb=|p|add(pb,transform(rb,p));
-    let point_feature=|p:V,f:Feature,world:&dyn Fn(V)->V|match f {
-        Feature::Point(q)=>world(q),
-        Feature::Edge(e)=> {let [x,y]=e.map(world);let d=sub(y,x);add(x,scale(d,(dot(sub(p,x),d)/dot(d,d)).clamp(0.,1.)))},
-        Feature::Face(v)=>Triangle {vertices:v.map(world),feature:0}.closest(p),
+    let wa = |p| add(pa, transform(ra, p));
+    let wb = |p| add(pb, transform(rb, p));
+    let point_feature = |p: V, f: Feature, world: &dyn Fn(V) -> V| match f {
+        Feature::Point(q) => world(q),
+        Feature::Edge(e) => {
+            let [x, y] = e.map(world);
+            let d = sub(y, x);
+            add(x, scale(d, (dot(sub(p, x), d) / dot(d, d)).clamp(0., 1.)))
+        }
+        Feature::Face(v) => Triangle {
+            vertices: v.map(world),
+            feature: 0,
+        }
+        .closest(p),
     };
-    let points=match (fa,fb) {
-        (Feature::Point(p),f)=> {let p=wa(p);[p,point_feature(p,f,&wb)]},
-        (f,Feature::Point(p))=> {let p=wb(p);[point_feature(p,f,&wa),p]},
-        (Feature::Edge(x),Feature::Edge(y))=> {let (p,q)=segment(x.map(wa),y.map(wb));[p,q]},
-        _=>unreachable!("closest polyhedron features have a point or two edges"),
+    let points = match (fa, fb) {
+        (Feature::Point(p), f) => {
+            let p = wa(p);
+            [p, point_feature(p, f, &wb)]
+        }
+        (f, Feature::Point(p)) => {
+            let p = wb(p);
+            [point_feature(p, f, &wa), p]
+        }
+        (Feature::Edge(x), Feature::Edge(y)) => {
+            let (p, q) = segment(x.map(wa), y.map(wb));
+            [p, q]
+        }
+        _ => unreachable!("closest polyhedron features have a point or two edges"),
     };
-    Closest {a:fa,b:fb,points,distance:length(sub(points[0],points[1])),first:0,plane:None}
+    Closest {
+        a: fa,
+        b: fb,
+        points,
+        distance: length(sub(points[0], points[1])),
+        first: 0,
+        plane: None,
+    }
 }
-fn segment(a:[V;2],b:[V;2])->(V,V) {
-    let u=sub(a[1],a[0]);let v=sub(b[1],b[0]);let w=sub(a[0],b[0]);
-    let aa=dot(u,u);let bb=dot(u,v);let cc=dot(v,v);let dd=dot(u,w);let ee=dot(v,w);
-    let det=aa*cc-bb*bb;
-    let mut s=if det>1e-24 {(bb*ee-cc*dd)/det} else {0.};s=s.clamp(0.,1.);
-    let mut t=(bb*s+ee)/cc;
-    if t<0. {t=0.;s=(-dd/aa).clamp(0.,1.);}
-    else if t>1. {t=1.;s=((bb-dd)/aa).clamp(0.,1.);}
-    (add(a[0],scale(u,s)),add(b[0],scale(v,t)))
+fn segment(a: [V; 2], b: [V; 2]) -> (V, V) {
+    let u = sub(a[1], a[0]);
+    let v = sub(b[1], b[0]);
+    let w = sub(a[0], b[0]);
+    let aa = dot(u, u);
+    let bb = dot(u, v);
+    let cc = dot(v, v);
+    let dd = dot(u, w);
+    let ee = dot(v, w);
+    let det = aa * cc - bb * bb;
+    let mut s = if det > 1e-24 {
+        (bb * ee - cc * dd) / det
+    } else {
+        0.
+    };
+    s = s.clamp(0., 1.);
+    let mut t = (bb * s + ee) / cc;
+    if t < 0. {
+        t = 0.;
+        s = (-dd / aa).clamp(0., 1.);
+    } else if t > 1. {
+        t = 1.;
+        s = ((bb - dd) / aa).clamp(0., 1.);
+    }
+    (add(a[0], scale(u, s)), add(b[0], scale(v, t)))
 }
-fn point_face_distance(point_pose: (V, M), point: V, face_pose: (V, M), anchor: V, normal: V) -> Extended {
+fn point_face_distance(
+    point_pose: (V, M),
+    point: V,
+    face_pose: (V, M),
+    anchor: V,
+    normal: V,
+) -> Extended {
     let (point_origin, point_matrix) = point_pose;
     let position = compact_vertex_world(point_origin, point_matrix, point);
     point_face_sample_wide(position, face_pose, anchor, normal)
@@ -810,9 +995,18 @@ fn point_face_sample_wide(position: V, face_pose: (V, M), point: V, normal: V) -
     let row0 = face_matrix[0];
     let row1 = face_matrix[1];
     let row2 = face_matrix[2];
-    let n0 = dot3_to_double([row0[0], row0[2], row0[1]], [normal[0], normal[2], normal[1]]);
-    let n1 = dot3_to_double([row1[0], row1[2], row1[1]], [normal[0], normal[2], normal[1]]);
-    let n2 = dot3_to_double([row2[1], row2[0], row2[2]], [normal[1], normal[0], normal[2]]);
+    let n0 = dot3_to_double(
+        [row0[0], row0[2], row0[1]],
+        [normal[0], normal[2], normal[1]],
+    );
+    let n1 = dot3_to_double(
+        [row1[0], row1[2], row1[1]],
+        [normal[0], normal[2], normal[1]],
+    );
+    let n2 = dot3_to_double(
+        [row2[1], row2[0], row2[2]],
+        [normal[1], normal[0], normal[2]],
+    );
     let p0 = add_mul_add_to_double(
         add_mul_to_double(multiply_to_double(row0[0], point[0]), row0[1], point[1]),
         row0[2],
@@ -831,7 +1025,10 @@ fn point_face_sample_wide(position: V, face_pose: (V, M), point: V, normal: V) -
         let row2_w = row2.map(load);
         let pt_w = point.map(load);
         let plane2 = wide_add(
-            wide_add(wide_add(mul(row2_w[0], pt_w[0]), mul(row2_w[1], pt_w[1])), mul(row2_w[2], pt_w[2])),
+            wide_add(
+                wide_add(mul(row2_w[0], pt_w[0]), mul(row2_w[1], pt_w[1])),
+                mul(row2_w[2], pt_w[2]),
+            ),
             load(face_origin[2]),
         );
         let d2 = wide_sub(load(position[2]), plane2);
@@ -848,11 +1045,13 @@ fn point_face_sample_wide(position: V, face_pose: (V, M), point: V, normal: V) -
 
         // The sample keeps the plane's Z translation and subtraction on
         // the FPU stack. X and Y pass through stored doubles.
-        let plane_terms = std::array::from_fn::<_, 3, _>(|i| {
-            mul(row[i], point[i])
-        });
+        let plane_terms = std::array::from_fn::<_, 3, _>(|i| mul(row[i], point[i]));
         let [x, y, z] = plane_terms;
-        let xy = if axis == 2 { wide_add(x, y) } else { spill_double(wide_add(spill_double(x), y)) };
+        let xy = if axis == 2 {
+            wide_add(x, y)
+        } else {
+            spill_double(wide_add(spill_double(x), y))
+        };
         let plane_world = wide_add(wide_add(xy, z), load(face_origin[axis]));
         let delta = if axis == 2 {
             wide_sub(point_world, plane_world)
@@ -881,11 +1080,19 @@ impl EdgePairPrediction {
     fn new(edges: [[V; 2]; 2], directions: [V; 2], poses: PosePair, plane: V) -> Self {
         let start_normal = Self::world_normal(directions, poses);
         let side = edge_pair_side(start_normal, plane);
-        Self { edges, directions, start_normal, side }
+        Self {
+            edges,
+            directions,
+            start_normal,
+            side,
+        }
     }
 
     fn world_normal(directions: [V; 2], [(_, k), (_, l)]: PosePair) -> V {
-        cross_double(compact_vector(k, directions[0], false), compact_vector(l, directions[1], false))
+        cross_double(
+            compact_vector(k, directions[0], false),
+            compact_vector(l, directions[1], false),
+        )
     }
 
     fn distance(&self, poses: PosePair, normal: V) -> Extended {
@@ -907,7 +1114,6 @@ impl EdgePairPrediction {
         let distance = mul(numerator, inverse);
         if self.side == 0 { -distance } else { distance }
     }
-
 }
 
 fn edge_pair_side([x, y, z]: V, [nx, ny, nz]: V) -> usize {
@@ -927,8 +1133,10 @@ fn edge_pair_side([x, y, z]: V, [nx, ny, nz]: V) -> usize {
             return 1;
         }
     }
-    let projection = wide_add(wide_add(mul(load(ny), load(y)), mul(load(nz), load(z))),
-        mul(load(nx), load(x)));
+    let projection = wide_add(
+        wide_add(mul(load(ny), load(y)), mul(load(nz), load(z))),
+        mul(load(nx), load(x)),
+    );
     if projection < load(0.) { 0 } else { 1 }
 }
 
@@ -942,41 +1150,80 @@ fn edge_pair_sign_follows_the_mindist_plane_including_zero_projection() {
     for (plane_z, side, gap) in [(-1., 0, -1.), (0., 1, 1.), (1., 1, 1.)] {
         for first in [0, 1] {
             let sign = if first == 0 { 1. } else { -1. };
-            let pair = EdgePairPrediction::new(in_feature_order(edges, first),
-                in_feature_order(directions, first), poses, [0., 0., sign * plane_z]);
+            let pair = EdgePairPrediction::new(
+                in_feature_order(edges, first),
+                in_feature_order(directions, first),
+                poses,
+                [0., 0., sign * plane_z],
+            );
             assert_eq!(pair.side, side);
             assert_eq!(store_double(pair.distance(poses, pair.start_normal)), gap);
         }
     }
 }
 
-fn trace_edge_sample([a, b]: [&Body; 2], [pa, pb]: PosePair, edges: [[V; 2]; 2],
-    time: f64, value: Extended,
+fn trace_edge_sample(
+    [a, b]: [&Body; 2],
+    [pa, pb]: PosePair,
+    edges: [[V; 2]; 2],
+    time: f64,
+    value: Extended,
 ) {
     let settings = super::trace::settings();
-    if settings.ccd_samples.is_some_and(|id| id == a.id || id == b.id)
-        && settings.collision.is_some_and(|t| time >= t && time < t + 0.001)
+    if settings
+        .ccd_samples
+        .is_some_and(|id| id == a.id || id == b.id)
+        && settings
+            .collision
+            .is_some_and(|t| time >= t && time < t + 0.001)
     {
         let state = |body: &Body| {
             let s = body.integration_state();
-            format!("{{\"last_psi_time\":{},\"inverse_interpolation_duration\":{},\"last_psi_position\":{:?},\"interpolation_velocity\":{:?},\"last_psi_orientation\":{:?},\"next_psi_orientation\":{:?}}}",s.last_psi_time,f64::from(s.inverse_interpolation_duration),s.last_psi_position,s.interpolation_velocity.map(f64::from),s.last_psi_orientation,s.next_psi_orientation)
+            format!(
+                "{{\"last_psi_time\":{},\"inverse_interpolation_duration\":{},\"last_psi_position\":{:?},\"interpolation_velocity\":{:?},\"last_psi_orientation\":{:?},\"next_psi_orientation\":{:?}}}",
+                s.last_psi_time,
+                f64::from(s.inverse_interpolation_duration),
+                s.last_psi_position,
+                s.interpolation_velocity.map(f64::from),
+                s.last_psi_orientation,
+                s.next_psi_orientation
+            )
         };
-        eprintln!("CCD_SAMPLE {{\"time\":{time},\"a\":{},\"b\":{},\"positions\":{:?},\"rotations\":{:?},\"states\":[{},{}],\"edges\":{edges:?},\"value\":{value}}}", a.id, b.id, [pa.0, pb.0], [pa.1, pb.1], state(a), state(b), value=store_double(value));
+        eprintln!(
+            "CCD_SAMPLE {{\"time\":{time},\"a\":{},\"b\":{},\"positions\":{:?},\"rotations\":{:?},\"states\":[{},{}],\"edges\":{edges:?},\"value\":{value}}}",
+            a.id,
+            b.id,
+            [pa.0, pb.0],
+            [pa.1, pb.1],
+            state(a),
+            state(b),
+            value = store_double(value)
+        );
     }
 }
 
 fn point_value(
-    [(pa, ra), (pb, rb)]: PosePair, features: &Closest, face_normal: Option<V>, collision_normal: V,
+    [(pa, ra), (pb, rb)]: PosePair,
+    features: &Closest,
+    face_normal: Option<V>,
+    collision_normal: V,
 ) -> Extended {
     let wa = |p| add(pa, transform(ra, p));
     let wb = |p| add(pb, transform(rb, p));
     match (features.a, features.b) {
-        (Feature::Point(p), Feature::Face(v)) => point_face_distance((pa, ra), p, (pb, rb), v[0], face_normal.unwrap()),
-        (Feature::Face(v), Feature::Point(p)) => point_face_distance((pb, rb), p, (pa, ra), v[0], face_normal.unwrap()),
+        (Feature::Point(p), Feature::Face(v)) => {
+            point_face_distance((pa, ra), p, (pb, rb), v[0], face_normal.unwrap())
+        }
+        (Feature::Face(v), Feature::Point(p)) => {
+            point_face_distance((pb, rb), p, (pa, ra), v[0], face_normal.unwrap())
+        }
         (Feature::Point(p), Feature::Point(q)) => {
             // calc_next_event_PP copies the negative contact plane into
             // the two-point solver (0x1002be21–0x1002be6b).
-            let mut points = [compact_vertex_world(pa, ra, p), compact_vertex_world(pb, rb, q)];
+            let mut points = [
+                compact_vertex_world(pa, ra, p),
+                compact_vertex_world(pb, rb, q),
+            ];
             let direction = if features.first == 0 {
                 collision_normal.map(|axis| -axis)
             } else {
@@ -1016,17 +1263,72 @@ fn point_event_sample_stays_signed_after_crossing_the_initial_plane() {
         assert_eq!(store_double(value).to_bits(), 0xbfbe_b852_0000_0000);
     }
 }
-pub(super) fn forget(poly_features:&mut PolyFeatureMap,a:&Body,hull:&CollisionMesh,b:&Body,surface:&CollisionMesh,feature:u32) {
-    poly_features.remove(&(LedgePair::from_meshes([a.id, b.id], [Some(hull), Some(surface)]),feature));
+pub(super) fn forget(
+    poly_features: &mut PolyFeatureMap,
+    a: &Body,
+    hull: &CollisionMesh,
+    b: &Body,
+    surface: &CollisionMesh,
+    feature: u32,
+) {
+    poly_features.remove(&(
+        LedgePair::from_meshes([a.id, b.id], [Some(hull), Some(surface)]),
+        feature,
+    ));
 }
-pub(super) fn closest(ctx:QueryContext<'_>,caches:&mut QueryCaches,a:&Body,hull:&CollisionMesh,b:&Body,surface:&CollisionMesh,triangle:&Triangle,cache_result:bool)->Option<Closest> {
-    query_surface(ctx, &mut caches.poly_features, &mut caches.poly_serial, a, hull, b, surface, triangle, cache_result, false).ok()
+pub(super) fn closest(
+    ctx: QueryContext<'_>,
+    caches: &mut QueryCaches,
+    a: &Body,
+    hull: &CollisionMesh,
+    b: &Body,
+    surface: &CollisionMesh,
+    triangle: &Triangle,
+    cache_result: bool,
+) -> Option<Closest> {
+    query_surface(
+        ctx,
+        &mut caches.poly_features,
+        &mut caches.poly_serial,
+        a,
+        hull,
+        b,
+        surface,
+        triangle,
+        cache_result,
+        false,
+    )
+    .ok()
 }
-pub(super) fn query_surface(ctx:QueryContext<'_>,poly_features:&mut PolyFeatureMap,poly_serial:&mut u64,a:&Body,hull:&CollisionMesh,b:&Body,surface:&CollisionMesh,triangle:&Triangle,cache_result:bool,invalid:bool)->Result<Closest,super::poly_query::QueryFailure> {
-    let key=(LedgePair::from_meshes([a.id, b.id], [Some(hull), Some(surface)]),triangle.feature);
-    let tracked=poly_features.get(&key).copied();
-    let previous=tracked.map(|p|p.handles);
-    let result=super::poly_query::query(a,hull,b,surface,triangle,previous,ctx.time_seconds,cache_result,invalid);
+pub(super) fn query_surface(
+    ctx: QueryContext<'_>,
+    poly_features: &mut PolyFeatureMap,
+    poly_serial: &mut u64,
+    a: &Body,
+    hull: &CollisionMesh,
+    b: &Body,
+    surface: &CollisionMesh,
+    triangle: &Triangle,
+    cache_result: bool,
+    invalid: bool,
+) -> Result<Closest, super::poly_query::QueryFailure> {
+    let key = (
+        LedgePair::from_meshes([a.id, b.id], [Some(hull), Some(surface)]),
+        triangle.feature,
+    );
+    let tracked = poly_features.get(&key).copied();
+    let previous = tracked.map(|p| p.handles);
+    let result = super::poly_query::query(
+        a,
+        hull,
+        b,
+        surface,
+        triangle,
+        previous,
+        ctx.time_seconds,
+        cache_result,
+        invalid,
+    );
     let handles = match result {
         Ok((_, handles)) => Some(handles),
         Err(super::poly_query::QueryFailure::Intrusion(handles)) => handles,
@@ -1043,21 +1345,83 @@ pub(super) fn query_surface(ctx:QueryContext<'_>,poly_features:&mut PolyFeatureM
         );
         poly_features.insert(key, Tracked { handles, serial });
     }
-    let (query,state)=result?;
-    if super::trace::settings().query_history==Some(a.id)
-        &&super::trace::settings().query_feature.is_none_or(|feature|feature==triangle.feature) {
-        let handles=|h:[super::poly_query::Handle;2]|h.map(|v|[u64::from(v.kind),v.edge as u64,u64::from(v.first)]);
-        eprintln!("QUERY_HISTORY {{\"time\":{},\"feature\":{},\"vertices\":{:?},\"previous\":{:?},\"next\":{:?},\"position\":{:?},\"rotation\":{:?},\"distance\":{}}}",
-            ctx.time_seconds,triangle.feature,triangle.vertices,previous.map(handles).map(|v|v.to_vec()).unwrap_or_default(),handles(state),a.query_pose(ctx.time_seconds, false).0,a.query_pose(ctx.time_seconds, false).1,query.distance);
+    let (query, state) = result?;
+    if super::trace::settings().query_history == Some(a.id)
+        && super::trace::settings()
+            .query_feature
+            .is_none_or(|feature| feature == triangle.feature)
+    {
+        let handles = |h: [super::poly_query::Handle; 2]| {
+            h.map(|v| [u64::from(v.kind), v.edge as u64, u64::from(v.first)])
+        };
+        eprintln!(
+            "QUERY_HISTORY {{\"time\":{},\"feature\":{},\"vertices\":{:?},\"previous\":{:?},\"next\":{:?},\"position\":{:?},\"rotation\":{:?},\"distance\":{}}}",
+            ctx.time_seconds,
+            triangle.feature,
+            triangle.vertices,
+            previous
+                .map(handles)
+                .map(|v| v.to_vec())
+                .unwrap_or_default(),
+            handles(state),
+            a.query_pose(ctx.time_seconds, false).0,
+            a.query_pose(ctx.time_seconds, false).1,
+            query.distance
+        );
     }
-    if super::trace::settings().query.is_some_and(|t|ctx.time_seconds>=t&&ctx.time_seconds<t+0.00001) {
-        eprintln!("QUERY now={} a={} b={} triangle={triangle:?} old={previous:?} next={state:?} fresh={:?}",ctx.time_seconds,a.id,b.id,super::poly_query::query(a,hull,b,surface,triangle,None,ctx.time_seconds,false,false));
-        eprintln!("QUERY_POSE a={} position={:?} rotation={:?}",a.id,a.origin(),crate::rotation::matrix(a.orientation));
+    if super::trace::settings()
+        .query
+        .is_some_and(|t| ctx.time_seconds >= t && ctx.time_seconds < t + 0.00001)
+    {
+        eprintln!(
+            "QUERY now={} a={} b={} triangle={triangle:?} old={previous:?} next={state:?} fresh={:?}",
+            ctx.time_seconds,
+            a.id,
+            b.id,
+            super::poly_query::query(
+                a,
+                hull,
+                b,
+                surface,
+                triangle,
+                None,
+                ctx.time_seconds,
+                false,
+                false
+            )
+        );
+        eprintln!(
+            "QUERY_POSE a={} position={:?} rotation={:?}",
+            a.id,
+            a.origin(),
+            crate::rotation::matrix(a.orientation)
+        );
     }
     Ok(query)
 }
-pub(super) fn closest_convex(ctx:QueryContext<'_>,caches:&mut QueryCaches,pair:LedgePair,a:&Body,hull_a:&CollisionMesh,b:&Body,hull_b:&CollisionMesh)->Option<Closest> {
-    query_convex(ctx, &mut caches.poly_features, &mut caches.convex_walks, &mut caches.poly_serial, pair, a, hull_a, b, hull_b, false, false).ok()
+pub(super) fn closest_convex(
+    ctx: QueryContext<'_>,
+    caches: &mut QueryCaches,
+    pair: LedgePair,
+    a: &Body,
+    hull_a: &CollisionMesh,
+    b: &Body,
+    hull_b: &CollisionMesh,
+) -> Option<Closest> {
+    query_convex(
+        ctx,
+        &mut caches.poly_features,
+        &mut caches.convex_walks,
+        &mut caches.poly_serial,
+        pair,
+        a,
+        hull_a,
+        b,
+        hull_b,
+        false,
+        false,
+    )
+    .ok()
 }
 
 type ConvexWalkResult = Result<(Closest, [super::poly_query::Handle; 2]), QueryFailure>;
@@ -1077,6 +1441,10 @@ pub(super) struct ConvexWalks {
 }
 
 impl ConvexWalks {
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
     pub(super) fn remove_body(&mut self, id: u32) {
         self.entries.retain(|pair, _| !pair.contains(id));
     }
@@ -1102,8 +1470,12 @@ fn query_convex(
     convex_walks: &mut ConvexWalks,
     poly_serial: &mut u64,
     pair: LedgePair,
-    a: &Body, hull_a: &CollisionMesh, b: &Body, hull_b: &CollisionMesh,
-    cache_result: bool, invalid: bool,
+    a: &Body,
+    hull_a: &CollisionMesh,
+    b: &Body,
+    hull_b: &CollisionMesh,
+    cache_result: bool,
+    invalid: bool,
 ) -> Result<Closest, QueryFailure> {
     let key = (pair, 0);
     let tracked = poly_features.get(&key).copied();
@@ -1115,20 +1487,31 @@ fn query_convex(
     let walk = || {
         if !reverse {
             return super::poly_query::query_convex(
-                [hull_a, hull_b], poses, previous, invalid, trace_origin,
+                [hull_a, hull_b],
+                poses,
+                previous,
+                invalid,
+                trace_origin,
             );
         }
         super::poly_query::query_convex(
-            [hull_b, hull_a], [poses[1], poses[0]], previous.map(|[a, b]| [b, a]),
-            invalid, trace_origin,
-        ).map(|(mut query, [second, first])| {
+            [hull_b, hull_a],
+            [poses[1], poses[0]],
+            previous.map(|[a, b]| [b, a]),
+            invalid,
+            trace_origin,
+        )
+        .map(|(mut query, [second, first])| {
             std::mem::swap(&mut query.a, &mut query.b);
             query.points.swap(0, 1);
             query.first = 1 - query.first;
             query.plane = query.plane.map(|normal| normal.map(|axis| -axis));
             (query, [first, second])
-        }).map_err(|error| match error {
-            QueryFailure::Intrusion(handles) => QueryFailure::Intrusion(handles.map(|[b, a]| [a, b])),
+        })
+        .map_err(|error| match error {
+            QueryFailure::Intrusion(handles) => {
+                QueryFailure::Intrusion(handles.map(|[b, a]| [a, b]))
+            }
             other => other,
         })
     };
@@ -1140,7 +1523,10 @@ fn query_convex(
         // starting handles at that time. Share only the identical walk.
         let input = ConvexWalkInput {
             poses: poses.map(|(origin, basis)| {
-                (origin.map(f64::to_bits), basis.map(|row| row.map(f64::to_bits)))
+                (
+                    origin.map(f64::to_bits),
+                    basis.map(|row| row.map(f64::to_bits)),
+                )
             }),
             previous,
             reverse,
@@ -1172,12 +1558,40 @@ fn query_convex(
         }
     }
     let (query, handles) = result?;
-    if super::trace::settings().query_history.is_some_and(|id|id==a.id||id==b.id)
-        &&super::trace::settings().collision.is_some_and(|t|ctx.time_seconds>=t&&ctx.time_seconds<t+0.002) {
-        let code=|h:[super::poly_query::Handle;2]|h.map(|v|[u64::from(v.kind),v.edge as u64,u64::from(v.first)]);
-        let poses=[a.query_pose(ctx.time_seconds,false),b.query_pose(ctx.time_seconds,false)];
-        let faces=|hull:&CollisionMesh| {let mut f=hull.triangles().to_vec();f.sort_by_key(|t|t.feature);f.into_iter().map(|t|t.vertices).collect::<Vec<_>>()};
-        eprintln!("CONVEX_QUERY {{\"time\":{},\"previous\":{:?},\"next\":{:?},\"points\":{:?},\"faces\":{:?},\"positions\":{:?},\"rotations\":{:?},\"distance\":{},\"plane\":{:?}}}",ctx.time_seconds,tracked.map(|p|code(p.handles)).map(|p|p.to_vec()).unwrap_or_default(),code(handles),[&hull_a.vertices,&hull_b.vertices],[faces(hull_a),faces(hull_b)],poses.map(|p|p.0),poses.map(|p|p.1),query.distance,query.plane.unwrap_or([0.;3]));
+    if super::trace::settings()
+        .query_history
+        .is_some_and(|id| id == a.id || id == b.id)
+        && super::trace::settings()
+            .collision
+            .is_some_and(|t| ctx.time_seconds >= t && ctx.time_seconds < t + 0.002)
+    {
+        let code = |h: [super::poly_query::Handle; 2]| {
+            h.map(|v| [u64::from(v.kind), v.edge as u64, u64::from(v.first)])
+        };
+        let poses = [
+            a.query_pose(ctx.time_seconds, false),
+            b.query_pose(ctx.time_seconds, false),
+        ];
+        let faces = |hull: &CollisionMesh| {
+            let mut f = hull.triangles().to_vec();
+            f.sort_by_key(|t| t.feature);
+            f.into_iter().map(|t| t.vertices).collect::<Vec<_>>()
+        };
+        eprintln!(
+            "CONVEX_QUERY {{\"time\":{},\"previous\":{:?},\"next\":{:?},\"points\":{:?},\"faces\":{:?},\"positions\":{:?},\"rotations\":{:?},\"distance\":{},\"plane\":{:?}}}",
+            ctx.time_seconds,
+            tracked
+                .map(|p| code(p.handles))
+                .map(|p| p.to_vec())
+                .unwrap_or_default(),
+            code(handles),
+            [&hull_a.vertices, &hull_b.vertices],
+            [faces(hull_a), faces(hull_b)],
+            poses.map(|p| p.0),
+            poses.map(|p| p.1),
+            query.distance,
+            query.plane.unwrap_or([0.; 3])
+        );
     }
     Ok(query)
 }
@@ -1203,10 +1617,13 @@ pub(super) fn invalid_convex_dispatch(
             }
         }
     }
-    let mut ordered = pending.iter().filter_map(|(&pair, &serial)| {
-        let owner = pair.bodies.iter().filter_map(|id| owners.get(id)).min()?;
-        Some((*owner, std::cmp::Reverse(serial), pair))
-    }).collect::<Vec<_>>();
+    let mut ordered = pending
+        .iter()
+        .filter_map(|(&pair, &serial)| {
+            let owner = pair.bodies.iter().filter_map(|id| owners.get(id)).min()?;
+            Some((*owner, std::cmp::Reverse(serial), pair))
+        })
+        .collect::<Vec<_>>();
     ordered.sort_unstable();
     let mut dispatch = std::collections::BTreeMap::<_, Vec<_>>::new();
     for ((unit, _), _, pair) in ordered {
@@ -1218,17 +1635,26 @@ pub(super) fn invalid_convex_dispatch(
 fn find_convex_ledge(shape: &Shape, wanted: usize) -> Option<&CollisionMesh> {
     match shape {
         Shape::Convex(mesh) if std::sync::Arc::as_ptr(mesh) as usize == wanted => Some(mesh),
-        Shape::Compound(parts) => parts.iter().find_map(|shape| find_convex_ledge(shape, wanted)),
+        Shape::Compound(parts) => parts
+            .iter()
+            .find_map(|shape| find_convex_ledge(shape, wanted)),
         _ => None,
     }
 }
 
 fn queue_movable_rescue(world: &mut PhysicsWorld, pair: LedgePair) -> crate::Result<()> {
     let [a, b] = pair.bodies.map(|id| &world.bodies[&id]);
-    let sides = if world.broadphase.pair_owner(a.id, b.id) == Some(b.id) { [b, a] } else { [a, b] };
+    let sides = if world.broadphase.pair_owner(a.id, b.id) == Some(b.id) {
+        [b, a]
+    } else {
+        [a, b]
+    };
     let centers = sides.map(|body| body.motion.core_position);
     let impulses = super::mindist_rescue::movable_pair_impulses(
-        centers, sides.map(|body| body.mass), world.environment_gravity, world.psi,
+        centers,
+        sides.map(|body| body.mass),
+        world.environment_gravity,
+        world.psi,
     );
     let now = world.clock.time_seconds;
     let mut changes = [None, None];
@@ -1237,8 +1663,11 @@ fn queue_movable_rescue(world: &mut PhysicsWorld, pair: LedgePair) -> crate::Res
             continue;
         }
         let (linear, angular) = super::mindist_rescue::impulse_changes(
-            centers[0], impulses[side], body.async_push_pose(now)?,
-            body.inverse_mass as f32, body.inverse_inertia.map(|axis| axis as f32),
+            centers[0],
+            impulses[side],
+            body.async_push_pose(now)?,
+            body.inverse_mass as f32,
+            body.inverse_inertia.map(|axis| axis as f32),
         );
         changes[side] = Some((body.id, linear, angular));
     }
@@ -1249,8 +1678,10 @@ fn queue_movable_rescue(world: &mut PhysicsWorld, pair: LedgePair) -> crate::Res
         body.movement.reset_reference_times(now);
         let motion = &mut body.motion;
         for axis in 0..3 {
-            motion.impact_velocity_change[axis] = add(motion.impact_velocity_change[axis], linear[axis]);
-            motion.impact_angular_change[axis] = add(motion.impact_angular_change[axis], angular[axis]);
+            motion.impact_velocity_change[axis] =
+                add(motion.impact_velocity_change[axis], linear[axis]);
+            motion.impact_angular_change[axis] =
+                add(motion.impact_angular_change[axis], angular[axis]);
         }
         // async_add_rot_speed_object_cs is a second f32 addition.
         motion.impact_angular_change[0] = add(motion.impact_angular_change[0], world.psi as f32);
@@ -1279,13 +1710,37 @@ fn failed_movable_convex_query(world: &mut PhysicsWorld, pair: LedgePair) -> boo
     };
     let caches = &mut world.caches;
     if !matches!(
-        query_convex(ctx, &mut caches.poly_features, &mut caches.convex_walks, &mut caches.poly_serial, pair, a, hull_a, b, hull_b, false, false),
+        query_convex(
+            ctx,
+            &mut caches.poly_features,
+            &mut caches.convex_walks,
+            &mut caches.poly_serial,
+            pair,
+            a,
+            hull_a,
+            b,
+            hull_b,
+            false,
+            false
+        ),
         Err(QueryFailure::Intrusion(_))
     ) {
         return false;
     }
     // Preserve the directed synapses and current object poses on failure.
-    let _ = query_convex(ctx, &mut caches.poly_features, &mut caches.convex_walks, &mut caches.poly_serial, pair, a, hull_a, b, hull_b, true, false);
+    let _ = query_convex(
+        ctx,
+        &mut caches.poly_features,
+        &mut caches.convex_walks,
+        &mut caches.poly_serial,
+        pair,
+        a,
+        hull_a,
+        b,
+        hull_b,
+        true,
+        false,
+    );
     true
 }
 
@@ -1293,10 +1748,13 @@ pub(super) fn rescue_failed_convex_event(
     world: &mut PhysicsWorld,
     event: ScheduledEvent,
 ) -> crate::Result<bool> {
-    let Some((pair, 0)) = event.poly_query else { return Ok(false); };
+    let Some((pair, 0)) = event.poly_query else {
+        return Ok(false);
+    };
     if pair.ledges.contains(&0)
-        || !world.caches.poly_queue.get(&pair)
-            .is_some_and(|queue| queue.terminal_exact_order.is_some() && !queue.failed_timed_recheck)
+        || !world.caches.poly_queue.get(&pair).is_some_and(|queue| {
+            queue.terminal_exact_order.is_some() && !queue.failed_timed_recheck
+        })
         || !failed_movable_convex_query(world, pair)
     {
         return Ok(false);
@@ -1316,11 +1774,19 @@ pub(super) fn rescue_failed_convex_event(
 
 pub(super) fn refresh_failed_convex_events(world: &mut PhysicsWorld) -> crate::Result<()> {
     let mut pending = std::mem::take(&mut world.failed_convex_events);
-    pending.retain(|pair| world.caches.poly_queue.get(pair).is_some_and(|queue| queue.failed_timed_recheck));
+    pending.retain(|pair| {
+        world
+            .caches
+            .poly_queue
+            .get(pair)
+            .is_some_and(|queue| queue.failed_timed_recheck)
+    });
     // IVP's post-integration manager walks exact queries newest first.
     // set_current_time advances the time code even for a tied timestamp
     // (0x100138f0), so this PSI must recalculate the earlier failure.
-    pending.sort_unstable_by_key(|pair| std::cmp::Reverse(world.caches.poly_queue[pair].terminal_exact_order));
+    pending.sort_unstable_by_key(|pair| {
+        std::cmp::Reverse(world.caches.poly_queue[pair].terminal_exact_order)
+    });
     pending.dedup();
     for pair in pending {
         let failed = failed_movable_convex_query(world, pair);
@@ -1347,11 +1813,19 @@ pub(super) fn recheck_failed_convex_after_impact(
     world: &mut PhysicsWorld,
     pushed: &[u32],
 ) -> crate::Result<()> {
-    let mut pending = world.failed_convex_events.iter().filter_map(|&pair| {
-        let core_order = pushed.iter().rev().position(|&id| pair.contains(id))?;
-        let queue = world.caches.poly_queue.get(&pair)?;
-        queue.failed_timed_recheck.then_some((core_order, std::cmp::Reverse(queue.terminal_exact_order), pair))
-    }).collect::<Vec<_>>();
+    let mut pending = world
+        .failed_convex_events
+        .iter()
+        .filter_map(|&pair| {
+            let core_order = pushed.iter().rev().position(|&id| pair.contains(id))?;
+            let queue = world.caches.poly_queue.get(&pair)?;
+            queue.failed_timed_recheck.then_some((
+                core_order,
+                std::cmp::Reverse(queue.terminal_exact_order),
+                pair,
+            ))
+        })
+        .collect::<Vec<_>>();
     if pending.is_empty() {
         return Ok(());
     }
@@ -1381,12 +1855,17 @@ pub(super) fn recheck_failed_convex_after_impact(
     }
     let queues = &world.caches.poly_queue;
     world.failed_convex_events.retain(|pair| {
-        queues.get(pair).is_some_and(|queue| queue.failed_timed_recheck)
+        queues
+            .get(pair)
+            .is_some_and(|queue| queue.failed_timed_recheck)
     });
     Ok(())
 }
 
-pub(super) fn recheck_invalid_convex(world: &mut PhysicsWorld, pair: LedgePair) -> crate::Result<()> {
+pub(super) fn recheck_invalid_convex(
+    world: &mut PhysicsWorld,
+    pair: LedgePair,
+) -> crate::Result<()> {
     let ctx = QueryContext {
         time_seconds: world.clock.time_seconds,
         last_psi_seconds: world.clock.last_psi_seconds,
@@ -1399,12 +1878,23 @@ pub(super) fn recheck_invalid_convex(world: &mut PhysicsWorld, pair: LedgePair) 
     if !(a.collision_enabled && b.collision_enabled && world.broadphase.contains(a.id, b.id)) {
         return Ok(());
     }
-    let hull_a = find_convex_ledge(&a.shape, pair.ledges[0]).expect("invalid query lost its first ledge");
-    let hull_b = find_convex_ledge(&b.shape, pair.ledges[1]).expect("invalid query lost its second ledge");
+    let hull_a =
+        find_convex_ledge(&a.shape, pair.ledges[0]).expect("invalid query lost its first ledge");
+    let hull_b =
+        find_convex_ledge(&b.shape, pair.ledges[1]).expect("invalid query lost its second ledge");
     let caches = &mut world.caches;
     let result = query_convex(
-        ctx, &mut caches.poly_features, &mut caches.convex_walks, &mut caches.poly_serial,
-        pair, a, hull_a, b, hull_b, true, true,
+        ctx,
+        &mut caches.poly_features,
+        &mut caches.convex_walks,
+        &mut caches.poly_serial,
+        pair,
+        a,
+        hull_a,
+        b,
+        hull_b,
+        true,
+        true,
     );
     match result {
         Ok(closest) => {
@@ -1415,7 +1905,9 @@ pub(super) fn recheck_invalid_convex(world: &mut PhysicsWorld, pair: LedgePair) 
             let queue = world.caches.poly_queue.get_mut(&pair).unwrap();
             queue.invalid_terminal = false;
             queue.stamp = None;
-            let LedgeLifecycle::Terminal(lifecycle) = &mut queue.lifecycle else { unreachable!() };
+            let LedgeLifecycle::Terminal(lifecycle) = &mut queue.lifecycle else {
+                unreachable!()
+            };
             lifecycle.promote_invalid_terminal(closest);
             queue.terminal_exact_order = Some(serial);
             world.event_queue.mark_dirty(pair.bodies[0], pair.bodies[1]);
@@ -1426,42 +1918,134 @@ pub(super) fn recheck_invalid_convex(world: &mut PhysicsWorld, pair: LedgePair) 
     Ok(())
 }
 
-pub(super) fn sweep_convex(ctx:QueryContext<'_>,caches:&mut QueryCaches,a:&Body,hull_a:&CollisionMesh,b:&Body,hull_b:&CollisionMesh,limit:f64)->Option<ScheduledEvent> {
+pub(super) fn sweep_convex(
+    ctx: QueryContext<'_>,
+    caches: &mut QueryCaches,
+    a: &Body,
+    hull_a: &CollisionMesh,
+    b: &Body,
+    hull_b: &CollisionMesh,
+    limit: f64,
+) -> Option<ScheduledEvent> {
     let pair = LedgePair::from_meshes([a.id, b.id], [Some(hull_a), Some(hull_b)]);
-    let QueryCaches { poly_queue, poly_features, convex_walks, invalid_convex, poly_serial, .. } = caches;
+    let QueryCaches {
+        poly_queue,
+        poly_features,
+        convex_walks,
+        invalid_convex,
+        poly_serial,
+        ..
+    } = caches;
     terminal_sweep(
-        ctx, poly_queue, poly_features, invalid_convex, poly_serial, a, b, pair, limit,
-        |poly_features, serial| query_convex(ctx, poly_features, convex_walks, serial, pair, a, hull_a, b, hull_b, true, false),
+        ctx,
+        poly_queue,
+        poly_features,
+        invalid_convex,
+        poly_serial,
+        a,
+        b,
+        pair,
+        limit,
+        |poly_features, serial| {
+            query_convex(
+                ctx,
+                poly_features,
+                convex_walks,
+                serial,
+                pair,
+                a,
+                hull_a,
+                b,
+                hull_b,
+                true,
+                false,
+            )
+        },
         |poly_features, features, small| {
             let tracked = poly_features[&(pair, 0)];
             let hulls = [hull_a, hull_b];
-            predict_one(ctx, pair, [a, b], hulls.map(CollisionMesh::triangles), features, 0, tracked.serial, small,
-                || std::array::from_fn(|side| (hulls[side].topology(), tracked.handles[side].edge)))
+            predict_one(
+                ctx,
+                pair,
+                [a, b],
+                hulls.map(CollisionMesh::triangles),
+                features,
+                0,
+                tracked.serial,
+                small,
+                || std::array::from_fn(|side| (hulls[side].topology(), tracked.handles[side].edge)),
+            )
         },
     )
 }
 
-pub(super) fn sweep_spheres(ctx: QueryContext<'_>, caches: &mut QueryCaches, a: &Body, b: &Body, radius: f32, limit: f64) -> Option<ScheduledEvent> {
+pub(super) fn sweep_spheres(
+    ctx: QueryContext<'_>,
+    caches: &mut QueryCaches,
+    a: &Body,
+    b: &Body,
+    radius: f32,
+    limit: f64,
+) -> Option<ScheduledEvent> {
     // IVP_ST_BALL pairs use the same terminal mindist lifecycle as other
     // ledges. The event dispatch table selects next_event_BB (0x1002d8cb).
     let pair = LedgePair::from_meshes([a.id, b.id], [None, None]);
-    let key = ContactKey { a: a.id, b: b.id, feature: 0, region: ContactRegion::Face };
-    let (first, second) = if a.entity_address >= b.entity_address { (a, b) } else { (b, a) };
-    let QueryCaches { poly_queue, poly_features, invalid_convex, poly_serial, .. } = caches;
-    terminal_sweep(ctx, poly_queue, poly_features, invalid_convex, poly_serial, first, second, pair, limit, |_, _| {
-        Ok(super::ccd::sphere_pair_query(first, second, radius, ctx.time_seconds))
-    }, |_, features, small| {
-        let time = super::ccd::sphere_event(super::ccd::SweepClock::from_query(ctx), first, second, radius, &features, small)?;
-        Some(ScheduledEvent {
-            poly_query: Some((pair, 0)),
-            collision: true,
-            elapsed: time - ctx.time_seconds,
-            queued: (time - ctx.last_psi_seconds) as f32,
-            updated: ctx.time_seconds,
-            priority: 0,
-            key,
-        })
-    })
+    let key = ContactKey {
+        a: a.id,
+        b: b.id,
+        feature: 0,
+        region: ContactRegion::Face,
+    };
+    let (first, second) = if a.entity_address >= b.entity_address {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let QueryCaches {
+        poly_queue,
+        poly_features,
+        invalid_convex,
+        poly_serial,
+        ..
+    } = caches;
+    terminal_sweep(
+        ctx,
+        poly_queue,
+        poly_features,
+        invalid_convex,
+        poly_serial,
+        first,
+        second,
+        pair,
+        limit,
+        |_, _| {
+            Ok(super::ccd::sphere_pair_query(
+                first,
+                second,
+                radius,
+                ctx.time_seconds,
+            ))
+        },
+        |_, features, small| {
+            let time = super::ccd::sphere_event(
+                super::ccd::SweepClock::from_query(ctx),
+                first,
+                second,
+                radius,
+                &features,
+                small,
+            )?;
+            Some(ScheduledEvent {
+                poly_query: Some((pair, 0)),
+                collision: true,
+                elapsed: time - ctx.time_seconds,
+                queued: (time - ctx.last_psi_seconds) as f32,
+                updated: ctx.time_seconds,
+                priority: 0,
+                key,
+            })
+        },
+    )
 }
 
 fn terminal_sweep(
@@ -1477,26 +2061,42 @@ fn terminal_sweep(
     mut query: impl FnMut(&mut PolyFeatureMap, &mut u64) -> Result<Closest, QueryFailure>,
     predict: impl FnOnce(&PolyFeatureMap, Closest, bool) -> Option<ScheduledEvent>,
 ) -> Option<ScheduledEvent> {
-    let queue = poly_queue.get_or_insert_with(pair, || Queue::new(LedgeLifecycle::Terminal(Default::default())));
+    let current = stamp(ctx, a, b);
+    if let Some(queue) = poly_queue.get(&pair) {
+        if queue.invalid_terminal || queue.failed_timed_recheck {
+            return None;
+        }
+        if queue.stamp.as_ref() == Some(&current) && queue.rechecks.is_empty() {
+            return terminal_event_in_window(queue, ctx.time_seconds, limit);
+        }
+    }
+    let queue = poly_queue.get_or_insert_with(pair, || {
+        Queue::new(LedgeLifecycle::Terminal(Default::default()))
+    });
     if queue.invalid_terminal || queue.failed_timed_recheck {
         return None;
     }
-    let current = stamp(ctx, a, b);
-    if queue.stamp.as_ref() != Some(&current)||!queue.rechecks.is_empty() {
+    if queue.stamp.as_ref() != Some(&current) || !queue.rechecks.is_empty() {
         let small = queue.stamp.as_ref() == Some(&current) && queue.recheck_value(0) == Some(true);
         // The bulk PSI refresh permits exact-to-hull conversion (0x1001777f).
         // Sector callbacks and updates after impact leave the exact query
         // attached when it is out of range (0x1001821a and 0x1000965a).
         let bulk_psi = ctx.time_seconds == ctx.last_psi_seconds
             && queue.stamp.as_ref().map(|stamp| stamp.last_psi) != Some(current.last_psi);
-        queue.stamp=Some(current);queue.rechecks.clear();queue.events.clear();
-        let LedgeLifecycle::Terminal(lifecycle) = &mut queue.lifecycle else { unreachable!() };
+        queue.stamp = Some(current);
+        queue.rechecks.clear();
+        queue.events.clear();
+        let LedgeLifecycle::Terminal(lifecycle) = &mut queue.lifecycle else {
+            unreachable!()
+        };
         let mut intrusion = false;
-        let features = lifecycle.update_terminal(ctx, a, b, bulk_psi, || match query(poly_features, poly_serial) {
-            Ok(closest) => Some(closest),
-            Err(error) => {
-                intrusion = matches!(error, QueryFailure::Intrusion(_));
-                None
+        let features = lifecycle.update_terminal(ctx, a, b, bulk_psi, || {
+            match query(poly_features, poly_serial) {
+                Ok(closest) => Some(closest),
+                Err(error) => {
+                    intrusion = matches!(error, QueryFailure::Intrusion(_));
+                    None
+                }
             }
         });
         if intrusion && !a.fixed && !b.fixed {
@@ -1519,15 +2119,24 @@ fn terminal_sweep(
         } else {
             queue.terminal_exact_order = None;
         }
-        if let Some(event) = features.and_then(|features| predict(poly_features, features, small || bulk_psi)) {
-            queue.events.push((ctx.last_psi_seconds + f64::from(event.queued), event));
+        if let Some(event) =
+            features.and_then(|features| predict(poly_features, features, small || bulk_psi))
+        {
+            queue
+                .events
+                .push((ctx.last_psi_seconds + f64::from(event.queued), event));
         }
     }
     terminal_event_in_window(queue, ctx.time_seconds, limit)
 }
 
 pub(super) fn cached_terminal_event(
-    ctx: QueryContext<'_>, poly_queue: &PolyQueueMap, a: &Body, b: &Body, pair: LedgePair, limit: f64,
+    ctx: QueryContext<'_>,
+    poly_queue: &PolyQueueMap,
+    a: &Body,
+    b: &Body,
+    pair: LedgePair,
+    limit: f64,
 ) -> Option<Option<ScheduledEvent>> {
     let queue = poly_queue.get(&pair)?;
     if queue.invalid_terminal || queue.failed_timed_recheck {
@@ -1538,52 +2147,116 @@ pub(super) fn cached_terminal_event(
 }
 
 fn terminal_event_in_window(queue: &Queue, now: f64, limit: f64) -> Option<ScheduledEvent> {
-    let mut best=None;
-    for &(at,mut event)in &queue.events {
-        event.elapsed=at-now;
-        if event.elapsed>=0.&&event.elapsed<=limit {ScheduledEvent::consider(&mut best,event);}
+    let mut best = None;
+    for &(at, mut event) in &queue.events {
+        event.elapsed = at - now;
+        if event.elapsed >= 0. && event.elapsed <= limit {
+            ScheduledEvent::consider(&mut best, event);
+        }
     }
     best
 }
-pub(super) fn sweep(ctx:QueryContext<'_>,caches:&mut QueryCaches,a:&Body,hull:&CollisionMesh,b:&Body,surface:&CollisionMesh,limit:f64,rescues:&mut Vec<(u32,[f32;3])>)->Option<ScheduledEvent> {
-    let stamp=stamp(ctx,a,b);
+pub(super) fn sweep(
+    ctx: QueryContext<'_>,
+    caches: &mut QueryCaches,
+    a: &Body,
+    hull: &CollisionMesh,
+    b: &Body,
+    surface: &CollisionMesh,
+    limit: f64,
+    rescues: &mut Vec<(u32, [f32; 3])>,
+) -> Option<ScheduledEvent> {
+    let stamp = stamp(ctx, a, b);
     let pair = LedgePair::from_meshes([a.id, b.id], [Some(hull), Some(surface)]);
-    let QueryCaches { poly_queue, poly_features, poly_serial, .. } = caches;
-    let queue = poly_queue.get_or_insert_with(pair, || Queue::new(LedgeLifecycle::Surface(Default::default())));
-    let LedgeLifecycle::Surface(lifecycle) = &mut queue.lifecycle else { unreachable!() };
+    let QueryCaches {
+        poly_queue,
+        poly_features,
+        poly_serial,
+        ..
+    } = caches;
     let revival = ctx.broadphase.pair_revived_at(a.id, b.id);
+    if let Some(queue) = poly_queue.get(&pair) {
+        let revival_changed = revival.is_some() && queue.revival != revival;
+        if !revival_changed && queue.stamp.as_ref() == Some(&stamp) && queue.rechecks.is_empty() {
+            return surface_event_in_window(queue, ctx.time_seconds, limit);
+        }
+    }
+    let queue =
+        poly_queue.get_or_insert_with(pair, || Queue::new(LedgeLifecycle::Surface(Box::default())));
+    let LedgeLifecycle::Surface(lifecycle) = &mut queue.lifecycle else {
+        unreachable!()
+    };
     if revival.is_some() && queue.revival != revival {
         queue.revival = revival;
         queue.stamp = None;
-        *lifecycle = super::mindist::Lifecycle::reviving();
+        **lifecycle = super::mindist::Lifecycle::reviving();
     }
     if queue.stamp.as_ref() != Some(&stamp) {
-        queue.stamp=Some(stamp);
+        queue.stamp = Some(stamp);
         queue.rechecks.clear();
-        queue.events=predictions(ctx,poly_features,poly_serial,a,hull,b,surface,lifecycle,false,None,rescues).into_iter().map(|event|(ctx.last_psi_seconds+f64::from(event.queued),event)).collect();
-    }else {
+        queue.events = predictions(
+            ctx,
+            poly_features,
+            poly_serial,
+            a,
+            hull,
+            b,
+            surface,
+            lifecycle,
+            false,
+            None,
+            rescues,
+        )
+        .into_iter()
+        .map(|event| (ctx.last_psi_seconds + f64::from(event.queued), event))
+        .collect();
+    } else {
         for (feature, short_delay) in std::mem::take(&mut queue.rechecks) {
-            queue.events.retain(|(_,event)|event.key.feature!=feature);
-            queue.events.extend(predictions(ctx,poly_features,poly_serial,a,hull,b,surface,lifecycle,short_delay,Some(feature),rescues).into_iter().map(|event|(ctx.last_psi_seconds+f64::from(event.queued),event)));
+            queue
+                .events
+                .retain(|(_, event)| event.key.feature != feature);
+            queue.events.extend(
+                predictions(
+                    ctx,
+                    poly_features,
+                    poly_serial,
+                    a,
+                    hull,
+                    b,
+                    surface,
+                    lifecycle,
+                    short_delay,
+                    Some(feature),
+                    rescues,
+                )
+                .into_iter()
+                .map(|event| (ctx.last_psi_seconds + f64::from(event.queued), event)),
+            );
         }
     }
     surface_event_in_window(queue, ctx.time_seconds, limit)
 }
 
 pub(super) fn cached_surface_event(
-    ctx: QueryContext<'_>, poly_queue: &PolyQueueMap, hull: &Body, surface: &Body, pair: LedgePair, limit: f64,
+    ctx: QueryContext<'_>,
+    poly_queue: &PolyQueueMap,
+    hull: &Body,
+    surface: &Body,
+    pair: LedgePair,
+    limit: f64,
 ) -> Option<Option<ScheduledEvent>> {
     let queue = poly_queue.get(&pair)?;
     let revival = ctx.broadphase.pair_revived_at(hull.id, surface.id);
-    (queue.rechecks.is_empty() && (revival.is_none() || queue.revival == revival)
+    (queue.rechecks.is_empty()
+        && (revival.is_none() || queue.revival == revival)
         && queue.stamp.as_ref() == Some(&stamp(ctx, hull, surface)))
-        .then(|| surface_event_in_window(queue, ctx.time_seconds, limit))
+    .then(|| surface_event_in_window(queue, ctx.time_seconds, limit))
 }
 
 fn surface_event_in_window(queue: &Queue, now: f64, limit: f64) -> Option<ScheduledEvent> {
-    let mut best=None;
-    for &(at,mut event) in &queue.events {
-        event.elapsed=at-now;
+    let mut best = None;
+    for &(at, mut event) in &queue.events {
+        event.elapsed = at - now;
         if event.elapsed >= 0. && event.elapsed <= limit {
             if best.is_some_and(|other: ScheduledEvent| {
                 other.queued == event.queued && other.updated == event.updated
@@ -1598,30 +2271,94 @@ fn surface_event_in_window(queue: &Queue, now: f64, limit: f64) -> Option<Schedu
     }
     best
 }
-fn predictions(ctx:QueryContext<'_>,poly_features:&mut PolyFeatureMap,poly_serial:&mut u64,a:&Body,hull:&CollisionMesh,b:&Body,surface:&CollisionMesh,lifecycle:&mut super::mindist::Lifecycle,small_delay:bool,only:Option<u64>,rescues:&mut Vec<(u32,[f32;3])>)->Vec<ScheduledEvent> {
-    let start=ctx.time_seconds;
-    let sa=a.collision_speeds();let sb=b.collision_speeds();
-    let speed=store_double(wide_add(wide_add(load(f64::from(sb.0)), load(f64::from(sa.0))), wide_add(load(f64::from(sa.2)), load(f64::from(sb.2)))));
-    if speed<=0. {return vec![];}
-    let mut events=Vec::new();
+fn predictions(
+    ctx: QueryContext<'_>,
+    poly_features: &mut PolyFeatureMap,
+    poly_serial: &mut u64,
+    a: &Body,
+    hull: &CollisionMesh,
+    b: &Body,
+    surface: &CollisionMesh,
+    lifecycle: &mut super::mindist::Lifecycle,
+    small_delay: bool,
+    only: Option<u64>,
+    rescues: &mut Vec<(u32, [f32; 3])>,
+) -> Vec<ScheduledEvent> {
+    let start = ctx.time_seconds;
+    let sa = a.collision_speeds();
+    let sb = b.collision_speeds();
+    let speed = store_double(wide_add(
+        wide_add(load(f64::from(sb.0)), load(f64::from(sa.0))),
+        wide_add(load(f64::from(sa.2)), load(f64::from(sb.2))),
+    ));
+    if speed <= 0. {
+        return vec![];
+    }
+    let mut events = Vec::new();
     let pair = LedgePair::from_meshes([a.id, b.id], [Some(hull), Some(surface)]);
-    for (triangle,features,priority) in lifecycle.update(ctx,poly_features,poly_serial,a,hull,b,surface,only,rescues) {
-        let reverse=Triangle {vertices:[triangle.vertices[1],triangle.vertices[0],triangle.vertices[2]],feature:triangle.feature};
+    for (triangle, features, priority) in lifecycle.update(
+        ctx,
+        poly_features,
+        poly_serial,
+        a,
+        hull,
+        b,
+        surface,
+        only,
+        rescues,
+    ) {
+        let reverse = Triangle {
+            vertices: [
+                triangle.vertices[1],
+                triangle.vertices[0],
+                triangle.vertices[2],
+            ],
+            feature: triangle.feature,
+        };
         let feature_topologies = || {
             let key = (pair, triangle.feature);
             let [a, b] = poly_features[&key].handles;
             let terminal = TopologyView::terminal(&triangle, surface.terminal_geometry(&triangle));
             [(hull.topology(), a.edge), (terminal, b.edge)]
         };
-        if let Some(event) = predict_one(ctx, pair, [a, b], [hull.triangles(), &[triangle, reverse]],
-            features, triangle.feature, priority, small_delay, feature_topologies) {
+        if let Some(event) = predict_one(
+            ctx,
+            pair,
+            [a, b],
+            [hull.triangles(), &[triangle, reverse]],
+            features,
+            triangle.feature,
+            priority,
+            small_delay,
+            feature_topologies,
+        ) {
             events.push(event);
         }
     }
     // Bulk updates visit the exact mindist list from newest to oldest.
     events.sort_by_key(|event| std::cmp::Reverse(event.priority));
-    if super::trace::settings().collision.is_some_and(|t|start>=t&&start<t+0.02) {
-        eprintln!("POLY_QUEUE now={start} a={} b={} speeds={sa:?},{sb:?} deviations={},{} radii={},{} events={:?}",a.id,b.id,a.surface_deviation,b.surface_deviation,a.radius(),b.radius(),events.iter().map(|e|(e.key.feature,surface.ledge_ranks()[&(e.key.feature as u32)],e.priority,ctx.last_psi_seconds+f64::from(e.queued))).collect::<Vec<_>>());
+    if super::trace::settings()
+        .collision
+        .is_some_and(|t| start >= t && start < t + 0.02)
+    {
+        eprintln!(
+            "POLY_QUEUE now={start} a={} b={} speeds={sa:?},{sb:?} deviations={},{} radii={},{} events={:?}",
+            a.id,
+            b.id,
+            a.surface_deviation,
+            b.surface_deviation,
+            a.radius(),
+            b.radius(),
+            events
+                .iter()
+                .map(|e| (
+                    e.key.feature,
+                    surface.ledge_ranks()[&(e.key.feature as u32)],
+                    e.priority,
+                    ctx.last_psi_seconds + f64::from(e.queued)
+                ))
+                .collect::<Vec<_>>()
+        );
     }
     events
 }
@@ -1636,149 +2373,264 @@ fn predict_one<'a>(
     small_delay: bool,
     feature_topologies: impl FnOnce() -> [(TopologyView<'a>, usize); 2],
 ) -> Option<ScheduledEvent> {
-    let start=ctx.time_seconds;let limit=ctx.last_psi_seconds+ctx.psi-start;
+    let start = ctx.time_seconds;
+    let limit = ctx.last_psi_seconds + ctx.psi - start;
     let small_delay = small_delay || start == ctx.last_psi_seconds;
-    let sa=a.collision_speeds();let sb=b.collision_speeds();
-    let speed=store_double(wide_add(wide_add(load(f64::from(sb.0)), load(f64::from(sa.0))), wide_add(load(f64::from(sa.2)), load(f64::from(sb.2)))));
-    if speed<=0. {return None;}
-        let length=f64::from(features.distance as f32);
-        let end=ctx.last_psi_seconds+ctx.psi;
-        let normal=features.plane.unwrap_or_else(||unit(sub(features.points[0],features.points[1])).map(|v|f64::from(v as f32)));
-        let projected=projected_speed(a,b,normal,sa,sb);
-        // update_exact_mindist_events admits the pair before constructing
-        // the feature solver (0x10017a87–0x10017aa4).
-        if projected<1e-19||load(length)>=wide_add(load(super::COLLISION_DISTANCE), mul(load(end-start), load(projected))) {return None;}
-        // calc_next_event_KK (0x1002b690) prepares both local directions
-        // once before the collision and sector solvers reuse them.
-        let edges = match (features.a, features.b) {
-            (Feature::Edge(a), Feature::Edge(b)) => Some([a, b]),
-            _ => None,
+    let sa = a.collision_speeds();
+    let sb = b.collision_speeds();
+    let speed = store_double(wide_add(
+        wide_add(load(f64::from(sb.0)), load(f64::from(sa.0))),
+        wide_add(load(f64::from(sa.2)), load(f64::from(sb.2))),
+    ));
+    if speed <= 0. {
+        return None;
+    }
+    let length = f64::from(features.distance as f32);
+    let end = ctx.last_psi_seconds + ctx.psi;
+    let normal = features.plane.unwrap_or_else(|| {
+        unit(sub(features.points[0], features.points[1])).map(|v| f64::from(v as f32))
+    });
+    let projected = projected_speed(a, b, normal, sa, sb);
+    // update_exact_mindist_events admits the pair before constructing
+    // the feature solver (0x10017a87–0x10017aa4).
+    if projected < 1e-19
+        || load(length)
+            >= wide_add(
+                load(super::COLLISION_DISTANCE),
+                mul(load(end - start), load(projected)),
+            )
+    {
+        return None;
+    }
+    // calc_next_event_KK (0x1002b690) prepares both local directions
+    // once before the collision and sector solvers reuse them.
+    let edges = match (features.a, features.b) {
+        (Feature::Edge(a), Feature::Edge(b)) => Some([a, b]),
+        _ => None,
+    };
+    // calc_next_event_PF prepares the normal once at 0x1002b003–0x1002b012.
+    // The collision and sector solvers share that local plane.
+    let point_face = matches!(
+        (features.a, features.b),
+        (Feature::Point(_), Feature::Face(_)) | (Feature::Face(_), Feature::Point(_))
+    );
+    let point_pair = match (features.a, features.b) {
+        (Feature::Point(p), Feature::Point(q)) => Some([p, q]),
+        _ => None,
+    };
+    let topologies =
+        (point_face || edges.is_some() || point_pair.is_some()).then(feature_topologies);
+    let face_normal = point_face.then(|| {
+        let (topology, edge) = topologies.unwrap()[1 - features.first];
+        topology.face_normal(edge)
+    });
+    let bodies = [a, b];
+    let start_poses = (!point_face).then(|| bodies.map(|body| body.object_pose(start)));
+    let order = features.first;
+    let edge_pair = edges.map(|edges| {
+        let directions = topologies
+            .unwrap()
+            .map(|(topology, edge)| topology.normalized_edge_direction(edge));
+        let plane = if order == 0 {
+            normal
+        } else {
+            normal.map(|axis| -axis)
         };
-        // calc_next_event_PF prepares the normal once at 0x1002b003–0x1002b012.
-        // The collision and sector solvers share that local plane.
-        let point_face = matches!((features.a, features.b),
-            (Feature::Point(_), Feature::Face(_)) | (Feature::Face(_), Feature::Point(_)));
-        let point_pair = match (features.a, features.b) {
-            (Feature::Point(p), Feature::Point(q)) => Some([p, q]),
-            _ => None,
-        };
-        let topologies = (point_face || edges.is_some() || point_pair.is_some()).then(feature_topologies);
-        let face_normal = point_face.then(|| {
-            let (topology, edge) = topologies.unwrap()[1 - features.first];
-            topology.face_normal(edge)
-        });
-        let bodies = [a, b];
-        let start_poses = (!point_face).then(|| bodies.map(|body| body.object_pose(start)));
-        let order = features.first;
-        let edge_pair = edges.map(|edges| {
-            let directions = topologies.unwrap().map(|(topology, edge)| topology.normalized_edge_direction(edge));
-            let plane = if order == 0 { normal } else { normal.map(|axis| -axis) };
-            EdgePairPrediction::new(in_feature_order(edges, order), in_feature_order(directions, order),
-                in_feature_order(start_poses.unwrap(), order), plane)
-        });
-        let initial = if point_face {
-            // For polygon/face the extra radius is zero. The original
-            // brackets from the stored mindist length (0x1002b072–0x1002b083)
-            // and samples the directed plane without flipping its sign.
-            load(length)
+        EdgePairPrediction::new(
+            in_feature_order(edges, order),
+            in_feature_order(directions, order),
+            in_feature_order(start_poses.unwrap(), order),
+            plane,
+        )
+    });
+    let initial = if point_face {
+        // For polygon/face the extra radius is zero. The original
+        // brackets from the stored mindist length (0x1002b072–0x1002b083)
+        // and samples the directed plane without flipping its sign.
+        load(length)
+    } else if let Some(pair) = &edge_pair {
+        let poses = start_poses.unwrap();
+        let distance = pair.distance(in_feature_order(poses, order), pair.start_normal);
+        trace_edge_sample(
+            bodies,
+            poses,
+            in_feature_order(pair.edges, order),
+            start,
+            distance,
+        );
+        distance
+    } else {
+        point_value(start_poses.unwrap(), &features, None, normal)
+    };
+    let edge = match (features.a, features.b) {
+        (Feature::Point(point), Feature::Edge(edge)) => Some((0, point, edge)),
+        (Feature::Edge(edge), Feature::Point(point)) => Some((1, point, edge)),
+        _ => None,
+    }
+    .map(|(point_side, local_point, edge)| {
+        let poses = start_poses.unwrap();
+        let (origin, rotation) = poses[point_side];
+        let point = add(origin, transform(rotation, local_point));
+        let distance = super::ccd::EdgeDistance::new(
+            point,
+            edge,
+            poses[1 - point_side],
+            super::COLLISION_DISTANCE,
+        );
+        (point_side, local_point, distance)
+    });
+    let raster = RasterPoses::new(bodies);
+    let sample = |time, index| {
+        let poses = raster.at(time, index);
+        if let Some((point_side, local_point, distance)) = &edge {
+            let (origin, rotation) = poses[*point_side];
+            let point = add(origin, transform(rotation, *local_point));
+            load(distance.sample(point, poses[1 - *point_side]))
         } else if let Some(pair) = &edge_pair {
-            let poses = start_poses.unwrap();
-            let distance = pair.distance(in_feature_order(poses, order), pair.start_normal);
-            trace_edge_sample(bodies, poses, in_feature_order(pair.edges, order), start, distance);
+            let ordered = in_feature_order(poses, order);
+            let distance = pair.distance(
+                ordered,
+                EdgePairPrediction::world_normal(pair.directions, ordered),
+            );
+            trace_edge_sample(
+                bodies,
+                poses,
+                in_feature_order(pair.edges, order),
+                time,
+                distance,
+            );
             distance
         } else {
-            point_value(start_poses.unwrap(), &features, None, normal)
-        };
-        let edge = match (features.a, features.b) {
-            (Feature::Point(point), Feature::Edge(edge)) => Some((0, point, edge)),
-            (Feature::Edge(edge), Feature::Point(point)) => Some((1, point, edge)),
-            _ => None,
-        }.map(|(point_side, local_point, edge)| {
-            let poses = start_poses.unwrap();
-            let (origin, rotation) = poses[point_side];
-            let point = add(origin, transform(rotation, local_point));
-            let distance = super::ccd::EdgeDistance::new(
-                point, edge, poses[1 - point_side], super::COLLISION_DISTANCE,
-            );
-            (point_side, local_point, distance)
-        });
-        let raster = RasterPoses::new(bodies);
-        let sample = |time, index| {
-            let poses = raster.at(time, index);
-            if let Some((point_side, local_point, distance)) = &edge {
-                let (origin, rotation) = poses[*point_side];
-                let point = add(origin, transform(rotation, *local_point));
-                load(distance.sample(point, poses[1 - *point_side]))
-            } else if let Some(pair) = &edge_pair {
-                let ordered = in_feature_order(poses, order);
-                let distance = pair.distance(ordered, EdgePairPrediction::world_normal(pair.directions, ordered));
-                trace_edge_sample(bodies, poses, in_feature_order(pair.edges, order), time, distance);
-                distance
-            } else {
-                point_value(poses, &features, face_normal, normal)
-            }
-        };
-        let collision = super::ccd::collision_event_sampled(
-            start, end, super::COLLISION_DISTANCE, f64::from(0.001_f32), projected, initial, &sample,
-        );
-        let mut selected=collision.filter(|t|*t<=end).map(|t|(t,true));
-        if let Some(points) = point_pair {
-            let limit = selected.map_or(end, |event| event.0);
-            if let Some(time) = point_pair_sector(
-                &raster, topologies.unwrap(), points, features, [start, limit],
-                start_poses.unwrap(), speed, [sa, sb],
-            ) {
-                selected = Some((time, false));
-            }
+            point_value(poses, &features, face_normal, normal)
         }
-        let max_omega = store_double(wide_add(load(f64::from(sa.1)), load(f64::from(sb.1))));
-        if let Some(normal) = face_normal {
-            let point = features.first;
-            if let Some(time) = face_sector(
-                &raster, point, topologies.unwrap()[point], length, normal,
-                start, selected.map_or(end, |v| v.0), max_omega,
-            ) {
-                selected = Some((time, false));
-            }
-        }
-        if let Some(time) = point_edge_sector(ctx, a, faces_a, b, faces_b, &features, selected.map_or(end, |v| v.0), speed) {
+    };
+    let collision = super::ccd::collision_event_sampled(
+        start,
+        end,
+        super::COLLISION_DISTANCE,
+        f64::from(0.001_f32),
+        projected,
+        initial,
+        &sample,
+    );
+    let mut selected = collision.filter(|t| *t <= end).map(|t| (t, true));
+    if let Some(points) = point_pair {
+        let limit = selected.map_or(end, |event| event.0);
+        if let Some(time) = point_pair_sector(
+            &raster,
+            topologies.unwrap(),
+            points,
+            features,
+            [start, limit],
+            start_poses.unwrap(),
+            speed,
+            [sa, sb],
+        ) {
             selected = Some((time, false));
         }
-        if let Some(time)=edge_pair.as_ref().and_then(|pair| edge_sector(
-            &raster, topologies.unwrap(), order, pair, start_poses.unwrap(),
-            start, selected.map_or(end, |v| v.0), max_omega,
-        )) {
-            selected=Some((time,false));
+    }
+    let max_omega = store_double(wide_add(load(f64::from(sa.1)), load(f64::from(sb.1))));
+    if let Some(normal) = face_normal {
+        let point = features.first;
+        if let Some(time) = face_sector(
+            &raster,
+            point,
+            topologies.unwrap()[point],
+            length,
+            normal,
+            start,
+            selected.map_or(end, |v| v.0),
+            max_omega,
+        ) {
+            selected = Some((time, false));
         }
-        // The solver chooses a collision or sector event before the queue's
-        // minimum delay is applied. Delaying the collision first allows a
-        // later sector transition to incorrectly replace an immediate impact.
-        if let Some((time,is_collision))=&mut selected {if *time-start<1e-6 {
-            let small=small_delay&&*is_collision;
-            let gap=wide_sub(load(length), load(f64::from(0.001_f32)));
-            let delay=if gap>=load(1e-12) {
-                let factor=if small {0.1_f32}else{1.};let epsilon=if small {1e-7_f32}else{1e-4_f32};
-                wide_add(mul(load(f64::from(factor)), gap)/load(speed), mul(load(f64::from(epsilon)), load(ctx.psi)))
-            }else {mul(load(f64::from(if small {1e-5_f32}else{1e-3_f32})), load(ctx.psi))};
-            *time=store_double(wide_add(load(start), delay));
-        }}
-        if super::trace::settings().collision.is_some_and(|t|start>=t&&start<t+0.002) {
-            eprintln!("POLY_FEATURE now={start} a={} b={} triangle={} small={small_delay} speeds={sa:?},{sb:?} speed={speed} projected={projected} initial={initial} features={features:?} event={selected:?}",a.id,b.id,feature);
+    }
+    if let Some(time) = point_edge_sector(
+        ctx,
+        a,
+        faces_a,
+        b,
+        faces_b,
+        &features,
+        selected.map_or(end, |v| v.0),
+        speed,
+    ) {
+        selected = Some((time, false));
+    }
+    if let Some(time) = edge_pair.as_ref().and_then(|pair| {
+        edge_sector(
+            &raster,
+            topologies.unwrap(),
+            order,
+            pair,
+            start_poses.unwrap(),
+            start,
+            selected.map_or(end, |v| v.0),
+            max_omega,
+        )
+    }) {
+        selected = Some((time, false));
+    }
+    // The solver chooses a collision or sector event before the queue's
+    // minimum delay is applied. Delaying the collision first allows a
+    // later sector transition to incorrectly replace an immediate impact.
+    if let Some((time, is_collision)) = &mut selected {
+        if *time - start < 1e-6 {
+            let small = small_delay && *is_collision;
+            let gap = wide_sub(load(length), load(f64::from(0.001_f32)));
+            let delay = if gap >= load(1e-12) {
+                let factor = if small { 0.1_f32 } else { 1. };
+                let epsilon = if small { 1e-7_f32 } else { 1e-4_f32 };
+                wide_add(
+                    mul(load(f64::from(factor)), gap) / load(speed),
+                    mul(load(f64::from(epsilon)), load(ctx.psi)),
+                )
+            } else {
+                mul(
+                    load(f64::from(if small { 1e-5_f32 } else { 1e-3_f32 })),
+                    load(ctx.psi),
+                )
+            };
+            *time = store_double(wide_add(load(start), delay));
         }
-        if let Some((time,is_collision))=selected {
-            let elapsed=time-start;
-            if elapsed>0. && elapsed<=limit {
-                return Some(ScheduledEvent {
-                    poly_query:Some((pair,feature)),
-                    elapsed,queued:((start+elapsed)-ctx.last_psi_seconds) as f32,
-                    updated:ctx.time_seconds,priority,
-                    collision:is_collision,key:ContactKey {a:a.id.min(b.id),b:a.id.max(b.id),feature:u64::from(feature),region:ContactRegion::Face},
-                });
-            }
+    }
+    if super::trace::settings()
+        .collision
+        .is_some_and(|t| start >= t && start < t + 0.002)
+    {
+        eprintln!(
+            "POLY_FEATURE now={start} a={} b={} triangle={} small={small_delay} speeds={sa:?},{sb:?} speed={speed} projected={projected} initial={initial} features={features:?} event={selected:?}",
+            a.id, b.id, feature
+        );
+    }
+    if let Some((time, is_collision)) = selected {
+        let elapsed = time - start;
+        if elapsed > 0. && elapsed <= limit {
+            return Some(ScheduledEvent {
+                poly_query: Some((pair, feature)),
+                elapsed,
+                queued: ((start + elapsed) - ctx.last_psi_seconds) as f32,
+                updated: ctx.time_seconds,
+                priority,
+                collision: is_collision,
+                key: ContactKey {
+                    a: a.id.min(b.id),
+                    b: a.id.max(b.id),
+                    feature: u64::from(feature),
+                    region: ContactRegion::Face,
+                },
+            });
         }
+    }
     None
 }
-pub(super) fn projected_speed(a:&Body,b:&Body,normal:V,sa:(f32,f32,f32,[f32;3]),sb:(f32,f32,f32,[f32;3]))->f64 {
+pub(super) fn projected_speed(
+    a: &Body,
+    b: &Body,
+    normal: V,
+    sa: (f32, f32, f32, [f32; 3]),
+    sb: (f32, f32, f32, [f32; 3]),
+) -> f64 {
     // 0x1001797e–0x100179fe multiplies the saved f32 plane and core
     // fields, then adds Z, Y, X at x87 precision. A pair of binary32
     // operands has an exact binary64 product, including subnormals.
@@ -1794,8 +2646,16 @@ pub(super) fn projected_speed(a:&Body,b:&Body,normal:V,sa:(f32,f32,f32,[f32;3]),
         [
             dot_or_zero(a.velocity),
             dot_or_zero(b.velocity),
-            if sa.2 == 0. && sa.3 == [0.; 3] { load(0.) } else { crate::numerics::dot_single(single, sa.3) },
-            if sb.2 == 0. && sb.3 == [0.; 3] { load(0.) } else { crate::numerics::dot_single(single, sb.3) },
+            if sa.2 == 0. && sa.3 == [0.; 3] {
+                load(0.)
+            } else {
+                crate::numerics::dot_single(single, sa.3)
+            },
+            if sb.2 == 0. && sb.3 == [0.; 3] {
+                load(0.)
+            } else {
+                crate::numerics::dot_single(single, sb.3)
+            },
         ]
     } else {
         let sum = |[x, y, z]: [Extended; 3]| wide_add(wide_add(z, y), x);
@@ -1810,10 +2670,16 @@ pub(super) fn projected_speed(a:&Body,b:&Body,normal:V,sa:(f32,f32,f32,[f32;3]),
         if surface_speed == 0. && projection.abs() <= load(1.) {
             return load_single(surface_speed);
         }
-        let factor = square_root(wide_sub(load_single(1.001_f32), mul(projection, projection)));
+        let factor = square_root(wide_sub(
+            load_single(1.001_f32),
+            mul(projection, projection),
+        ));
         mul(factor, load_single(surface_speed))
     };
-    store_double(wide_add(center, wide_add(rotation(axis_a, sa.2), rotation(axis_b, sb.2))))
+    store_double(wide_add(
+        center,
+        wide_add(rotation(axis_a, sa.2), rotation(axis_b, sb.2)),
+    ))
 }
 
 fn face_sector(
@@ -1831,7 +2697,8 @@ fn face_sector(
     let angular = wide_add(load(max_omega), load(1e-19));
     let max_gradient = spill_double(mul(angular, wide_sub(load(end), load(start))));
     let world_normal = compact_vector(face_body.object_pose(start).1, normal, false);
-    let local_normal = compact_vector(point_body.object_pose(start).1, world_normal, true).map(load);
+    let local_normal =
+        compact_vector(point_body.object_pose(start).1, world_normal, true).map(load);
     let length = length.min(super::COLLISION_DISTANCE);
     let inv_diameter = f64::from(0.5_f32 / face_body.radius() as f32);
     let margin = mul(load(-f64::from(0.01_f32 * 0.1_f32)), load(inv_diameter));
@@ -1860,7 +2727,12 @@ fn face_sector(
                 wide_add(wide_add(z, y), x)
             };
             if let Some(time) = super::ccd::raster_event_sampled(
-                start, first.unwrap_or(end), threshold, angular, load(initial), &sample,
+                start,
+                first.unwrap_or(end),
+                threshold,
+                angular,
+                load(initial),
+                &sample,
             ) {
                 first = Some(time);
             }
@@ -1890,14 +2762,35 @@ fn point_face_event_keeps_x_and_z_wide_only_for_the_initial_gradient() {
     let normalized = 0x3fe6_a09e_667f_3bcc;
     let negative_gradient = 0xbc86_a09e_667f_3bcc;
     for (point, neighbor, normal, gradient, direction) in [
-        ([tiny, 0., 0.], [1., 1., 0.], [1., -1., 0.], negative_gradient, [normalized, normalized, 0]),
-        ([0., tiny, 0.], [1., 1., 0.], [-1., 1., 0.], 0, [normalized, normalized, 0]),
-        ([0., 0., tiny], [0., 1., 1.], [0., -1., 1.], negative_gradient, [0, normalized, normalized]),
+        (
+            [tiny, 0., 0.],
+            [1., 1., 0.],
+            [1., -1., 0.],
+            negative_gradient,
+            [normalized, normalized, 0],
+        ),
+        (
+            [0., tiny, 0.],
+            [1., 1., 0.],
+            [-1., 1., 0.],
+            0,
+            [normalized, normalized, 0],
+        ),
+        (
+            [0., 0., tiny],
+            [0., 1., 1.],
+            [0., -1., 1.],
+            negative_gradient,
+            [0, normalized, normalized],
+        ),
     ] {
         let edge = std::array::from_fn(|axis| wide_sub(load(neighbor[axis]), load(point[axis])));
         let (value, inverse) = point_face_gradient(normal.map(load), edge);
         assert_eq!(store_double(value).to_bits(), gradient);
-        assert_eq!(edge.map(|axis| store_double(mul(spill_double(axis), inverse)).to_bits()), direction);
+        assert_eq!(
+            edge.map(|axis| store_double(mul(spill_double(axis), inverse)).to_bits()),
+            direction
+        );
     }
 }
 fn point_pair_sector(
@@ -1931,7 +2824,10 @@ fn point_pair_sector(
         // IVP_U_Float_Point::fast_real_length (0x1000e480).
         let [x, y, z] = points[side].map(|axis| mul(load(axis), load(axis)));
         let length = square_root(wide_add(wide_add(x, y), z));
-        wide_add(mul(length, load_single(speeds[side].1)), load_single(speeds[side].0))
+        wide_add(
+            mul(length, load_single(speeds[side].1)),
+            load_single(speeds[side].0),
+        )
     });
     let first_speed = spill_double(first_speed);
     // The matrix caches start from the same pose pair for all adjacent
@@ -1955,19 +2851,33 @@ fn point_pair_sector(
             // The inverse multiplies the f64 square before the safety
             // margin is applied (0x1002c1be–0x1002c1df).
             let threshold = store_double(mul(mul(sector.inverse, load(sector.square)), safe));
-            let sample = |poses| point_pair_sector_value(
-                in_feature_order(poses, side), points[side], points[1 - side], sector.axis,
-            );
+            let sample = |poses| {
+                point_pair_sector_value(
+                    in_feature_order(poses, side),
+                    points[side],
+                    points[1 - side],
+                    sector.axis,
+                )
+            };
             // find_first_t_for_value_max_dev compares the stored f64 sample
             // and can return the base time immediately (0x10037948–0x10037968).
             let initial = spill_double(point_pair_sector_projection(
-                in_feature_order(world_points, side), start_poses[1 - side].1, sector.axis,
+                in_feature_order(world_points, side),
+                start_poses[1 - side].1,
+                sector.axis,
             ));
-            let candidate = if initial <= load(threshold) || initial.is_nan() || threshold.is_nan() {
+            let candidate = if initial <= load(threshold) || initial.is_nan() || threshold.is_nan()
+            {
                 Some(start)
             } else {
-                super::ccd::raster_event_sampled(start, first.unwrap_or(end), threshold, max_speed,
-                    initial, &|time, index| sample(raster.at(time, index)))
+                super::ccd::raster_event_sampled(
+                    start,
+                    first.unwrap_or(end),
+                    threshold,
+                    max_speed,
+                    initial,
+                    &|time, index| sample(raster.at(time, index)),
+                )
             };
             if let Some(time) = candidate {
                 first = Some(time);
@@ -1977,7 +2887,12 @@ fn point_pair_sector(
     first
 }
 
-fn point_pair_sector_value([(pa, ra), (pb, rb)]: PosePair, point: V, edge: V, direction: V) -> Extended {
+fn point_pair_sector_value(
+    [(pa, ra), (pb, rb)]: PosePair,
+    point: V,
+    edge: V,
+    direction: V,
+) -> Extended {
     // IVP_3D_Solver_S_VALS::get_value (0x1002abc0) uses two stored world
     // points and a stored world direction. The following differences and
     // dot product stay in x87 (0x1002abfd–0x1002ac29).
@@ -2023,11 +2938,12 @@ fn point_edge_sector(
     end: f64,
     worst_speed: f64,
 ) -> Option<f64> {
-    let (point_body, point_faces, point, edge_body, edge_faces, edge) = match (features.a, features.b) {
-        (Feature::Point(point), Feature::Edge(edge)) => (a, faces_a, point, b, faces_b, edge),
-        (Feature::Edge(edge), Feature::Point(point)) => (b, faces_b, point, a, faces_a, edge),
-        _ => return None,
-    };
+    let (point_body, point_faces, point, edge_body, edge_faces, edge) =
+        match (features.a, features.b) {
+            (Feature::Point(point), Feature::Edge(edge)) => (a, faces_a, point, b, faces_b, edge),
+            (Feature::Edge(edge), Feature::Point(point)) => (b, faces_b, point, a, faces_a, edge),
+            _ => return None,
+        };
     let start = ctx.time_seconds;
     let poses = |time, cached| {
         if cached {
@@ -2052,16 +2968,23 @@ fn point_edge_sector(
     };
     let direction = sub(edge[1], edge[0]);
     // PK -> PF: test the inward boundary of each face incident to the edge.
-    for face in edge_faces.iter().filter(|f| edge.iter().all(|p| f.vertices.contains(p))) {
+    for face in edge_faces
+        .iter()
+        .filter(|f| edge.iter().all(|p| f.vertices.contains(p)))
+    {
         let Some(&third) = face.vertices.iter().find(|p| !edge.contains(p)) else {
             continue;
         };
         let outward = unit(cross(direction, cross(direction, sub(third, edge[0]))));
-        search(-f64::from(0.01_f32 * 0.1_f32), worst_speed, &|time, cached| {
-            let ((p, pr), (k, kr)) = poses(time, cached);
-            let delta = sub(add(p, transform(pr, point)), add(k, transform(kr, edge[0])));
-            dot(delta, transform(kr, outward))
-        });
+        search(
+            -f64::from(0.01_f32 * 0.1_f32),
+            worst_speed,
+            &|time, cached| {
+                let ((p, pr), (k, kr)) = poses(time, cached);
+                let delta = sub(add(p, transform(pr, point)), add(k, transform(kr, edge[0])));
+                dot(delta, transform(kr, outward))
+            },
+        );
     }
     let point_speed = point_body.collision_speeds();
     let edge_speed = edge_body.collision_speeds();
@@ -2069,10 +2992,15 @@ fn point_edge_sector(
     let min_separation = (separation - worst_speed * (best - start)).max(1e-8);
     let angular_speed = f64::from(point_speed.1) + f64::from(edge_speed.1);
     let max_speed = (length(point) * f64::from(point_speed.1)
-        + f64::from(point_speed.0) + f64::from(edge_speed.0) + f64::from(edge_speed.2))
-        / min_separation + angular_speed;
-    let threshold = -f64::from(0.3_f32) * separation.min(super::COLLISION_DISTANCE)
-        * f64::from(0.5_f32 / edge_body.radius() as f32) * 2.;
+        + f64::from(point_speed.0)
+        + f64::from(edge_speed.0)
+        + f64::from(edge_speed.2))
+        / min_separation
+        + angular_speed;
+    let threshold = -f64::from(0.3_f32)
+        * separation.min(super::COLLISION_DISTANCE)
+        * f64::from(0.5_f32 / edge_body.radius() as f32)
+        * 2.;
     let edge_axis = unit(direction);
     // PK -> KK: project the point onto the edge and test its neighbors
     // against that perpendicular. The angular sector advances before impact.
@@ -2089,7 +3017,9 @@ fn point_edge_sector(
         let time = if initial <= threshold {
             Some(start)
         } else {
-            super::ccd::raster_event(start, best, threshold, max_speed, initial, |t| sample(t, false))
+            super::ccd::raster_event(start, best, threshold, max_speed, initial, |t| {
+                sample(t, false)
+            })
         };
         if let Some(time) = time {
             best = time;
@@ -2113,17 +3043,27 @@ fn edge_sector(
         return None;
     }
     let [k, l] = in_feature_order(raster.bodies, first);
-    let [kn, ln] = in_feature_order(topologies, first).map(|(topology, edge)| topology.edge_face_normals(edge));
+    let [kn, ln] = in_feature_order(topologies, first)
+        .map(|(topology, edge)| topology.edge_face_normals(edge));
     let [kv, lv] = pair.directions;
     let start_poses = in_feature_order(start_poses, first);
     let mut best = end;
     let mut found = false;
-    let mut search = |threshold: f64, speed: Extended, initial: Extended, sample: &dyn Fn(PosePair) -> Extended| {
+    let mut search = |threshold: f64,
+                      speed: Extended,
+                      initial: Extended,
+                      sample: &dyn Fn(PosePair) -> Extended| {
         let result = if initial <= load(threshold) {
             Some(start)
         } else {
-            super::ccd::raster_event_sampled(start, best, threshold, speed, initial,
-                &|time, index| sample(in_feature_order(raster.at(time, index), first)))
+            super::ccd::raster_event_sampled(
+                start,
+                best,
+                threshold,
+                speed,
+                initial,
+                &|time, index| sample(in_feature_order(raster.at(time, index), first)),
+            )
         };
         if let Some(time) = result.filter(|&time| time <= best) {
             best = time;
@@ -2137,11 +3077,16 @@ fn edge_sector(
     };
     // KK_PARALLEL evaluates the same starting cross product used to
     // choose the collision side (0x1002b620; calc_next_event_KK).
-    search(1e-19, wide_add(load(angular * 2.), load(1e-19)), square(pair.start_normal),
-        &|poses| square(EdgePairPrediction::world_normal(pair.directions, poses)));
+    search(
+        1e-19,
+        wide_add(load(angular * 2.), load(1e-19)),
+        square(pair.start_normal),
+        &|poses| square(EdgePairPrediction::world_normal(pair.directions, poses)),
+    );
 
     let angular = wide_add(load(angular), load(1e-19));
-    let limits = [k, l].map(|body| -f64::from(0.01_f32 * 0.1_f32) * f64::from(0.5_f32 / body.radius() as f32));
+    let limits = [k, l]
+        .map(|body| -f64::from(0.01_f32 * 0.1_f32) * f64::from(0.5_f32 / body.radius() as f32));
     for (i, normal) in kn.into_iter().chain(ln).enumerate() {
         let edge_side = usize::from(i < 2);
         let mut direction = [kv, lv][edge_side];

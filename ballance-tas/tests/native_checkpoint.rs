@@ -2770,7 +2770,10 @@ fn restart_level_preserves_transformers_matching_virtools() {
             break;
         }
     }
-    assert!(start_frame.is_some(), "did not reach OnStartLevel after restart");
+    assert!(
+        start_frame.is_some(),
+        "did not reach OnStartLevel after restart"
+    );
     assert_eq!(trafo_summary(&native), trafo_summary(&orig));
     // Verify score HUD text binding still evaluates after restart.
     let shared = native.runtime_state().scene();
@@ -2786,7 +2789,122 @@ fn restart_level_preserves_transformers_matching_virtools() {
         })
         .expect("missing score binding after restart");
     assert_eq!(
-        params.read(score_binding.inputs[1]).unwrap().string().unwrap(),
+        params
+            .read(score_binding.inputs[1])
+            .unwrap()
+            .string()
+            .unwrap(),
         b"1000"
     );
+}
+
+#[test]
+fn level12_multibody_random_rl_restore_checkpoint_is_panic_free_and_deterministic() {
+    use ballance_core::input::InputState;
+    use ballance_tas::tas::KeyBindings;
+
+    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
+    let (mut resources, config) =
+        load_for_headless_runtime(&assets, b"..", 12, GameplayRuntime::Rules).unwrap();
+    player_hotfix::skip_opening(&mut resources).unwrap();
+    let hooks = BmlCompatibility::with_tas_startup(SrTimerVersion::BmlPlus034, 12)
+        .unwrap()
+        .with_gameplay_runtime(GameplayRuntime::Rules)
+        .unwrap();
+    let mut bootstrap = Simulation::with_hooks(resources, config, hooks).unwrap();
+    let startup = std::iter::repeat_with(|| {
+        ballance_core::tas_support::startup_input(Duration::from_millis(1))
+    })
+    .take(20_000);
+    advance_to_tas_start(&mut bootstrap, startup, |_| {}).unwrap();
+    let mut sim = bootstrap.into_search().unwrap();
+
+    let tas_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/tas/HS12_02b04d02b259.tas");
+    let movie = Recording::decode(&std::fs::read(&tas_path).unwrap()).unwrap();
+    let bindings = KeyBindings::default();
+    let inputs: Vec<InputFrame> = movie
+        .inputs(bindings, KeyboardSemantics::LegacyHeldOnly)
+        .collect();
+    let prefix = 34_000;
+    for input in &inputs[..prefix] {
+        sim.step_headless(input).unwrap();
+    }
+
+    let snapshot_state = |sim: &Simulation<ballance_core::tas_support::SearchTracker>| -> Vec<u64> {
+        let mut out = Vec::new();
+        for body in sim.physics_world().bodies() {
+            out.push(u64::from(body.id));
+            out.extend(body.position.into_iter().map(f64::to_bits));
+            out.extend(body.orientation.into_iter().map(f64::to_bits));
+            out.extend(body.velocity.into_iter().map(|v| u64::from(v.to_bits())));
+            out.extend(
+                body.angular_velocity
+                    .into_iter()
+                    .map(|v| u64::from(v.to_bits())),
+            );
+            out.push(u64::from(body.sleeping));
+        }
+        out
+    };
+
+    let root = sim.checkpoint().unwrap();
+    for input in &inputs[prefix..prefix + 100] {
+        sim.step_headless(input).unwrap();
+    }
+    let expected_after_100 = snapshot_state(&sim);
+    sim.restore_checkpoint(&root).unwrap();
+
+    // Deterministic xorshift64 random RL exploration with frequent restore_checkpoint
+    // across root and retained child checkpoints.
+    let mut rng: u64 = 0x517c_c1b7_2722_0a95;
+    let mut next_u64 = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let delta = DeltaTime::from_millis(1000.0 / 264.0).unwrap();
+    let mut retained_pool = Vec::new();
+    for episode in 0..40usize {
+        if episode % 3 == 0 || retained_pool.is_empty() {
+            sim.restore_checkpoint(&root).unwrap();
+        } else {
+            let pick = (next_u64() as usize) % retained_pool.len();
+            sim.restore_checkpoint(&retained_pool[pick]).unwrap();
+        }
+        let mut current = InputState::default();
+        for step in 0..150usize {
+            if step % 6 == 0 {
+                let bits = next_u64();
+                current = InputState::default();
+                for (bit, scan_code) in bindings.movement.into_iter().enumerate() {
+                    current
+                        .keyboard
+                        .set(scan_code, bits & (1 << bit) != 0, false);
+                }
+            }
+            let frame = InputFrame {
+                delta,
+                state: current.clone(),
+            };
+            sim.step_headless(&frame).unwrap();
+            if step == 40 || step == 100 {
+                let child = sim.checkpoint().unwrap();
+                if retained_pool.len() < 24 {
+                    retained_pool.push(child);
+                } else {
+                    let slot = (next_u64() as usize) % retained_pool.len();
+                    retained_pool[slot] = child;
+                }
+            }
+        }
+    }
+
+    // Verify restoring root after heavy multi-body RL exploration stays 100% bit-exact.
+    sim.restore_checkpoint(&root).unwrap();
+    for input in &inputs[prefix..prefix + 100] {
+        sim.step_headless(input).unwrap();
+    }
+    assert_eq!(snapshot_state(&sim), expected_after_100);
 }

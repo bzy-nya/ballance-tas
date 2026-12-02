@@ -1,7 +1,8 @@
 //! Persistent closest features are also the coordinate frames of friction.
 //! Querying the same face afresh at impact loses the edge that led into it.
-use super::{FastMap, PhysicsWorld, Shape, collision::Triangle, math::*};
+use super::{CowFlatMap, PhysicsWorld, Shape, collision::Triangle, math::*};
 use std::cell::OnceCell;
+use std::sync::Arc;
 /// Per-pair cache of `queries.exact` indices that can still produce a
 /// transition or collision event within the current PSI. Triangles whose
 /// cached roots and face-sector are provably empty are skipped on subsequent
@@ -20,14 +21,14 @@ impl SweepActiveCache {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(super) struct Queries {
     stamp: Option<super::polyhedron::PairStamp>,
     lifecycle: super::mindist::Lifecycle,
     revival: Option<f64>,
     /// Compact feature-sorted exact triangles (replaces per-pair `BTreeMap`).
     pub(super) exact: Vec<(u32, u64, Triangle)>,
-    pub(super) tracked: FastMap<u32, Tracked>,
+    pub(super) tracked: CowFlatMap<u32, Tracked>,
     pub(super) sweep_cache: SweepActiveCache,
     exact_scratch: Vec<(Triangle, u64)>,
     convex_lifecycle: super::mindist::Lifecycle<()>,
@@ -36,6 +37,26 @@ pub(super) struct Queries {
     convex_recheck: bool,
     convex_face_root: std::sync::OnceLock<Option<f64>>,
     pub dirty: Vec<u32>,
+}
+
+impl Clone for Queries {
+    fn clone(&self) -> Self {
+        Self {
+            stamp: self.stamp.clone(),
+            lifecycle: self.lifecycle.clone(),
+            revival: self.revival,
+            exact: self.exact.clone(),
+            tracked: self.tracked.clone(),
+            sweep_cache: SweepActiveCache::default(),
+            exact_scratch: Vec::new(),
+            convex_lifecycle: self.convex_lifecycle.clone(),
+            convex_handles: self.convex_handles,
+            convex_event_base: self.convex_event_base,
+            convex_recheck: self.convex_recheck,
+            convex_face_root: self.convex_face_root.clone(),
+            dirty: self.dirty.clone(),
+        }
+    }
 }
 #[derive(Clone, Debug)]
 pub(super) struct Tracked {
@@ -48,7 +69,7 @@ pub(super) struct Tracked {
     // One absolute prediction for the retained vertex or face.
     pub static_root: Option<Option<f64>>,
     pub face_sector: Option<Option<super::ccd::FaceSector>>,
-    pub geometry: Option<Box<super::ccd::StaticTriangleGeometry>>,
+    pub geometry: Option<Arc<super::ccd::StaticTriangleGeometry>>,
 }
 impl Tracked {
     pub(super) fn invalidate_predictions(&mut self) {
@@ -80,7 +101,9 @@ impl Feature {
         start + if end == (start + 1) % 3 { 0 } else { 3 }
     }
     pub fn with_edge_direction(self, triangle: &Triangle, endpoints: [V; 2]) -> Option<Self> {
-        let Self::Edge(_) = self else { return None; };
+        let Self::Edge(_) = self else {
+            return None;
+        };
         let (a, b) = self.edge_vertices();
         if endpoints == [triangle.vertices[a], triangle.vertices[b]] {
             Some(self)
@@ -187,8 +210,16 @@ impl Feature {
     }
 }
 impl PhysicsWorld {
-    pub(super) fn tracked_proximity(&self, sphere: u32, mesh: u32, feature: u32) -> Option<&Tracked> {
-        self.sphere_queries.get(&(sphere, mesh))?.tracked.get(&feature)
+    pub(super) fn tracked_proximity(
+        &self,
+        sphere: u32,
+        mesh: u32,
+        feature: u32,
+    ) -> Option<&Tracked> {
+        self.sphere_queries
+            .get(&(sphere, mesh))?
+            .tracked
+            .get(&feature)
     }
 
     pub(super) fn recheck_sphere_triangle(&mut self, key: super::ContactKey, sector: bool) {
@@ -198,7 +229,11 @@ impl PhysicsWorld {
         // simulate_time_event rechecks the delivered mindist (0x100181c4).
         // The event key orders the bodies by ID; the query puts the sphere first.
         for pair in [(key.a, key.b), (key.b, key.a)] {
-            if let Some(query) = self.sphere_queries.get_mut(&pair)
+            if self
+                .sphere_queries
+                .get(&pair)
+                .is_some_and(|query| query.tracked.contains_key(&feature))
+                && let Some(query) = self.sphere_queries.get_mut(&pair)
                 && let Some(tracked) = query.tracked.get_mut(&feature)
             {
                 tracked.invalidate_predictions();
@@ -225,9 +260,11 @@ impl PhysicsWorld {
             (Shape::Convex(mesh), Shape::Sphere(_)) => (b, a, mesh),
             _ => return key,
         };
-        self.sphere_hull_feature(sphere, hull, mesh).map_or(key, |(handle, _)| {
-            super::ContactKey { feature: (handle.edge / 3) as u64, ..key }
-        })
+        self.sphere_hull_feature(sphere, hull, mesh)
+            .map_or(key, |(handle, _)| super::ContactKey {
+                feature: (handle.edge / 3) as u64,
+                ..key
+            })
     }
 
     pub(super) fn rechecked_convex_face(&self, key: super::ContactKey) -> Option<u64> {
@@ -237,7 +274,10 @@ impl PhysicsWorld {
             (Shape::Convex(mesh), Shape::Sphere(_)) => (b, a, mesh),
             _ => return None,
         };
-        let previous = self.sphere_queries.get(&(sphere.id, hull.id))?.convex_handles?[1];
+        let previous = self
+            .sphere_queries
+            .get(&(sphere.id, hull.id))?
+            .convex_handles?[1];
         if previous.kind != 2 || (previous.edge / 3) as u64 != key.feature {
             return None;
         }
@@ -252,12 +292,19 @@ impl PhysicsWorld {
         mesh: &super::collision::CollisionMesh,
     ) -> Option<(super::poly_query::Handle, f64)> {
         let query = self.sphere_queries.get(&(sphere.id, hull.id))?;
-        super::poly_query::point_convex(sphere, hull, mesh, query.convex_handles, self.clock.time_seconds)
-            .map(|(_, handles)| (handles[1], query.convex_event_base))
+        super::poly_query::point_convex(
+            sphere,
+            hull,
+            mesh,
+            query.convex_handles,
+            self.clock.time_seconds,
+        )
+        .map(|(_, handles)| (handles[1], query.convex_event_base))
     }
 
     pub(super) fn sphere_hull_is_exact(&self, sphere: u32, hull: u32) -> bool {
-        self.sphere_queries.get(&(sphere, hull))
+        self.sphere_queries
+            .get(&(sphere, hull))
             .is_some_and(|query| query.convex_lifecycle.is_exact(0))
     }
 
@@ -279,18 +326,23 @@ impl PhysicsWorld {
         // The timed event keeps its prediction until that mindist is
         // consumed or updated. Only affected cores update their exact
         // mindists after impact (IVP_Real_Object, 0x10009610).
-        *self.sphere_queries[&(sphere, hull)].convex_face_root.get_or_init(solve)
+        *self.sphere_queries[&(sphere, hull)]
+            .convex_face_root
+            .get_or_init(solve)
     }
 
     pub(super) fn consume_sphere_face_root(&mut self, sphere: u32, hull: u32) {
-        if let Some(query) = self.sphere_queries.get_mut(&(sphere, hull)) {
+        if self
+            .sphere_queries
+            .get(&(sphere, hull))
+            .is_some_and(|query| query.convex_face_root.get().is_some())
+            && let Some(query) = self.sphere_queries.get_mut(&(sphere, hull))
+        {
             query.convex_face_root.take();
         }
     }
 
     pub(super) fn initialize_revived_convex_watchers(&mut self) {
-        use std::collections::hash_map::Entry;
-
         let ctx = super::QueryContext {
             time_seconds: self.clock.time_seconds,
             last_psi_seconds: self.clock.last_psi_seconds,
@@ -304,25 +356,31 @@ impl PhysicsWorld {
         let mut leaves = [Vec::new(), Vec::new()];
         for (a, b) in ctx.broadphase.pairs() {
             let (first, second) = (&bodies[&a], &bodies[&b]);
-            if !matches!(first.shape, Shape::Compound(_)) && !matches!(second.shape, Shape::Compound(_)) {
+            if !matches!(first.shape, Shape::Compound(_))
+                && !matches!(second.shape, Shape::Compound(_))
+            {
                 continue;
             }
             if !first.group.is_empty() && first.group == second.group {
                 continue;
             }
-            let Entry::Vacant(watcher) = caches.convex_compounds.entry((a, b)) else {
+            if caches.convex_compounds.contains_key(&(a, b)) {
                 continue;
-            };
+            }
             leaves[0].clear();
             leaves[1].clear();
             first.shape.leaves(&mut leaves[0]);
             second.shape.leaves(&mut leaves[1]);
-            if leaves.iter().flatten().all(|shape| matches!(shape, Shape::Convex(_))) {
+            if leaves
+                .iter()
+                .flatten()
+                .all(|shape| matches!(shape, Shape::Convex(_)))
+            {
                 // revive_cores_PSI -> get_all_near_mindists (0x10009a19)
                 // constructs the watcher before calc_next_PSI_matrix
                 // publishes the cores' new speeds. Its constructor
                 // immediately scans both surfaces (0x100380ac).
-                watcher.insert(Default::default()).update(
+                caches.convex_compounds.entry_or_default((a, b)).update(
                     ctx,
                     &mut caches.poly_queue,
                     &mut caches.poly_features,
@@ -364,7 +422,7 @@ impl PhysicsWorld {
                 }
             }
         } else {
-            for &id in &self.movable_ids {
+            for &id in self.movable_ids.iter() {
                 if refresh_stamp(self.bodies.get_mut(&id).unwrap()) {
                     self.event_queue.mark_body_dirty(id);
                 }
@@ -384,13 +442,13 @@ impl PhysicsWorld {
         }
         // These caches only acquire entries through an overlap delegator.
         // recheck_ov_element visits only invalidated delegators and deletes
-        // their mindists (ivp_mindist.cxx, 0x10017552–0x10017579).
-        // Publish the final overlap state from this prepare.
+        // their mindists immediately on overlap end (ivp_mindist.cxx,
+        // 0x10017552–0x10017579). Even if another body re-establishes an
+        // overlap in the same prepare pass (potentially with a flipped owner),
+        // the old watcher and mindist caches must still be retired first.
         for (a, b) in self.broadphase.take_removed_overlaps() {
-            if self.broadphase.contains(a, b) {
-                continue;
-            }
-            self.caches.invalid_convex
+            self.caches
+                .invalid_convex
                 .extract_if(super::polyhedron::LedgePair::ledges_for(a, b), |_, _| true)
                 .for_each(drop);
             for (sphere, mesh) in [(a, b), (b, a)] {
@@ -435,7 +493,17 @@ impl PhysicsWorld {
                 } else {
                     None
                 };
-                let queries = self.sphere_queries.entry((sphere.id, mesh.id)).or_default();
+                if let Some(existing) = self.sphere_queries.get(&(sphere.id, mesh.id)) {
+                    let revival_changed = revival.is_some() && existing.revival != revival;
+                    if !revival_changed
+                        && existing.stamp.as_ref() == Some(&stamp)
+                        && !existing.convex_recheck
+                        && existing.dirty.is_empty()
+                    {
+                        continue;
+                    }
+                }
+                let queries = self.sphere_queries.entry_or_default((sphere.id, mesh.id));
                 if revival.is_some() && queries.revival != revival {
                     // The overlap watcher scans immediately on construction
                     // (0x100380ac → 0x10037e30), before the waking core
@@ -459,9 +527,19 @@ impl PhysicsWorld {
                     // The directed closest feature belongs to the entire ledge.
                     // A hull-queued mindist retains it until the listener runs.
                     queries.convex_lifecycle.update_terminal_for_pair(
-                        &self.broadphase, now, psi, sphere, mesh, true, || {
+                        &self.broadphase,
+                        now,
+                        psi,
+                        sphere,
+                        mesh,
+                        true,
+                        || {
                             let (mut closest, handles) = super::poly_query::point_convex(
-                                sphere, mesh, surface, queries.convex_handles, now,
+                                sphere,
+                                mesh,
+                                surface,
+                                queries.convex_handles,
+                                now,
                             )?;
                             queries.convex_handles = Some(handles);
                             queries.convex_event_base = now;
@@ -512,8 +590,8 @@ impl PhysicsWorld {
                             if origin.is_new() {
                                 tracked_map.remove(&triangle.feature);
                             }
-                            let tracked =
-                                tracked_map.entry(triangle.feature).or_insert_with(|| Tracked {
+                            let tracked = tracked_map
+                                .get_or_insert_with(triangle.feature, || Tracked {
                                     feature: Feature::Vertex(0),
                                     serial: 0,
                                     event_base: now,
@@ -608,17 +686,16 @@ impl PhysicsWorld {
                                 Some(prev)
                             }
                             Err(slot) => {
-                                queries.exact.insert(slot, (triangle.feature, order, triangle));
+                                queries
+                                    .exact
+                                    .insert(slot, (triangle.feature, order, triangle));
                                 None
                             }
                         };
                         if previous != Some(order) {
                             self.proximity_serial += 1;
-                            queries
-                                .tracked
-                                .get_mut(&triangle.feature)
-                                .unwrap()
-                                .serial = self.proximity_serial;
+                            queries.tracked.get_mut(&triangle.feature).unwrap().serial =
+                                self.proximity_serial;
                         }
                     }
                 }
@@ -667,8 +744,10 @@ impl PhysicsWorld {
             // manager yet. Their existing analytic sweep remains available.
             return true;
         }
-        self.sphere_queries
-            .get(&(sphere, mesh))
-            .is_some_and(|q| q.exact.binary_search_by_key(&feature, |&(f, _, _)| f).is_ok())
+        self.sphere_queries.get(&(sphere, mesh)).is_some_and(|q| {
+            q.exact
+                .binary_search_by_key(&feature, |&(f, _, _)| f)
+                .is_ok()
+        })
     }
 }

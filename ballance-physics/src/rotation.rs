@@ -2,8 +2,8 @@
 //! stores follow the pinned IVP reference, including its approximate integrator.
 
 use super::numerics::{
-    Extended, add, add_single, finite, load, load_single, mul, mul_single,
-    sine, square_root, store_double, store_single, sub,
+    Extended, add, add_single, finite, load, load_single, mul, mul_single, sine, square_root,
+    store_double, store_single, sub,
 };
 use crate::{Error, Result};
 
@@ -80,6 +80,42 @@ pub(super) struct Rotation {
 }
 
 impl Rotation {
+    pub(super) fn same_bits(&self, other: &Self) -> bool {
+        self.last.map(f64::to_bits) == other.last.map(f64::to_bits)
+            && self.next.map(f64::to_bits) == other.next.map(f64::to_bits)
+            && self.cached.map(f64::to_bits) == other.cached.map(f64::to_bits)
+            && self.cached_basis.map(|r| r.map(f64::to_bits))
+                == other.cached_basis.map(|r| r.map(f64::to_bits))
+            && self.cached_basis_is_direct == other.cached_basis_is_direct
+            && self.cached_basis_revision == other.cached_basis_revision
+            && self.angular.map(f32::to_bits) == other.angular.map(f32::to_bits)
+            && self.inertia.map(f32::to_bits) == other.inertia.map(f32::to_bits)
+            && self.equal_inertia == other.equal_inertia
+            && self.delta.map(f64::to_bits) == other.delta.map(f64::to_bits)
+            && match (&self.interpolation, &other.interpolation) {
+                (Interpolation::Linear(a), Interpolation::Linear(b)) => {
+                    a.map(Extended::to_bits) == b.map(Extended::to_bits)
+                }
+                (
+                    Interpolation::Spherical {
+                        omega: oa,
+                        inverse: ia,
+                        sign: sa,
+                    },
+                    Interpolation::Spherical {
+                        omega: ob,
+                        inverse: ib,
+                        sign: sb,
+                    },
+                ) => {
+                    oa.to_bits() == ob.to_bits()
+                        && ia.to_bits() == ib.to_bits()
+                        && sa.to_bits() == sb.to_bits()
+                }
+                _ => false,
+            }
+    }
+
     pub fn from_parameters(
         mass: f32,
         orientation: Quaternion,
@@ -95,17 +131,23 @@ impl Rotation {
             })
             .map(|v| v.clamp(1.0e-10_f32, 1.0e16_f32));
         let inverse_z = load(1.) / load_single(inertia[2]);
-        let inverse = [1.0_f32 / inertia[0], 1.0_f32 / inertia[1], store_single(inverse_z)];
+        let inverse = [
+            1.0_f32 / inertia[0],
+            1.0_f32 / inertia[1],
+            store_single(inverse_z),
+        ];
         // Object creation changes the mass frame through a matrix even for
         // a centered sphere. Preserve that round trip and both normalizations.
         let initial = normalize(orientation);
         // The centered mass-frame composition still multiplies by identity.
         // Its zero products affect signed-zero entries in the cached matrix.
         let basis = matrix(initial);
-        let cached_basis = std::array::from_fn(|i| std::array::from_fn(|j| {
-            let axis = std::array::from_fn::<_,3,_>(|k| if j==k {1.} else {0.});
-            (basis[i][2] * axis[2] + basis[i][1] * axis[1]) + basis[i][0] * axis[0]
-        }));
+        let cached_basis = std::array::from_fn(|i| {
+            std::array::from_fn(|j| {
+                let axis = std::array::from_fn::<_, 3, _>(|k| if j == k { 1. } else { 0. });
+                (basis[i][2] * axis[2] + basis[i][1] * axis[1]) + basis[i][0] * axis[0]
+            })
+        });
         let orientation = from_matrix(cached_basis);
         Self {
             last: orientation,
@@ -118,7 +160,7 @@ impl Rotation {
             angular,
             inertia,
             equal_inertia: equal_inertia(inertia, inverse, inverse_z),
-            delta: [0.,0.,0.,1.],
+            delta: [0., 0., 0., 1.],
         }
     }
 
@@ -131,7 +173,9 @@ impl Rotation {
     }
 
     pub(super) fn last_anchor_matrix(&self) -> [[f64; 3]; 3] {
-        if self.cached_basis_is_direct && self.last.map(f64::to_bits) == self.cached.map(f64::to_bits) {
+        if self.cached_basis_is_direct
+            && self.last.map(f64::to_bits) == self.cached.map(f64::to_bits)
+        {
             self.cached_basis
         } else {
             matrix(self.last)
@@ -147,7 +191,9 @@ impl Rotation {
         // exact x87 matrix is pure after the first direct conversion. At
         // the first PSI, init_moving_core_for_psi calls set_matrix (0x100122d0)
         // even if initialization's composed matrix used the same quaternion.
-        if !self.cached_basis_is_direct || self.cached.map(f64::to_bits) != orientation.map(f64::to_bits) {
+        if !self.cached_basis_is_direct
+            || self.cached.map(f64::to_bits) != orientation.map(f64::to_bits)
+        {
             self.cached_basis = matrix(orientation);
             self.cached = orientation;
             self.cached_basis_is_direct = true;
@@ -219,10 +265,15 @@ impl Rotation {
     pub fn freeze(&mut self) {
         self.angular = [0.0; 3];
         self.set_anchors(self.last, self.last);
-        self.delta=[0.,0.,0.,1.];
+        self.delta = [0., 0., 0., 1.];
     }
 
-    pub fn sample(&self, elapsed: Extended, inverse_duration: f32, sleeping: bool) -> Result<Quaternion> {
+    pub fn sample(
+        &self,
+        elapsed: Extended,
+        inverse_duration: f32,
+        sleeping: bool,
+    ) -> Result<Quaternion> {
         let value = if sleeping {
             self.cached
         } else {
@@ -245,14 +296,22 @@ impl Rotation {
         let orientation = self.sample(elapsed, inverse_duration, false)?;
         let same_orientation = orientation.map(f64::to_bits) == self.cached.map(f64::to_bits);
         let (basis, direct) = if elapsed.is_zero() || same_orientation {
-            (self.cached_basis, same_orientation && self.cached_basis_is_direct)
+            (
+                self.cached_basis,
+                same_orientation && self.cached_basis_is_direct,
+            )
         } else {
             (matrix(orientation), true)
         };
         Ok((orientation, basis, direct))
     }
 
-    pub fn sample_matrix(&self, elapsed: Extended, inverse_duration: f32, sleeping: bool) -> Result<[[f64; 3]; 3]> {
+    pub fn sample_matrix(
+        &self,
+        elapsed: Extended,
+        inverse_duration: f32,
+        sleeping: bool,
+    ) -> Result<[[f64; 3]; 3]> {
         let q = if sleeping || elapsed.is_zero() {
             self.cached
         } else {
@@ -266,7 +325,11 @@ impl Rotation {
         self.basis_for_sample(q, || matrix(q))
     }
 
-    pub(super) fn basis_for_sample(&self, q: Quaternion, direct: impl FnOnce() -> [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    pub(super) fn basis_for_sample(
+        &self,
+        q: Quaternion,
+        direct: impl FnOnce() -> [[f64; 3]; 3],
+    ) -> [[f64; 3]; 3] {
         if q.map(f64::to_bits) == self.cached.map(f64::to_bits) {
             self.cached_basis
         } else {
@@ -285,7 +348,12 @@ impl Rotation {
         self.integrate_motion(delta, limit, false)
     }
 
-    fn integrate_motion(&mut self, delta: f64, limit: &AngularSpeedLimit, gyroscopic: bool) -> Result<()> {
+    fn integrate_motion(
+        &mut self,
+        delta: f64,
+        limit: &AngularSpeedLimit,
+        gyroscopic: bool,
+    ) -> Result<()> {
         limit.apply(&mut self.angular);
         let change = if self.equal_inertia || !gyroscopic {
             delta_quaternion(self.angular, delta, false)
@@ -309,16 +377,10 @@ impl Rotation {
                 let hp: [f32; 3] = std::array::from_fn(|axis| {
                     let j = (axis + 1) % 3;
                     let k = (axis + 2) % 3;
-                    store_single(mul(
-                        mul_single(w[j], w[k]),
-                        load(diff[axis]),
-                    ))
+                    store_single(mul(mul_single(w[j], w[k]), load(diff[axis])))
                 });
                 for axis in 0..3 {
-                    let value = add(
-                        mul(load_single(hp[axis]), load(dt)),
-                        load_single(w[axis]),
-                    );
+                    let value = add(mul(load_single(hp[axis]), load(dt)), load_single(w[axis]));
                     self.angular[axis] = store_single(if axis == 2 {
                         load(store_double(value))
                     } else {
@@ -331,7 +393,7 @@ impl Rotation {
             }
             change
         };
-        self.delta=change;
+        self.delta = change;
         let next = fast_normalize(multiply(self.next, change))?;
         self.set_anchors(self.next, next);
         finite(self.angular)?;
@@ -343,10 +405,12 @@ impl Rotation {
         self.next = next;
         self.interpolation = Interpolation::new(last, next);
     }
-    pub(super) fn collision_delta(&self)->Quaternion {self.delta}
-    pub fn collision_axis(&self,inverse_duration:f32)->(f32,[f32;3]) {
+    pub(super) fn collision_delta(&self) -> Quaternion {
+        self.delta
+    }
+    pub fn collision_axis(&self, inverse_duration: f32) -> (f32, [f32; 3]) {
         let [x, y, z, _] = self.delta;
-        let square = (x*x + y*y) + z*z;
+        let square = (x * x + y * y) + z * z;
         if square < 1e-19 * (1. - 16. * f64::EPSILON) {
             return (0., [1., 0., 0.]);
         }
@@ -354,48 +418,82 @@ impl Rotation {
             let angle = square.sqrt();
             let inverse = 1. / angle;
             let cube = square * angle;
-            let omega = (angle + cube * f64::from(1_f32/6.) + (cube * square) * f64::from(0.40414_f32))
-                * (2. * f64::from(inverse_duration));
+            let omega =
+                (angle + cube * f64::from(1_f32 / 6.) + (cube * square) * f64::from(0.40414_f32))
+                    * (2. * f64::from(inverse_duration));
             let certified = |v: f64, bound: f64| {
                 let error = bound * (96. * f64::EPSILON) + f64::MIN_POSITIVE;
                 v.is_finite() && ((v - error) as f32).to_bits() == ((v + error) as f32).to_bits()
             };
             let mut axis = [0.; 3];
-            if certified(omega, omega.abs()) && (0..3).all(|i| {
-                let row = self.cached_basis[i];
-                let (a, b, c) = (row[0] * x, row[1] * y, row[2] * z);
-                let projected = if i == 0 { (c + b) + a } else { (a + c) + b };
-                let v = projected * inverse;
-                axis[i] = v as f32;
-                // The four refinements plus the seed correction give the
-                // native reciprocal sqrt to within the binary64 error bound.
-                certified(v, (a.abs() + b.abs() + c.abs()) * inverse) ||
-                    ((row[0] == 0. || x == 0.) && (row[1] == 0. || y == 0.) && (row[2] == 0. || z == 0.))
-            }) {
+            if certified(omega, omega.abs())
+                && (0..3).all(|i| {
+                    let row = self.cached_basis[i];
+                    let (a, b, c) = (row[0] * x, row[1] * y, row[2] * z);
+                    let projected = if i == 0 { (c + b) + a } else { (a + c) + b };
+                    let v = projected * inverse;
+                    axis[i] = v as f32;
+                    // The four refinements plus the seed correction give the
+                    // native reciprocal sqrt to within the binary64 error bound.
+                    certified(v, (a.abs() + b.abs() + c.abs()) * inverse)
+                        || ((row[0] == 0. || x == 0.)
+                            && (row[1] == 0. || y == 0.)
+                            && (row[2] == 0. || z == 0.))
+                })
+            {
                 return (omega as f32, axis);
             }
         }
-        let c=[self.delta[0],self.delta[1],self.delta[2]].map(load);
-        let square=add(add(mul(c[0],c[0]),mul(c[1],c[1])),mul(c[2],c[2]));
-        if square<=load(1e-19) {return (0.,[1.,0.,0.]);}
-        let saved=store_double(square);
-        let high=(saved.to_bits()>>32)as u32;
-        let mut inverse=load(f64::from_bits(u64::from(((0x7ff00000-high)>>1)+0x1ff00000)<<32));
-        let half=mul(square,load(0.5));
-        inverse=mul(inverse,add(load(1.),sub(load(0.5),mul(mul(half,inverse),inverse))));
+        let c = [self.delta[0], self.delta[1], self.delta[2]].map(load);
+        let square = add(add(mul(c[0], c[0]), mul(c[1], c[1])), mul(c[2], c[2]));
+        if square <= load(1e-19) {
+            return (0., [1., 0., 0.]);
+        }
+        let saved = store_double(square);
+        let high = (saved.to_bits() >> 32) as u32;
+        let mut inverse = load(f64::from_bits(
+            u64::from(((0x7ff00000 - high) >> 1) + 0x1ff00000) << 32,
+        ));
+        let half = mul(square, load(0.5));
+        inverse = mul(
+            inverse,
+            add(load(1.), sub(load(0.5), mul(mul(half, inverse), inverse))),
+        );
         // calc_psi_rotation_axis uses the full double inverse square root:
         // one seed correction followed by four Newton corrections.
-        for _ in 0..4 {inverse=mul(inverse,add(load(1.),sub(load(0.5),mul(mul(inverse,inverse),half))));}
-        let angle=mul(inverse,load(saved));let a2=mul(angle,angle);let a3=mul(a2,angle);
-        let polynomial=add(add(mul(mul(a3,a2),load_single(0.40414_f32)),mul(a3,load_single(1.0_f32/6.0))),angle);
-        let omega=mul(polynomial,load_single(inverse_duration));
-        let axis=std::array::from_fn(|i| {
-            let m=self.cached_basis;
-            let value=if i==0 {add(add(mul(load(m[i][2]),c[2]),mul(load(m[i][1]),c[1])),mul(load(m[i][0]),c[0]))}
-                else {load(store_double(add(add(mul(load(m[i][0]),c[0]),mul(load(m[i][2]),c[2])),mul(load(m[i][1]),c[1]))))};
-            store_single(mul(value,inverse))
+        for _ in 0..4 {
+            inverse = mul(
+                inverse,
+                add(load(1.), sub(load(0.5), mul(mul(inverse, inverse), half))),
+            );
+        }
+        let angle = mul(inverse, load(saved));
+        let a2 = mul(angle, angle);
+        let a3 = mul(a2, angle);
+        let polynomial = add(
+            add(
+                mul(mul(a3, a2), load_single(0.40414_f32)),
+                mul(a3, load_single(1.0_f32 / 6.0)),
+            ),
+            angle,
+        );
+        let omega = mul(polynomial, load_single(inverse_duration));
+        let axis = std::array::from_fn(|i| {
+            let m = self.cached_basis;
+            let value = if i == 0 {
+                add(
+                    add(mul(load(m[i][2]), c[2]), mul(load(m[i][1]), c[1])),
+                    mul(load(m[i][0]), c[0]),
+                )
+            } else {
+                load(store_double(add(
+                    add(mul(load(m[i][0]), c[0]), mul(load(m[i][2]), c[2])),
+                    mul(load(m[i][1]), c[1]),
+                )))
+            };
+            store_single(mul(value, inverse))
         });
-        (store_single(add(omega,omega)),axis)
+        (store_single(add(omega, omega)), axis)
     }
 }
 
@@ -432,7 +530,6 @@ pub(super) fn accumulate_offset_impulse(
         pending[axis] = store_single(add(p, load_single(pending[axis])));
     }
 }
-
 
 pub(super) fn matrix(q: Quaternion) -> [[f64; 3]; 3] {
     use super::numerics::{
@@ -676,7 +773,11 @@ fn fast_normalize(q: Quaternion) -> Result<Quaternion> {
 #[derive(Debug, Clone, Copy)]
 enum Interpolation {
     Linear([Extended; 4]),
-    Spherical { omega: f64, inverse: Extended, sign: f32 },
+    Spherical {
+        omega: f64,
+        inverse: Extended,
+        sign: f32,
+    },
 }
 
 impl Interpolation {
@@ -699,9 +800,15 @@ impl Interpolation {
             let cosine = load(cosine);
             let one = load(1.);
             let inverse = div(one, square_root(sub(one, mul(cosine, cosine))));
-            Self::Spherical { omega, inverse, sign }
+            Self::Spherical {
+                omega,
+                inverse,
+                sign,
+            }
         } else {
-            Self::Linear(std::array::from_fn(|i| sub(mul(load_single(sign), b[i]), a[i])))
+            Self::Linear(std::array::from_fn(|i| {
+                sub(mul(load_single(sign), b[i]), a[i])
+            }))
         }
     }
 
@@ -709,7 +816,11 @@ impl Interpolation {
         let a = from.map(load);
         let t = load(time);
         match self {
-            Self::Spherical { omega, inverse, sign } => {
+            Self::Spherical {
+                omega,
+                inverse,
+                sign,
+            } => {
                 let b = to.map(load);
                 let omega = load(*omega);
                 let s0 = mul(*inverse, sine(mul(sub(load(1.), t), omega)));
@@ -784,7 +895,11 @@ mod tests {
             ([0x408c_1879, 0x4030_036e, 0x3fc2_59e0], false),
         ] {
             let rotation = Rotation::from_parameters(
-                1., [0., 0., 0., 1.], [0.; 3], Some(inertia.map(f32::from_bits)), 1.,
+                1.,
+                [0., 0., 0., 1.],
+                [0.; 3],
+                Some(inertia.map(f32::from_bits)),
+                1.,
             );
             assert_eq!(rotation.equal_inertia, equal);
         }
@@ -797,7 +912,11 @@ mod tests {
         let delta = f64::from_bits(0x3f91_1111_1111_1111);
         for (angular, steps, dt_bits) in [
             ([0x4003_10de, 0x410e_f529, 0x407f_cbb5], 1, delta.to_bits()),
-            ([0x409a_d530, 0x40f8_1406, 0x4081_f043], 3, 0x3f76_c16c_16c1_6c17),
+            (
+                [0x409a_d530, 0x40f8_1406, 0x4081_f043],
+                3,
+                0x3f76_c16c_16c1_6c17,
+            ),
         ] {
             let result = gyroscopic_substeps(angular.map(f32::from_bits), delta);
             assert_eq!((result.0, result.1.to_bits()), (steps, dt_bits));
@@ -808,12 +927,15 @@ mod tests {
     fn sine_rotation_increment_matches_the_native_stores() {
         let angular = [1., 0.25, -2.0_f32.powi(-15)];
         let delta = 1. / 66.;
-        assert_eq!(delta_quaternion(angular, delta, false).map(f64::to_bits), [
-            0x3f7f_07ae_7cc1_f3e5,
-            0x3f5f_07c0_b940_4576,
-            0xbe8f_07c1_f07c_1eba,
-            0x3fef_ffc0_0f17_60b6,
-        ]);
+        assert_eq!(
+            delta_quaternion(angular, delta, false).map(f64::to_bits),
+            [
+                0x3f7f_07ae_7cc1_f3e5,
+                0x3f5f_07c0_b940_4576,
+                0xbe8f_07c1_f07c_1eba,
+                0x3fef_ffc0_0f17_60b6,
+            ]
+        );
     }
 
     fn bits(m: [[f64; 3]; 3]) -> [[u64; 3]; 3] {
@@ -829,13 +951,19 @@ mod tests {
             f64::from_bits(0x3fe0_b84e_fcab_679e),
         ];
         let mut rotation = Rotation::from_parameters(1., orientation, [0.; 3], None, 1.);
-        assert_eq!(rotation.cached.map(f64::to_bits), rotation.next.map(f64::to_bits));
+        assert_eq!(
+            rotation.cached.map(f64::to_bits),
+            rotation.next.map(f64::to_bits)
+        );
         assert_eq!(rotation.cached_matrix()[1][2].to_bits(), 0.0_f64.to_bits());
         assert!(!rotation.sample_pose(load(0.), 66.).unwrap().2);
 
         let before = rotation.cached_basis_revision();
         rotation.cache_psi();
-        assert_eq!(rotation.cached_matrix()[1][2].to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(
+            rotation.cached_matrix()[1][2].to_bits(),
+            (-0.0_f64).to_bits()
+        );
         let direct = rotation.cached_basis_revision();
         assert_ne!(direct, before);
         rotation.cache_psi();
@@ -858,8 +986,7 @@ mod tests {
 
     #[test]
     fn progress_reads_the_stored_core_velocity_without_committing() {
-        let mut rotation =
-            Rotation::from_parameters(3.0, [0., 0., 0., 1.], [0.; 3], None, 1.0);
+        let mut rotation = Rotation::from_parameters(3.0, [0., 0., 0., 1.], [0.; 3], None, 1.0);
         let angular = [0x8000_0000, 0x8000_0002, 0x3d46_2615].map(f32::from_bits);
         rotation.replace_velocity(angular);
         assert_eq!(
@@ -887,14 +1014,20 @@ mod tests {
                 bits(matrix(rotation.cached))
             );
             rotation.commit_force_delta([0.03, -0.04, 0.02]).unwrap();
-            rotation.damp(super::super::numerics::angular_damping_scale([0.1; 3], dt)).unwrap();
+            rotation
+                .damp(super::super::numerics::angular_damping_scale([0.1; 3], dt))
+                .unwrap();
             rotation.cache_psi();
             assert_eq!(
                 bits(rotation.cached_matrix()),
                 bits(matrix(rotation.cached))
             );
-            rotation.integrate(dt, &AngularSpeedLimit::new(load(66.))).unwrap();
-            let (sample, basis, direct) = rotation.sample_pose(load(dt * 0.3), inverse_duration).unwrap();
+            rotation
+                .integrate(dt, &AngularSpeedLimit::new(load(66.)))
+                .unwrap();
+            let (sample, basis, direct) = rotation
+                .sample_pose(load(dt * 0.3), inverse_duration)
+                .unwrap();
             assert!(direct);
             assert_eq!(bits(basis), bits(matrix(sample)));
             for sleeping in [false, true] {
@@ -902,15 +1035,23 @@ mod tests {
                     let q = if sleeping || elapsed == 0. {
                         rotation.cached
                     } else {
-                        rotation.sample(load(elapsed), inverse_duration, false).unwrap()
+                        rotation
+                            .sample(load(elapsed), inverse_duration, false)
+                            .unwrap()
                     };
                     assert_eq!(
-                        bits(rotation.sample_matrix(load(elapsed), inverse_duration, sleeping).unwrap()),
+                        bits(
+                            rotation
+                                .sample_matrix(load(elapsed), inverse_duration, sleeping)
+                                .unwrap()
+                        ),
                         bits(matrix(q)),
                     );
                 }
             }
-            rotation.synchronize(load(dt * 0.4), inverse_duration).unwrap();
+            rotation
+                .synchronize(load(dt * 0.4), inverse_duration)
+                .unwrap();
             assert_eq!(
                 bits(rotation.cached_matrix()),
                 bits(matrix(rotation.cached))
@@ -963,7 +1104,10 @@ mod tests {
         );
 
         for (time, x) in [(0.25, 0x3f74_7b13_9e98_795f), (0.5, 0x3f84_7b24_668e_6e43)] {
-            assert_eq!(rotation.sample(load(time), 1., false).unwrap()[0].to_bits(), x);
+            assert_eq!(
+                rotation.sample(load(time), 1., false).unwrap()[0].to_bits(),
+                x
+            );
         }
     }
 }

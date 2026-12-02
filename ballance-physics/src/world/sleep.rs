@@ -36,6 +36,20 @@ pub(super) fn core_is_fast(velocity: [f32; 3]) -> bool {
 }
 
 impl Movement {
+    pub(super) fn same_bits(&self, other: &Self) -> bool {
+        self.serial == other.serial
+            && self.unit_rank == other.unit_rank
+            && self.hull_psi_order == other.hull_psi_order
+            && self.state == other.state
+            && self.fast == other.fast
+            && self.just_slowed == other.just_slowed
+            && self.position.map(|p| p.map(f32::to_bits))
+                == other.position.map(|p| p.map(f32::to_bits))
+            && self.orientation.map(|q| q.map(f32::to_bits))
+                == other.orientation.map(|q| q.map(f32::to_bits))
+            && self.time.map(f64::to_bits) == other.time.map(f64::to_bits)
+    }
+
     pub fn new(time: f64, serial: u64) -> Self {
         Self {
             serial,
@@ -60,20 +74,16 @@ impl Movement {
         let d = std::array::from_fn::<_, 3, _>(|i| {
             load(position[i]) - load(f64::from(self.position[index][i]))
         });
-        let distance =
-            ((d[2] * d[2]) + (d[1] * d[1])) + (d[0] * d[0]);
+        let distance = ((d[2] * d[2]) + (d[1] * d[1])) + (d[0] * d[0]);
         let limit = f64::from(if index == 0 { 0.01_f32 } else { 0.1_f32 });
         if distance > load(limit * limit) {
             return true;
         }
         let q = orientation.map(load);
         let r = self.orientation[index].map(|v| load(f64::from(v)));
-        let cosine = ((((r[3] * q[3]) + (r[2] * q[2])) + (r[1] * q[1]))
-            )
-            + (r[0] * q[0]);
+        let cosine = (((r[3] * q[3]) + (r[2] * q[2])) + (r[1] * q[1])) + (r[0] * q[0]);
         let angle = load(1.) - (cosine * cosine);
-        let displacement = ((angle + angle) * load(f64::from(radius)))
-            * load(f64::from(radius));
+        let displacement = ((angle + angle) * load(f64::from(radius))) * load(f64::from(radius));
         let limit = f64::from(if index == 0 { 0.005_f32 } else { 0.2_f32 });
         displacement > load(limit * limit)
     }
@@ -116,7 +126,8 @@ impl Movement {
 
 impl PhysicsWorld {
     fn connected_units(&self) -> &[Vec<u32>] {
-        self.unit_components.get_or_init(|| self.build_connected_units())
+        self.unit_components
+            .get_or_init(|| self.build_connected_units())
     }
 
     fn build_connected_units(&self) -> Vec<Vec<u32>> {
@@ -167,9 +178,12 @@ impl PhysicsWorld {
             return;
         }
         let time = self.clock.time_seconds;
-        let revived: Vec<_> = self.connected_units().iter()
+        let revived: Vec<_> = self
+            .connected_units()
+            .iter()
             .filter(|ids| ids.iter().any(|id| targets.contains(&Some(*id))))
-            .cloned().collect();
+            .cloned()
+            .collect();
         for mut ids in revived {
             // The impact wakes the old unit before merging it with its
             // partner. The revived unit enters the head of the moving list.
@@ -248,15 +262,23 @@ impl PhysicsWorld {
         // at 0x10012406 before doing the union-find split at 0x1001244c.
         // Disconnected cores still share the old unit for that check.
         let mut awake = self.awake_bodies();
-        let Some(first) = awake.next() else { return Vec::new() };
+        let Some(first) = awake.next() else {
+            return Vec::new();
+        };
         if awake.next().is_none() {
-            let unit = self.connected_units().iter().find(|ids| ids.binary_search(&first.id).is_ok())
+            let unit = self
+                .connected_units()
+                .iter()
+                .find(|ids| ids.binary_search(&first.id).is_ok())
                 .expect("movable core belongs to a simulation unit");
             return vec![unit.clone()];
         }
         let mut units = BTreeMap::<u64, Vec<u32>>::new();
         for ids in self.active_components() {
-            units.entry(self.first_core(&ids).serial).or_default().extend(ids);
+            units
+                .entry(self.first_core(&ids).serial)
+                .or_default()
+                .extend(ids);
         }
         // New units are prepended to the simulation manager's moving list.
         let mut groups = units.into_values().rev().collect::<Vec<_>>();

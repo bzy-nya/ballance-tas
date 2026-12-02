@@ -1,0 +1,2423 @@
+//! Contact detection, impact resolution, persistent friction, and normal pressure response.
+use super::collision::CollisionMesh;
+use super::math::*;
+use super::*;
+use crate::Result;
+use crate::numerics::add_single;
+use std::collections::{BTreeMap, BTreeSet};
+
+impl PhysicsWorld {
+    /// One partner per managed contact, in the same order as the public rows.
+    pub fn contact_partners(&self, id: u32) -> &[u32] {
+        let neighbors = self.contact_partners.get_or_init(|| {
+            let mut neighbors = FastMap::<u32, Vec<u32>>::default();
+            for key in self.contacts.keys() {
+                neighbors.entry(key.a).or_default().push(key.b);
+                neighbors.entry(key.b).or_default().push(key.a);
+            }
+            neighbors
+        });
+        neighbors.get(&id).map_or(&[], Vec::as_slice)
+    }
+    pub(super) fn impact_island(&self, key: ContactKey) -> BTreeSet<u32> {
+        let mut bodies = BTreeSet::new();
+        let mut pending = Vec::new();
+        for id in [key.a, key.b] {
+            if !self.bodies[&id].fixed {
+                bodies.insert(id);
+                pending.push(id);
+            }
+        }
+        while let Some(id) = pending.pop() {
+            for &other in self.contact_partners(id) {
+                if !self.bodies[&other].fixed && bodies.insert(other) {
+                    pending.push(other);
+                }
+            }
+        }
+        bodies
+    }
+    pub(super) fn detect_contacts(
+        &mut self,
+        scheduled: Option<ContactKey>,
+        affected: Option<&BTreeSet<u32>>,
+        prepared: &[(ContactKey, friction::ContactGeometry)],
+    ) -> Vec<Contact> {
+        #[cfg(feature = "physics-profile")]
+        let _span = profiling::span(profiling::Component::ContactDetection);
+        let mut contacts = std::mem::take(&mut self.contact_rows);
+        let mut pairs = Vec::new();
+        if let Some(trigger) = scheduled {
+            // Only an existing pair or the trigger itself can contribute
+            // rows at impact. Reuse the island's contact adjacency to avoid
+            // scanning unrelated contacts and restore the original ID order.
+            let mut add_pair = |a: u32, b: u32| {
+                pairs.push((&self.bodies[&a.min(b)], &self.bodies[&a.max(b)]));
+            };
+            if let Some(ids) = affected {
+                for &id in ids {
+                    for &other in self.contact_partners(id) {
+                        add_pair(id, other);
+                    }
+                }
+            } else {
+                for key in self.contacts.keys() {
+                    add_pair(key.a, key.b);
+                }
+            }
+            if affected.is_none_or(|ids| ids.contains(&trigger.a) || ids.contains(&trigger.b)) {
+                add_pair(trigger.a, trigger.b);
+            }
+            pairs.sort_unstable_by_key(|(a, b)| (a.id, b.id));
+            pairs.dedup_by_key(|(a, b)| (a.id, b.id));
+        }
+        let mut bounds_for = |body: &Body| {
+            if let Some(bounds) = body.fixed_contact_bounds {
+                return bounds;
+            }
+            let pose = bounds_pose(body);
+            let cached = self
+                .bounds_cache
+                .entry(body.id)
+                .or_insert_with(|| (pose, body.bounds()));
+            if cached.0 != pose {
+                *cached = (pose, body.bounds());
+            }
+            cached.1
+        };
+        if scheduled.is_some() {
+            pairs.retain(|(a, b)| {
+                a.collision_enabled
+                    && b.collision_enabled
+                    && (!(a.fixed || a.sleeping) || !(b.fixed || b.sleeping))
+                    && (a.group.is_empty() || a.group != b.group)
+                    && bounds_for(a).expanded(0.045).overlaps(bounds_for(b))
+            });
+        } else {
+            let fixed = self.collider_bounds.get_or_init(|| {
+                self.bodies
+                    .values()
+                    .filter_map(|body| body.fixed_contact_bounds.map(|bounds| (body.id, bounds)))
+                    .collect::<Vec<_>>()
+                    .into()
+            });
+            let movable = self.movable_ids.as_slice();
+            let mut moving = movable
+                .iter()
+                .map(|id| &self.bodies[id])
+                .filter(|b| b.collision_enabled && !b.sleeping);
+            let Some(one) = moving.next() else {
+                return contacts;
+            };
+            if moving.next().is_none() {
+                let bounds = bounds_for(one);
+                let expanded = bounds.expanded(0.045);
+                let mut include = |id, other_bounds: Aabb| {
+                    let overlaps = if one.id < id {
+                        expanded.overlaps(other_bounds)
+                    } else {
+                        other_bounds.expanded(0.045).overlaps(bounds)
+                    };
+                    if !overlaps {
+                        return;
+                    }
+                    let other = &self.bodies[&id];
+                    if !other.collision_enabled
+                        || (!one.group.is_empty() && one.group == other.group)
+                        || affected.is_some_and(|set| !set.contains(&one.id) && !set.contains(&id))
+                    {
+                        return;
+                    }
+                    pairs.push(if one.id < id {
+                        (one, other)
+                    } else {
+                        (other, one)
+                    });
+                };
+                for &(id, bounds) in fixed.iter() {
+                    include(id, bounds);
+                }
+                for &id in movable {
+                    if id != one.id && self.bodies[&id].collision_enabled {
+                        include(id, bounds_for(&self.bodies[&id]));
+                    }
+                }
+                pairs.sort_unstable_by_key(|(a, b)| (a.id, b.id));
+            } else {
+                // Only movable bodies need fresh bounds; fixed colliders stay in `collider_bounds`.
+                let mut movable_entries: Vec<(&Body, Aabb, bool)> =
+                    Vec::with_capacity(movable.len());
+                for &id in movable {
+                    let body = &self.bodies[&id];
+                    if body.collision_enabled {
+                        movable_entries.push((body, bounds_for(body), !body.sleeping));
+                    }
+                }
+                for (mi, &(a, a_bounds, a_awake)) in movable_entries.iter().enumerate() {
+                    if !a_awake {
+                        continue;
+                    }
+                    let a_expanded = a_bounds.expanded(0.045);
+                    for &(fid, f_bounds) in fixed.iter() {
+                        let overlaps = if a.id < fid {
+                            a_expanded.overlaps(f_bounds)
+                        } else {
+                            f_bounds.expanded(0.045).overlaps(a_bounds)
+                        };
+                        if !overlaps {
+                            continue;
+                        }
+                        let other = &self.bodies[&fid];
+                        if !other.collision_enabled
+                            || (!a.group.is_empty() && a.group == other.group)
+                            || affected
+                                .is_some_and(|set| !set.contains(&a.id) && !set.contains(&fid))
+                        {
+                            continue;
+                        }
+                        pairs.push(if a.id < fid { (a, other) } else { (other, a) });
+                    }
+                    for (mj, &(b, b_bounds, b_awake)) in movable_entries.iter().enumerate() {
+                        if mj == mi || (b_awake && mj < mi) {
+                            continue;
+                        }
+                        let overlaps = if a.id < b.id {
+                            a_expanded.overlaps(b_bounds)
+                        } else {
+                            b_bounds.expanded(0.045).overlaps(a_bounds)
+                        };
+                        if !overlaps {
+                            continue;
+                        }
+                        if (!a.group.is_empty() && a.group == b.group)
+                            || affected
+                                .is_some_and(|set| !set.contains(&a.id) && !set.contains(&b.id))
+                        {
+                            continue;
+                        }
+                        pairs.push(if a.id < b.id { (a, b) } else { (b, a) });
+                    }
+                }
+                pairs.sort_unstable_by_key(|(a, b)| (a.id, b.id));
+            }
+        }
+        let mut caches = std::mem::take(&mut self.caches);
+        let early_return = {
+            let mut solve_pair = |(a, b): (&Body, &Body), out: &mut Vec<Contact>| {
+                match (&a.shape, &b.shape) {
+                    (Shape::Compound(_), _) | (_, Shape::Compound(_)) => {
+                        let mut aa = Vec::new();
+                        let mut bb = Vec::new();
+                        a.shape.leaves(&mut aa);
+                        b.shape.leaves(&mut bb);
+                        let stride = aa
+                            .iter()
+                            .chain(&bb)
+                            .map(|s| match s {
+                                Shape::Convex(m) | Shape::TriangleMesh(m) => {
+                                    m.triangle_count() as u64 + 1
+                                }
+                                _ => 1,
+                            })
+                            .max()
+                            .unwrap_or(1);
+                        for (i, sa) in aa.iter().enumerate() {
+                            for (j, sb) in bb.iter().enumerate() {
+                                let offset = (i * bb.len() + j) as u64 * stride;
+                                if let (Shape::Convex(ma), Shape::Convex(mb)) = (sa, sb) {
+                                    // Contact probes do not publish an object pose. The
+                                    // compound's core can be borrowed by every leaf.
+                                    let pair =
+                                        polyhedron::LedgePair::from_leaves([a.id, b.id], [sa, sb]);
+                                    self.convex_pair_contacts(
+                                        &mut caches,
+                                        a,
+                                        ma,
+                                        b,
+                                        mb,
+                                        pair,
+                                        offset,
+                                        scheduled,
+                                        prepared,
+                                        out,
+                                    );
+                                    continue;
+                                }
+                                self.append_leaf_contacts(
+                                    &mut caches,
+                                    a,
+                                    sa,
+                                    b,
+                                    sb,
+                                    scheduled,
+                                    offset,
+                                    prepared,
+                                    out,
+                                );
+                            }
+                        }
+                    }
+                    _ => self.append_leaf_contacts(
+                        &mut caches,
+                        a,
+                        &a.shape,
+                        b,
+                        &b.shape,
+                        scheduled,
+                        0,
+                        prepared,
+                        out,
+                    ),
+                }
+            };
+            let mut early = false;
+            if let Some(trigger) = scheduled
+                && let Some(index) = pairs
+                    .iter()
+                    .position(|(a, b)| (a.id, b.id) == (trigger.a, trigger.b))
+            {
+                solve_pair(pairs.remove(index), &mut contacts);
+                // An out-of-range trigger cannot build an impact system.
+                // Other pairs only contribute after this precise recheck.
+                let first = contacts
+                    .iter()
+                    .filter(|row| row.key.feature == trigger.feature)
+                    .min_by_key(|row| row.key);
+                if first
+                    .is_none_or(|row| -row.penetration >= f64::from(0.01_f32 + 0.01_f32 * 0.1_f32))
+                {
+                    contacts.sort_by_key(|row| row.key);
+                    early = true;
+                }
+            }
+            if !early {
+                for pair in pairs {
+                    solve_pair(pair, &mut contacts);
+                }
+            }
+            early
+        };
+        self.caches = caches;
+        if early_return {
+            return contacts;
+        }
+        contacts.retain(|c| {
+            c.penetration >= -COLLISION_DISTANCE - 1e-8
+                || scheduled.is_some_and(|k| {
+                    k.a == c.key.a
+                        && k.b == c.key.b
+                        && (k.feature == c.key.feature || c.exact_convex_order.is_some())
+                })
+                || self.contacts.contains_key(&c.key)
+        });
+        contacts.sort_by_key(|c| c.key);
+        contacts
+    }
+    pub(super) fn contact(
+        &self,
+        a: &Body,
+        b: &Body,
+        feature: u64,
+        point: V,
+        normal: V,
+        penetration: f64,
+    ) -> Contact {
+        let key = ContactKey {
+            a: a.id,
+            b: b.id,
+            feature,
+            region: ContactRegion::Face,
+        };
+        self.contact_with_key(a, b, key, point, normal, penetration)
+    }
+    pub(super) fn contact_with_key(
+        &self,
+        a: &Body,
+        b: &Body,
+        key: ContactKey,
+        point: V,
+        normal: V,
+        penetration: f64,
+    ) -> Contact {
+        let speed = dot(sub(a.speed_at(point), b.speed_at(point)), normal);
+        let restitution =
+            (f64::from(a.material.elasticity) * f64::from(b.material.elasticity)).sqrt();
+        Contact {
+            key,
+            point,
+            normal,
+            penetration,
+            normal_impulse: 0.0,
+            friction_impulse: [0.0; 3],
+            first_seen: self
+                .contacts
+                .get(&key)
+                .map_or(self.clock.time_seconds, |c| c.first_seen),
+            last_seen: self.clock.time_seconds,
+            friction: self.contacts.get(&key).and_then(|c| c.friction.clone()),
+            exact_convex_order: None,
+            target_velocity: if speed < -1.0 {
+                -speed * restitution
+            } else {
+                0.0
+            },
+        }
+    }
+
+    pub(super) fn convex_mesh_contacts(
+        &self,
+        caches: &mut QueryCaches,
+        a: &Body,
+        hull: &CollisionMesh,
+        b: &Body,
+        mb: &CollisionMesh,
+        scheduled: Option<ContactKey>,
+        feature_offset: u64,
+        prepared: &[(ContactKey, friction::ContactGeometry)],
+        out: &mut Vec<Contact>,
+    ) {
+        let bounds = a.mesh_bounds(hull).expanded(0.02);
+        let r = b.orientation_basis();
+        let origin = b.origin();
+        let centered = Aabb {
+            min: sub(bounds.min, origin),
+            max: sub(bounds.max, origin),
+        };
+        let query = centered.projected(std::array::from_fn(|i| r.map(|row| row[i])));
+        let ctx = self.query_context();
+        mb.query_each(query, &mut |triangle| {
+            // This overlap scan precedes the PSI commit. An unused candidate
+            // must not publish its old interpolated pose or feature handles.
+            let Some(query) = polyhedron::closest(ctx, caches, a, hull, b, mb, triangle, false)
+            else {
+                return;
+            };
+            if query.distance <= 0.045 {
+                let key = ContactKey {
+                    a: a.id.min(b.id),
+                    b: a.id.max(b.id),
+                    feature: u64::from(triangle.feature) + feature_offset,
+                    region: polyhedron::region(&query, hull, triangle),
+                };
+                let triggered = scheduled
+                    .is_some_and(|k| k.a == key.a && k.b == key.b && k.feature == key.feature);
+                if query.distance > COLLISION_DISTANCE + 1e-8
+                    && !triggered
+                    && !self.contacts.contains_key(&key)
+                {
+                    return;
+                }
+                out.push(self.poly_contact(a, b, key, query, prepared));
+            }
+        });
+    }
+    pub(super) fn poly_contact(
+        &self,
+        a: &Body,
+        b: &Body,
+        key: ContactKey,
+        query: polyhedron::Closest,
+        prepared: &[(ContactKey, friction::ContactGeometry)],
+    ) -> Contact {
+        let primary = if query.first == 0 { a } else { b };
+        let retained = self
+            .contacts
+            .get(&key)
+            .and_then(|row| row.friction.as_ref());
+        // The PSI preparation published these same object poses. Reuse its
+        // anchor only if the directed features (including winding) agree.
+        let cached = !prepared.is_empty()
+            && retained.is_some_and(|state| state.matches_polyhedron(primary.id, &query))
+            && prepared.binary_search_by_key(&key, |g| g.0).is_ok();
+        let fresh =
+            (!cached).then(|| friction::Friction::polyhedron(a, b, query, self.clock.time_seconds));
+        let state = fresh.as_ref().or(retained).unwrap();
+        let (normal, point) = state.surface_contact(primary);
+        let n = normal.map(|v| f64::from(if primary.id == a.id { -v } else { v }));
+        let mut contact = if a.id > b.id {
+            self.contact_with_key(b, a, key, point, scale(n, -1.), -query.distance)
+        } else {
+            self.contact_with_key(a, b, key, point, n, -query.distance)
+        };
+        if contact.friction.is_none() {
+            contact.friction = fresh;
+        }
+        contact
+    }
+    pub(super) fn convex_pair_contacts(
+        &self,
+        caches: &mut QueryCaches,
+        a: &Body,
+        ma: &CollisionMesh,
+        b: &Body,
+        mb: &CollisionMesh,
+        pair: polyhedron::LedgePair,
+        feature_offset: u64,
+        scheduled: Option<ContactKey>,
+        prepared: &[(ContactKey, friction::ContactGeometry)],
+        out: &mut Vec<Contact>,
+    ) {
+        let ctx = self.query_context();
+        let Some(query) = polyhedron::closest_convex(ctx, caches, pair, a, ma, b, mb) else {
+            return;
+        };
+        if query.distance > 0.045 {
+            return;
+        }
+        let key = ContactKey {
+            a: a.id,
+            b: b.id,
+            feature: feature_offset,
+            region: polyhedron::convex_region(&query, ma, mb),
+        };
+        let trigger_pair = scheduled.is_some_and(|k| (k.a, k.b) == (a.id, b.id));
+        if !trigger_pair
+            && !self.contacts.contains_key(&key)
+            && (scheduled.is_some() || query.distance > 0.)
+        {
+            return;
+        }
+        let mut contact = self.poly_contact(a, b, key, query, prepared);
+        if a.sleeping != b.sleeping && !a.fixed && !b.fixed {
+            contact.exact_convex_order = polyhedron::exact_convex_order(caches, pair);
+        }
+        out.push(contact);
+    }
+    pub(super) fn mesh_contacts(
+        &self,
+        caches: &mut QueryCaches,
+        sphere: &Body,
+        radius: f64,
+        mesh_body: &Body,
+        mesh_shape: &Shape,
+        mesh: &CollisionMesh,
+        reverse: bool,
+        feature_offset: u64,
+        scheduled: Option<ContactKey>,
+        out: &mut Vec<Contact>,
+    ) {
+        let matrix = mesh_body.orientation_basis();
+        let origin = mesh_body.origin();
+        let center = inverse(matrix, sub(sphere.origin(), origin));
+        let leaf_feature = std::cell::OnceCell::new();
+        let terminal_hull = matches!(self.bodies[&mesh_body.id].shape, Shape::Convex(_));
+        let is_convex_leaf = matches!(mesh_shape, Shape::Convex(_));
+        let ctx = self.query_context();
+        let caches_cell = std::cell::RefCell::new(caches);
+        let closest_leaf = || {
+            *leaf_feature.get_or_init(|| {
+                if terminal_hull {
+                    self.sphere_hull_feature(sphere, mesh_body, mesh)
+                        .map(|(handle, _)| handle)
+                } else if is_convex_leaf {
+                    polyhedron::sphere_convex(
+                        ctx,
+                        *caches_cell.borrow_mut(),
+                        sphere,
+                        mesh_body,
+                        mesh,
+                        false,
+                    )
+                } else {
+                    None
+                }
+            })
+        };
+        let is_compound = matches!(self.bodies[&mesh_body.id].shape, Shape::Compound(_));
+        let compound_info = std::cell::OnceCell::new();
+        let get_compound_info = || {
+            *compound_info.get_or_init(|| {
+                if is_convex_leaf && is_compound {
+                    caches_cell
+                        .borrow()
+                        .sphere_compounds
+                        .get(&(sphere.id, mesh_body.id))
+                        .map_or((None, None, None), |query| {
+                            // The waking core walks its exact synapses, including
+                            // other child ledges of the same compound (0x1001d4d0).
+                            let exact_contact = (sphere.sleeping || mesh_body.sleeping)
+                                .then(|| {
+                                    query.exact_contact(
+                                        sphere,
+                                        mesh_body,
+                                        mesh,
+                                        self.clock.time_seconds,
+                                    )
+                                })
+                                .flatten();
+                            (query.edge(mesh), query.exact_face(mesh), exact_contact)
+                        })
+                } else {
+                    (None, None, None)
+                }
+            })
+        };
+        let query_tracked = self
+            .sphere_queries
+            .get(&(sphere.id, mesh_body.id))
+            .map(|q| &q.tracked);
+        let trigger = scheduled.filter(|key| {
+            [key.a, key.b] == [sphere.id.min(mesh_body.id), sphere.id.max(mesh_body.id)]
+                && (feature_offset..feature_offset + mesh.triangle_count() as u64)
+                    .contains(&key.feature)
+        });
+        let is_fixed_mesh =
+            mesh_body.fixed && matches!(self.bodies[&mesh_body.id].shape, Shape::TriangleMesh(_));
+        mesh.query_each(
+            Aabb::point(center).expanded(radius + 0.045),
+            &mut |triangle| {
+                let (directed_edge, compound_face, exact_contact) = get_compound_info();
+                let (q, region) = triangle.closest_feature(center);
+                let d = sub(center, q);
+                let distance = length(d);
+                if distance > radius + 0.045 {
+                    return;
+                }
+                let key = ContactKey {
+                    a: sphere.id.min(mesh_body.id),
+                    b: sphere.id.max(mesh_body.id),
+                    feature: u64::from(triangle.feature) + feature_offset,
+                    region: region.into(),
+                };
+                if scheduled.is_none()
+                    && is_fixed_mesh
+                    && distance > radius
+                    && !self.contacts.contains_key(&key)
+                {
+                    return;
+                }
+                let normal = transform(
+                    matrix,
+                    if distance > 1e-12 {
+                        scale(d, 1.0 / distance)
+                    } else {
+                        triangle.normal()
+                    },
+                );
+                // Contact response uses the sphere surface point, retaining the
+                // separation gap to the other surface rather than extending the arm.
+                let point = sub(
+                    sphere.origin(),
+                    scale(normal.map(|v| f64::from(v as f32)), radius),
+                );
+                let mut contact = if reverse {
+                    self.contact_with_key(
+                        mesh_body,
+                        sphere,
+                        key,
+                        point,
+                        scale(normal, -1.0),
+                        radius - distance,
+                    )
+                } else {
+                    self.contact_with_key(sphere, mesh_body, key, point, normal, radius - distance)
+                };
+                if let Some((handle, order)) = exact_contact {
+                    // Growth and impact reuse the same mindist for the trigger
+                    // ledge (ivp_impact.cxx, 0x10023d43). Its adjacent triangles
+                    // must not create a second row during the wake-up.
+                    let matches_ledge = trigger.map_or_else(
+                        || {
+                            handle.edge / 3 == triangle.feature as usize
+                                && match region {
+                                    proximity::Feature::Vertex(_) => handle.kind == 0,
+                                    proximity::Feature::Edge(_) => handle.kind == 1,
+                                    proximity::Feature::Face(_) => handle.kind == 2,
+                                }
+                        },
+                        |trigger| trigger.feature == key.feature,
+                    );
+                    if matches_ledge {
+                        contact.exact_convex_order = Some(order);
+                    }
+                }
+                if contact.friction.is_none() {
+                    let hull_edge = (terminal_hull
+                        && matches!(region, proximity::Feature::Edge(_)))
+                    .then(closest_leaf)
+                    .flatten()
+                    .filter(|handle| handle.kind == 1)
+                    .map(|handle| mesh.topology().edge_vertices(handle.edge));
+                    // IVP_Contact_Point copies the impact mindist's synapse edge
+                    // (ivp_friction.cxx, 0x1001a8b0). PF uses that directed
+                    // edge to build the friction basis (0x1001f003–0x1001f036).
+                    let hull_face = || {
+                        if !matches!(region, proximity::Feature::Face(_)) {
+                            return None;
+                        }
+                        let matching_face = |h: &poly_query::Handle| {
+                            h.kind == 2 && h.edge / 3 == triangle.feature as usize
+                        };
+                        let handle = compound_face
+                            .map(|(handle, _)| handle)
+                            .filter(matching_face)
+                            .or_else(|| closest_leaf().filter(matching_face))?;
+                        Some(proximity::Feature::Face(handle.edge % 3))
+                    };
+                    let hint = hull_edge
+                        .and_then(|edge| region.with_edge_direction(triangle, edge))
+                        .or_else(hull_face)
+                        .or_else(|| {
+                            query_tracked
+                                .and_then(|map| map.get(&triangle.feature))
+                                .map(|p| p.feature)
+                        })
+                        .or_else(|| {
+                            directed_edge
+                                .and_then(|edge| region.with_edge_direction(triangle, edge))
+                        });
+                    contact.friction = Some(friction::Friction::triangle(
+                        triangle,
+                        mesh_body,
+                        sphere,
+                        normal,
+                        self.clock.time_seconds,
+                        hint,
+                    ));
+                }
+                out.push(contact);
+            },
+        );
+    }
+    pub(super) fn solve_contacts(&mut self, scheduled: Option<ContactKey>) -> Result<bool> {
+        self.solve_contacts_in(scheduled, None, None)
+    }
+    pub(super) fn solve_contacts_in(
+        &mut self,
+        scheduled: Option<ContactKey>,
+        scope: Option<&BTreeSet<u32>>,
+        prepared: Option<&[(ContactKey, friction::ContactGeometry)]>,
+    ) -> Result<bool> {
+        #[cfg(feature = "physics-profile")]
+        let _span = profiling::span(profiling::Component::ContactSolve);
+        let geometry = prepared.unwrap_or_default();
+        let scheduled = scheduled.map(|key| {
+            self.rechecked_convex_face(key)
+                .map_or(key, |feature| ContactKey { feature, ..key })
+        });
+        let impact = scheduled.is_some();
+        let impact_bodies = scheduled.map(|key| self.impact_island(key));
+        let mut contacts =
+            self.detect_contacts(scheduled, impact_bodies.as_ref().or(scope), geometry);
+        #[cfg(feature = "physics-profile")]
+        let _response = profiling::span(profiling::Component::ContactResponse);
+        // PSI preparation visited every awake persistent row before the
+        // controllers changed velocities. An isolated singleton needs no
+        // scan of the disconnected sleeping pairs.
+        if !impact
+            && scope.is_none()
+            && prepared.is_some()
+            && geometry.len() <= 1
+            && self.pending_friction_disconnects.is_empty()
+            && contacts.len() <= 1
+            && self
+                .friction_systems
+                .get()
+                .is_some_and(|s| s.total_rows == self.contacts.len())
+            && contacts
+                .iter()
+                .all(|row| geometry.first().is_some_and(|g| g.0 == row.key))
+            && self
+                .joints
+                .values()
+                .map(|j| &j.anchors)
+                .chain(self.springs.values().map(|s| &s.anchors))
+                .all(|j| {
+                    [j.a, j.b]
+                        .into_iter()
+                        .all(|id| self.bodies[&id].fixed || self.bodies[&id].sleeping)
+                })
+        {
+            if geometry.is_empty() {
+                self.contact_rows = contacts;
+                return Ok(true);
+            }
+            let (key, cached) = geometry[0];
+            let a = &self.bodies[&key.a];
+            let b = &self.bodies[&key.b];
+            if (a.fixed || b.fixed || a.sleeping == b.sleeping)
+                && friction::persistent(contacts.first().unwrap_or(&self.contacts[&key]))
+            {
+                if let Some(fresh) = contacts.pop() {
+                    *self.contacts.get_mut(&key).unwrap() = fresh;
+                }
+                let row = self.contacts.get_mut(&key).unwrap();
+                let (a, b) = body_pair_mut(&mut self.bodies, key.a, key.b);
+                friction::solve_tangent(a, b, row, self.psi, self.inverse_psi, None, Some(cached));
+                friction::solve_normal(a, b, row, self.inverse_psi, Some(cached));
+                self.contact_rows = contacts;
+                return Ok(true);
+            }
+        }
+        let in_scope = |key: ContactKey| {
+            scope.is_none_or(|ids| {
+                let ends = [key.a, key.b];
+                ends.iter().any(|id| ids.contains(id))
+                    && ends.iter().all(|id| {
+                        let body = &self.bodies[id];
+                        body.fixed || body.sleeping || ids.contains(id)
+                    })
+            })
+        };
+        // A sleeping island without an edge to the active solve keeps its
+        // contact rows in place. A new collision or a joint to a sleeping
+        // partner can wake the island within this call.
+        let inactive = |id: u32| {
+            let b = &self.bodies[&id];
+            b.fixed || b.sleeping
+        };
+        let crosses_sleep = |a: u32, b: u32| {
+            let a = &self.bodies[&a];
+            let b = &self.bodies[&b];
+            !a.fixed && !b.fixed && a.sleeping != b.sleeping
+        };
+        let island = impact_bodies
+            .as_ref()
+            .filter(|_| scope.is_none() && self.contacts.values().all(|c| c.friction.is_some()));
+        let outside_island = |key: ContactKey| {
+            island.is_some_and(|ids| !ids.contains(&key.a) && !ids.contains(&key.b))
+        };
+        let separate = island.is_some()
+            || scope.is_none()
+                && self.pending_friction_disconnects.is_empty()
+                && !contacts.iter().any(|c| crosses_sleep(c.key.a, c.key.b))
+                && !self
+                    .friction_pairs
+                    .iter()
+                    .any(|&(a, b)| crosses_sleep(a, b))
+                && !self
+                    .joints
+                    .values()
+                    .map(|j| &j.anchors)
+                    .chain(self.springs.values().map(|s| &s.anchors))
+                    .any(|j| crosses_sleep(j.a, j.b))
+                && scheduled.is_none_or(|k| {
+                    ![k.a, k.b]
+                        .iter()
+                        .any(|id| self.bodies[id].sleeping && !self.bodies[id].fixed)
+                });
+        let sleeping_row = |key: ContactKey| match island {
+            Some(_) => outside_island(key),
+            None => inactive(key.a) && inactive(key.b),
+        };
+        let dormant_count = if separate {
+            self.contacts
+                .values()
+                .filter(|c| sleeping_row(c.key))
+                .count()
+        } else {
+            contacts.extend(
+                self.contacts
+                    .values()
+                    .filter(|c| sleeping_row(c.key))
+                    .cloned(),
+            );
+            contacts.sort_by_key(|c| c.key);
+            0
+        };
+        let unaffected = scope.map(|_| {
+            contacts.retain(|contact| in_scope(contact.key));
+            self.contacts
+                .values()
+                .filter(|contact| !in_scope(contact.key))
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        if !impact {
+            // A positive-gap polyhedron starts contact through a queued event.
+            // A separated sphere/mesh pair also needs an admitted query.
+            contacts.retain(|contact| {
+                if contact.penetration >= 0. || self.contacts.contains_key(&contact.key) {
+                    return true;
+                }
+                let key = contact.key;
+                let a = &self.bodies[&key.a];
+                let b = &self.bodies[&key.b];
+                if matches!((&a.shape, &b.shape), (Shape::Sphere(_), Shape::Sphere(_))) {
+                    // A separated pair only gains a friction row when its
+                    // timed mindist reaches the impact path (0x100181fe).
+                    return false;
+                }
+                if (a.sleeping || b.sleeping)
+                    && matches!(
+                        (&a.shape, &b.shape),
+                        (Shape::Sphere(_), Shape::Convex(_)) | (Shape::Convex(_), Shape::Sphere(_))
+                    )
+                {
+                    // A separated sphere/ledge candidate cannot wake a
+                    // core at a bulk PSI. The impact revives both cores and
+                    // grows their friction system before solving (0x1001d59b).
+                    return false;
+                }
+                let query = match (&a.shape, &b.shape) {
+                    (Shape::Sphere(_), Shape::TriangleMesh(_)) => Some((a.id, b.id)),
+                    (Shape::TriangleMesh(_), Shape::Sphere(_)) => Some((b.id, a.id)),
+                    _ => None,
+                };
+                if let Some((sphere, mesh)) = query {
+                    // Being in the exact mindist list does not create a
+                    // friction row. The static mesh's separated contacts
+                    // enter through simulate_time_event (0x100181fe).
+                    return !self.bodies[&mesh].fixed
+                        && self.sphere_query_is_exact(sphere, mesh, key.feature as u32);
+                }
+                !matches!(key.region, ContactRegion::Polyhedron { .. })
+            });
+        }
+        let scheduled = scheduled.map(|key| {
+            contacts
+                .iter()
+                .find(|c| c.key.a == key.a && c.key.b == key.b && c.key.feature == key.feature)
+                .map_or(key, |c| c.key)
+        });
+        if let Some(key) = scheduled
+            && !contacts
+                .iter()
+                .any(|c| c.key == key && -c.penetration < f64::from(0.01_f32 + 0.01_f32 * 0.1_f32))
+        {
+            // Infinite-plane predictions can leave the finite face before
+            // they fire. Recheck the triggering query before assembling an
+            // impact system; a nearby triangle must not receive its impulse
+            // at this rejected prediction's time.
+            self.recheck_sphere_triangle(key, false);
+            contacts.clear();
+            self.contact_rows = contacts;
+            return Ok(false);
+        }
+        // The tangential spring can still act on an old contact before
+        // the pressure controller removes it. Search only the sorted
+        // geometric results so retained rows never shadow a fresh result.
+        let detected = contacts.len();
+        for contact in self.contacts.values() {
+            if contact.friction.is_some()
+                && !(separate && sleeping_row(contact.key))
+                && contacts[..detected]
+                    .binary_search_by_key(&contact.key, |c| c.key)
+                    .is_err()
+                && in_scope(contact.key)
+            {
+                contacts.push(contact.clone());
+            }
+        }
+        // With one persistent awake row, the native tangent and static
+        // controllers act on the same pair, with no ordering or fusion work.
+        // Sleeping constraints cannot intervene in this closed component.
+        if !impact
+            && separate
+            && scope.is_none()
+            && contacts.len() <= 1
+            && contacts.len() + dormant_count == self.contacts.len()
+            && self
+                .joints
+                .values()
+                .all(|j| inactive(j.anchors.a) && inactive(j.anchors.b))
+            && contacts
+                .iter()
+                .all(|c| self.contacts.contains_key(&c.key) && friction::persistent(c))
+        {
+            if let Some(mut row) = contacts.pop() {
+                let key = row.key;
+                let (a, b) = body_pair_mut(&mut self.bodies, key.a, key.b);
+                let cached = friction::ContactGeometry::find(geometry, key);
+                friction::solve_tangent(a, b, &mut row, self.psi, self.inverse_psi, None, cached);
+                friction::solve_normal(a, b, &mut row, self.inverse_psi, cached);
+                *self.contacts.get_mut(&key).unwrap() = row;
+            }
+            self.contact_rows = contacts;
+            return Ok(true);
+        }
+        if impact {
+            // The queued mindist starts the impact system. Other approaching
+            // contacts are processed after that trigger, including triangles
+            // sharing its edge; their geometric feature numbers are not an
+            // impact priority.
+            contacts.sort_by_key(|c| (scheduled != Some(c.key), c.key));
+        } else if contacts.len() != detected {
+            contacts.sort_by_key(|c| c.key);
+        }
+        let empty_island = BTreeSet::new();
+        let impact_bodies = impact_bodies.as_ref().unwrap_or(&empty_island);
+        let synchronized = if impact {
+            impact_bodies
+                .iter()
+                .map(|id| (*id, self.bodies[id].pre_impact_pose()))
+                .collect::<FastMap<_, _>>()
+        } else {
+            FastMap::default()
+        };
+        let mut known = scheduled
+            .map(|key| {
+                [key.a, key.b]
+                    .into_iter()
+                    .filter(|id| !self.bodies[id].fixed)
+                    .collect::<BTreeSet<_>>()
+            })
+            .unwrap_or_default();
+        let remaining = self.clock.last_psi_seconds + self.psi - self.clock.time_seconds;
+        let mut grown_contact = None;
+        if let Some(trigger) = scheduled {
+            let a = &self.bodies[&trigger.a];
+            let b = &self.bodies[&trigger.b];
+            let (reviving, other) = if a.sleeping { (a, b) } else { (b, a) };
+            if !reviving.fixed
+                && reviving.sleeping
+                && !other.fixed
+                && !other.sleeping
+                && !self
+                    .contacts
+                    .values()
+                    .any(|row| [row.key.a, row.key.b].contains(&other.id) && row.friction.is_some())
+            {
+                // grow_friction_system (ivp_friction.cxx, 0x1001d4d0)
+                // visits exact synapses in list order and creates a contact
+                // at 0x1001d59b before impact synchronization (0x100240f8).
+                // The first contact creates the other core's friction system
+                // and blocks further admissions for the same core.
+                let candidate = contacts
+                    .iter_mut()
+                    .filter(|row| {
+                        row.key.a == trigger.a
+                            && row.key.b == trigger.b
+                            && (row.key == trigger || row.exact_convex_order.is_some())
+                            && (-row.penetration as f32) < 0.045_f32
+                    })
+                    .max_by_key(|row| row.exact_convex_order);
+                if let Some(contact) = candidate {
+                    friction::initialize(a, b, contact);
+                    grown_contact = Some((contact.key, reviving.id));
+                }
+            }
+            for id in &known {
+                let body = self.bodies.get_mut(id).unwrap();
+                if body.sleeping {
+                    // do_impact revives the trigger cores at 0x100240c1
+                    // before synchronizing them at 0x100240f8. The zero-speed
+                    // PSI setup writes the reciprocal of the remaining time
+                    // at 0x1000cc8c, which synchronization reads at 0x1000d03b.
+                    body.revive_at_impact(self.clock.time_seconds, remaining);
+                    body.cache_revived_object_pose(self.clock.time_seconds);
+                }
+                body.synchronize_impact(self.clock.time_seconds)?;
+            }
+            for contact in contacts.iter_mut().filter(|row| row.key == trigger) {
+                let a = &self.bodies[&trigger.a];
+                let b = &self.bodies[&trigger.b];
+                friction::refresh_contact(a, b, contact, self.clock.time_seconds);
+                let _ = friction::prepare(a, b, contact, self.clock.time_seconds);
+            }
+        }
+        let mut scratch = std::mem::take(&mut self.contact_response_scratch);
+        let outcome: Result<()> = (|| {
+            let impacts = &mut scratch.impacts;
+            impacts.clear();
+            for c in &contacts {
+                let triggering = scheduled == Some(c.key);
+                let existing = self.contacts.contains_key(&c.key);
+                let eligible = if impact {
+                    (triggering || existing)
+                        && (impact_bodies.contains(&c.key.a) || impact_bodies.contains(&c.key.b))
+                } else {
+                    !existing
+                };
+                if !eligible {
+                    continue;
+                }
+                let a = &self.bodies[&c.key.a];
+                let b = &self.bodies[&c.key.b];
+                let relative = sub(a.speed_at(c.point), b.speed_at(c.point));
+                // A queued face event can recalculate to a separating
+                // edge. The native impact system still admits that
+                // trigger and performs its low-speed rescue response.
+                if triggering || dot(relative, c.normal) < -1e-10 {
+                    impacts.push((
+                        c.key,
+                        CollisionEvent {
+                            a: c.key.a,
+                            b: c.key.b,
+                            point: c.point,
+                            normal: c.normal,
+                            relative_velocity: relative,
+                            time_seconds: self.clock.time_seconds,
+                        },
+                    ));
+                }
+            }
+            let impact_keys = &mut scratch.impact_keys;
+            impact_keys.clear();
+            for (key, _) in impacts.iter() {
+                impact_keys.insert(*key);
+            }
+            let impacted = &mut scratch.impacted;
+            impacted.clear();
+            if !impact && !impact_keys.is_empty() {
+                for k in impact_keys.iter() {
+                    impacted.insert(k.a);
+                    impacted.insert(k.b);
+                }
+            }
+            let track_rechecks = impact && !self.failed_convex_events.is_empty();
+            let impact_recheck_order = &mut scratch.impact_recheck_order;
+            impact_recheck_order.clear();
+            let resolved = &mut scratch.resolved;
+            resolved.clear();
+            if let Some((key, _)) = grown_contact {
+                resolved.insert(key);
+            }
+            if !impact_keys.is_empty() {
+                for contact in &mut contacts {
+                    if !impact_keys.contains(&contact.key)
+                        || (impact && scheduled.is_some_and(|key| key != contact.key))
+                    {
+                        continue;
+                    }
+                    let (a, b) = body_pair_mut(&mut self.bodies, contact.key.a, contact.key.b);
+                    let response = impact::resolve(a, b, contact, self.psi, impact, 0, None);
+                    if response.changed {
+                        resolved.insert(contact.key);
+                        impacted.extend(response.pushed.into_iter().flatten());
+                        // The trigger's two cores start on the native impact
+                        // system's affected list, even when one impulse is delayed.
+                        if impact {
+                            impacted.extend(known.iter().copied());
+                        }
+                        if track_rechecks {
+                            // The impact system starts with the contact's synapses
+                            // in their stored order (ivp_impact.cxx).
+                            let first = contact
+                                .friction
+                                .as_ref()
+                                .map_or(contact.key.a, |row| row.body_id());
+                            let second = if first == contact.key.a {
+                                contact.key.b
+                            } else {
+                                contact.key.a
+                            };
+                            impact_recheck_order.extend(
+                                [first, second].into_iter().filter(|id| known.contains(id)),
+                            );
+                        }
+                    }
+                }
+            }
+            if impact {
+                struct ImpactRow {
+                    persistent: bool,
+                    resolved: bool,
+                    unchanged: bool,
+                    pushes: u32,
+                    geometry: Option<friction::ImpactGeometry>,
+                    prediction: Option<(f32, f32)>,
+                }
+                // The persistent contact map is unchanged until all propagated
+                // impulses have been processed.
+                let mut rows: Vec<_> = contacts
+                    .iter()
+                    .map(|contact| ImpactRow {
+                        persistent: self.contacts.contains_key(&contact.key),
+                        resolved: resolved.contains(&contact.key),
+                        unchanged: false,
+                        pushes: 0,
+                        geometry: None,
+                        prediction: None,
+                    })
+                    .collect();
+                // Pair contacts are appended by creation and visited backwards.
+                // Their geometric feature keys do not define impact priority.
+                let mut impact_order = (0..contacts.len()).collect::<Vec<_>>();
+                impact_order.sort_by(|&i, &j| {
+                    let pair = |i: usize| (contacts[i].key.a, contacts[i].key.b);
+                    let start = scheduled.map(|k| (k.a, k.b));
+                    (Some(pair(j)) == start)
+                        .cmp(&(Some(pair(i)) == start))
+                        .then_with(|| pair(i).cmp(&pair(j)))
+                        .then_with(|| contacts[j].first_seen.total_cmp(&contacts[i].first_seen))
+                        .then(i.cmp(&j))
+                });
+                for _ in 0..5000 {
+                    let mut worst = None;
+                    let mut distance = 0.01_f32;
+                    for &index in &impact_order {
+                        let contact = &mut contacts[index];
+                        let row = &mut rows[index];
+                        if row.unchanged
+                            || (!row.persistent && !row.resolved)
+                            || (!impacted.contains(&contact.key.a)
+                                && !impacted.contains(&contact.key.b))
+                        {
+                            continue;
+                        }
+                        let a = &self.bodies[&contact.key.a];
+                        let b = &self.bodies[&contact.key.b];
+                        // The original row keeps its anchors and normal moment arms
+                        // even if an adjacent core is synchronized during the impact.
+                        if row.geometry.is_none() {
+                            if scheduled != Some(contact.key) {
+                                let _ = friction::prepare(a, b, contact, self.clock.time_seconds);
+                            }
+                            row.geometry = friction::impact_geometry(a, b, contact);
+                        }
+                        let Some(geometry) = row.geometry else {
+                            continue;
+                        };
+                        if row.prediction.is_none() {
+                            row.prediction =
+                                friction::impact_prediction(a, b, contact, geometry, self.psi);
+                        }
+                        if let Some((predicted, addon)) = row.prediction {
+                            if predicted < distance {
+                                distance = predicted;
+                                worst = Some((index, geometry.anchors, addon));
+                            }
+                        }
+                    }
+                    let Some((index, anchors, addon)) = worst else {
+                        break;
+                    };
+                    let contact = &mut contacts[index];
+                    for id in [contact.key.a, contact.key.b] {
+                        if !self.bodies[&id].fixed && known.insert(id) {
+                            self.bodies
+                                .get_mut(&id)
+                                .unwrap()
+                                .synchronize_impact(self.clock.time_seconds)?;
+                        }
+                    }
+                    let (a, b) = body_pair_mut(&mut self.bodies, contact.key.a, contact.key.b);
+                    rows[index].pushes += 1;
+                    let count = rows[index].pushes;
+                    let response = impact::resolve(
+                        a,
+                        b,
+                        contact,
+                        self.psi,
+                        true,
+                        count,
+                        Some((anchors, addon)),
+                    );
+                    if response.changed {
+                        rows[index].resolved = true;
+                        resolved.insert(contact.key);
+                        for row in &mut rows {
+                            row.unchanged = false;
+                        }
+                        if track_rechecks {
+                            // Subsequent pushes append previously untouched
+                            // cores in reverse solver-side order.
+                            impact_recheck_order.extend(
+                                response
+                                    .pushed
+                                    .into_iter()
+                                    .rev()
+                                    .flatten()
+                                    .filter(|id| !impacted.contains(id)),
+                            );
+                        }
+                        // The first push on an adjacent core extends the system
+                        // with its other pairs. A later push on that core also
+                        // invalidates the predictions already in the system.
+                        let invalidated = response
+                            .pushed
+                            .map(|id| id.filter(|&id| !impacted.insert(id)));
+                        if invalidated != [None; 2] {
+                            for (contact, row) in contacts.iter().zip(&mut rows) {
+                                if invalidated.contains(&Some(contact.key.a))
+                                    || invalidated.contains(&Some(contact.key.b))
+                                {
+                                    row.prediction = None;
+                                }
+                            }
+                        }
+                    } else {
+                        rows[index].unchanged = true;
+                    }
+                }
+            }
+            for id in &known {
+                if !impacted.contains(id) {
+                    self.bodies
+                        .get_mut(id)
+                        .unwrap()
+                        .undo_impact_sync(&synchronized[id]);
+                }
+            }
+            contacts.retain(|c| {
+                self.contacts.contains_key(&c.key)
+                    || resolved.contains(&c.key)
+                    || (!impact && !impact_keys.contains(&c.key))
+            });
+            if impact {
+                for contact in &mut contacts {
+                    if ![contact.key.a, contact.key.b]
+                        .iter()
+                        .any(|id| impacted.contains(id) && !self.bodies[id].fixed)
+                    {
+                        continue;
+                    }
+                    let _ = friction::prepare(
+                        &self.bodies[&contact.key.a],
+                        &self.bodies[&contact.key.b],
+                        contact,
+                        self.clock.time_seconds,
+                    );
+                }
+                let impacted_sorted = &mut scratch.impacted_sorted;
+                impacted_sorted.clear();
+                impacted_sorted.extend(impacted.iter().copied());
+                impacted_sorted.sort_unstable();
+                for id in impacted_sorted.iter() {
+                    let body = self.bodies.get_mut(id).unwrap();
+                    if synchronized[id].sleeping {
+                        // Revival belongs to the contact, even when its impulse
+                        // is queued for the next PSI instead of applied here.
+                        body.sleeping = false;
+                        body.movement.revive(self.clock.time_seconds);
+                    }
+                    if !body.fixed && remaining > 0. {
+                        body.update_interpolation(
+                            self.clock.time_seconds,
+                            remaining,
+                            &self.angular_speed_limit,
+                            true,
+                        )?;
+                    }
+                }
+                // A collision also revives untouched cores in the trigger's
+                // previously sleeping unit. These keep their stationary pose
+                // and participate in the next PSI even without a direct push.
+                if let Some(key) = scheduled.filter(|key| resolved.contains(key)) {
+                    let targets = [key.a, key.b].map(|id| {
+                        synchronized
+                            .get(&id)
+                            .filter(|body| body.sleeping)
+                            .map(|_| id)
+                    });
+                    self.revive_impact_neighbors(targets, remaining);
+                }
+                if !impact_recheck_order.is_empty() {
+                    polyhedron::recheck_failed_convex_after_impact(self, &impact_recheck_order)?;
+                }
+            }
+            // An impulse can wake a sleeping dynamic neighbor during an
+            // iteration. Retain every contact reachable from an awake body or
+            // joint, but do not traverse through fixed floors into sleeping islands.
+            let friction_impact = impact && contacts.iter().all(|c| c.friction.is_some());
+            let reachable = &mut scratch.reachable;
+            reachable.clear();
+            if !friction_impact {
+                for b in self.awake_bodies() {
+                    if scope.is_none_or(|ids| ids.contains(&b.id)) {
+                        reachable.insert(b.id);
+                    }
+                }
+            }
+            while !friction_impact && reachable.len() < self.movable_ids.len() {
+                let size = reachable.len();
+                for c in &contacts {
+                    if reachable.contains(&c.key.a) || reachable.contains(&c.key.b) {
+                        for id in [c.key.a, c.key.b] {
+                            if !self.bodies[&id].fixed {
+                                reachable.insert(id);
+                            }
+                        }
+                    }
+                }
+                for joint in self
+                    .joints
+                    .values()
+                    .map(|j| &j.anchors)
+                    .chain(self.springs.values().map(|s| &s.anchors))
+                {
+                    if reachable.contains(&joint.a) || reachable.contains(&joint.b) {
+                        for id in [joint.a, joint.b] {
+                            if !self.bodies[&id].fixed {
+                                reachable.insert(id);
+                            }
+                        }
+                    }
+                }
+                if reachable.len() == size {
+                    break;
+                }
+            }
+            for c in contacts
+                .iter()
+                .filter(|c| c.friction.is_some() && !friction::broken(c))
+            {
+                if self
+                    .contacts
+                    .get(&c.key)
+                    .is_none_or(|old| old.friction.is_none())
+                {
+                    let first = c.friction.as_ref().unwrap().body_id();
+                    let second = if first == c.key.a { c.key.b } else { c.key.a };
+                    self.core_vectors.connect(first, second, &self.bodies);
+                }
+            }
+            let in_friction = &mut scratch.in_friction;
+            in_friction.clear();
+            in_friction.resize(contacts.len(), false);
+            let mut friction_count = 0usize;
+            if !impact {
+                let pair_indices = &mut scratch.pair_indices;
+                let pair_groups = &mut scratch.pair_groups;
+                pair_indices.clear();
+                pair_groups.clear();
+                let has_impacts = !impact_keys.is_empty();
+                for (i, c) in contacts.iter().enumerate() {
+                    if (!has_impacts || !impact_keys.contains(&c.key))
+                        && c.friction.is_some()
+                        && (reachable.contains(&c.key.a) || reachable.contains(&c.key.b))
+                    {
+                        let pair = (c.key.a, c.key.b);
+                        let pos = pair_indices.len();
+                        pair_indices.push(i);
+                        if let Some((last_pair, range)) = pair_groups.last_mut()
+                            && *last_pair == pair
+                        {
+                            range.end = pos + 1;
+                        } else {
+                            pair_groups.push((pair, pos..pos + 1));
+                        }
+                    }
+                }
+                // The retained pair vector is visited backwards (0x1000b190).
+                // New pairs use key order before the retained pairs.
+                let pair_group_used = &mut scratch.pair_group_used;
+                let ordered_groups = &mut scratch.ordered_groups;
+                pair_group_used.clear();
+                pair_group_used.resize(pair_groups.len(), false);
+                ordered_groups.clear();
+                if pair_groups.len() > 1 {
+                    for &pair in self.friction_pairs.iter().rev() {
+                        if let Ok(gi) = pair_groups.binary_search_by_key(&pair, |&(p, _)| p)
+                            && !pair_group_used[gi]
+                        {
+                            pair_group_used[gi] = true;
+                            ordered_groups.push(gi);
+                            if ordered_groups.len() == pair_groups.len() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                // A PSI with exactly its retained rows has the same pressure
+                // systems as the pre-controller pass. A disconnected sleeping
+                // component cannot contribute rows to an active controller.
+                let retained = scope.is_none()
+                    && separate
+                    && impact_keys.is_empty()
+                    && self.pending_friction_disconnects.is_empty()
+                    && contacts.len() == geometry.len()
+                    && contacts.len() + dormant_count == self.contacts.len()
+                    && contacts
+                        .iter()
+                        .zip(geometry)
+                        .all(|(row, &(key, _))| row.key == key && row.friction.is_some());
+                let computed;
+                let before_pressure = if let Some(cached) =
+                    self.friction_systems.get().filter(|_| retained)
+                {
+                    cached
+                } else {
+                    computed = friction::systems(
+                        &self.bodies,
+                        contacts.iter().filter(|c| {
+                            c.friction.is_some() && (!has_impacts || !impact_keys.contains(&c.key))
+                        }),
+                        &self.pending_friction_disconnects,
+                    );
+                    &computed
+                };
+                let new_group_iter = (0..pair_groups.len()).filter(|&gi| !pair_group_used[gi]);
+                for gi in new_group_iter.chain(ordered_groups.iter().copied()) {
+                    let ((aid, bid), range) = (pair_groups[gi].0, pair_groups[gi].1.clone());
+                    let indices = &mut pair_indices[range];
+                    // The pair's contact vector appends new contacts and visits
+                    // them backwards. Its order is independent of the pressure
+                    // system's importance-sorted list.
+                    let transferred = self.transferred_friction_rows.get(&(aid, bid));
+                    if indices.len() > 1 {
+                        indices.sort_by(|&a, &b| {
+                            self.compare_friction_rows(&contacts[a], &contacts[b])
+                        });
+                    }
+                    let (a, b) = body_pair_mut(&mut self.bodies, aid, bid);
+                    let multi_contact = [aid, bid]
+                        .into_iter()
+                        .any(|id| before_pressure.row_count(id) > 1);
+                    let shared = multi_contact.then(|| {
+                        friction::shared_spring(
+                            indices.iter().map(|&i| &contacts[i]),
+                            a,
+                            b,
+                            self.psi,
+                        )
+                    });
+                    for &i in indices.iter() {
+                        let cached = friction::ContactGeometry::find(geometry, contacts[i].key);
+                        friction::solve_tangent(
+                            a,
+                            b,
+                            &mut contacts[i],
+                            self.psi,
+                            self.inverse_psi,
+                            shared,
+                            cached,
+                        );
+                    }
+                    // Multi-contact systems accumulate tangent energy and advance
+                    // each pair's easing clock. The singleton controller updates
+                    // the contact's spring energy but discards the returned change.
+                    if multi_contact {
+                        let energy = indices.iter().fold(0., |sum, &i| {
+                            add_single(sum, friction::energy_change(&contacts[i]))
+                        });
+                        if energy > 0. {
+                            let state =
+                                self.friction_energy.entry((aid, bid)).or_insert_with(|| {
+                                    friction::PairEnergy::new(
+                                        contacts[indices[0]].friction.as_ref().unwrap().body_id(),
+                                    )
+                                });
+                            state.integrated = add_single(state.integrated, energy);
+                        }
+                        let counter = self.friction_easing.entry((aid, bid)).or_insert(1);
+                        if trace::settings().easing.is_some_and(|start| {
+                            self.clock.time_seconds >= start
+                                && self.clock.time_seconds < start + 0.1
+                        }) {
+                            eprintln!(
+                                "EASE_CLOCK time={} pair={aid},{bid} counter={counter} contacts={}",
+                                self.clock.time_seconds,
+                                indices.len()
+                            );
+                        }
+                        *counter -= 1;
+                        if *counter == 0 {
+                            friction::ease_pair(
+                                &mut contacts,
+                                indices,
+                                a,
+                                b,
+                                transferred.is_some(),
+                            );
+                            *counter = 5;
+                        }
+                    }
+                    for &i in indices.iter() {
+                        if !in_friction[i] {
+                            in_friction[i] = true;
+                            friction_count += 1;
+                        }
+                    }
+                }
+                // Constraint controllers run after tangential friction and before
+                // static pressure, in the simulation unit's controller order.
+                if self.joint_order.is_none() {
+                    self.joint_order = Some(self.constraint_order());
+                }
+                for joint in self
+                    .joint_order
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .map(|id| &self.joints[id])
+                    .filter(|joint| {
+                        joint.is_coupled()
+                            && (reachable.contains(&joint.anchors.a)
+                                || reachable.contains(&joint.anchors.b))
+                    })
+                {
+                    let (a, b) = body_pair_mut(&mut self.bodies, joint.anchors.a, joint.anchors.b);
+                    joint.solve_coupled(a, b, self.psi);
+                }
+                // Separated contacts still contribute their saved pressure to
+                // the tangent controller, then expire before pressure solving.
+                for (i, contact) in contacts.iter_mut().enumerate() {
+                    if in_friction[i] {
+                        friction::expire_after_tangent(contact);
+                    }
+                }
+                // The original static controller solves every remaining row
+                // before disconnecting components (0x1001d6dc, 0x1001d71e).
+                // The tangent and static controllers share the friction system.
+                // Reachability closes over contact edges before either runs.
+                // Pending splits can bridge that closure to inactive rows.
+                let restricted;
+                let owners = if self.pending_friction_disconnects.is_empty()
+                    || friction_count == before_pressure.total_rows
+                {
+                    &before_pressure.owners
+                } else {
+                    restricted = friction::system_roots(
+                        &self.bodies,
+                        contacts
+                            .iter()
+                            .enumerate()
+                            .filter(|&(i, _)| in_friction[i])
+                            .map(|(_, c)| (c.key.a, c.key.b))
+                            .chain(self.pending_friction_disconnects.iter().copied()),
+                    );
+                    &restricted
+                };
+                let system_entries = &mut scratch.system_entries;
+                system_entries.clear();
+                for (index, contact) in contacts.iter().enumerate().filter(|&(i, _)| in_friction[i])
+                {
+                    if let Some(&owner) = owners
+                        .get(&contact.key.a)
+                        .or_else(|| owners.get(&contact.key.b))
+                    {
+                        system_entries.push((owner, index));
+                    }
+                }
+                system_entries.sort_unstable();
+                if system_entries.len() > 1 {
+                    if self.friction_order_dirty {
+                        self.friction_order_index.clear();
+                        for (slot, &key) in self.friction_order.iter().enumerate() {
+                            self.friction_order_index.insert(key, slot);
+                        }
+                        self.friction_order_dirty = false;
+                    }
+                }
+                let system_indices = &mut scratch.system_indices;
+                for group in system_entries.chunk_by(|a, b| a.0 == b.0) {
+                    if group.len() > 1 {
+                        // do_friction_system sorts only its own linked list
+                        // (0x10036c60). A sleeping system keeps its last order
+                        // for a later fusion, even if its last pressure solve
+                        // changed the contact importance counters.
+                        let order = &mut self.pressure_scratch.row_order;
+                        let slots = &mut self.pressure_scratch.row_slots;
+                        order.clear();
+                        slots.clear();
+                        for &(_, index) in group {
+                            let contact = &contacts[index];
+                            let rank = self.friction_order_index.get(&contact.key).copied();
+                            slots.extend(rank);
+                            order.push((
+                                friction::importance(contact),
+                                rank.unwrap_or(usize::MAX),
+                                index,
+                            ));
+                        }
+                        order.sort_unstable();
+                        slots.sort_unstable();
+                        let existing = order.iter().filter(|(_, rank, _)| *rank != usize::MAX);
+                        for (&slot, &(_, _, index)) in slots.iter().zip(existing) {
+                            let key = contacts[index].key;
+                            self.friction_order[slot] = key;
+                            self.friction_order_index.insert(key, slot);
+                        }
+                        system_indices.clear();
+                        system_indices.extend(order.iter().map(|&(_, _, sorted)| sorted));
+                        friction::solve_normal_system(
+                            &mut self.bodies,
+                            &mut contacts,
+                            system_indices,
+                            self.inverse_psi,
+                            self.gravity_length,
+                            geometry,
+                            &self.core_vectors,
+                            &mut self.pressure_scratch,
+                        );
+                    } else {
+                        let contact = &mut contacts[group[0].1];
+                        let (a, b) = body_pair_mut(&mut self.bodies, contact.key.a, contact.key.b);
+                        let cached = friction::ContactGeometry::find(geometry, contact.key);
+                        friction::solve_normal(a, b, contact, self.inverse_psi, cached);
+                    }
+                }
+            } else {
+                for (i, c) in contacts.iter().enumerate() {
+                    if c.friction.is_some() {
+                        in_friction[i] = true;
+                    }
+                }
+            }
+            let active = &mut scratch.active;
+            active.clear();
+            let has_impacts = !impact_keys.is_empty();
+            for (i, c) in contacts.iter().enumerate() {
+                if !in_friction[i]
+                    && (!has_impacts || !impact_keys.contains(&c.key))
+                    && (reachable.contains(&c.key.a) || reachable.contains(&c.key.b))
+                {
+                    active.push(i);
+                }
+            }
+            // Positions/orientations and normal responses are invariant over all
+            // velocity iterations. Keep the original arithmetic and ordering.
+            let prepared = if active.is_empty() {
+                Vec::new()
+            } else {
+                active
+                    .iter()
+                    .map(|&i| {
+                        let c = &contacts[i];
+                        let a = &self.bodies[&c.key.a];
+                        let b = &self.bodies[&c.key.b];
+                        let ra = a.orientation_basis();
+                        let rb = b.orientation_basis();
+                        (
+                            ra,
+                            rb,
+                            a.response_at(ra, c.point, c.normal)
+                                + b.response_at(rb, c.point, c.normal),
+                            f64::from(a.material.friction) * f64::from(b.material.friction),
+                            if impact {
+                                0.
+                            } else {
+                                ((c.penetration - 0.01).max(0.) * 0.15 / self.psi).min(5.)
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let uncoupled = if impact || self.joints.is_empty() {
+                Vec::new()
+            } else {
+                self.joints
+                    .values()
+                    .filter(|joint| {
+                        !joint.is_coupled()
+                            && (reachable.contains(&joint.anchors.a)
+                                || reachable.contains(&joint.anchors.b))
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            // Iteration order and cache lifetime are explicit. This functional solver
+            // has not yet been shown equivalent to IVP's friction-system solver.
+            let iterations = if active.is_empty() && uncoupled.is_empty() {
+                0
+            } else {
+                16
+            };
+            for _ in 0..iterations {
+                for (&i, &(ra, rb, denominator, friction, bias)) in active.iter().zip(&prepared) {
+                    let c = &mut contacts[i];
+                    let a = &self.bodies[&c.key.a];
+                    let b = &self.bodies[&c.key.b];
+                    if (a.fixed || a.sleeping) && (b.fixed || b.sleeping) {
+                        continue;
+                    }
+                    if denominator < 1e-15 {
+                        continue;
+                    }
+                    let speed = dot(sub(a.speed_at(c.point), b.speed_at(c.point)), c.normal);
+                    let next = (c.normal_impulse
+                        + (c.target_velocity + bias - speed) / denominator)
+                        .max(0.0);
+                    let delta = next - c.normal_impulse;
+                    c.normal_impulse = next;
+                    self.pair_push_at(c.key.a, c.key.b, c.point, scale(c.normal, delta), ra, rb);
+                    let a = &self.bodies[&c.key.a];
+                    let b = &self.bodies[&c.key.b];
+                    let relative = sub(a.speed_at(c.point), b.speed_at(c.point));
+                    let tangent = sub(relative, scale(c.normal, dot(relative, c.normal)));
+                    let speed = length(tangent);
+                    if speed > 1e-10 {
+                        let axis = scale(tangent, 1.0 / speed);
+                        let inverse =
+                            a.response_at(ra, c.point, axis) + b.response_at(rb, c.point, axis);
+                        let mut impulse = sub(c.friction_impulse, scale(axis, speed / inverse));
+                        let maximum = friction * c.normal_impulse;
+                        let magnitude = length(impulse);
+                        if magnitude > maximum {
+                            impulse = scale(impulse, maximum / magnitude);
+                        }
+                        self.pair_push_at(
+                            c.key.a,
+                            c.key.b,
+                            c.point,
+                            sub(impulse, c.friction_impulse),
+                            ra,
+                            rb,
+                        );
+                        c.friction_impulse = impulse;
+                    }
+                }
+                // Joint controllers execute on PSI ticks. A collision event can
+                // refresh contacts between ticks, but must not run the controllers
+                // again (including joints in completely unrelated islands).
+                for constraint in &uncoupled {
+                    let joint = &constraint.anchors;
+                    let a = self.body(joint.a)?;
+                    let b = self.body(joint.b)?;
+                    let pa = add(a.position, transform(a.orientation_basis(), joint.anchor_a));
+                    let pb = add(b.position, transform(b.orientation_basis(), joint.anchor_b));
+                    let error = sub(pa, pb);
+                    let axes = if let JointKind::Slider { axis_a } = constraint.kind {
+                        tangents(transform(rotation(a.orientation), unit(axis_a))).to_vec()
+                    } else {
+                        vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+                    };
+                    for axis in axes {
+                        let a = self.body(joint.a)?;
+                        let b = self.body(joint.b)?;
+                        let denominator = a.response(pa, axis) + b.response(pb, axis);
+                        if denominator > 1e-15 {
+                            let speed = dot(sub(a.speed_at(pa), b.speed_at(pb)), axis);
+                            self.anchor_push(
+                                joint.a,
+                                joint.b,
+                                pa,
+                                pb,
+                                scale(
+                                    axis,
+                                    -(speed + dot(error, axis) * 0.2 / self.psi) / denominator,
+                                ),
+                            );
+                        }
+                    }
+                    let a = self.body(joint.a)?;
+                    let b = self.body(joint.b)?;
+                    let ra = a.orientation_basis();
+                    let rb = b.orientation_basis();
+                    let (angular_axes, error) = match constraint.kind {
+                        JointKind::Ball => (vec![], [0.0; 3]),
+                        JointKind::Hinge { axis_a, axis_b } => {
+                            let axis = unit(transform(ra, axis_a));
+                            (
+                                tangents(axis).to_vec(),
+                                cross(axis, unit(transform(rb, axis_b))),
+                            )
+                        }
+                        JointKind::Fixed | JointKind::Slider { .. } => {
+                            let expected: M = std::array::from_fn(|i| {
+                                std::array::from_fn(|j| {
+                                    (0..3).map(|k| ra[i][k] * constraint.relative[k][j]).sum()
+                                })
+                            });
+                            let error = (0..3).fold([0.0; 3], |e, i| {
+                                add(
+                                    e,
+                                    scale(
+                                        cross(
+                                            std::array::from_fn(|j| expected[j][i]),
+                                            std::array::from_fn(|j| rb[j][i]),
+                                        ),
+                                        0.5,
+                                    ),
+                                )
+                            });
+                            (
+                                vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                                error,
+                            )
+                        }
+                    };
+                    for axis in angular_axes {
+                        let a = self.body(joint.a)?;
+                        let b = self.body(joint.b)?;
+                        let denominator = dot(axis, add(a.inertia(axis), b.inertia(axis)));
+                        if denominator > 1e-15 {
+                            let speed = dot(
+                                sub(
+                                    b.angular_velocity.map(f64::from),
+                                    a.angular_velocity.map(f64::from),
+                                ),
+                                axis,
+                            );
+                            let impulse = scale(
+                                axis,
+                                -(speed + dot(error, axis) * 0.2 / self.psi) / denominator,
+                            );
+                            for (id, j) in [(joint.b, impulse), (joint.a, scale(impulse, -1.0))] {
+                                let body = self.bodies.get_mut(&id).unwrap();
+                                if !body.fixed && length(j) > 1e-15 {
+                                    let delta = body.inertia(j);
+                                    body.angular_velocity = std::array::from_fn(|i| {
+                                        (f64::from(body.angular_velocity[i]) + delta[i]) as f32
+                                    });
+                                    body.sleeping = false;
+                                }
+                            }
+                        }
+                    }
+                    if let Some((lower, upper)) = constraint.limits {
+                        let a = self.body(joint.a)?;
+                        let b = self.body(joint.b)?;
+                        match constraint.kind {
+                            JointKind::Slider { axis_a } => {
+                                let axis = unit(transform(ra, axis_a));
+                                let displacement = dot(sub(pb, pa), axis);
+                                let error = displacement - displacement.clamp(lower, upper);
+                                let speed = dot(sub(b.speed_at(pb), a.speed_at(pa)), axis);
+                                let denominator = a.response(pa, axis) + b.response(pb, axis);
+                                if denominator > 1e-15 && error != 0.0 {
+                                    self.anchor_push(
+                                        joint.a,
+                                        joint.b,
+                                        pa,
+                                        pb,
+                                        scale(axis, (speed + error * 0.2 / self.psi) / denominator),
+                                    );
+                                }
+                            }
+                            JointKind::Hinge { axis_a, .. } => {
+                                let axis = unit(transform(ra, axis_a));
+                                let perpendicular = tangents(unit(axis_a))[0];
+                                let expected = transform(ra, perpendicular);
+                                let actual =
+                                    transform(rb, inverse(constraint.relative, perpendicular));
+                                let angle =
+                                    dot(axis, cross(expected, actual)).atan2(dot(expected, actual));
+                                let error = angle - angle.clamp(lower, upper);
+                                let speed = dot(
+                                    sub(
+                                        b.angular_velocity.map(f64::from),
+                                        a.angular_velocity.map(f64::from),
+                                    ),
+                                    axis,
+                                );
+                                let denominator = dot(axis, add(a.inertia(axis), b.inertia(axis)));
+                                if denominator > 1e-15 && error != 0.0 {
+                                    let impulse = scale(
+                                        axis,
+                                        -(speed + error * 0.2 / self.psi) / denominator,
+                                    );
+                                    for (id, impulse) in
+                                        [(joint.b, impulse), (joint.a, scale(impulse, -1.0))]
+                                    {
+                                        let body = self.bodies.get_mut(&id).unwrap();
+                                        if !body.fixed {
+                                            let delta = body.inertia(impulse);
+                                            body.angular_velocity = std::array::from_fn(|i| {
+                                                (f64::from(body.angular_velocity[i]) + delta[i])
+                                                    as f32
+                                            });
+                                            body.sleeping = false;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => unreachable!("limits validated at insertion"),
+                        }
+                    }
+                }
+            }
+            self.collisions.extend(
+                impacts
+                    .drain(..)
+                    .filter(|(key, _)| {
+                        contacts
+                            .iter()
+                            .any(|c| c.key == *key && c.normal_impulse > 0.0)
+                    })
+                    .map(|(_, event)| event),
+            );
+            Ok(())
+        })();
+        self.contact_response_scratch = scratch;
+        outcome?;
+        if let Some(unaffected) = unaffected {
+            contacts.extend(unaffected);
+        }
+        if self.pending_friction_disconnects.is_empty()
+            && contacts.len() + dormant_count == self.contacts.len()
+            && contacts.iter().all(|new| {
+                !friction::broken(new)
+                    && self
+                        .contacts
+                        .get(&new.key)
+                        .is_some_and(|old| new.friction.is_some() == old.friction.is_some())
+            })
+            && contacts.windows(2).all(|p| p[0].key < p[1].key)
+        {
+            for updated in contacts.drain(..) {
+                let key = updated.key;
+                *self.contacts.get_mut(&key).unwrap() = updated;
+            }
+            self.contact_rows = contacts;
+            return Ok(true);
+        }
+        if dormant_count != 0 {
+            contacts.extend(
+                self.contacts
+                    .values()
+                    .filter(|c| {
+                        outside_island(c.key)
+                            || (island.is_none()
+                                && [c.key.a, c.key.b]
+                                    .iter()
+                                    .all(|id| self.bodies[id].fixed || self.bodies[id].sleeping))
+                    })
+                    .cloned(),
+            );
+        }
+        let new_rows = self.transfer_friction_rows(&contacts);
+        self.split_friction_rows(&contacts, impact, scope);
+        let new_links = new_rows
+            .into_iter()
+            .filter(|c| !self.bodies[&c.key.a].fixed && !self.bodies[&c.key.b].fixed)
+            .map(|c| {
+                let (a, b) = (c.key.a, c.key.b);
+                if let Some((grown, reviving)) = grown_contact
+                    && (grown.a, grown.b) == (a, b)
+                {
+                    // grow_friction_system protects the waking core's unit
+                    // at 0x1001d59b, before the impact can merge the pair.
+                    return (if reviving == a { b } else { a }, reviving);
+                }
+                if impact {
+                    // The impact revives both participants before protecting
+                    // the second unit in the distance query's original order.
+                    let first = match (&self.bodies[&a].shape, &self.bodies[&b].shape) {
+                        (Shape::Sphere(_), Shape::Sphere(_)) => {
+                            c.friction.as_ref().unwrap().body_id()
+                        }
+                        (Shape::Sphere(_), _) => a,
+                        (_, Shape::Sphere(_)) => b,
+                        _ => self.broadphase.pair_owner(a, b).unwrap_or(b),
+                    };
+                    if first == a { (a, b) } else { (b, a) }
+                } else {
+                    // Ordinary contact generation keeps the first unit in
+                    // the contact's feature order.
+                    let first = c.friction.as_ref().unwrap().body_id();
+                    (if first == a { b } else { a }, first)
+                }
+            });
+        self.merge_contact_units(new_links.collect());
+        // PSI cleanup follows tangent processing. Impact cleanup expires
+        // invalid finite faces immediately, like the retail contact list.
+        contacts.retain(|c| !friction::broken(c));
+        contacts.sort_by_key(|c| c.key);
+        // Deleting a friction point restarts both freeze timers for its
+        // partners, even when other contacts in the same system survive.
+        let mut surviving = contacts.iter().peekable();
+
+        self.contact_partners.take();
+        self.contacts.retain(|&key, previous| {
+            while surviving.peek().is_some_and(|contact| contact.key < key) {
+                surviving.next();
+            }
+            let keep = surviving.peek().is_some_and(|contact| contact.key == key);
+            if !keep && previous.friction.is_some() {
+                for id in [key.a, key.b] {
+                    self.bodies
+                        .get_mut(&id)
+                        .unwrap()
+                        .movement
+                        .reset_reference_times(self.clock.time_seconds);
+                }
+            }
+            keep
+        });
+        self.unit_components.take();
+        self.friction_systems.take();
+        self.contacts.extend(contacts.drain(..).map(|c| (c.key, c)));
+        self.contact_rows = contacts;
+        self.core_vectors.prune(
+            self.contacts.values().filter(|c| c.friction.is_some()),
+            &self.bodies,
+        );
+        let pairs = &mut self.contact_pairs;
+        pairs.clear();
+        for contact in self.contacts.values().filter(|c| c.friction.is_some()) {
+            let pair = (contact.key.a, contact.key.b);
+            if pairs.last() != Some(&pair) {
+                // ContactKey sorts the body IDs before the feature fields.
+                pairs.push(pair);
+            }
+        }
+        let has_pair = |pair: &(u32, u32)| pairs.binary_search(pair).is_ok();
+        // Contact systems visit their pair vectors backwards. Removing an
+        // empty pair preserves the order of the remaining controllers
+        // (0x1000b249–0x1000b255, IVP_U_Vector::remove).
+        self.friction_pairs.retain(has_pair);
+        let mut added = pairs
+            .iter()
+            .filter(|pair| !self.friction_pairs.contains(pair))
+            .copied()
+            .collect::<Vec<_>>();
+        added.sort_by(|a, b| {
+            let created = |pair| {
+                self.contacts
+                    .range(ContactKey::pair_range(pair))
+                    .map(|(_, contact)| contact.first_seen)
+                    .min_by(f64::total_cmp)
+                    .unwrap()
+            };
+            created(*a).total_cmp(&created(*b)).then(a.cmp(b))
+        });
+        for &pair in &added {
+            let first = self
+                .contacts
+                .range(ContactKey::pair_range(pair))
+                .map(|(_, row)| row)
+                .filter(|c| c.friction.is_some())
+                .min_by(|a, b| a.first_seen.total_cmp(&b.first_seen))
+                .unwrap()
+                .friction
+                .as_ref()
+                .unwrap()
+                .body_id();
+            self.friction_energy
+                .entry(pair)
+                .or_insert_with(|| friction::PairEnergy::new(first));
+        }
+        self.friction_pairs.extend(added);
+        self.friction_easing.retain(|pair, _| has_pair(pair));
+        self.friction_energy.retain(|pair, _| has_pair(pair));
+        let prev_order_len = self.friction_order.len();
+        self.friction_order
+            .retain(|key| self.contacts.contains_key(key));
+        if self.friction_order.len() != prev_order_len {
+            self.friction_order_dirty = true;
+        }
+        self.transferred_friction_rows.retain(|_, rows| {
+            rows.retain(|key| self.contacts.get(key).is_some_and(|c| c.friction.is_some()));
+            !rows.is_empty()
+        });
+        if self.friction_order_dirty {
+            self.friction_order_index.clear();
+            for (slot, &key) in self.friction_order.iter().enumerate() {
+                self.friction_order_index.insert(key, slot);
+            }
+            self.friction_order_dirty = false;
+        }
+        let mut inserted_order = false;
+        for contact in self.contacts.values().filter(|c| c.friction.is_some()) {
+            if !self.friction_order_index.contains_key(&contact.key) {
+                self.friction_order.insert(0, contact.key);
+                self.friction_order_index.insert(contact.key, 0);
+                inserted_order = true;
+            }
+        }
+        if inserted_order {
+            self.friction_order_dirty = true;
+        }
+        let members = &mut self.contact_members;
+        members.clear();
+        members.extend(
+            pairs
+                .iter()
+                .flat_map(|&(a, b)| [a, b])
+                .filter(|id| !self.bodies[id].fixed),
+        );
+        members.sort_unstable();
+        members.dedup();
+        let has_member = |id: &u32| members.binary_search(id).is_ok();
+        // Losing the final friction row marks the unit for a controller list
+        // rebuild after the current PSI, even when the unit cannot split.
+        for id in self.friction_cores.iter().filter(|&&id| !has_member(&id)) {
+            self.bodies.get_mut(id).unwrap().rebuild_force_order = true;
+        }
+        self.friction_cores.retain(has_member);
+        for &(a, b) in &self.friction_pairs {
+            if self.friction_cores.len() == members.len() {
+                break;
+            }
+            if [a, b]
+                .into_iter()
+                .all(|id| !has_member(&id) || self.friction_cores.contains(&id))
+            {
+                continue;
+            }
+            let first = self
+                .contacts
+                .range(ContactKey::pair_range((a, b)))
+                .find_map(|(_, row)| row.friction.as_ref())
+                .unwrap()
+                .body_id();
+            for id in [first, if first == a { b } else { a }] {
+                if has_member(&id) && !self.friction_cores.contains(&id) {
+                    self.friction_cores.push(id);
+                }
+            }
+        }
+        for &pair in pairs.iter() {
+            self.friction_easing.entry(pair).or_insert(1);
+        }
+        Ok(true)
+    }
+    pub(super) fn compare_friction_rows(&self, a: &Contact, b: &Contact) -> std::cmp::Ordering {
+        let transferred = self.transferred_friction_rows.get(&(a.key.a, a.key.b));
+        let rank = |key| transferred.and_then(|keys| keys.iter().position(|&row| row == key));
+        rank(a.key)
+            .cmp(&rank(b.key))
+            .then_with(|| b.first_seen.total_cmp(&a.first_seen))
+            .then(a.key.cmp(&b.key))
+    }
+    pub(super) fn split_friction_rows(
+        &mut self,
+        contacts: &[Contact],
+        impact: bool,
+        scope: Option<&BTreeSet<u32>>,
+    ) {
+        let dynamic = |a, b| !self.bodies[&a].fixed && !self.bodies[&b].fixed;
+        let includes = |a, b| scope.is_none_or(|ids| ids.contains(&a) || ids.contains(&b));
+        let mut old = self
+            .contacts
+            .values()
+            .filter(|c| c.friction.is_some())
+            .map(|c| (c.key.a, c.key.b))
+            .filter(|&(a, b)| dynamic(a, b) && includes(a, b))
+            .collect::<BTreeSet<_>>();
+        if old.is_empty() && (impact || self.pending_friction_disconnects.is_empty()) {
+            return;
+        }
+        let rows = contacts
+            .iter()
+            .filter(|c| c.friction.is_some() && !friction::broken(c))
+            .collect::<Vec<_>>();
+        let live = rows
+            .iter()
+            .map(|c| (c.key.a, c.key.b))
+            .collect::<BTreeSet<_>>();
+        // Removing a contact marks its friction system for a union-find.
+        // IVP_Friction_Sys_Static performs the split only after its PSI
+        // pressure solve (0x1001d6dc, 0x1001d71e, 0x1001d72d).
+        if impact {
+            self.pending_friction_disconnects
+                .extend(old.difference(&live).copied());
+            return;
+        }
+        if scope.is_some() {
+            old.extend(
+                self.pending_friction_disconnects
+                    .extract_if(.., |&(a, b)| includes(a, b)),
+            );
+        } else {
+            old.append(&mut self.pending_friction_disconnects);
+        }
+        if old.is_subset(&live) {
+            return;
+        }
+        let linked = live
+            .iter()
+            .copied()
+            .filter(|&(a, b)| dynamic(a, b))
+            .collect::<BTreeSet<_>>();
+        let before = old.union(&linked).copied().collect::<BTreeSet<_>>();
+        let members: BTreeSet<_> = live
+            .iter()
+            .flat_map(|&(a, b)| [a, b])
+            .filter(|id| !self.bodies[id].fixed)
+            .collect();
+        let mut visited = BTreeSet::new();
+        for &(a, _) in old.difference(&linked) {
+            if visited.contains(&a) {
+                continue;
+            }
+            let system = friction_component(a, &before);
+            visited.extend(system.iter().copied());
+            let order = system
+                .iter()
+                .find_map(|&id| self.core_vectors.containing(id))
+                .unwrap_or(&self.friction_cores);
+            let cores = order
+                .iter()
+                .copied()
+                .filter(|id| system.contains(id) && members.contains(id))
+                .collect::<Vec<_>>();
+            let mut retained = BTreeSet::new();
+            for (index, id) in cores.into_iter().enumerate() {
+                if retained.contains(&id) {
+                    continue;
+                }
+                let component = friction_component(id, &linked);
+                retained.extend(component.iter().copied());
+                if index == 0 {
+                    continue;
+                }
+                self.move_split_friction_rows(&component, &rows, &live);
+            }
+        }
+    }
+    pub(super) fn move_split_friction_rows(
+        &mut self,
+        cores: &BTreeSet<u32>,
+        rows: &[&Contact],
+        live: &BTreeSet<(u32, u32)>,
+    ) {
+        self.core_vectors.split(cores, live);
+        let mut moved = Vec::new();
+        // Splitting transfers whole pair vectors from back to front. Within
+        // each pair the transferred rows are prepended to the new system.
+        for pair in
+            self.friction_pairs.iter().rev().copied().filter(|&(a, b)| {
+                live.contains(&(a, b)) && (cores.contains(&a) || cores.contains(&b))
+            })
+        {
+            moved.push(pair);
+            let mut pair_rows: Vec<_> =
+                rows.iter().filter(|c| (c.key.a, c.key.b) == pair).collect();
+            pair_rows.sort_by(|a, b| self.compare_friction_rows(a, b));
+            for row in pair_rows {
+                self.friction_order.retain(|&key| key != row.key);
+                self.friction_order.insert(0, row.key);
+                self.friction_order_dirty = true;
+            }
+        }
+        self.friction_pairs.retain(|pair| !moved.contains(pair));
+        self.friction_pairs.extend(moved);
+        let moved_cores: Vec<_> = self
+            .friction_cores
+            .iter()
+            .rev()
+            .copied()
+            .filter(|id| cores.contains(id))
+            .collect();
+        self.friction_cores.retain(|id| !cores.contains(id));
+        self.friction_cores.extend(moved_cores);
+    }
+    pub(super) fn transfer_friction_rows<'a>(
+        &mut self,
+        contacts: &'a [Contact],
+    ) -> Vec<&'a Contact> {
+        let previous = &self.contacts;
+        let new: Vec<_> = contacts
+            .iter()
+            .filter(|contact| {
+                contact.friction.is_some()
+                    && !friction::broken(contact)
+                    && !previous.contains_key(&contact.key)
+            })
+            .collect();
+        if !new
+            .iter()
+            .any(|c| !self.bodies[&c.key.a].fixed && !self.bodies[&c.key.b].fixed)
+        {
+            return new;
+        }
+
+        let mut pairs = self.friction_order.clone();
+        let mut merged = false;
+        for contact in &new {
+            let first = contact.friction.as_ref().unwrap().body_id();
+            let second = if first == contact.key.a {
+                contact.key.b
+            } else {
+                contact.key.a
+            };
+            if !self.bodies[&first].fixed
+                && !self.bodies[&second].fixed
+                && pairs.iter().any(|k| k.a == first || k.b == first)
+                && pairs.iter().any(|k| k.a == second || k.b == second)
+            {
+                let mut retired = BTreeSet::from([second]);
+                loop {
+                    let before = retired.len();
+                    let links = pairs
+                        .iter()
+                        .map(|key| (key.a, key.b))
+                        .chain(self.pending_friction_disconnects.iter().copied());
+                    for (a, b) in links {
+                        if !self.bodies[&a].fixed
+                            && !self.bodies[&b].fixed
+                            && (retired.contains(&a) || retired.contains(&b))
+                        {
+                            retired.extend([a, b]);
+                        }
+                    }
+                    if retired.len() == before {
+                        break;
+                    }
+                }
+                if !retired.contains(&first) {
+                    let moved_cores: Vec<_> = self
+                        .friction_cores
+                        .iter()
+                        .rev()
+                        .copied()
+                        .filter(|id| retired.contains(id))
+                        .collect();
+                    self.friction_cores.retain(|id| !retired.contains(id));
+                    self.friction_cores.extend(moved_cores);
+                    // Fusion appends the retired system's linked list to the
+                    // destination pairs. Tangents visit each vector in reverse.
+                    let mut transferred = BTreeMap::<_, Vec<_>>::new();
+                    let in_retired =
+                        |key: &ContactKey| retired.contains(&key.a) || retired.contains(&key.b);
+                    let rows = pairs.iter().copied().filter(in_retired).collect::<Vec<_>>();
+                    for &key in rows.iter().rev() {
+                        transferred.entry((key.a, key.b)).or_default().push(key);
+                    }
+                    for pair in transferred.keys() {
+                        // The retiring system deletes its pair records. The
+                        // destination reconstructs them from the moved rows.
+                        self.friction_easing.insert(*pair, 1);
+                    }
+                    let mut added = BTreeSet::new();
+                    for row in &rows {
+                        let pair = (row.a, row.b);
+                        if added.insert(pair) {
+                            let first = previous[row].friction.as_ref().unwrap().body_id();
+                            self.friction_energy
+                                .insert(pair, friction::PairEnergy::new(first));
+                            self.friction_pairs.retain(|existing| *existing != pair);
+                            self.friction_pairs.push(pair);
+                        }
+                    }
+                    self.transferred_friction_rows.extend(transferred);
+                    if !rows.is_empty() {
+                        // Each insertion also prepends to the surviving
+                        // system's pressure list, reversing the moved run.
+                        pairs.retain(|key| !in_retired(key));
+                        pairs.splice(..0, rows.into_iter().rev());
+                        merged = true;
+                    }
+                }
+            }
+            pairs.insert(0, contact.key);
+        }
+        if merged {
+            self.friction_order = pairs;
+            self.friction_order_dirty = true;
+        }
+        new
+    }
+    pub(super) fn pair_push_at(&mut self, a: u32, b: u32, point: V, impulse: V, ra: M, rb: M) {
+        if length(impulse) < 1e-15 {
+            return;
+        }
+        self.bodies.get_mut(&a).unwrap().push_at(ra, point, impulse);
+        self.bodies
+            .get_mut(&b)
+            .unwrap()
+            .push_at(rb, point, scale(impulse, -1.));
+    }
+    pub(super) fn anchor_push(&mut self, a: u32, b: u32, pa: V, pb: V, impulse: V) {
+        if length(impulse) < 1e-15 {
+            return;
+        }
+        // Constraint anchors can separate while the position error is being
+        // corrected. Each Jacobian and torque uses its body's own anchor;
+        // their midpoint creates a fictitious lever arm on both bodies.
+        self.bodies.get_mut(&a).unwrap().push(pa, impulse);
+        self.bodies
+            .get_mut(&b)
+            .unwrap()
+            .push(pb, scale(impulse, -1.0));
+    }
+}
+
+fn friction_component(start: u32, pairs: &BTreeSet<(u32, u32)>) -> BTreeSet<u32> {
+    let mut cores = BTreeSet::from([start]);
+    loop {
+        let count = cores.len();
+        for &(a, b) in pairs {
+            if cores.contains(&a) || cores.contains(&b) {
+                cores.extend([a, b]);
+            }
+        }
+        if cores.len() == count {
+            return cores;
+        }
+    }
+}
+
+fn tangents(axis: V) -> [V; 2] {
+    let helper = if axis[0].abs() < 0.7 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let a = unit(cross(axis, helper));
+    [a, cross(axis, a)]
+}

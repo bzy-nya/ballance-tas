@@ -9,7 +9,11 @@ use super::{
 use crate::numerics::{
     Extended, add as wide_add, load, mul, store_double, store_single, sub as wide_sub,
 };
-use std::{cell::{Cell, OnceCell}, collections::BinaryHeap, sync::Arc};
+use std::{
+    cell::{Cell, OnceCell},
+    collections::BinaryHeap,
+    sync::Arc,
+};
 
 thread_local! {
     static FEATURE_SCRATCH: Cell<FastSet<u32>> = Cell::new(FastSet::default());
@@ -34,7 +38,7 @@ enum EntryMap<T> {
     #[default]
     Empty,
     Single(u32, Entry<T>),
-    Many(FastMap<u32, Entry<T>>),
+    Many(Arc<FastMap<u32, Entry<T>>>),
 }
 
 impl<T> EntryMap<T> {
@@ -66,15 +70,26 @@ impl<T> EntryMap<T> {
     }
 
     #[inline]
-    fn get_mut(&mut self, key: &u32) -> Option<&mut Entry<T>> {
+    fn get_mut(&mut self, key: &u32) -> Option<&mut Entry<T>>
+    where
+        T: Clone,
+    {
         match self {
             Self::Empty => None,
             Self::Single(k, v) => (k == key).then_some(v),
-            Self::Many(map) => map.get_mut(key),
+            Self::Many(map) => {
+                if !map.contains_key(key) {
+                    return None;
+                }
+                Arc::make_mut(map).get_mut(key)
+            }
         }
     }
 
-    fn insert(&mut self, key: u32, value: Entry<T>) {
+    fn insert(&mut self, key: u32, value: Entry<T>)
+    where
+        T: Clone,
+    {
         match self {
             Self::Empty => *self = Self::Single(key, value),
             Self::Single(k, v) if *k == key => *v = value,
@@ -86,32 +101,43 @@ impl<T> EntryMap<T> {
                 map.reserve(4);
                 map.insert(old_k, old_v);
                 map.insert(key, value);
-                *self = Self::Many(map);
+                *self = Self::Many(Arc::new(map));
             }
             Self::Many(map) => {
-                map.insert(key, value);
+                Arc::make_mut(map).insert(key, value);
             }
         }
     }
 
-    fn ensure_entry(&mut self, key: u32, make: impl FnOnce() -> Entry<T>) {
+    fn ensure_entry(&mut self, key: u32, make: impl FnOnce() -> Entry<T>)
+    where
+        T: Clone,
+    {
         if !self.contains_key(&key) {
             self.insert(key, make());
         }
     }
 
-    fn remove(&mut self, key: &u32) {
+    fn remove(&mut self, key: &u32)
+    where
+        T: Clone,
+    {
         match self {
             Self::Empty => {}
             Self::Single(k, _) if k == key => *self = Self::Empty,
             Self::Single(_, _) => {}
             Self::Many(map) => {
-                map.remove(key);
+                if map.contains_key(key) {
+                    Arc::make_mut(map).remove(key);
+                }
             }
         }
     }
 
-    fn retain(&mut self, mut keep: impl FnMut(&u32, &mut Entry<T>) -> bool) {
+    fn retain(&mut self, mut keep: impl FnMut(&u32, &mut Entry<T>) -> bool)
+    where
+        T: Clone,
+    {
         match self {
             Self::Empty => {}
             Self::Single(k, v) => {
@@ -119,16 +145,19 @@ impl<T> EntryMap<T> {
                     *self = Self::Empty;
                 }
             }
-            Self::Many(map) => map.retain(keep),
+            Self::Many(map) => Arc::make_mut(map).retain(keep),
         }
     }
 
-    fn for_each_mut(&mut self, mut f: impl FnMut(&mut Entry<T>)) {
+    fn for_each_mut(&mut self, mut f: impl FnMut(&mut Entry<T>))
+    where
+        T: Clone,
+    {
         match self {
             Self::Empty => {}
             Self::Single(_, v) => f(v),
             Self::Many(map) => {
-                for v in map.values_mut() {
+                for v in Arc::make_mut(map).values_mut() {
                     f(v);
                 }
             }
@@ -140,7 +169,7 @@ impl<T> EntryMap<T> {
             Self::Empty => {}
             Self::Single(k, v) => f(*k, v),
             Self::Many(map) => {
-                for (&k, v) in map {
+                for (&k, v) in map.iter() {
                     f(k, v);
                 }
             }
@@ -196,6 +225,21 @@ pub(super) struct HullClock {
     resets: Option<Arc<Vec<(f32, f32)>>>,
 }
 impl HullClock {
+    fn same_bits(&self, other: &Self) -> bool {
+        self.time.map(f64::to_bits) == other.time.map(f64::to_bits)
+            && self.gradient.to_bits() == other.gradient.to_bits()
+            && self.center_gradient.to_bits() == other.center_gradient.to_bits()
+            && self.progress.to_bits() == other.progress.to_bits()
+            && self.center_progress.to_bits() == other.center_progress.to_bits()
+            && self.next.to_bits() == other.next.to_bits()
+            && self.reset == other.reset
+            && match (&self.resets, &other.resets) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.len() == b.len(),
+                _ => false,
+            }
+    }
+
     fn resets(&self) -> &[(f32, f32)] {
         self.resets.as_deref().map_or(&[], Vec::as_slice)
     }
@@ -212,7 +256,8 @@ impl HullClock {
                 | self.center_gradient.to_bits()
                 | self.progress.to_bits()
                 | self.center_progress.to_bits()
-                | center_speed.to_bits()) == 0
+                | center_speed.to_bits())
+                == 0
             && now.is_finite()
             && self.time.is_none_or(f64::is_finite)
             && horizon.is_finite()
@@ -235,20 +280,25 @@ impl HullClock {
         let gradient = mul(load(f64::from(speed as f32)), load(f64::from(1.00001_f32)));
         self.gradient = store_single(gradient);
         self.center_gradient = center_speed;
-        self.next = store_single(
-            load(f64::from(self.progress)) + mul(load(f64::from(horizon)), gradient),
-        );
+        self.next =
+            store_single(load(f64::from(self.progress)) + mul(load(f64::from(horizon)), gradient));
     }
     fn elapsed(&self, now: f64) -> Extended {
         wide_sub(load(now), load(self.time.unwrap_or(now)))
     }
     fn progress_at(&self, elapsed: Extended) -> Extended {
-        wide_add(mul(elapsed, load(f64::from(self.gradient))), load(f64::from(self.progress)))
+        wide_add(
+            mul(elapsed, load(f64::from(self.gradient))),
+            load(f64::from(self.progress)),
+        )
     }
     fn watcher_key(&self, now: f64, distance: f64) -> f32 {
         // IVP_OO_Watcher writes the new minlist key after adding the
         // elapsed travel since the last hull update (0x10037ee3–0x10037ef9).
-        store_single(wide_add(self.progress_at(self.elapsed(now)), load(distance)))
+        store_single(wide_add(
+            self.progress_at(self.elapsed(now)),
+            load(distance),
+        ))
     }
     fn angular_at(&self, elapsed: Extended) -> Extended {
         let gradient = wide_sub(
@@ -294,16 +344,22 @@ struct HullListener {
 
 impl Ord for HullListener {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        other.key.total_cmp(&self.key)
+        other
+            .key
+            .total_cmp(&self.key)
             .then(self.order.cmp(&other.order))
             .then(other.feature.cmp(&self.feature))
     }
 }
 impl PartialOrd for HullListener {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(other)) }
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 impl PartialEq for HullListener {
-    fn eq(&self, other: &Self) -> bool { self.cmp(other).is_eq() }
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
 }
 impl Eq for HullListener {}
 
@@ -317,7 +373,7 @@ pub(super) struct Lifecycle<T = Triangle> {
     exact_active: Vec<(u32, f64)>,
     external: bool,
     earliest_hull: Option<[f32; 2]>,
-    listeners: Option<Box<[BinaryHeap<HullListener>; 2]>>,
+    listeners: Option<Arc<[BinaryHeap<HullListener>; 2]>>,
     started: bool,
     reviving: bool,
 }
@@ -434,11 +490,13 @@ impl<'a> HalfspaceOrigin<'a> {
             // return, and stores the first synapse's result to f64.
             let first = self.first_synapse;
             let second = 1 - first;
-            let angular = |i: usize| {
-                clocks[i].angular_at(load(f64::from(store_single(elapsed[i]))))
-            };
+            let angular =
+                |i: usize| clocks[i].angular_at(load(f64::from(store_single(elapsed[i]))));
             let first_angular = load(store_double(angular(first)));
-            (progress, store_double(wide_add(first_angular, angular(second))))
+            (
+                progress,
+                store_double(wide_add(first_angular, angular(second))),
+            )
         })
     }
 
@@ -490,24 +548,50 @@ fn shares(distance: f32, a: &Body, b: &Body) -> [f64; 2] {
     }
     let speeds = [a, b].map(|body| {
         let s = body.collision_speeds();
-        wide_add(wide_add(load(f64::from(s.2)), load(f64::from(s.0))), load(f64::from(1e-10_f32)))
+        wide_add(
+            wide_add(load(f64::from(s.2)), load(f64::from(s.0))),
+            load(f64::from(1e-10_f32)),
+        )
     });
-    let first = store_single(wide_add(speeds[0], mul(speeds[1], load(f64::from(0.1_f32)))));
+    let first = store_single(wide_add(
+        speeds[0],
+        mul(speeds[1], load(f64::from(0.1_f32))),
+    ));
     let second = wide_add(speeds[1], mul(speeds[0], load(f64::from(0.1_f32))));
     let factor = load(f64::from(distance)) / wide_add(load(f64::from(first)), second);
     let second_distance = store_single(mul(factor, second));
-    let first_distance =
-        store_single(mul(load(f64::from(store_single(factor))), load(f64::from(first))));
+    let first_distance = store_single(mul(
+        load(f64::from(store_single(factor))),
+        load(f64::from(first)),
+    ));
     [first_distance, second_distance].map(f64::from)
 }
-impl<T> Lifecycle<T> {
+impl<T: Clone> Lifecycle<T> {
     pub fn reviving() -> Self {
-        Self { reviving: true, ..Self::default() }
+        Self {
+            reviving: true,
+            ..Self::default()
+        }
     }
 
     pub fn synchronize(&mut self, clocks: [HullClock; 2]) {
         for side in 0..2 {
-            for &(delta, center_delta) in &clocks[side].resets()[self.clocks[side].resets().len()..] {
+            let prev_len = self.clocks[side].resets().len();
+            let cur_resets = clocks[side].resets();
+            if prev_len > cur_resets.len() {
+                // Defensive guard: if a hull clock was replaced or its sides
+                // swapped relative to this lifecycle, invalidate cached hull
+                // keys instead of panicking on an out-of-bounds slice.
+                self.earliest_hull = None;
+                self.listeners = None;
+                self.parent = None;
+                self.entries.for_each_mut(|e| {
+                    e.hull = None;
+                    e.halfspace = None;
+                });
+                continue;
+            }
+            for &(delta, center_delta) in &cur_resets[prev_len..] {
                 self.earliest_hull = None;
                 self.listeners = None;
                 self.entries.for_each_mut(|e| {
@@ -516,7 +600,10 @@ impl<T> Lifecycle<T> {
                         if let Some(h) = &mut e.halfspace {
                             h.angular = store_double(
                                 load(h.angular)
-                                    + wide_sub(load(f64::from(delta)), load(f64::from(center_delta))),
+                                    + wide_sub(
+                                        load(f64::from(delta)),
+                                        load(f64::from(center_delta)),
+                                    ),
                             );
                         }
                     }
@@ -530,7 +617,9 @@ impl<T> Lifecycle<T> {
         self.external = true;
     }
     pub fn is_exact(&self, feature: u32) -> bool {
-        self.entries.get(&feature).is_some_and(|e| e.hull.is_none() && e.invalid_at.is_none())
+        self.entries
+            .get(&feature)
+            .is_some_and(|e| e.hull.is_none() && e.invalid_at.is_none())
     }
     fn watcher_keys(&self, now: f64, distances: [f64; 2]) -> [f32; 2] {
         std::array::from_fn(|i| self.clocks[i].watcher_key(now, distances[i]))
@@ -562,7 +651,8 @@ impl<T> Lifecycle<T> {
                 [on_a, on_b]
             };
             let (progress, angular) = origin.insertion(&self.clocks);
-            let keys = std::array::from_fn(|i| store_single(wide_add(progress[i], load(distances[i]))));
+            let keys =
+                std::array::from_fn(|i| store_single(wide_add(progress[i], load(distances[i]))));
             (keys, angular)
         });
         self.serial += 1;
@@ -584,9 +674,16 @@ impl<T> Lifecycle<T> {
     }
     fn queue_listener(&mut self, feature: u32, keys: [f32; 2]) {
         if let Some(listeners) = &mut self.listeners {
-            for (side, key) in keys.into_iter().enumerate() {
-                if !key.is_nan() {
-                    listeners[side].push(HullListener { feature, key, order: self.serial });
+            if keys.iter().any(|k| !k.is_nan()) {
+                let listeners = Arc::make_mut(listeners);
+                for (side, key) in keys.into_iter().enumerate() {
+                    if !key.is_nan() {
+                        listeners[side].push(HullListener {
+                            feature,
+                            key,
+                            order: self.serial,
+                        });
+                    }
                 }
             }
         }
@@ -612,7 +709,10 @@ impl<T> Lifecycle<T> {
         // 0x10017e8b–0x10017eb7 retains the individual speeds for
         // summation, while storing f64 copies for the later distribution.
         let speeds = speeds.map(|s| {
-            wide_add(wide_add(load(f64::from(s.2)), load(f64::from(s.0))), load(1e-19))
+            wide_add(
+                wide_add(load(f64::from(s.2)), load(f64::from(s.0))),
+                load(1e-19),
+            )
         });
         let speed = wide_add(speeds[0], speeds[1]);
         if !(estimated > mul(mul(load(psi), speed), load(6.))) {
@@ -623,7 +723,10 @@ impl<T> Lifecycle<T> {
         let estimated = load(store_double(estimated));
         let factor = load(store_double(estimated / speed));
         let keys = std::array::from_fn(|i| {
-            store_single(wide_add(progress[i], mul(factor, load(store_double(speeds[i])))))
+            store_single(wide_add(
+                progress[i],
+                mul(factor, load(store_double(speeds[i]))),
+            ))
         });
         let entry = self.entries.get_mut(&feature).unwrap();
         let h = entry.halfspace.as_mut().unwrap();
@@ -670,17 +773,35 @@ impl<T> Lifecycle<T> {
 // and the hull managers as distance and relative motion change.
 impl Lifecycle<()> {
     pub fn promote_invalid_terminal(&mut self, closest: Closest) {
-        self.entries.insert(0, Entry {
-            geometry: (),
-            hull: None,
-            order: 0,
-            halfspace: None,
-            held_for_revival: false,
-            invalid_at: None,
-        });
+        self.entries.insert(
+            0,
+            Entry {
+                geometry: (),
+                hull: None,
+                order: 0,
+                halfspace: None,
+                held_for_revival: false,
+                invalid_at: None,
+            },
+        );
         self.remember(0, closest.distance, closest.plane);
     }
-    pub fn compound_scan_range(&mut self, ctx: QueryContext<'_>, a: &Body, b: &Body) -> Option<f64> {
+    pub fn compound_is_current(&self, ctx: QueryContext<'_>, a: &Body, b: &Body) -> bool {
+        let Some(keys) = self.parent else {
+            return false;
+        };
+        let Some(clocks) = ctx.broadphase.clocks(a.id, b.id) else {
+            return true;
+        };
+        (0..2).all(|i| self.clocks[i].same_bits(&clocks[i]) && !(keys[i] < clocks[i].next))
+    }
+
+    pub fn compound_scan_range(
+        &mut self,
+        ctx: QueryContext<'_>,
+        a: &Body,
+        b: &Body,
+    ) -> Option<f64> {
         self.synchronize(ctx.broadphase.clocks(a.id, b.id)?);
         if let Some(keys) = self.parent {
             let mut due = false;
@@ -708,8 +829,13 @@ impl Lifecycle<()> {
         query: impl FnMut() -> Option<Closest>,
     ) -> Option<Closest> {
         self.update_terminal_for_pair(
-            ctx.broadphase, ctx.time_seconds, ctx.psi, a, b,
-            allow_hull_conversion, query,
+            ctx.broadphase,
+            ctx.time_seconds,
+            ctx.psi,
+            a,
+            b,
+            allow_hull_conversion,
+            query,
         )
     }
 
@@ -727,14 +853,19 @@ impl Lifecycle<()> {
             self.synchronize(clocks);
         }
         if let Some(keys) = self.entries.get(&0).and_then(|entry| entry.hull)
-            && (0..2).all(|side| keys[side] >= self.clocks[side].next) {
+            && (0..2).all(|side| keys[side] >= self.clocks[side].next)
+        {
             return None;
         }
         let (sa, sb) = (a.collision_speeds(), b.collision_speeds());
         let threshold = exact_threshold(psi, sa, sb);
         let first = first_hull_synapse(a, b, Some(broadphase));
         let origin = HalfspaceOrigin::new([&a.position, &b.position], now, first);
-        if self.entries.get(&0).is_some_and(|entry| entry.hull.is_some()) {
+        if self
+            .entries
+            .get(&0)
+            .is_some_and(|entry| entry.hull.is_some())
+        {
             let bodies = [a, b];
             let sides = hull_callback_sides(a, b, allow_hull_conversion);
             let due = sides.into_iter().any(|side| {
@@ -779,8 +910,7 @@ pub(super) fn exact_threshold(psi: f64, sa: CollisionSpeeds, sb: CollisionSpeeds
             + wide_add(load(f64::from(sa.2)), load(f64::from(sb.2))),
     );
     store_double(
-        load(f64::from(0.01_f32))
-            + mul(mul(load(psi), load(speed)), load(f64::from(2.1_f32))),
+        load(f64::from(0.01_f32)) + mul(mul(load(psi), load(speed)), load(f64::from(2.1_f32))),
     )
 }
 
@@ -822,8 +952,21 @@ impl Lifecycle<Triangle> {
                 if origin.is_new() {
                     polyhedron::forget(poly_features, a, hull, b, surface, triangle.feature);
                 }
-                match polyhedron::query_surface(ctx, poly_features, poly_serial, a, hull, b, surface, triangle, true, origin == QueryOrigin::Invalid) {
-                    Err(super::poly_query::QueryFailure::Intrusion(_)) if !a.fixed && !a.sleeping && b.fixed => {
+                match polyhedron::query_surface(
+                    ctx,
+                    poly_features,
+                    poly_serial,
+                    a,
+                    hull,
+                    b,
+                    surface,
+                    triangle,
+                    true,
+                    origin == QueryOrigin::Invalid,
+                ) {
+                    Err(super::poly_query::QueryFailure::Intrusion(_))
+                        if !a.fixed && !a.sleeping && b.fixed =>
+                    {
                         // get_all_near_mindists temporarily sets the waking
                         // core to GET_MINDIST. inter_penetration applies
                         // velocity only to simulated cores (0x1002fc26).
@@ -865,7 +1008,9 @@ impl Lifecycle<Triangle> {
                 {
                     let candidate = (keys[side], e.order, f, e.geometry);
                     let better = best.is_none_or(|cur| {
-                        candidate.0.total_cmp(&cur.0)
+                        candidate
+                            .0
+                            .total_cmp(&cur.0)
                             .then(cur.1.cmp(&candidate.1))
                             .then(candidate.2.cmp(&cur.2))
                             .is_lt()
@@ -877,18 +1022,24 @@ impl Lifecycle<Triangle> {
             });
             return best;
         }
-        let queues = self.listeners.get_or_insert_with(|| Box::new(std::array::from_fn(|side| {
-            let mut heap = BinaryHeap::with_capacity(self.entries.len());
-            self.entries.for_each(|feature, e| {
-                if let Some(keys) = e.hull {
-                    let key = keys[side];
-                    if !key.is_nan() {
-                        heap.push(HullListener { feature, key, order: e.order });
+        let queues = self.listeners.get_or_insert_with(|| {
+            Arc::new(std::array::from_fn(|side| {
+                let mut heap = BinaryHeap::with_capacity(self.entries.len());
+                self.entries.for_each(|feature, e| {
+                    if let Some(keys) = e.hull {
+                        let key = keys[side];
+                        if !key.is_nan() {
+                            heap.push(HullListener {
+                                feature,
+                                key,
+                                order: e.order,
+                            });
+                        }
                     }
-                }
-            });
-            heap
-        })));
+                });
+                heap
+            }))
+        });
         // Changing a child increments its serial. Old listeners can be
         // discarded when they reach the head, even after a parent rescan.
         while let Some(&listener) = queues[side].peek() {
@@ -896,10 +1047,12 @@ impl Lifecycle<Triangle> {
                 break;
             }
             if let Some(e) = self.entries.get(&listener.feature)
-                && e.order == listener.order && e.hull.is_some() {
+                && e.order == listener.order
+                && e.hull.is_some()
+            {
                 return Some((listener.key, e.order, listener.feature, e.geometry));
             }
-            queues[side].pop();
+            Arc::make_mut(queues)[side].pop();
         }
         None
     }
@@ -922,17 +1075,19 @@ impl Lifecycle<Triangle> {
         out.clear();
         // No exact children and neither hull manager can dispatch a listener.
         if only.is_none()
-            && self.earliest_hull.is_some_and(|keys| {
-                (0..2).all(|side| self.clocks[side].next <= keys[side])
-            })
+            && self
+                .earliest_hull
+                .is_some_and(|keys| (0..2).all(|side| self.clocks[side].next <= keys[side]))
         {
             return;
         }
         let mut active = std::mem::take(&mut self.exact_active);
         active.clear();
-        if self.listeners.as_ref().is_some_and(|queues| {
-            queues.iter().any(|q| q.len() > 2 * self.entries.len() + 32)
-        }) {
+        if self
+            .listeners
+            .as_ref()
+            .is_some_and(|queues| queues.iter().any(|q| q.len() > 2 * self.entries.len() + 32))
+        {
             self.listeners = None;
         }
         self.earliest_hull = None;
@@ -951,7 +1106,11 @@ impl Lifecycle<Triangle> {
         let mut pending = std::mem::take(&mut self.exact_refresh);
         if let Some(feature) = only {
             if let Ok(feature) = u32::try_from(feature) {
-                pending.extend(self.entries.get(&feature).and_then(ExactRefresh::from_entry));
+                pending.extend(
+                    self.entries
+                        .get(&feature)
+                        .and_then(ExactRefresh::from_entry),
+                );
             }
         } else {
             pending.extend(self.entries.values().filter_map(ExactRefresh::from_entry));
@@ -1012,24 +1171,23 @@ impl Lifecycle<Triangle> {
                         .parent
                         .is_none_or(|key| key[side] < self.clocks[side].next);
                     if parent
-                        && candidate
-                            .is_none_or(|c| self.parent.is_none_or(|key| key[side] <= c.0))
+                        && candidate.is_none_or(|c| self.parent.is_none_or(|key| key[side] <= c.0))
                     {
                         checked_hull |= self.parent.is_some();
                         let quiet = std::mem::take(&mut self.reviving);
                         let hold_for_revival = quiet && !bulk_psi;
-                        let range =
-                            if quiet || (initial && self.parent.is_none() && !self.external) {
-                                range(
-                                    a,
-                                    b,
-                                    psi,
-                                    (0., 0., 0., [1., 0., 0.]),
-                                    (0., 0., 0., [1., 0., 0.]),
-                                )
-                            } else {
-                                range(a, b, psi, sa, sb)
-                            };
+                        let range = if quiet || (initial && self.parent.is_none() && !self.external)
+                        {
+                            range(
+                                a,
+                                b,
+                                psi,
+                                (0., 0., 0., [1., 0., 0.]),
+                                (0., 0., 0., [1., 0., 0.]),
+                            )
+                        } else {
+                            range(a, b, psi, sa, sb)
+                        };
                         let (position, matrix) = b.pose_at(now);
                         let center = inverse(matrix, sub(a.position, position));
                         let scan = range[0] + range[1];
@@ -1168,7 +1326,9 @@ impl Lifecycle<Triangle> {
         if self.external && only.is_none() && active.is_empty() {
             self.earliest_hull = self.parent.and_then(|parent| {
                 self.entries.values().try_fold(parent, |keys, entry| {
-                    entry.hull.map(|hull| [keys[0].min(hull[0]), keys[1].min(hull[1])])
+                    entry
+                        .hull
+                        .map(|hull| [keys[0].min(hull[0]), keys[1].min(hull[1])])
                 })
             });
         }
@@ -1197,12 +1357,18 @@ impl Lifecycle<Triangle> {
         mut query: impl FnMut(&Triangle, QueryOrigin) -> QueryUpdate<T>,
     ) -> Vec<(Triangle, T, u64)> {
         // No exact children and neither hull manager can dispatch a listener.
-        if only.is_none() && self.earliest_hull.is_some_and(|keys|
-            (0..2).all(|side| self.clocks[side].next <= keys[side])) {
+        if only.is_none()
+            && self
+                .earliest_hull
+                .is_some_and(|keys| (0..2).all(|side| self.clocks[side].next <= keys[side]))
+        {
             return Vec::new();
         }
-        if self.listeners.as_ref().is_some_and(|queues| queues.iter().any(|q|
-            q.len() > 2 * self.entries.len() + 32)) {
+        if self
+            .listeners
+            .as_ref()
+            .is_some_and(|queues| queues.iter().any(|q| q.len() > 2 * self.entries.len() + 32))
+        {
             self.listeners = None;
         }
         self.earliest_hull = None;
@@ -1222,17 +1388,29 @@ impl Lifecycle<Triangle> {
         if let Some(feature) = only {
             // simulate_time_event rechecks its own mindist at 0x100181c4.
             if let Ok(feature) = u32::try_from(feature) {
-                pending.extend(self.entries.get(&feature).and_then(ExactRefresh::from_entry));
+                pending.extend(
+                    self.entries
+                        .get(&feature)
+                        .and_then(ExactRefresh::from_entry),
+                );
             }
         } else {
             pending.extend(self.entries.values().filter_map(ExactRefresh::from_entry));
             // The native exact and invalid lists prepend new members.
             pending.sort_unstable_by_key(|row| {
-                (std::cmp::Reverse((row.invalid_at.is_some(), row.order)), row.triangle.feature)
+                (
+                    std::cmp::Reverse((row.invalid_at.is_some(), row.order)),
+                    row.triangle.feature,
+                )
             });
         }
         let mut active = Vec::with_capacity(pending.len());
-        for ExactRefresh { triangle, invalid_at, .. } in pending.drain(..) {
+        for ExactRefresh {
+            triangle,
+            invalid_at,
+            ..
+        } in pending.drain(..)
+        {
             let feature = triangle.feature;
             // Invalid synapses recheck during the unit's next PSI
             // (0x1001242d, 0x100099a0). Each mindist stamps its recalc
@@ -1240,7 +1418,11 @@ impl Lifecycle<Triangle> {
             if invalid_at.is_some() && (!bulk_psi || invalid_at == Some(now)) {
                 continue;
             }
-            let origin = if invalid_at.is_some() { QueryOrigin::Invalid } else { QueryOrigin::Retained };
+            let origin = if invalid_at.is_some() {
+                QueryOrigin::Invalid
+            } else {
+                QueryOrigin::Retained
+            };
             match query(&triangle, origin) {
                 QueryUpdate::Closest(distance, normal, value) => {
                     self.remember(feature, distance, normal);
@@ -1289,7 +1471,8 @@ impl Lifecycle<Triangle> {
                         // Queued revivals at a PSI run before the bulk event
                         // update of that same PSI (0x10013cec, 0x10013def).
                         let hold_for_revival = quiet && !bulk_psi;
-                        let range = if quiet || (initial && self.parent.is_none() && !self.external) {
+                        let range = if quiet || (initial && self.parent.is_none() && !self.external)
+                        {
                             range(
                                 a,
                                 b,
@@ -1312,7 +1495,11 @@ impl Lifecycle<Triangle> {
                         });
                         super::with_triangle_scratch(|triangles| {
                             if hull_admitted {
-                                surface.query_terminal_sphere_into(center, a.radius() + scan, triangles);
+                                surface.query_terminal_sphere_into(
+                                    center,
+                                    a.radius() + scan,
+                                    triangles,
+                                );
                             }
                             // create_exact_mindists (0x10016c44) deletes old children
                             // absent from the new query before attaching new ones.
@@ -1333,9 +1520,15 @@ impl Lifecycle<Triangle> {
                                 if self.entries.contains_key(&triangle.feature) {
                                     continue;
                                 }
-                                let origin = if quiet { QueryOrigin::Revival } else { QueryOrigin::New };
+                                let origin = if quiet {
+                                    QueryOrigin::Revival
+                                } else {
+                                    QueryOrigin::New
+                                };
                                 let (distance, normal, value) = match query(&triangle, origin) {
-                                    QueryUpdate::Closest(distance, normal, value) => (distance, normal, value),
+                                    QueryUpdate::Closest(distance, normal, value) => {
+                                        (distance, normal, value)
+                                    }
                                     QueryUpdate::Intrusion => {
                                         self.mark_invalid(triangle, now);
                                         continue;
@@ -1359,7 +1552,14 @@ impl Lifecycle<Triangle> {
                                     self.entries.get_mut(&triangle.feature).unwrap().order =
                                         self.serial;
                                 } else {
-                                    self.admit(triangle.feature, distance, threshold, a, b, &halfspace_origin);
+                                    self.admit(
+                                        triangle.feature,
+                                        distance,
+                                        threshold,
+                                        a,
+                                        b,
+                                        &halfspace_origin,
+                                    );
                                 }
                                 if self.is_exact(triangle.feature) {
                                     active.push((triangle.feature, distance, value));
@@ -1378,7 +1578,14 @@ impl Lifecycle<Triangle> {
                             });
                             active.retain(|&(feature, distance, _)| {
                                 if distance > threshold {
-                                    self.admit(feature, distance, threshold, a, b, &halfspace_origin);
+                                    self.admit(
+                                        feature,
+                                        distance,
+                                        threshold,
+                                        a,
+                                        b,
+                                        &halfspace_origin,
+                                    );
                                     false
                                 } else {
                                     true
@@ -1425,7 +1632,9 @@ impl Lifecycle<Triangle> {
         if self.external && only.is_none() && active.is_empty() {
             self.earliest_hull = self.parent.and_then(|parent| {
                 self.entries.values().try_fold(parent, |keys, entry| {
-                    entry.hull.map(|hull| [keys[0].min(hull[0]), keys[1].min(hull[1])])
+                    entry
+                        .hull
+                        .map(|hull| [keys[0].min(hull[0]), keys[1].min(hull[1])])
                 })
             });
         }
@@ -1449,14 +1658,17 @@ impl Lifecycle<Triangle> {
         // insert_invalid_mindist prepends the new invalid synapse
         // (ivp_mindist.cxx, 0x10016ef0).
         self.serial += 1;
-        self.entries.insert(triangle.feature, Entry {
-            geometry: triangle,
-            hull: None,
-            order: self.serial,
-            halfspace: None,
-            held_for_revival: false,
-            invalid_at: Some(time),
-        });
+        self.entries.insert(
+            triangle.feature,
+            Entry {
+                geometry: triangle,
+                hull: None,
+                order: self.serial,
+                halfspace: None,
+                held_for_revival: false,
+                invalid_at: Some(time),
+            },
+        );
     }
 }
 pub(super) fn range(
@@ -1466,8 +1678,12 @@ pub(super) fn range(
     sa: (f32, f32, f32, [f32; 3]),
     sb: (f32, f32, f32, [f32; 3]),
 ) -> [f64; 2] {
-    let speeds =
-        [sa, sb].map(|s| wide_add(wide_add(load(f64::from(s.2)), load(f64::from(s.0))), load(1e-19)));
+    let speeds = [sa, sb].map(|s| {
+        wide_add(
+            wide_add(load(f64::from(s.2)), load(f64::from(s.0))),
+            load(1e-19),
+        )
+    });
     let sum = wide_add(speeds[0], speeds[1]);
     let mut distance = mul(sum, load(f64::from(0.5_f32)));
     let cap = mul(load(a.radius().min(b.radius())), load(f64::from(0.9_f32)));
@@ -1487,15 +1703,18 @@ pub(super) fn range(
     }
     let s0 = mul(load(store_double(speeds[1])), load(f64::from(0.2_f32)))
         + load(store_double(speeds[0]));
-    let s1 = wide_add(mul(s0, load(f64::from(0.18_f32))), load(store_double(speeds[1])));
+    let s1 = wide_add(
+        mul(s0, load(f64::from(0.18_f32))),
+        load(store_double(speeds[1])),
+    );
     let factor = mul(distance, load(1.) / wide_add(s0, s1));
     [s0, s1].map(|s| store_double(mul(factor, load(store_double(s)))))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::PhysicsWorld;
+    use super::*;
     use crate::{
         BodyParameters,
         world::{BodyDefinition, Material, Shape, WorldConfig},
@@ -1540,7 +1759,10 @@ mod tests {
         let (keys, insertion) = origin.insertion(&clocks);
         let (callback_keys, callback) = origin.callback(&clocks);
 
-        assert_eq!(keys.map(store_double), [5. + 4. * fraction, 1.75 + 2. * fraction]);
+        assert_eq!(
+            keys.map(store_double),
+            [5. + 4. * fraction, 1.75 + 2. * fraction]
+        );
         assert_eq!(callback_keys.map(store_double), keys.map(store_double));
         assert_eq!(insertion, 2.);
         assert_eq!(store_double(callback), 2. + 2. * fraction);
@@ -1556,50 +1778,64 @@ mod tests {
             progress: 8.618917_f32,
             ..Default::default()
         };
-        assert_eq!(clock.watcher_key(284.6515236347914, 0.8125).to_bits(), 0x4117_d133);
+        assert_eq!(
+            clock.watcher_key(284.6515236347914, 0.8125).to_bits(),
+            0x4117_d133
+        );
     }
 
     #[test]
     fn simultaneous_hull_callbacks_use_the_first_committed_manager() {
         let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
         for id in [1, 2] {
-            world.insert(BodyDefinition {
-                id,
-                body: BodyParameters::default(),
-                shape: Shape::Sphere(0.5),
-                material: Material { friction: 0.5, elasticity: 0. },
-                fixed: false,
-                frozen: true,
-                collision_enabled: true,
-                group: String::new(),
-            }).unwrap();
+            world
+                .insert(BodyDefinition {
+                    id,
+                    body: BodyParameters::default(),
+                    shape: Shape::Sphere(0.5),
+                    material: Material {
+                        friction: 0.5,
+                        elasticity: 0.,
+                    },
+                    fixed: false,
+                    frozen: true,
+                    collision_enabled: true,
+                    group: String::new(),
+                })
+                .unwrap();
             world.wake(id).unwrap();
             world.bodies.get_mut(&id).unwrap().movement.hull_psi_order =
                 (2 - id as usize, std::cmp::Reverse(0));
         }
-        fn pending<T>(geometry: T) -> Lifecycle<T> {
+        fn pending<T: Clone>(geometry: T) -> Lifecycle<T> {
             let mut lifecycle = Lifecycle::default();
             lifecycle.clocks[0].next = 0.1;
             lifecycle.clocks[1].next = 0.2;
-            lifecycle.entries.insert(0, Entry {
-                geometry,
-                hull: Some([0.09, 0.17]),
-                order: 0,
-                halfspace: Some(Halfspace {
-                    normal: [0.; 3],
-                    projection: 0.,
-                    angular: 0.,
-                    length: 1.,
-                }),
-                held_for_revival: false,
-                invalid_at: None,
-            });
+            lifecycle.entries.insert(
+                0,
+                Entry {
+                    geometry,
+                    hull: Some([0.09, 0.17]),
+                    order: 0,
+                    halfspace: Some(Halfspace {
+                        normal: [0.; 3],
+                        projection: 0.,
+                        angular: 0.,
+                        length: 1.,
+                    }),
+                    held_for_revival: false,
+                    invalid_at: None,
+                },
+            );
             lifecycle
         }
 
         let mut terminal = pending(());
         terminal.update_terminal(
-            world.query_context(), world.body(1).unwrap(), world.body(2).unwrap(), true,
+            world.query_context(),
+            world.body(1).unwrap(),
+            world.body(2).unwrap(),
+            true,
             || panic!("the halfspace estimate keeps this query in the hull"),
         );
         // 0x10017f75 stores the quotient as f64 before the product with
@@ -1607,17 +1843,25 @@ mod tests {
         let key = f32::from_bits(0x3ef8_51eb);
         assert_eq!(terminal.entries[&0].hull, Some([key, key]));
 
-        let surface = Arc::new(CollisionMesh::new(
-            &[[0., 0., 0.], [1., 0., 0.], [0., 0., 1.]], &[[0, 1, 2]],
-        ).unwrap());
+        let surface = Arc::new(
+            CollisionMesh::new(&[[0., 0., 0.], [1., 0., 0.], [0., 0., 1.]], &[[0, 1, 2]]).unwrap(),
+        );
         world.bodies.get_mut(&2).unwrap().shape = Shape::TriangleMesh(surface.clone());
         let mut mesh = pending(surface.triangles()[0]);
         mesh.started = true;
         mesh.external = true;
         mesh.parent = Some([1., 1.]);
         let refreshed = mesh.update_with(
-            0., world.psi, world.psi, true, world.body(1).unwrap(), world.body(2).unwrap(),
-            &surface, None, None, None,
+            0.,
+            world.psi,
+            world.psi,
+            true,
+            world.body(1).unwrap(),
+            world.body(2).unwrap(),
+            &surface,
+            None,
+            None,
+            None,
             |_, _| -> QueryUpdate<()> { panic!("the mesh query also stays in the hull") },
         );
         assert!(refreshed.is_empty());
@@ -1643,23 +1887,31 @@ mod tests {
             },
         ];
         let origin = HalfspaceOrigin::new([&[0.; 3], &[0.; 3]], now, 0);
-        assert_eq!(store_double(origin.callback(&clocks).1).to_bits(), 0x3ec2_a000_0000_0000);
+        assert_eq!(
+            store_double(origin.callback(&clocks).1).to_bits(),
+            0x3ec2_a000_0000_0000
+        );
     }
 
     #[test]
     fn terminal_keeps_its_exact_membership_until_conversion_is_allowed() {
         let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
         for id in [1, 2] {
-            world.insert(BodyDefinition {
-                id,
-                body: BodyParameters::default(),
-                shape: Shape::Sphere(0.5),
-                material: Material { friction: 0.5, elasticity: 0. },
-                fixed: id == 2,
-                frozen: false,
-                collision_enabled: true,
-                group: String::new(),
-            }).unwrap();
+            world
+                .insert(BodyDefinition {
+                    id,
+                    body: BodyParameters::default(),
+                    shape: Shape::Sphere(0.5),
+                    material: Material {
+                        friction: 0.5,
+                        elasticity: 0.,
+                    },
+                    fixed: id == 2,
+                    frozen: false,
+                    collision_enabled: true,
+                    group: String::new(),
+                })
+                .unwrap();
         }
         let mut lifecycle = Lifecycle::default();
         let near = Closest {
@@ -1672,7 +1924,10 @@ mod tests {
         };
         let mut update = |allow, distance| {
             let result = lifecycle.update_terminal(
-                world.query_context(), world.body(1).unwrap(), world.body(2).unwrap(), allow,
+                world.query_context(),
+                world.body(1).unwrap(),
+                world.body(2).unwrap(),
+                allow,
                 || Some(Closest { distance, ..near }),
             );
             (result.is_some(), lifecycle.is_exact(0))
@@ -1684,32 +1939,51 @@ mod tests {
 
     #[test]
     fn retained_and_revived_mindists_stay_exact_until_bulk_psi() {
-        let mesh = Arc::new(CollisionMesh::new(
-            &[[-1., 0.7, -1.], [1., 0.7, -1.], [0., 0.7, 1.]],
-            &[[0, 1, 2]],
-        ).unwrap());
+        let mesh = Arc::new(
+            CollisionMesh::new(
+                &[[-1., 0.7, -1.], [1., 0.7, -1.], [0., 0.7, 1.]],
+                &[[0, 1, 2]],
+            )
+            .unwrap(),
+        );
         let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
         for (id, shape, fixed) in [
             (1, Shape::Sphere(0.5), false),
             (2, Shape::TriangleMesh(mesh.clone()), true),
         ] {
-            world.insert(BodyDefinition {
-                id,
-                body: BodyParameters::default(),
-                shape,
-                material: Material { friction: 0.5, elasticity: 0. },
-                fixed,
-                frozen: false,
-                collision_enabled: true,
-                group: String::new(),
-            }).unwrap();
+            world
+                .insert(BodyDefinition {
+                    id,
+                    body: BodyParameters::default(),
+                    shape,
+                    material: Material {
+                        friction: 0.5,
+                        elasticity: 0.,
+                    },
+                    fixed,
+                    frozen: false,
+                    collision_enabled: true,
+                    group: String::new(),
+                })
+                .unwrap();
         }
         let (a, b) = (world.body(1).unwrap(), world.body(2).unwrap());
         let feature = mesh.triangles()[0].feature;
         let mut lifecycle = Lifecycle::reviving();
         let mut query = |now, bulk_psi, only| {
-            lifecycle.update_with(now, 0.02, 0.01, bulk_psi, a, b, &mesh, only, None, None,
-                |_, _| QueryUpdate::Closest(0.2, Some([0., -1., 0.]), ()))
+            lifecycle.update_with(
+                now,
+                0.02,
+                0.01,
+                bulk_psi,
+                a,
+                b,
+                &mesh,
+                only,
+                None,
+                None,
+                |_, _| QueryUpdate::Closest(0.2, Some([0., -1., 0.]), ()),
+            )
         };
         assert_eq!(query(0.005, false, None).len(), 1);
         assert_eq!(query(0.010, false, None).len(), 1);
@@ -1719,7 +1993,16 @@ mod tests {
 
         let mut queued = Lifecycle::reviving();
         let rows = queued.update_with(
-            0.020, 0.02, 0.02, true, a, b, &mesh, None, None, None,
+            0.020,
+            0.02,
+            0.02,
+            true,
+            a,
+            b,
+            &mesh,
+            None,
+            None,
+            None,
             |_, _| QueryUpdate::Closest(0.2, Some([0., -1., 0.]), ()),
         );
         assert!(rows.is_empty());
@@ -1727,8 +2010,19 @@ mod tests {
 
         let mut retained = Lifecycle::default();
         let mut query = |now, distance, bulk_psi, only| {
-            let rows = retained.update_with(now, 0.02, 0.01, bulk_psi, a, b, &mesh, only, None, None,
-                |_, _| QueryUpdate::Closest(distance, Some([0., -1., 0.]), ()));
+            let rows = retained.update_with(
+                now,
+                0.02,
+                0.01,
+                bulk_psi,
+                a,
+                b,
+                &mesh,
+                only,
+                None,
+                None,
+                |_, _| QueryUpdate::Closest(distance, Some([0., -1., 0.]), ()),
+            );
             (rows.len(), retained.is_exact(feature))
         };
         assert_eq!(query(0., 0.005, true, None), (1, true));
@@ -1756,5 +2050,26 @@ mod tests {
         assert_eq!(clock.gradient.to_bits(), 17.03168487548828_f32.to_bits());
         assert_eq!(clock.progress.to_bits(), 37.1148796081543_f32.to_bits());
         assert_eq!(clock.next.to_bits(), 37.28694534301758_f32.to_bits());
+    }
+
+    #[test]
+    fn synchronize_handles_swapped_clocks_without_panicking() {
+        let mut clock_a = HullClock::default();
+        for _ in 0..5 {
+            Arc::make_mut(clock_a.resets.get_or_insert_with(Arc::default)).push((-1.0, -1.0));
+        }
+        let mut clock_b = HullClock::default();
+        for _ in 0..2 {
+            Arc::make_mut(clock_b.resets.get_or_insert_with(Arc::default)).push((-0.5, -0.5));
+        }
+        let mut lifecycle = Lifecycle::<()>::default();
+        lifecycle.synchronize([clock_a.clone(), clock_b.clone()]);
+        lifecycle.parent = Some([10.0, 10.0]);
+        // Swapping sides (5 resets -> 2 resets on side 0) must reset cached
+        // hull keys rather than panicking with an out-of-bounds slice.
+        lifecycle.synchronize([clock_b, clock_a]);
+        assert!(lifecycle.parent.is_none());
+        assert_eq!(lifecycle.clocks[0].resets().len(), 2);
+        assert_eq!(lifecycle.clocks[1].resets().len(), 5);
     }
 }

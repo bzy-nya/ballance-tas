@@ -1,5 +1,7 @@
 //! Restorable Rust solver state. Collision geometry remains shared.
-use super::{Body, EventQueue, FastMap, PhysicsWorld, Result, math::Aabb, motion::MotionCacheSnapshot};
+use super::{
+    Body, EventQueue, FastMap, PhysicsWorld, Result, math::Aabb, motion::MotionCacheSnapshot,
+};
 use crate::Error;
 use std::collections::BTreeMap;
 use std::sync::{
@@ -7,12 +9,40 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+/// Immutable, `Arc`-shareable snapshot of a single physics body plus its lock-free pose caches.
+pub(super) struct BodySnapshot {
+    body: Body,
+    cache: MotionCacheSnapshot,
+}
+
+impl BodySnapshot {
+    fn from_body(body: &Body, cache: MotionCacheSnapshot) -> Self {
+        Self {
+            body: body.clone(),
+            cache,
+        }
+    }
+
+    fn matches(&self, live: &Body, live_cache: &MotionCacheSnapshot) -> bool {
+        same_unchanged_body(&self.body, live) && self.cache.same_bits(live_cache)
+    }
+
+    fn clone_body(&self, pose_time_code: &Arc<AtomicU64>) -> Body {
+        let mut cloned = self.body.clone();
+        cloned
+            .motion
+            .restore_from(&self.body.motion, pose_time_code, Some(self.cache));
+        cloned
+    }
+}
+
 /// An independent in-memory checkpoint of the native Rust physics solver.
 pub struct PhysicsCheckpoint {
+    /// Solver metadata and caches; `world.bodies` holds only the ID lookup index
+    /// while body records live in `bodies` for CoW sharing across checkpoints.
     world: PhysicsWorld,
-    /// Lock-free snapshot of each body's pose caches (aligned with `world.bodies.as_slice()`),
-    /// eliminating cross-thread `Mutex` contention when many workers restore the same checkpoint.
-    body_caches: Vec<MotionCacheSnapshot>,
+    /// Per-body CoW snapshots aligned with the world's sorted body table.
+    bodies: Vec<Arc<BodySnapshot>>,
 }
 
 const _: fn() = || {
@@ -22,20 +52,42 @@ const _: fn() = || {
 
 impl PhysicsCheckpoint {
     /// Resume this checkpoint as a separate world.
-    pub fn into_world(self) -> PhysicsWorld {
+    pub fn into_world(mut self) -> PhysicsWorld {
+        let pose_time_code = Arc::clone(&self.world.pose_time_code);
+        let entries = self
+            .bodies
+            .into_iter()
+            .map(|snap| match Arc::try_unwrap(snap) {
+                Ok(mut owned) => {
+                    owned.body.motion.rebind_pose_clock(&pose_time_code);
+                    owned.body
+                }
+                Err(shared) => shared.clone_body(&pose_time_code),
+            })
+            .collect();
+        self.world.bodies.set_entries(entries);
         self.world
     }
 
     /// Clone a fresh physics world from this reusable checkpoint without consuming it.
     pub fn clone_world(&self) -> Result<PhysicsWorld> {
-        self.world.copy_checkpoint_body()
+        let mut world = self.world.copy_checkpoint_shell()?;
+        let pose_time_code = Arc::clone(&world.pose_time_code);
+        let entries = self
+            .bodies
+            .iter()
+            .map(|snap| snap.clone_body(&pose_time_code))
+            .collect();
+        world.bodies.set_entries(entries);
+        *world.body_snap_cache.get_mut().unwrap() = self.bodies.clone();
+        Ok(world)
     }
 
     /// Duplicate this checkpoint.
     pub fn try_clone(&self) -> Result<Self> {
         Ok(Self {
-            world: self.world.copy_checkpoint_body()?,
-            body_caches: self.body_caches.clone(),
+            world: self.world.copy_checkpoint_shell()?,
+            bodies: self.bodies.clone(),
         })
     }
 }
@@ -49,6 +101,44 @@ fn option_aabb_bits_eq(a: &Option<Aabb>, b: &Option<Aabb>) -> bool {
         }
         _ => false,
     }
+}
+
+fn same_unchanged_body(dst: &Body, src: &Body) -> bool {
+    dst.id == src.id
+        && dst.creation_epoch == src.creation_epoch
+        && dst.fixed == src.fixed
+        && dst.sleeping == src.sleeping
+        && dst.entity_address == src.entity_address
+        && dst.query_revision == src.query_revision
+        && dst.clock_revision == src.clock_revision
+        && dst.query_quiet == src.query_quiet
+        && dst.collision_enabled == src.collision_enabled
+        && dst.position.map(f64::to_bits) == src.position.map(f64::to_bits)
+        && dst.orientation.map(f64::to_bits) == src.orientation.map(f64::to_bits)
+        && dst.velocity.map(f32::to_bits) == src.velocity.map(f32::to_bits)
+        && dst.angular_velocity.map(f32::to_bits) == src.angular_velocity.map(f32::to_bits)
+        && dst.material.friction.to_bits() == src.material.friction.to_bits()
+        && dst.material.elasticity.to_bits() == src.material.elasticity.to_bits()
+        && dst.center_offset.map(f64::to_bits) == src.center_offset.map(f64::to_bits)
+        && dst.mass.to_bits() == src.mass.to_bits()
+        && dst.inverse_mass.to_bits() == src.inverse_mass.to_bits()
+        && dst.inverse_inertia.map(f64::to_bits) == src.inverse_inertia.map(f64::to_bits)
+        && dst.surface_deviation.to_bits() == src.surface_deviation.to_bits()
+        && dst.collision_radius.to_bits() == src.collision_radius.to_bits()
+        && dst.damping[0].0.to_bits() == src.damping[0].0.to_bits()
+        && dst.damping[0].1.map(f32::to_bits) == src.damping[0].1.map(f32::to_bits)
+        && dst.damping[1].0.to_bits() == src.damping[1].0.to_bits()
+        && dst.damping[1].1.map(f32::to_bits) == src.damping[1].1.map(f32::to_bits)
+        && dst.forces.is_empty()
+        && src.forces.is_empty()
+        && dst.rebuilt_force_count == src.rebuilt_force_count
+        && dst.rebuild_force_order == src.rebuild_force_order
+        && dst.driver_pose.is_none()
+        && src.driver_pose.is_none()
+        && dst.query_stamp == src.query_stamp
+        && option_aabb_bits_eq(&dst.fixed_contact_bounds, &src.fixed_contact_bounds)
+        && dst.movement.same_bits(&src.movement)
+        && dst.motion.same_bits(&src.motion)
 }
 
 fn same_unchanged_fixed_body(dst: &Body, src: &Body) -> bool {
@@ -121,19 +211,6 @@ fn restore_body_in_place(
     }
 }
 
-fn restore_once_lock<T: Clone>(dst: &mut OnceLock<T>, src: &OnceLock<T>) {
-    match (dst.get_mut(), src.get()) {
-        (Some(d), Some(s)) => d.clone_from(s),
-        (None, Some(s)) => {
-            let _ = dst.set(s.clone());
-        }
-        (Some(_), None) => {
-            dst.take();
-        }
-        (None, None) => {}
-    }
-}
-
 fn restore_once_lock_arc<T: ?Sized>(dst: &mut OnceLock<Arc<T>>, src: &OnceLock<Arc<T>>) {
     match (dst.get_mut(), src.get()) {
         (Some(d), Some(s)) => {
@@ -167,10 +244,7 @@ fn restore_fast_map<K: Eq + std::hash::Hash + Clone, V: Clone>(
 }
 
 #[inline]
-fn restore_btree_map<K: Ord + Clone, V: Clone>(
-    dst: &mut BTreeMap<K, V>,
-    src: &BTreeMap<K, V>,
-) {
+fn restore_btree_map<K: Ord + Clone, V: Clone>(dst: &mut BTreeMap<K, V>, src: &BTreeMap<K, V>) {
     if dst.is_empty() && src.is_empty() {
         return;
     }
@@ -207,14 +281,35 @@ fn restore_vec<T: Clone>(dst: &mut Vec<T>, src: &Vec<T>) {
 impl PhysicsWorld {
     /// Capture the solver at the boundary between physics frames.
     pub fn checkpoint(&self) -> Result<PhysicsCheckpoint> {
-        let world = self.copy_checkpoint_body()?;
-        let body_caches = world
-            .bodies
-            .as_slice()
-            .iter()
-            .map(|b| b.motion.snapshot_caches())
-            .collect();
-        Ok(PhysicsCheckpoint { world, body_caches })
+        let world = self.copy_checkpoint_shell()?;
+        let live = self.bodies.as_slice();
+        let mut cache = self.body_snap_cache.lock().unwrap();
+        let mut bodies = Vec::with_capacity(live.len());
+        let same_layout = cache.len() == live.len()
+            && cache
+                .iter()
+                .zip(live)
+                .all(|(snap, body)| snap.body.id == body.id);
+        if same_layout {
+            for (slot, body) in cache.iter_mut().zip(live) {
+                let motion_cache = body.motion.snapshot_caches();
+                if slot.matches(body, &motion_cache) {
+                    bodies.push(Arc::clone(slot));
+                } else {
+                    let fresh = Arc::new(BodySnapshot::from_body(body, motion_cache));
+                    *slot = Arc::clone(&fresh);
+                    bodies.push(fresh);
+                }
+            }
+        } else {
+            for body in live {
+                let motion_cache = body.motion.snapshot_caches();
+                bodies.push(Arc::new(BodySnapshot::from_body(body, motion_cache)));
+            }
+            *cache = bodies.clone();
+        }
+        drop(cache);
+        Ok(PhysicsCheckpoint { world, bodies })
     }
 
     /// Replace the current Rust solver state in place and retain the checkpoint for reuse.
@@ -225,51 +320,61 @@ impl PhysicsWorld {
             ));
         }
         let src = &checkpoint.world;
-        self.pose_time_code
-            .store(src.pose_time_code.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.pose_time_code.store(
+            src.pose_time_code.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
         if !Arc::ptr_eq(&self.inertia_cache, &src.inertia_cache) {
             self.inertia_cache = src.inertia_cache.clone();
         }
         self.driver_commands.clear();
-        if self.bodies.as_slice().len() == src.bodies.as_slice().len()
+        if self.bodies.as_slice().len() == checkpoint.bodies.len()
             && self
                 .bodies
                 .as_slice()
                 .iter()
-                .zip(src.bodies.as_slice())
-                .all(|(d, s)| d.id == s.id)
+                .zip(&checkpoint.bodies)
+                .all(|(d, s)| d.id == s.body.id)
         {
-            for ((dst_body, src_body), &cached) in self
+            for (dst_body, src_snap) in self
                 .bodies
                 .as_mut_slice()
                 .iter_mut()
-                .zip(src.bodies.as_slice())
-                .zip(checkpoint.body_caches.iter())
+                .zip(&checkpoint.bodies)
             {
-                restore_body_in_place(dst_body, src_body, &self.pose_time_code, Some(cached));
+                restore_body_in_place(
+                    dst_body,
+                    &src_snap.body,
+                    &self.pose_time_code,
+                    Some(src_snap.cache),
+                );
             }
         } else {
             self.bodies.retain(|id, _| src.bodies.contains_key(id));
-            for (idx, src_body) in src.bodies.as_slice().iter().enumerate() {
-                let id = src_body.id;
-                let cached = checkpoint.body_caches.get(idx).copied();
+            for src_snap in &checkpoint.bodies {
+                let id = src_snap.body.id;
                 if let Some(dst_body) = self.bodies.get_mut(&id) {
-                    restore_body_in_place(dst_body, src_body, &self.pose_time_code, cached);
+                    restore_body_in_place(
+                        dst_body,
+                        &src_snap.body,
+                        &self.pose_time_code,
+                        Some(src_snap.cache),
+                    );
                 } else {
-                    let mut cloned = src_body.clone();
-                    cloned.motion.rebind_pose_clock(&self.pose_time_code);
-                    self.bodies.insert(id, cloned);
+                    self.bodies
+                        .insert(id, src_snap.clone_body(&self.pose_time_code));
                 }
             }
         }
+        *self.body_snap_cache.get_mut().unwrap() = checkpoint.bodies.clone();
         self.contacts.clone_from(&src.contacts);
-        restore_once_lock(&mut self.contact_partners, &src.contact_partners);
+        self.contact_partners.take();
         restore_vec(&mut self.contact_rows, &src.contact_rows);
         restore_vec(&mut self.contact_pairs, &src.contact_pairs);
         restore_vec(&mut self.contact_members, &src.contact_members);
         restore_fast_map(&mut self.friction_easing, &src.friction_easing);
-        restore_once_lock(&mut self.unit_components, &src.unit_components);
-        restore_once_lock(&mut self.friction_systems, &src.friction_systems);
+        self.unit_components.take();
+        self.friction_systems.take();
         self.core_vectors.clone_from(&src.core_vectors);
         restore_vec(&mut self.friction_order, &src.friction_order);
         self.friction_order_dirty = true;
@@ -311,52 +416,59 @@ impl PhysicsWorld {
         self.checks = src.checks;
         self.next_body_serial = src.next_body_serial;
         restore_vec(&mut self.pending_revivals, &src.pending_revivals);
-        restore_fast_map(&mut self.bounds_cache, &src.bounds_cache);
+        // `bounds_cache` self-validates each entry against `bounds_pose(body)`.
+        // Keep warm entries for existing bodies and prune only if body membership changed.
+        if self.bounds_cache.len() > self.bodies.as_slice().len() {
+            self.bounds_cache
+                .retain(|id, _| self.bodies.contains_key(id));
+        }
         restore_once_lock_arc(&mut self.collider_bounds, &src.collider_bounds);
-        if self.movable_ids != src.movable_ids {
-            self.movable_ids.clone_from(&src.movable_ids);
+        if !Arc::ptr_eq(&self.movable_ids, &src.movable_ids) {
+            self.movable_ids = Arc::clone(&src.movable_ids);
         }
         self.fixed_states_valid = src.fixed_states_valid;
         self.fixed_query_stamps_dirty = src.fixed_query_stamps_dirty;
-        restore_fast_map(&mut self.sphere_queries, &src.sphere_queries);
-        restore_fast_map(&mut self.caches.sphere_compounds, &src.caches.sphere_compounds);
-        restore_fast_map(&mut self.caches.convex_compounds, &src.caches.convex_compounds);
-        self.caches.convex_walks.clone_from(&src.caches.convex_walks);
+        self.sphere_queries.restore_from(&src.sphere_queries);
+        self.caches
+            .sphere_compounds
+            .restore_from(&src.caches.sphere_compounds);
+        self.caches
+            .convex_compounds
+            .restore_from(&src.caches.convex_compounds);
+        self.caches.convex_walks.clear();
         self.broadphase.restore_from(&src.broadphase);
         self.proximity_serial = src.proximity_serial;
         self.caches.poly_queue.restore_from(&src.caches.poly_queue);
         restore_btree_map(&mut self.caches.invalid_convex, &src.caches.invalid_convex);
         restore_vec(&mut self.failed_convex_events, &src.failed_convex_events);
-        self.caches.poly_features.restore_from(&src.caches.poly_features);
+        self.caches
+            .poly_features
+            .restore_from(&src.caches.poly_features);
         self.caches.poly_serial = src.caches.poly_serial;
         Ok(())
     }
 
-    fn copy_checkpoint_body(&self) -> Result<Self> {
+    fn copy_checkpoint_shell(&self) -> Result<Self> {
         if self.driver.is_some() {
             return Err(Error(
                 "external physics drivers do not support checkpoints".into(),
             ));
         }
         let pose_time_code = Arc::new(AtomicU64::new(self.pose_time_code.load(Ordering::Relaxed)));
-        let mut bodies = self.bodies.clone();
-        for body in bodies.values_mut() {
-            body.motion.rebind_pose_clock(&pose_time_code);
-        }
         Ok(Self {
             pose_time_code,
             inertia_cache: self.inertia_cache.clone(),
             driver: None,
             driver_commands: Vec::new(),
-            bodies,
+            bodies: self.bodies.clone_index_only(),
             contacts: self.contacts.clone(),
-            contact_partners: self.contact_partners.clone(),
+            contact_partners: OnceLock::new(),
             contact_rows: self.contact_rows.clone(),
             contact_pairs: self.contact_pairs.clone(),
             contact_members: self.contact_members.clone(),
             friction_easing: self.friction_easing.clone(),
-            unit_components: self.unit_components.clone(),
-            friction_systems: self.friction_systems.clone(),
+            unit_components: OnceLock::new(),
+            friction_systems: OnceLock::new(),
             core_vectors: self.core_vectors.clone(),
             friction_order: self.friction_order.clone(),
             friction_order_index: FastMap::default(),
@@ -393,16 +505,25 @@ impl PhysicsWorld {
             checks: self.checks,
             next_body_serial: self.next_body_serial,
             pending_revivals: self.pending_revivals.clone(),
-            bounds_cache: self.bounds_cache.clone(),
+            bounds_cache: FastMap::default(),
             collider_bounds: self.collider_bounds.clone(),
-            movable_ids: self.movable_ids.clone(),
+            movable_ids: Arc::clone(&self.movable_ids),
             fixed_states_valid: self.fixed_states_valid,
             fixed_query_stamps_dirty: self.fixed_query_stamps_dirty,
             sphere_queries: self.sphere_queries.clone(),
             broadphase: self.broadphase.clone(),
             proximity_serial: self.proximity_serial,
             failed_convex_events: self.failed_convex_events.clone(),
-            caches: self.caches.clone(),
+            caches: super::QueryCaches {
+                sphere_compounds: self.caches.sphere_compounds.clone(),
+                convex_compounds: self.caches.convex_compounds.clone(),
+                convex_walks: super::polyhedron::ConvexWalks::default(),
+                poly_queue: self.caches.poly_queue.clone(),
+                invalid_convex: self.caches.invalid_convex.clone(),
+                poly_features: self.caches.poly_features.clone(),
+                poly_serial: self.caches.poly_serial,
+            },
+            body_snap_cache: std::sync::Mutex::new(Vec::new()),
         })
     }
 }

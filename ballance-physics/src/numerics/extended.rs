@@ -27,7 +27,7 @@ impl Extended {
         Self(bits)
     }
 
-    pub(super) const fn to_bits(self) -> u128 {
+    pub(crate) const fn to_bits(self) -> u128 {
         self.0
     }
 
@@ -223,7 +223,8 @@ impl Div for Extended {
             let (quotient, remainder) = divide_significands(numerator, rhs_significand);
             let divisor = u128::from(rhs_significand);
             let twice_remainder = u128::from(remainder) << 1;
-            let round_up = twice_remainder > divisor || twice_remainder == divisor && quotient & 1 != 0;
+            let round_up =
+                twice_remainder > divisor || twice_remainder == divisor && quotient & 1 != 0;
             pack_wide(sign, exponent, u128::from(quotient) + u128::from(round_up))
         }
     }
@@ -453,11 +454,19 @@ fn subtract_doubles(a: f64, b: f64, spill: bool) -> Extended {
     if !spill && gap <= 10 << 52 && low >= 1 << 52 && high < f64::INFINITY.to_bits() {
         let sign_a = a_bits >> 63;
         let sign_b = (b_bits >> 63) ^ 1;
-        let sign = if a_magnitude >= b_magnitude { sign_a } else { sign_b };
+        let sign = if a_magnitude >= b_magnitude {
+            sign_a
+        } else {
+            sign_b
+        };
         return exact_double_difference(high, low, sign, sign_a == sign_b);
     }
     let difference = sub(load(a), load(b));
-    if spill { spill_double(difference) } else { difference }
+    if spill {
+        spill_double(difference)
+    } else {
+        difference
+    }
 }
 
 #[inline(never)]
@@ -469,7 +478,11 @@ fn exact_double_difference(high: u64, low: u64, sign: u64, add_magnitudes: bool)
     let lower = (low & (HIDDEN - 1)) | HIDDEN;
     // 53 bits plus at most ten alignment bits and one carry. The
     // original FSUB has an exact PC64 result in this range.
-    let magnitude = if add_magnitudes { upper + lower } else { upper - lower };
+    let magnitude = if add_magnitudes {
+        upper + lower
+    } else {
+        upper - lower
+    };
     let leading = magnitude.leading_zeros();
     let exponent = low_exponent + DOUBLE_BIAS_OFFSET + 11 - leading as i32;
     Extended::from_bits(
@@ -572,9 +585,21 @@ fn add_wide_bits(left: u128, signed_right: u128, subtract: bool) -> Extended {
     let right_exp = (right_head & 0x7fff) as i32;
     let exponent_delta = left_exp - right_exp;
     let (head, high_sig, low_sig, mut exponent, gap) = if exponent_delta >= 0 {
-        (left_head, left as u64, signed_right as u64, left_exp, exponent_delta as u32)
+        (
+            left_head,
+            left as u64,
+            signed_right as u64,
+            left_exp,
+            exponent_delta as u32,
+        )
     } else {
-        (right_head, signed_right as u64, left as u64, right_exp, (-exponent_delta) as u32)
+        (
+            right_head,
+            signed_right as u64,
+            left as u64,
+            right_exp,
+            (-exponent_delta) as u32,
+        )
     };
     // Fast inline zero path: adding/subtracting ±0.0 with a finite value is
     // very common in physics vectors and should not hit the cold fallback.
@@ -588,7 +613,16 @@ fn add_wide_bits(left: u128, signed_right: u128, subtract: bool) -> Extended {
     }
     // Fast check: neither operand is zero/denormal/inf/NaN and exponent in [65, 0x7ffe).
     if gap >= exponent as u32 || ((exponent - 65) as u32) >= (0x7ffe - 65) {
-        return add_wide_special(left, signed_right, subtract, head, high_sig, low_sig, exponent, gap);
+        return add_wide_special(
+            left,
+            signed_right,
+            subtract,
+            head,
+            high_sig,
+            low_sig,
+            exponent,
+            gap,
+        );
     }
     let same_sign = (left_head ^ right_head) & 0x8000 == 0;
     if gap >= 64 {
@@ -605,7 +639,8 @@ fn add_wide_bits(left: u128, signed_right: u128, subtract: bool) -> Extended {
             let kept = (sum >> 1) | half;
             let (rounded, carry) = kept.overflowing_add(sum & kept & 1);
             return Extended::from_bits(
-                sign | (((exponent + 1 + i32::from(carry)) as u128) << 64) | u128::from(rounded | half),
+                sign | (((exponent + 1 + i32::from(carry)) as u128) << 64)
+                    | u128::from(rounded | half),
             );
         }
         let difference = high_sig.abs_diff(low_sig);
@@ -613,9 +648,15 @@ fn add_wide_bits(left: u128, signed_right: u128, subtract: bool) -> Extended {
             return Extended::ZERO;
         }
         let shift = difference.leading_zeros();
-        let out_sign = if high_sig < low_sig { sign ^ WIDE_SIGN } else { sign };
+        let out_sign = if high_sig < low_sig {
+            sign ^ WIDE_SIGN
+        } else {
+            sign
+        };
         return Extended::from_bits(
-            out_sign | (((exponent - shift as i32) as u128) << 64) | u128::from(difference << shift),
+            out_sign
+                | (((exponent - shift as i32) as u128) << 64)
+                | u128::from(difference << shift),
         );
     }
 
@@ -633,7 +674,8 @@ fn add_wide_bits(left: u128, signed_right: u128, subtract: bool) -> Extended {
         };
         let (rounded, round_carry) = kept.overflowing_add(u64::from(round_up));
         return Extended::from_bits(
-            sign | (((exponent + i32::from(round_carry)) as u128) << 64) | u128::from(rounded | half),
+            sign | (((exponent + i32::from(round_carry)) as u128) << 64)
+                | u128::from(rounded | half),
         );
     }
     let difference = high_sig - aligned;
@@ -826,16 +868,25 @@ mod tests {
         for exponent in WIDE_BIAS - 3..=WIDE_BIAS {
             let mut word = 0x63fe_7646_8ccb_0253_u64;
             for fraction in (0..8).chain((u64::MAX >> 1) - 7..=u64::MAX >> 1) {
-                check(Extended::from_bits((exponent as u128) << 64 | u128::from((1 << 63) | fraction)));
+                check(Extended::from_bits(
+                    (exponent as u128) << 64 | u128::from((1 << 63) | fraction),
+                ));
             }
             for _ in 0..10_000 {
                 word ^= word << 13;
                 word ^= word >> 7;
                 word ^= word << 17;
-                check(Extended::from_bits((exponent as u128) << 64 | u128::from((1 << 63) | word)));
+                check(Extended::from_bits(
+                    (exponent as u128) << 64 | u128::from((1 << 63) | word),
+                ));
             }
         }
-        for product in [-Extended::ZERO, Extended::NAN, load(-0.5), load(f64::INFINITY)] {
+        for product in [
+            -Extended::ZERO,
+            Extended::NAN,
+            load(-0.5),
+            load(f64::INFINITY),
+        ] {
             check(product);
         }
     }
@@ -843,12 +894,22 @@ mod tests {
     #[test]
     fn single_spill_keeps_the_widened_store_bits() {
         let check = |value: Extended| {
-            assert_eq!(spill_single(value).to_bits(), load_single(store_single(value)).to_bits());
+            assert_eq!(
+                spill_single(value).to_bits(),
+                load_single(store_single(value)).to_bits()
+            );
         };
-        for value in [Extended::ZERO, -Extended::ZERO, Extended::NAN, -Extended::NAN] {
+        for value in [
+            Extended::ZERO,
+            -Extended::ZERO,
+            Extended::NAN,
+            -Extended::NAN,
+        ] {
             check(value);
         }
-        for exponent in [1, 16255, 16256, 16257, 16383, 16509, 16510, 16511, 0x7ffe, 0x7fff] {
+        for exponent in [
+            1, 16255, 16256, 16257, 16383, 16509, 16510, 16511, 0x7ffe, 0x7fff,
+        ] {
             for significand in [
                 1 << 63,
                 (1 << 63) | ((1 << 39) - 1),
@@ -858,7 +919,9 @@ mod tests {
                 u64::MAX,
             ] {
                 for sign in [0, WIDE_SIGN] {
-                    check(Extended::from_bits(sign | (exponent << 64) | u128::from(significand)));
+                    check(Extended::from_bits(
+                        sign | (exponent << 64) | u128::from(significand),
+                    ));
                 }
             }
         }
@@ -869,22 +932,35 @@ mod tests {
             word ^= word << 17;
             let exponent = 16250 + i % 270;
             let sign = if i % 2 == 0 { 0 } else { WIDE_SIGN };
-            check(Extended::from_bits(sign | (exponent << 64) | u128::from(word | (1 << 63))));
+            check(Extended::from_bits(
+                sign | (exponent << 64) | u128::from(word | (1 << 63)),
+            ));
         }
     }
 
     #[test]
     fn double_spill_keeps_the_widened_store_bits() {
         let check = |value: Extended| {
-            assert_eq!(spill_double(value).to_bits(), load(store_double(value)).to_bits());
+            assert_eq!(
+                spill_double(value).to_bits(),
+                load(store_double(value)).to_bits()
+            );
         };
         check(Extended::ZERO);
         check(-Extended::ZERO);
         check(Extended::NAN);
         for exponent in [1, 15360, 15361, 16383, 17405, 17406, 17407, 0x7ffe, 0x7fff] {
-            for significand in [1 << 63, (1 << 63) | 0x400, (1 << 63) | 0xc00, u64::MAX - 0x3ff, u64::MAX] {
+            for significand in [
+                1 << 63,
+                (1 << 63) | 0x400,
+                (1 << 63) | 0xc00,
+                u64::MAX - 0x3ff,
+                u64::MAX,
+            ] {
                 for sign in [0, WIDE_SIGN] {
-                    check(Extended::from_bits(sign | (exponent << 64) | u128::from(significand)));
+                    check(Extended::from_bits(
+                        sign | (exponent << 64) | u128::from(significand),
+                    ));
                 }
             }
         }
@@ -895,7 +971,9 @@ mod tests {
             random ^= random << 17;
             let exponent = 15360 + index % 2049;
             let sign = if index % 2 == 0 { 0 } else { WIDE_SIGN };
-            check(Extended::from_bits(sign | (exponent << 64) | u128::from(random | (1 << 63))));
+            check(Extended::from_bits(
+                sign | (exponent << 64) | u128::from(random | (1 << 63)),
+            ));
         }
     }
 
@@ -971,11 +1049,24 @@ mod tests {
     #[test]
     fn exact_double_subtraction_preserves_the_extended_result() {
         let values = [
-            0., -0., 1., -1., 2.0_f64.powi(-54), 2.,
-            2.0_f64.powi(-10), -2.0_f64.powi(-10), -2.0_f64.powi(-11),
+            0.,
+            -0.,
+            1.,
+            -1.,
+            2.0_f64.powi(-54),
+            2.,
+            2.0_f64.powi(-10),
+            -2.0_f64.powi(-10),
+            -2.0_f64.powi(-11),
             f64::from_bits(2.0_f64.powi(-10).to_bits() - 1),
-            f64::from_bits(1), f64::MIN_POSITIVE, f64::from_bits(f64::MIN_POSITIVE.to_bits() + 3),
-            f64::MAX, -f64::MAX, f64::INFINITY, f64::NEG_INFINITY, f64::NAN,
+            f64::from_bits(1),
+            f64::MIN_POSITIVE,
+            f64::from_bits(f64::MIN_POSITIVE.to_bits() + 3),
+            f64::MAX,
+            -f64::MAX,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
         ];
         for a in values {
             for b in values {

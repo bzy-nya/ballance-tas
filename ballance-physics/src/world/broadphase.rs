@@ -1,8 +1,11 @@
 //! Persistent object spheres used by the long-range collision delegator.
 use super::{Body, BodyMap, FastMap, math::*, mindist::HullClock};
-use crate::numerics::{add as wide_add, mul, sub as wide_sub, load, store_double, store_single};
+use crate::numerics::{add as wide_add, load, mul, store_double, store_single, sub as wide_sub};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 struct Proxy {
     clock: HullClock,
@@ -26,10 +29,10 @@ struct ProxyStamp {
 #[derive(Default)]
 pub(super) struct Broadphase {
     proxies: FastMap<u32, Proxy>,
-    pairs: BTreeMap<(u32, u32), Pair>,
-    neighbors: BTreeMap<u32, BTreeSet<u32>>,
-    spheres: BTreeSet<u32>,
-    active_pairs: Vec<(u32, u32)>,
+    pairs: Arc<BTreeMap<(u32, u32), Pair>>,
+    neighbors: Arc<BTreeMap<u32, BTreeSet<u32>>>,
+    spheres: Arc<BTreeSet<u32>>,
+    active_pairs: Arc<Vec<(u32, u32)>>,
     active_pairs_gen: u64,
     pairs_changed: bool,
     hull_events: AtomicBool,
@@ -108,28 +111,17 @@ impl Broadphase {
         if same_len && matched != source.proxies.len() {
             self.proxies.retain(|id, _| source.proxies.contains_key(id));
         }
-        if !self.pairs.is_empty() || !source.pairs.is_empty() {
-            self.pairs.clone_from(&source.pairs);
+        if !Arc::ptr_eq(&self.pairs, &source.pairs) {
+            self.pairs = Arc::clone(&source.pairs);
         }
-        if !self.neighbors.is_empty() || !source.neighbors.is_empty() {
-            self.neighbors.retain(|id, _| source.neighbors.contains_key(id));
-            for (&id, src_set) in &source.neighbors {
-                if let Some(dst_set) = self.neighbors.get_mut(&id) {
-                    if dst_set != src_set {
-                        dst_set.clone_from(src_set);
-                    }
-                } else {
-                    self.neighbors.insert(id, src_set.clone());
-                }
-            }
+        if !Arc::ptr_eq(&self.neighbors, &source.neighbors) {
+            self.neighbors = Arc::clone(&source.neighbors);
         }
-        if (!self.spheres.is_empty() || !source.spheres.is_empty())
-            && self.spheres != source.spheres
-        {
-            self.spheres.clone_from(&source.spheres);
+        if !Arc::ptr_eq(&self.spheres, &source.spheres) {
+            self.spheres = Arc::clone(&source.spheres);
         }
-        if self.active_pairs != source.active_pairs {
-            self.active_pairs.clone_from(&source.active_pairs);
+        if !Arc::ptr_eq(&self.active_pairs, &source.active_pairs) {
+            self.active_pairs = Arc::clone(&source.active_pairs);
         }
         self.active_pairs_gen = source.active_pairs_gen;
         self.pairs_changed = source.pairs_changed;
@@ -187,9 +179,13 @@ impl Broadphase {
     }
     pub fn remove(&mut self, id: u32) {
         self.pending_enable.remove(&id);
-        self.spheres.remove(&id);
+        if self.spheres.contains(&id) {
+            Arc::make_mut(&mut self.spheres).remove(&id);
+        }
         self.proxies.remove(&id);
-        if let Some(neighbors) = self.neighbors.remove(&id) {
+        if self.neighbors.contains_key(&id)
+            && let Some(neighbors) = Arc::make_mut(&mut self.neighbors).remove(&id)
+        {
             for other in neighbors {
                 self.drop_neighbor(id, other);
             }
@@ -198,13 +194,14 @@ impl Broadphase {
     }
     fn drop_neighbor(&mut self, id: u32, other: u32) {
         let key = pair(id, other);
-        self.pairs.remove(&key);
+        Arc::make_mut(&mut self.pairs).remove(&key);
         self.pairs_changed = true;
         self.removed_overlaps.push(key);
-        let peers = self.neighbors.get_mut(&other).unwrap();
+        let neighbors = Arc::make_mut(&mut self.neighbors);
+        let peers = neighbors.get_mut(&other).unwrap();
         peers.remove(&id);
         if peers.is_empty() {
-            self.neighbors.remove(&other);
+            neighbors.remove(&other);
         }
     }
     pub fn take_removed_overlaps(&mut self) -> Vec<(u32, u32)> {
@@ -218,7 +215,14 @@ impl Broadphase {
     pub fn queue_enable(&mut self, id: u32) {
         self.pending_enable.insert(id);
     }
-    fn recheck(&mut self, id: u32, bodies: &BodyMap, psi: f64, speed: f64, revived_at: Option<f64>) {
+    fn recheck(
+        &mut self,
+        id: u32,
+        bodies: &BodyMap,
+        psi: f64,
+        speed: f64,
+        revived_at: Option<f64>,
+    ) {
         let body = &bodies[&id];
         let proxy = self.proxies.get_mut(&id).unwrap();
         let distance = range(body, psi, speed);
@@ -227,7 +231,10 @@ impl Broadphase {
         // core+0xb8 can still belong to the preceding PSI.
         proxy.center = body.motion.core_position.map(|v| f64::from(v as f32));
         proxy.radius = store_single(wide_add(load(distance), load(body.radius())));
-        proxy.key = store_single(wide_add(load(f64::from(proxy.clock.progress())), load(distance)));
+        proxy.key = store_single(wide_add(
+            load(f64::from(proxy.clock.progress())),
+            load(distance),
+        ));
         let center = proxy.center;
         let radius = proxy.radius;
         let moving = !body.fixed && !proxy.sleeping;
@@ -245,29 +252,42 @@ impl Broadphase {
                 continue;
             }
             let d = delta.map(load);
-            let square =
-                wide_add(wide_add(mul(d[0], d[0]), mul(d[1], d[1])), mul(d[2], d[2]));
+            let square = wide_add(wide_add(mul(d[0], d[0]), mul(d[1], d[1])), mul(d[2], d[2]));
             let r = wide_add(load(f64::from(radius)), load(f64::from(p.radius)));
             if square <= mul(r, r) {
                 overlaps.insert(other);
             }
         }
-        let previous = self.neighbors.remove(&id).unwrap_or_default();
-        for &other in previous.difference(&overlaps) {
-            self.drop_neighbor(id, other);
-        }
-        for &other in overlaps.difference(&previous) {
-            // The delegator initializes the new mindist with the owner of
-            // this overlap query as synapse zero. Both objects keep that order.
-            self.pairs_changed = true;
-            self.pairs.insert(pair(id, other), Pair {
-                owner: id,
-                revived_at: revived_at.filter(|_| bodies[&other].fixed),
-            });
-            self.neighbors.entry(other).or_default().insert(id);
-        }
-        if !overlaps.is_empty() {
-            self.neighbors.insert(id, overlaps);
+        // Fast path: if the neighbor set for `id` is unchanged, avoid cloning `Arc<neighbors>`.
+        let unchanged = match self.neighbors.get(&id) {
+            Some(prev) => *prev == overlaps,
+            None => overlaps.is_empty(),
+        };
+        if !unchanged {
+            let previous = Arc::make_mut(&mut self.neighbors)
+                .remove(&id)
+                .unwrap_or_default();
+            for &other in previous.difference(&overlaps) {
+                self.drop_neighbor(id, other);
+            }
+            let pairs = Arc::make_mut(&mut self.pairs);
+            let neighbors = Arc::make_mut(&mut self.neighbors);
+            for &other in overlaps.difference(&previous) {
+                // The delegator initializes the new mindist with the owner of
+                // this overlap query as synapse zero. Both objects keep that order.
+                self.pairs_changed = true;
+                pairs.insert(
+                    pair(id, other),
+                    Pair {
+                        owner: id,
+                        revived_at: revived_at.filter(|_| bodies[&other].fixed),
+                    },
+                );
+                neighbors.entry(other).or_default().insert(id);
+            }
+            if !overlaps.is_empty() {
+                neighbors.insert(id, overlaps);
+            }
         }
     }
     pub fn prepare(&mut self, bodies: &BodyMap, now: f64, psi: f64, horizon: f64) {
@@ -278,7 +298,7 @@ impl Broadphase {
             // 0x1001774f). Keep initial scans before the queued-revival pass.
             let sleeping = b.sleeping || revivals.contains(&id);
             if matches!(b.shape, super::Shape::Sphere(_)) {
-                self.spheres.insert(id);
+                Arc::make_mut(&mut self.spheres).insert(id);
             }
             self.proxies.insert(
                 id,
@@ -334,7 +354,10 @@ impl Broadphase {
                 (0., 0.)
             } else {
                 let (center, _, surface, _) = b.collision_speeds();
-                (store_double(wide_add(load(f64::from(center)), load(f64::from(surface)))), center)
+                (
+                    store_double(wide_add(load(f64::from(center)), load(f64::from(surface)))),
+                    center,
+                )
             };
             let prev_next = p.clock.next().to_bits();
             p.clock.advance(now, horizon, speed, center_speed);
@@ -361,9 +384,12 @@ impl Broadphase {
             }
         }
         if std::mem::take(&mut self.pairs_changed) || self.active_pairs_gen == 0 {
-            self.active_pairs.clear();
-            self.active_pairs.extend(self.pairs.keys().copied().filter(|&(a, b)| {
-                [a, b].into_iter().any(|id| !bodies[&id].fixed && !bodies[&id].sleeping)
+            let active = Arc::make_mut(&mut self.active_pairs);
+            active.clear();
+            active.extend(self.pairs.keys().copied().filter(|&(a, b)| {
+                [a, b]
+                    .into_iter()
+                    .any(|id| !bodies[&id].fixed && !bodies[&id].sleeping)
             }));
             self.active_pairs_gen = self.active_pairs_gen.wrapping_add(1).max(1);
         }
@@ -396,19 +422,24 @@ mod tests {
 
         let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
         for id in [1, 2] {
-            world.insert(BodyDefinition {
-                id,
-                body: crate::BodyParameters {
-                    position: [f64::from(id) * 2., 0., 0.],
-                    ..Default::default()
-                },
-                shape: Shape::Sphere(1.),
-                material: Material { friction: 0.5, elasticity: 0. },
-                fixed: id == 1,
-                frozen: false,
-                collision_enabled: true,
-                group: String::new(),
-            }).unwrap();
+            world
+                .insert(BodyDefinition {
+                    id,
+                    body: crate::BodyParameters {
+                        position: [f64::from(id) * 2., 0., 0.],
+                        ..Default::default()
+                    },
+                    shape: Shape::Sphere(1.),
+                    material: Material {
+                        friction: 0.5,
+                        elasticity: 0.,
+                    },
+                    fixed: id == 1,
+                    frozen: false,
+                    collision_enabled: true,
+                    group: String::new(),
+                })
+                .unwrap();
         }
         world.wake(2).unwrap();
         let psi = world.psi;
@@ -431,15 +462,18 @@ mod tests {
         let first_dispatch = 107.66666987538338;
         clock.advance(first_dispatch, 1. / 66., 2.1032433, 0.5);
         let before = clock.progress();
-        broadphase.proxies.insert(1, Proxy {
-            clock,
-            hull_event: AtomicBool::new(false),
-            stamp: None,
-            sleeping: false,
-            center: [0.; 3],
-            radius: 1.,
-            key: 1.,
-        });
+        broadphase.proxies.insert(
+            1,
+            Proxy {
+                clock,
+                hull_event: AtomicBool::new(false),
+                stamp: None,
+                sleeping: false,
+                center: [0.; 3],
+                radius: 1.,
+                key: 1.,
+            },
+        );
 
         broadphase.finish(first_dispatch);
         assert_eq!(broadphase.proxies[&1].clock.progress(), before);

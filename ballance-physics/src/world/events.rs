@@ -1,0 +1,1510 @@
+//! Incremental collision event queue, query caches, and continuous sweep scheduling.
+use super::collision::CollisionMesh;
+use super::math::*;
+use super::*;
+use crate::numerics::add_single;
+use std::collections::{BTreeMap, BinaryHeap};
+
+#[derive(Clone, Copy)]
+pub(super) struct ScheduledEvent {
+    pub(super) elapsed: f64,
+    pub(super) queued: f32,
+    pub(super) updated: f64,
+    pub(super) priority: u64,
+    pub(super) key: ContactKey,
+    pub(super) collision: bool,
+    /// Unencoded leaf-local queue identity, retained when a compound shape
+    /// namespaces the public contact feature number.
+    pub(super) poly_query: Option<(polyhedron::LedgePair, u32)>,
+}
+impl ScheduledEvent {
+    pub(super) fn consider(best: &mut Option<Self>, candidate: Self) {
+        if best.is_none_or(|best| {
+            candidate.queued < best.queued
+                || (candidate.queued == best.queued
+                    && (candidate.updated > best.updated
+                        || (candidate.updated == best.updated
+                            && candidate.priority < best.priority)))
+        }) {
+            *best = Some(candidate);
+        }
+    }
+
+    pub(super) fn consider_ordered(best: &mut Option<Self>, candidate: Self) {
+        if best.is_none_or(|best| {
+            candidate.queued < best.queued
+                || (candidate.queued == best.queued
+                    && (candidate.updated > best.updated
+                        || (candidate.updated == best.updated
+                            && (candidate.priority < best.priority
+                                || (candidate.priority == best.priority
+                                    && (candidate.key.a, candidate.key.b)
+                                        < (best.key.a, best.key.b))))))
+        }) {
+            *best = Some(candidate);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct QueryContext<'a> {
+    pub(super) time_seconds: f64,
+    pub(super) last_psi_seconds: f64,
+    pub(super) psi: f64,
+    pub(super) next_psi_nominal: f64,
+    pub(super) gravity: [f32; 3],
+    pub(super) broadphase: &'a broadphase::Broadphase,
+}
+
+#[derive(Clone)]
+pub(super) struct QueryCaches {
+    pub(super) sphere_compounds: super::CowFastMap<(u32, u32), polyhedron::SphereCompound>,
+    pub(super) convex_compounds: super::CowFastMap<(u32, u32), polyhedron::ConvexCompound>,
+    pub(super) convex_walks: polyhedron::ConvexWalks,
+    pub(super) poly_queue: polyhedron::PolyQueueMap,
+    pub(super) invalid_convex: BTreeMap<polyhedron::LedgePair, u64>,
+    pub(super) poly_features: polyhedron::PolyFeatureMap,
+    pub(super) poly_serial: u64,
+}
+
+impl Default for QueryCaches {
+    fn default() -> Self {
+        Self {
+            sphere_compounds: Default::default(),
+            convex_compounds: Default::default(),
+            convex_walks: Default::default(),
+            poly_queue: Default::default(),
+            invalid_convex: BTreeMap::new(),
+            poly_features: Default::default(),
+            poly_serial: 1,
+        }
+    }
+}
+
+impl QueryCaches {
+    #[inline]
+    pub(super) fn next_serial(&mut self) -> u64 {
+        let serial = self.poly_serial;
+        self.poly_serial += 1;
+        serial
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct PairEventStamp {
+    last_psi: u64,
+    next_psi: u64,
+    revs: [u64; 2],
+    clock_revs: [u64; 2],
+    revival: Option<u64>,
+}
+
+struct CachedPairSlot {
+    aid: u32,
+    bid: u32,
+    is_compound: bool,
+    dirty: bool,
+    stamp: PairEventStamp,
+    computed_at: f64,
+    generation: u64,
+    event: Option<(f64, ScheduledEvent)>,
+}
+
+#[derive(Clone, Copy)]
+struct HeapEntry {
+    slot: usize,
+    pair: (u32, u32),
+    generation: u64,
+    abs_time: f64,
+    event: ScheduledEvent,
+}
+
+impl PartialEq for HeapEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+impl Eq for HeapEntry {}
+impl PartialOrd for HeapEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for HeapEntry {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .event
+            .queued
+            .total_cmp(&self.event.queued)
+            .then_with(|| self.event.updated.total_cmp(&other.event.updated))
+            .then_with(|| other.event.priority.cmp(&self.event.priority))
+            .then_with(|| other.pair.cmp(&self.pair))
+            .then_with(|| other.generation.cmp(&self.generation))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct EventQueue {
+    active_pairs_gen: u64,
+    last_psi_bits: u64,
+    next_psi_bits: u64,
+    any_dirty: bool,
+    cached_pairs: Vec<CachedPairSlot>,
+    window_pairs: Vec<(u32, u32)>,
+    pair_to_slot: FastMap<(u32, u32), usize>,
+    body_to_slots: FastMap<u32, Vec<usize>>,
+    dirty_slots: Vec<usize>,
+    rescues: Vec<(u32, [f32; 3])>,
+    heap: BinaryHeap<HeapEntry>,
+    next_generation: u64,
+}
+
+impl EventQueue {
+    pub(super) fn clear(&mut self) {
+        self.active_pairs_gen = 0;
+        self.last_psi_bits = 0;
+        self.next_psi_bits = 0;
+        self.any_dirty = false;
+        self.cached_pairs.clear();
+        self.window_pairs.clear();
+        self.pair_to_slot.clear();
+        self.body_to_slots.clear();
+        self.dirty_slots.clear();
+        self.rescues.clear();
+        self.heap.clear();
+    }
+
+    #[inline]
+    pub(super) fn mark_dirty(&mut self, a: u32, b: u32) {
+        let key = (a.min(b), a.max(b));
+        if let Some(&slot) = self.pair_to_slot.get(&key) {
+            let entry = &mut self.cached_pairs[slot];
+            if !entry.dirty {
+                entry.dirty = true;
+                self.dirty_slots.push(slot);
+            }
+            self.any_dirty = true;
+        }
+    }
+
+    #[inline]
+    pub(super) fn mark_body_dirty(&mut self, body_id: u32) {
+        if let Some(slots) = self.body_to_slots.get(&body_id) {
+            for &slot in slots {
+                let entry = &mut self.cached_pairs[slot];
+                if !entry.dirty {
+                    entry.dirty = true;
+                    self.dirty_slots.push(slot);
+                }
+            }
+            self.any_dirty = true;
+        }
+    }
+
+    #[inline]
+    pub(super) fn alloc_generation(&mut self) -> u64 {
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        self.next_generation
+    }
+
+    pub(super) fn compact_heap(&mut self) {
+        self.heap.clear();
+        for (slot_idx, slot) in self.cached_pairs.iter().enumerate() {
+            if let Some((abs_time, event)) = slot.event {
+                self.heap.push(HeapEntry {
+                    slot: slot_idx,
+                    pair: (slot.aid, slot.bid),
+                    generation: slot.generation,
+                    abs_time,
+                    event,
+                });
+            }
+        }
+    }
+}
+
+impl PhysicsWorld {
+    pub(super) fn query_context(&self) -> QueryContext<'_> {
+        QueryContext {
+            time_seconds: self.clock.time_seconds,
+            last_psi_seconds: self.clock.last_psi_seconds,
+            psi: self.psi,
+            next_psi_nominal: self.next_psi_nominal,
+            gravity: self.gravity,
+            broadphase: &self.broadphase,
+        }
+    }
+    /// Share the prepared inertia factors associated with the loaded resources.
+    pub(super) fn sync_event_queue(&mut self) {
+        let bp_gen = self.broadphase.active_pairs_gen();
+        let old_slots = std::mem::take(&mut self.event_queue.cached_pairs);
+        let mut new_slots = Vec::with_capacity(old_slots.len().max(16));
+        self.event_queue.window_pairs.clear();
+        self.event_queue.pair_to_slot.clear();
+        for slots in self.event_queue.body_to_slots.values_mut() {
+            slots.clear();
+        }
+        self.event_queue.dirty_slots.clear();
+
+        fn has_sphere(shape: &Shape) -> bool {
+            match shape {
+                Shape::Sphere(_) => true,
+                Shape::Compound(parts) => parts.iter().any(has_sphere),
+                _ => false,
+            }
+        }
+        let swept = |body: &Body| {
+            matches!(
+                body.shape,
+                Shape::Sphere(_) | Shape::Compound(_) | Shape::Convex(_)
+            )
+        };
+
+        let mut old_iter = old_slots.into_iter().peekable();
+        for (aid, bid) in self.broadphase.active_pairs() {
+            let a = &self.bodies[&aid];
+            let b = &self.bodies[&bid];
+            if !a.collision_enabled || !b.collision_enabled || !(swept(a) || swept(b)) {
+                continue;
+            }
+            if (a.fixed || a.sleeping) && (b.fixed || b.sleeping) {
+                continue;
+            }
+            if !a.group.is_empty() && a.group == b.group {
+                continue;
+            }
+            let is_compound =
+                matches!(a.shape, Shape::Compound(_)) || matches!(b.shape, Shape::Compound(_));
+            let is_bucket_a = if is_compound {
+                !has_sphere(&a.shape) && !has_sphere(&b.shape)
+            } else {
+                matches!(
+                    (&a.shape, &b.shape),
+                    (Shape::Sphere(_), Shape::Sphere(_))
+                        | (Shape::Convex(_), Shape::Convex(_) | Shape::TriangleMesh(_))
+                        | (Shape::TriangleMesh(_), Shape::Convex(_))
+                )
+            };
+            if !is_bucket_a {
+                self.event_queue.window_pairs.push((aid, bid));
+                continue;
+            }
+            let revival = self.broadphase.pair_revived_at(aid, bid).map(f64::to_bits);
+            while old_iter.peek().is_some_and(|s| (s.aid, s.bid) < (aid, bid)) {
+                old_iter.next();
+            }
+            let slot = if old_iter
+                .peek()
+                .is_some_and(|s| (s.aid, s.bid) == (aid, bid) && s.is_compound == is_compound)
+            {
+                let mut reused = old_iter.next().unwrap();
+                if reused.stamp.revival != revival {
+                    reused.dirty = true;
+                }
+                reused
+            } else {
+                CachedPairSlot {
+                    aid,
+                    bid,
+                    is_compound,
+                    dirty: true,
+                    stamp: PairEventStamp {
+                        revival,
+                        ..Default::default()
+                    },
+                    computed_at: f64::NEG_INFINITY,
+                    generation: 0,
+                    event: None,
+                }
+            };
+            let slot_idx = new_slots.len();
+            if slot.dirty {
+                self.event_queue.any_dirty = true;
+                self.event_queue.dirty_slots.push(slot_idx);
+            }
+            self.event_queue.pair_to_slot.insert((aid, bid), slot_idx);
+            self.event_queue
+                .body_to_slots
+                .entry(aid)
+                .or_default()
+                .push(slot_idx);
+            self.event_queue
+                .body_to_slots
+                .entry(bid)
+                .or_default()
+                .push(slot_idx);
+            new_slots.push(slot);
+        }
+        self.event_queue.cached_pairs = new_slots;
+        self.event_queue.active_pairs_gen = bp_gen;
+        self.event_queue.compact_heap();
+    }
+
+    pub(super) fn evaluate_bucket_a_pair<'s>(
+        ctx: QueryContext<'_>,
+        caches: &mut QueryCaches,
+        a: &'s Body,
+        b: &'s Body,
+        is_compound: bool,
+        aa: &mut Vec<&'s Shape>,
+        bb: &mut Vec<&'s Shape>,
+        rescues: &mut Vec<(u32, [f32; 3])>,
+    ) -> Option<ScheduledEvent> {
+        if !is_compound {
+            return match (&a.shape, &b.shape) {
+                (Shape::Sphere(ra), Shape::Sphere(rb)) => polyhedron::sweep_spheres(
+                    ctx,
+                    caches,
+                    a,
+                    b,
+                    *ra as f32 + *rb as f32,
+                    f64::INFINITY,
+                ),
+                (Shape::Convex(hull), Shape::TriangleMesh(surface)) => {
+                    polyhedron::sweep(ctx, caches, a, hull, b, surface, f64::INFINITY, rescues)
+                }
+                (Shape::TriangleMesh(surface), Shape::Convex(hull)) => {
+                    polyhedron::sweep(ctx, caches, b, hull, a, surface, f64::INFINITY, rescues)
+                }
+                (Shape::Convex(hull_a), Shape::Convex(hull_b)) => {
+                    polyhedron::sweep_convex(ctx, caches, a, hull_a, b, hull_b, f64::INFINITY)
+                }
+                _ => None,
+            };
+        }
+        aa.clear();
+        bb.clear();
+        a.shape.leaves(aa);
+        b.shape.leaves(bb);
+        let stride = aa
+            .iter()
+            .chain(bb.iter())
+            .map(|s| match s {
+                Shape::TriangleMesh(m) | Shape::Convex(m) => m.triangle_count() as u64 + 1,
+                _ => 1,
+            })
+            .max()
+            .unwrap_or(1);
+        let convex_pair = aa
+            .iter()
+            .chain(bb.iter())
+            .all(|leaf| matches!(leaf, Shape::Convex(_)));
+        if convex_pair
+            && !caches
+                .convex_compounds
+                .get(&(a.id, b.id))
+                .is_some_and(|w| w.is_current(ctx, a, b))
+        {
+            let watcher = caches.convex_compounds.entry_or_default((a.id, b.id));
+            watcher.update(
+                ctx,
+                &mut caches.poly_queue,
+                &mut caches.poly_features,
+                &mut caches.invalid_convex,
+                a,
+                b,
+                [aa.as_slice(), bb.as_slice()],
+            );
+        }
+        let ledge_index = |body: &Body, slot: usize| {
+            if convex_pair && !body.convex_ledge_order.is_empty() {
+                body.convex_ledge_order[body.convex_ledge_order.len() - 1 - slot]
+            } else {
+                slot
+            }
+        };
+        let mut pair_best = None;
+        for i in (0..aa.len()).map(|i| ledge_index(a, i)) {
+            for j in (0..bb.len()).map(|j| ledge_index(b, j)) {
+                if convex_pair {
+                    let pair = polyhedron::LedgePair::from_leaves([a.id, b.id], [aa[i], bb[j]]);
+                    if !caches.convex_compounds[&(a.id, b.id)].pairs.contains(&pair) {
+                        continue;
+                    }
+                    if let Some(cached) = polyhedron::cached_terminal_event(
+                        ctx,
+                        &caches.poly_queue,
+                        a,
+                        b,
+                        pair,
+                        f64::INFINITY,
+                    ) {
+                        if let Some(mut event) = cached {
+                            event.key.feature += (i * bb.len() + j) as u64 * stride;
+                            ScheduledEvent::consider(&mut pair_best, event);
+                        }
+                        continue;
+                    }
+                } else {
+                    let oriented = match (aa[i], bb[j]) {
+                        (Shape::Convex(_), Shape::TriangleMesh(_)) => Some((a, b, [aa[i], bb[j]])),
+                        (Shape::TriangleMesh(_), Shape::Convex(_)) => Some((b, a, [bb[j], aa[i]])),
+                        _ => None,
+                    };
+                    if let Some((hull, mesh, leaves)) = oriented {
+                        let pair = polyhedron::LedgePair::from_leaves([hull.id, mesh.id], leaves);
+                        if let Some(cached) = polyhedron::cached_surface_event(
+                            ctx,
+                            &caches.poly_queue,
+                            hull,
+                            mesh,
+                            pair,
+                            f64::INFINITY,
+                        ) {
+                            if let Some(mut event) = cached {
+                                event.key.feature += (i * bb.len() + j) as u64 * stride;
+                                ScheduledEvent::consider(&mut pair_best, event);
+                            }
+                            continue;
+                        }
+                    }
+                }
+                let candidate = match (aa[i], bb[j]) {
+                    (Shape::Convex(hull), Shape::TriangleMesh(surface)) => {
+                        polyhedron::sweep(ctx, caches, a, hull, b, surface, f64::INFINITY, rescues)
+                    }
+                    (Shape::TriangleMesh(surface), Shape::Convex(hull)) => {
+                        polyhedron::sweep(ctx, caches, b, hull, a, surface, f64::INFINITY, rescues)
+                    }
+                    (Shape::Convex(hull_a), Shape::Convex(hull_b)) => {
+                        polyhedron::sweep_convex(ctx, caches, a, hull_a, b, hull_b, f64::INFINITY)
+                    }
+                    _ => None,
+                };
+                if let Some(mut candidate) = candidate {
+                    candidate.key.feature += (i * bb.len() + j) as u64 * stride;
+                    ScheduledEvent::consider(&mut pair_best, candidate);
+                }
+            }
+        }
+        pair_best
+    }
+
+    #[cfg(test)]
+    pub(super) fn first_event(&mut self, max_time: f64) -> Option<ScheduledEvent> {
+        self.first_event_in_window(max_time, false, false)
+    }
+    pub(super) fn first_event_in_window(
+        &mut self,
+        max_time: f64,
+        reuse_queue: bool,
+        incremental: bool,
+    ) -> Option<ScheduledEvent> {
+        #[cfg(feature = "physics-profile")]
+        let _span = profiling::span(profiling::Component::FirstEvent);
+        let mut best = None::<ScheduledEvent>;
+        let now = self.clock.time_seconds;
+        let last_psi = self.clock.last_psi_seconds;
+        let last_psi_bits = last_psi.to_bits();
+        let next_psi_bits = self.next_psi_nominal.to_bits();
+        let bp_gen = self.broadphase.active_pairs_gen();
+
+        let mut rescues = std::mem::take(&mut self.event_queue.rescues);
+        rescues.clear();
+        let mut aa = Vec::new();
+        let mut bb = Vec::new();
+
+        let fast_reuse = reuse_queue
+            && self.event_queue.active_pairs_gen == bp_gen
+            && !self.event_queue.any_dirty
+            && self.event_queue.last_psi_bits == last_psi_bits
+            && self.event_queue.next_psi_bits == next_psi_bits;
+
+        if !fast_reuse {
+            let bp_changed = self.event_queue.active_pairs_gen != bp_gen;
+            if bp_changed {
+                self.sync_event_queue();
+            }
+            let same_psi_window = incremental
+                && !bp_changed
+                && self.event_queue.last_psi_bits == last_psi_bits
+                && self.event_queue.next_psi_bits == next_psi_bits;
+            let ctx = QueryContext {
+                time_seconds: now,
+                last_psi_seconds: last_psi,
+                psi: self.psi,
+                next_psi_nominal: self.next_psi_nominal,
+                gravity: self.gravity,
+                broadphase: &self.broadphase,
+            };
+            let bodies = &self.bodies;
+            let caches = &mut self.caches;
+            let eq = &mut self.event_queue;
+            let mut dirty_slots = std::mem::take(&mut eq.dirty_slots);
+            let slot_count = if same_psi_window {
+                dirty_slots.len()
+            } else {
+                dirty_slots.clear();
+                eq.cached_pairs.len()
+            };
+            for iter_idx in 0..slot_count {
+                let slot_idx = if same_psi_window {
+                    dirty_slots[iter_idx]
+                } else {
+                    iter_idx
+                };
+                let (aid, bid, is_compound) = {
+                    let slot = &eq.cached_pairs[slot_idx];
+                    (slot.aid, slot.bid, slot.is_compound)
+                };
+                let a = &bodies[&aid];
+                let b = &bodies[&bid];
+                if !a.collision_enabled
+                    || !b.collision_enabled
+                    || ((a.fixed || a.sleeping) && (b.fixed || b.sleeping))
+                {
+                    let slot = &mut eq.cached_pairs[slot_idx];
+                    slot.dirty = false;
+                    if slot.event.is_some() {
+                        eq.next_generation = eq.next_generation.wrapping_add(1).max(1);
+                        let generation = eq.next_generation;
+                        slot.event = None;
+                        slot.generation = generation;
+                    }
+                    continue;
+                }
+                let is_clean = {
+                    let slot = &eq.cached_pairs[slot_idx];
+                    !slot.dirty
+                        && slot.stamp.last_psi == last_psi_bits
+                        && slot.stamp.next_psi == next_psi_bits
+                        && slot.stamp.revs == [a.query_revision, b.query_revision]
+                        && slot.stamp.clock_revs == [a.clock_revision, b.clock_revision]
+                        && now >= slot.computed_at
+                        && slot.event.is_none_or(|(abs_time, _)| abs_time >= now)
+                };
+                if is_clean {
+                    continue;
+                }
+                let event = Self::evaluate_bucket_a_pair(
+                    ctx,
+                    caches,
+                    a,
+                    b,
+                    is_compound,
+                    &mut aa,
+                    &mut bb,
+                    &mut rescues,
+                );
+                let revival = ctx.broadphase.pair_revived_at(aid, bid).map(f64::to_bits);
+                eq.next_generation = eq.next_generation.wrapping_add(1).max(1);
+                let generation = eq.next_generation;
+                let entry_event = event.map(|e| (last_psi + f64::from(e.queued), e));
+                let slot = &mut eq.cached_pairs[slot_idx];
+                slot.stamp = PairEventStamp {
+                    last_psi: last_psi_bits,
+                    next_psi: next_psi_bits,
+                    revs: [a.query_revision, b.query_revision],
+                    clock_revs: [a.clock_revision, b.clock_revision],
+                    revival,
+                };
+                slot.computed_at = now;
+                slot.dirty = false;
+                slot.generation = generation;
+                slot.event = entry_event;
+                if let Some((abs_time, e)) = entry_event {
+                    eq.heap.push(HeapEntry {
+                        slot: slot_idx,
+                        pair: (aid, bid),
+                        generation,
+                        abs_time,
+                        event: e,
+                    });
+                }
+            }
+            dirty_slots.clear();
+            eq.dirty_slots = dirty_slots;
+            eq.any_dirty = false;
+            eq.last_psi_bits = last_psi_bits;
+            eq.next_psi_bits = next_psi_bits;
+            if eq.heap.len() > eq.cached_pairs.len() * 4 + 64 {
+                eq.compact_heap();
+            }
+        }
+
+        // Peek min-heap for best Bucket A event in [now, now + max_time].
+        loop {
+            let Some(&top) = self.event_queue.heap.peek() else {
+                break;
+            };
+            let valid = self
+                .event_queue
+                .cached_pairs
+                .get(top.slot)
+                .is_some_and(|s| s.generation == top.generation);
+            if !valid {
+                self.event_queue.heap.pop();
+                continue;
+            }
+            if top.abs_time < now {
+                self.event_queue.heap.pop();
+                let ctx = QueryContext {
+                    time_seconds: now,
+                    last_psi_seconds: last_psi,
+                    psi: self.psi,
+                    next_psi_nominal: self.next_psi_nominal,
+                    gravity: self.gravity,
+                    broadphase: &self.broadphase,
+                };
+                let (aid, bid, is_compound) = {
+                    let s = &self.event_queue.cached_pairs[top.slot];
+                    (s.aid, s.bid, s.is_compound)
+                };
+                let a = &self.bodies[&aid];
+                let b = &self.bodies[&bid];
+                let event = Self::evaluate_bucket_a_pair(
+                    ctx,
+                    &mut self.caches,
+                    a,
+                    b,
+                    is_compound,
+                    &mut aa,
+                    &mut bb,
+                    &mut rescues,
+                );
+                let generation = self.event_queue.alloc_generation();
+                let entry_event = event.map(|e| (last_psi + f64::from(e.queued), e));
+                let slot = &mut self.event_queue.cached_pairs[top.slot];
+                slot.computed_at = now;
+                slot.dirty = false;
+                slot.generation = generation;
+                slot.event = entry_event;
+                if let Some((abs_time, e)) = entry_event {
+                    self.event_queue.heap.push(HeapEntry {
+                        slot: top.slot,
+                        pair: (aid, bid),
+                        generation,
+                        abs_time,
+                        event: e,
+                    });
+                }
+                continue;
+            }
+            let elapsed = top.abs_time - now;
+            if elapsed <= max_time {
+                let mut event = top.event;
+                event.elapsed = elapsed;
+                ScheduledEvent::consider_ordered(&mut best, event);
+            }
+            break;
+        }
+
+        // Evaluate Bucket B (window-dependent sphere-mesh / sphere-convex / sphere-compound pairs).
+        let window_count = self.event_queue.window_pairs.len();
+        for idx in 0..window_count {
+            let (aid, bid) = self.event_queue.window_pairs[idx];
+            let a = &self.bodies[&aid];
+            let b = &self.bodies[&bid];
+            if !a.collision_enabled
+                || !b.collision_enabled
+                || ((a.fixed || a.sleeping) && (b.fixed || b.sleeping))
+            {
+                continue;
+            }
+            if matches!(a.shape, Shape::Compound(_)) || matches!(b.shape, Shape::Compound(_)) {
+                let mut caches = std::mem::take(&mut self.caches);
+                {
+                    let a = &self.bodies[&aid];
+                    let b = &self.bodies[&bid];
+                    aa.clear();
+                    bb.clear();
+                    a.shape.leaves(&mut aa);
+                    b.shape.leaves(&mut bb);
+                    let ctx = self.query_context();
+                    let sphere_and_compound = match (&a.shape, &b.shape) {
+                        (Shape::Sphere(_), Shape::Compound(_)) => Some((a, b, &bb)),
+                        (Shape::Compound(_), Shape::Sphere(_)) => Some((b, a, &aa)),
+                        _ => None,
+                    };
+                    if let Some((sphere, compound, leaves)) = sphere_and_compound {
+                        if !caches
+                            .sphere_compounds
+                            .get(&(sphere.id, compound.id))
+                            .is_some_and(|q| q.is_current(ctx, sphere, compound))
+                        {
+                            caches
+                                .sphere_compounds
+                                .entry_or_default((sphere.id, compound.id))
+                                .update(ctx, &mut caches.poly_serial, sphere, compound, leaves);
+                        }
+                    }
+                    let stride = aa
+                        .iter()
+                        .chain(&bb)
+                        .map(|s| match s {
+                            Shape::TriangleMesh(m) | Shape::Convex(m) => {
+                                m.triangle_count() as u64 + 1
+                            }
+                            _ => 1,
+                        })
+                        .max()
+                        .unwrap_or(1);
+                    let mut pair_best = None;
+                    for i in 0..aa.len() {
+                        for j in 0..bb.len() {
+                            if let Some(mut candidate) = self.leaf_event(
+                                &mut caches,
+                                a,
+                                aa[i],
+                                b,
+                                bb[j],
+                                max_time,
+                                &mut rescues,
+                            ) {
+                                candidate.key.feature += (i * bb.len() + j) as u64 * stride;
+                                ScheduledEvent::consider(&mut pair_best, candidate);
+                            }
+                        }
+                    }
+                    if let Some(candidate) = pair_best {
+                        ScheduledEvent::consider_ordered(&mut best, candidate);
+                    }
+                }
+                self.caches = caches;
+                continue;
+            }
+            let candidate = if matches!(
+                (&a.shape, &b.shape),
+                (Shape::Sphere(_), Shape::TriangleMesh(_))
+            ) && b.fixed
+                && a.center_offset == [0.; 3]
+            {
+                let clock = ccd::SweepClock::from_world(self);
+                let mut pair_best = None;
+                if self
+                    .sphere_queries
+                    .get(&(aid, bid))
+                    .is_some_and(|q| !q.exact.is_empty())
+                    && let Some(queries) = self.sphere_queries.get_mut(&(aid, bid))
+                {
+                    let sphere = self.bodies.get(&aid).unwrap();
+                    let body = self.bodies.get(&bid).unwrap();
+                    exact_sphere_mesh_sweep(clock, sphere, body, queries, max_time, &mut pair_best);
+                }
+                pair_best
+            } else if matches!(
+                (&a.shape, &b.shape),
+                (Shape::TriangleMesh(_), Shape::Sphere(_))
+            ) && a.fixed
+                && b.center_offset == [0.; 3]
+            {
+                let clock = ccd::SweepClock::from_world(self);
+                let mut pair_best = None;
+                if self
+                    .sphere_queries
+                    .get(&(bid, aid))
+                    .is_some_and(|q| !q.exact.is_empty())
+                    && let Some(queries) = self.sphere_queries.get_mut(&(bid, aid))
+                {
+                    let sphere = self.bodies.get(&bid).unwrap();
+                    let body = self.bodies.get(&aid).unwrap();
+                    exact_sphere_mesh_sweep(clock, sphere, body, queries, max_time, &mut pair_best);
+                }
+                pair_best
+            } else {
+                let mut caches = std::mem::take(&mut self.caches);
+                let candidate = {
+                    let a = &self.bodies[&aid];
+                    let b = &self.bodies[&bid];
+                    self.leaf_event(
+                        &mut caches,
+                        a,
+                        &a.shape,
+                        b,
+                        &b.shape,
+                        max_time,
+                        &mut rescues,
+                    )
+                };
+                self.caches = caches;
+                candidate
+            };
+            if let Some(candidate) = candidate.filter(|e| e.elapsed >= 0. && e.elapsed <= max_time)
+            {
+                ScheduledEvent::consider_ordered(&mut best, candidate);
+            }
+        }
+        // async_add_speed_object_ws (0x1000a350) queues the correction
+        // separately from the core's current interpolation velocity.
+        for (id, delta) in rescues.drain(..) {
+            let pending = &mut self
+                .bodies
+                .get_mut(&id)
+                .unwrap()
+                .motion
+                .impact_velocity_change;
+            for (value, change) in pending.iter_mut().zip(delta) {
+                *value = add_single(*value, change);
+            }
+        }
+        self.event_queue.rescues = rescues;
+        best
+    }
+    pub(super) fn leaf_event(
+        &self,
+        caches: &mut QueryCaches,
+        a: &Body,
+        a_shape: &Shape,
+        b: &Body,
+        b_shape: &Shape,
+        time: f64,
+        rescues: &mut Vec<(u32, [f32; 3])>,
+    ) -> Option<ScheduledEvent> {
+        let velocity = |b: &Body| {
+            if b.sleeping {
+                [0.0; 3]
+            } else {
+                b.velocity.map(f64::from)
+            }
+        };
+        let va = velocity(a);
+        let vb = velocity(b);
+        let mut best = None;
+        let ctx = self.query_context();
+        match (a_shape, b_shape) {
+            (Shape::Sphere(ra), Shape::Sphere(rb)) => {
+                best = polyhedron::sweep_spheres(ctx, caches, a, b, *ra as f32 + *rb as f32, time);
+            }
+            (Shape::Sphere(r), Shape::Convex(m) | Shape::TriangleMesh(m)) => mesh_sweep(
+                a,
+                a_shape,
+                sub(va, vb),
+                *r + COLLISION_DISTANCE,
+                b,
+                b_shape,
+                m,
+                time,
+                &mut best,
+                self,
+                caches,
+            ),
+            (Shape::Convex(m) | Shape::TriangleMesh(m), Shape::Sphere(r)) => mesh_sweep(
+                b,
+                b_shape,
+                sub(vb, va),
+                *r + COLLISION_DISTANCE,
+                a,
+                a_shape,
+                m,
+                time,
+                &mut best,
+                self,
+                caches,
+            ),
+            (Shape::Convex(hull), Shape::TriangleMesh(surface)) => {
+                best = polyhedron::sweep(ctx, caches, a, hull, b, surface, time, rescues)
+            }
+            (Shape::TriangleMesh(surface), Shape::Convex(hull)) => {
+                best = polyhedron::sweep(ctx, caches, b, hull, a, surface, time, rescues)
+            }
+            (Shape::Convex(hull_a), Shape::Convex(hull_b)) => {
+                best = polyhedron::sweep_convex(ctx, caches, a, hull_a, b, hull_b, time)
+            }
+            _ => (),
+        }
+        best
+    }
+    pub(super) fn append_leaf_contacts(
+        &self,
+        caches: &mut QueryCaches,
+        a: &Body,
+        a_shape: &Shape,
+        b: &Body,
+        b_shape: &Shape,
+        scheduled: Option<ContactKey>,
+        feature_offset: u64,
+        prepared: &[(ContactKey, friction::ContactGeometry)],
+        out: &mut Vec<Contact>,
+    ) {
+        match (a_shape, b_shape) {
+            (Shape::Sphere(ra), Shape::Sphere(rb)) => {
+                let d = sub(a.origin(), b.origin());
+                let len = length(d);
+                if len <= ra + rb + 0.02 {
+                    let n = unit(d);
+                    let mut contact = self.contact(
+                        a,
+                        b,
+                        feature_offset,
+                        sub(a.origin(), scale(n, *ra)),
+                        n,
+                        ra + rb - len,
+                    );
+                    if contact.friction.is_none() {
+                        contact.friction =
+                            Some(friction::Friction::spheres(a, b, self.clock.time_seconds));
+                    }
+                    out.push(contact);
+                }
+            }
+            (Shape::Sphere(r), Shape::TriangleMesh(m) | Shape::Convex(m)) => self.mesh_contacts(
+                caches,
+                a,
+                *r,
+                b,
+                b_shape,
+                m,
+                false,
+                feature_offset,
+                scheduled,
+                out,
+            ),
+            (Shape::TriangleMesh(m) | Shape::Convex(m), Shape::Sphere(r)) => self.mesh_contacts(
+                caches,
+                b,
+                *r,
+                a,
+                a_shape,
+                m,
+                true,
+                feature_offset,
+                scheduled,
+                out,
+            ),
+            (Shape::Convex(hull), Shape::TriangleMesh(mesh)) => {
+                self.convex_mesh_contacts(
+                    caches,
+                    a,
+                    hull,
+                    b,
+                    mesh,
+                    scheduled,
+                    feature_offset,
+                    prepared,
+                    out,
+                );
+            }
+            (Shape::TriangleMesh(mesh), Shape::Convex(hull)) => {
+                self.convex_mesh_contacts(
+                    caches,
+                    b,
+                    hull,
+                    a,
+                    mesh,
+                    scheduled,
+                    feature_offset,
+                    prepared,
+                    out,
+                );
+            }
+            (Shape::Convex(ma), Shape::Convex(mb)) => {
+                let pair = polyhedron::LedgePair::from_leaves([a.id, b.id], [a_shape, b_shape]);
+                self.convex_pair_contacts(
+                    caches,
+                    a,
+                    ma,
+                    b,
+                    mb,
+                    pair,
+                    feature_offset,
+                    scheduled,
+                    prepared,
+                    out,
+                );
+            }
+            _ => (),
+        }
+    }
+}
+
+fn exact_sphere_mesh_sweep(
+    clock: ccd::SweepClock,
+    sphere: &Body,
+    body: &Body,
+    queries: &mut proximity::Queries,
+    time: f64,
+    best: &mut Option<ScheduledEvent>,
+) {
+    if queries.exact.is_empty() {
+        return;
+    }
+    let stamp = (
+        sphere.query_revision,
+        sphere.clock_revision,
+        body.query_revision,
+        clock.last_psi_seconds.to_bits(),
+        clock.next_psi_nominal.to_bits(),
+    );
+    let rebuild_cache = !queries.sweep_cache.valid || queries.sweep_cache.stamp != stamp;
+    if !rebuild_cache && queries.sweep_cache.active_indices.is_empty() {
+        return;
+    }
+    let origin = body.origin();
+    let velocity = if sphere.sleeping {
+        [0.0; 3]
+    } else {
+        sphere.velocity.map(f64::from)
+    };
+    let local_motion = std::cell::OnceCell::new();
+    let local_motion = || {
+        *local_motion.get_or_init(|| {
+            let matrix = body.orientation_basis();
+            (
+                inverse(matrix, sub(sphere.origin(), origin)),
+                inverse(matrix, velocity),
+            )
+        })
+    };
+    let surface = ccd::StaticSurface::new(body, sphere, origin);
+    let trace_collision = trace::settings()
+        .collision
+        .is_some_and(|start| clock.time_seconds >= start && clock.time_seconds < start + 0.02);
+    let exact = &queries.exact;
+    let tracked_map = &mut queries.tracked;
+    let sweep_cache = &mut queries.sweep_cache;
+    if rebuild_cache {
+        sweep_cache.active_indices.clear();
+    }
+    let iter_len = if rebuild_cache {
+        exact.len()
+    } else {
+        sweep_cache.active_indices.len()
+    };
+    for pos in 0..iter_len {
+        let idx = if rebuild_cache {
+            pos
+        } else {
+            sweep_cache.active_indices[pos]
+        };
+        let &(_, _, ref triangle) = &exact[idx];
+        let mut tracked = tracked_map
+            .get_mut(&triangle.feature)
+            .map(ccd::TrackedAccess::Mut);
+        if let Some(tracked_access) = tracked.as_mut()
+            && let Some(t) =
+                ccd::vertex_transition(clock, &surface, triangle, tracked_access, time, true)
+                    .or_else(|| {
+                        ccd::face_transition(clock, &surface, triangle, tracked_access, time, true)
+                    })
+        {
+            let tracked_ref: &proximity::Tracked = match &*tracked_access {
+                ccd::TrackedAccess::Read(t) => t,
+                ccd::TrackedAccess::Mut(t) => t,
+            };
+            ScheduledEvent::consider(
+                best,
+                ScheduledEvent {
+                    poly_query: None,
+                    elapsed: t,
+                    queued: ((clock.time_seconds + t) - clock.last_psi_seconds) as f32,
+                    updated: tracked_ref.event_base,
+                    priority: tracked_ref.serial,
+                    key: ContactKey {
+                        a: sphere.id.min(body.id),
+                        b: sphere.id.max(body.id),
+                        feature: u64::from(triangle.feature),
+                        region: ContactRegion::Face,
+                    },
+                    collision: false,
+                },
+            );
+        }
+        let face = ccd::face_event(clock, &surface, triangle, tracked.as_mut(), time, true);
+        let edge = ccd::feature_event(clock, &surface, triangle, tracked.as_mut(), time, true);
+        let tracked_ref = tracked.as_ref().map(|t| match t {
+            ccd::TrackedAccess::Read(r) => *r,
+            ccd::TrackedAccess::Mut(r) => &**r,
+        });
+        if rebuild_cache {
+            let keep = match tracked_ref {
+                None => true,
+                Some(tr) => {
+                    let has_static = match tr.static_root {
+                        None => true,
+                        Some(None) => false,
+                        Some(Some(t)) => {
+                            t >= clock.time_seconds || clock.queued_time(t) >= clock.time_seconds
+                        }
+                    };
+                    let has_face_sector = matches!(tr.feature, proximity::Feature::Edge(_))
+                        && !matches!(tr.face_sector, Some(None));
+                    let has_roots = match tr.collision_roots {
+                        None => true,
+                        Some(roots) => !roots.as_slice().is_empty(),
+                    };
+                    has_static || has_face_sector || has_roots
+                }
+            };
+            if keep {
+                sweep_cache.active_indices.push(idx);
+            }
+        }
+        let candidate = face
+            .into_iter()
+            .chain(edge)
+            .min_by(f64::total_cmp)
+            .and_then(|t| ccd::queued_collision(clock, &surface, triangle, tracked_ref, t, time));
+        if let Some(t) = candidate {
+            if trace_collision {
+                eprintln!(
+                    "CANDIDATE now={} sphere={} mesh={} tri={} t={t:.17} queued={} tracked={:?} vertices={:?}",
+                    clock.time_seconds,
+                    sphere.id,
+                    body.id,
+                    triangle.feature,
+                    ((clock.time_seconds + t) - clock.last_psi_seconds) as f32,
+                    tracked_ref,
+                    triangle.vertices
+                );
+            }
+            let (p, v) = local_motion();
+            let region = triangle.closest_feature(add(p, scale(v, t))).1.into();
+            ScheduledEvent::consider(
+                best,
+                ScheduledEvent {
+                    poly_query: None,
+                    collision: true,
+                    elapsed: t,
+                    queued: ((clock.time_seconds + t) - clock.last_psi_seconds) as f32,
+                    updated: tracked_ref.map_or(clock.last_psi_seconds, |p| p.event_base),
+                    priority: tracked_ref.map_or(0, |p| p.serial),
+                    key: ContactKey {
+                        a: sphere.id.min(body.id),
+                        b: sphere.id.max(body.id),
+                        feature: u64::from(triangle.feature),
+                        region,
+                    },
+                },
+            );
+        }
+    }
+    if rebuild_cache {
+        sweep_cache.stamp = stamp;
+        sweep_cache.valid = true;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mesh_sweep(
+    sphere: &Body,
+    sphere_shape: &Shape,
+    velocity: V,
+    radius: f64,
+    body: &Body,
+    body_shape: &Shape,
+    mesh: &CollisionMesh,
+    time: f64,
+    best: &mut Option<ScheduledEvent>,
+    world: &PhysicsWorld,
+    caches: &mut QueryCaches,
+) {
+    let origin = body.origin();
+    let local_motion = std::cell::OnceCell::new();
+    let local_motion = || {
+        *local_motion.get_or_init(|| {
+            let matrix = body.orientation_basis();
+            (
+                inverse(matrix, sub(sphere.origin(), origin)),
+                inverse(matrix, velocity),
+            )
+        })
+    };
+    let fixed_surface = body.fixed
+        && sphere.center_offset == [0.; 3]
+        && matches!(body_shape, Shape::TriangleMesh(_));
+    let exact_only = fixed_surface
+        && matches!(world.bodies[&sphere.id].shape, Shape::Sphere(_))
+        && matches!(world.bodies[&body.id].shape, Shape::TriangleMesh(_));
+    with_triangle_scratch(|triangles| {
+        if !exact_only {
+            let (p, v) = local_motion();
+            let bounds = Aabb::point(p)
+                .union(Aabb::point(add(p, scale(v, time))))
+                .expanded(radius + 0.02);
+            mesh.query(bounds, triangles);
+            if fixed_surface {
+                for triangle in world.exact_sphere_triangles(sphere.id, body.id) {
+                    if !triangles
+                        .iter()
+                        .any(|candidate| candidate.feature == triangle.feature)
+                    {
+                        triangles.push(triangle);
+                    }
+                }
+            }
+        }
+        let is_compound = matches!(world.bodies[&body.id].shape, Shape::Compound(_));
+        let compound_feature = if is_compound && !exact_only {
+            if let Some(query) = caches.sphere_compounds.get(&(sphere.id, body.id)) {
+                if let Some(event) = query.point_event(world, sphere, body, mesh, time) {
+                    ScheduledEvent::consider(best, event);
+                }
+                (!body.fixed && !body.sleeping)
+                    .then(|| query.exact_feature(mesh))
+                    .flatten()
+                    .filter(|(handle, _)| handle.kind != 0)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let exact_hull = !exact_only && world.sphere_hull_is_exact(sphere.id, body.id);
+        let hull_feature = if matches!(world.bodies[&body.id].shape, Shape::Convex(_))
+            && (!triangles.is_empty() || exact_hull)
+        {
+            world.tracked_sphere_hull(sphere.id, body.id)
+        } else {
+            None
+        };
+        // next_event_B_POLY dispatches from the retained synapse. A vertex on
+        // one terminal hull can move into an incident edge on another face of
+        // that same hull before it collides (0x1002d4d0 → 0x1002c260).
+        if exact_hull
+            && !body.fixed
+            && !body.sleeping
+            && let Some(vertex) = hull_feature.filter(|(handle, _)| handle.kind == 0)
+        {
+            if let Some(event) =
+                polyhedron::sphere_point_event(world, sphere, body, mesh, vertex, time)
+            {
+                ScheduledEvent::consider(best, event);
+            }
+            return;
+        }
+        let terminal_edge = hull_feature
+            .filter(|(handle, _)| exact_hull && !body.fixed && !body.sleeping && handle.kind == 1);
+        // The native edge event retains a single ledge mindist. At delivery
+        // simulate_time_event (0x100181c4) can walk to the other incident face
+        // before creating the contact from that mindist.
+        let ledge_query = compound_feature.or(terminal_edge).map(|(handle, _)| {
+            (
+                polyhedron::LedgePair::from_leaves(
+                    [sphere.id, body.id],
+                    [sphere_shape, body_shape],
+                ),
+                (handle.edge / 3) as u32,
+            )
+        });
+        let feature = hull_feature.or(compound_feature);
+        let hull_face = feature.filter(|(handle, _)| handle.kind == 2);
+        let hull_edge = feature.filter(|(handle, _)| handle.kind == 1);
+        let moving_hull =
+            (exact_hull || compound_feature.is_some()) && !body.fixed && !body.sleeping;
+        // The exact ledge query follows the moving feature until it is rechecked.
+        // A bound in the mesh's current pose can miss it rotating into range.
+        if moving_hull
+            && let Some(face) = hull_face
+                .map(|(handle, _)| handle.edge / 3)
+                .or_else(|| hull_edge.map(|(handle, _)| handle.edge / 3))
+            && !triangles
+                .iter()
+                .any(|triangle| triangle.feature as usize == face)
+            && let Some(triangle) = mesh
+                .triangles()
+                .iter()
+                .find(|triangle| triangle.feature as usize == face)
+        {
+            triangles.push(*triangle);
+        }
+        if !body.fixed
+            && !body.sleeping
+            && let Some((handle, base)) = hull_edge
+            && let Some(elapsed) = ccd::moving_hull_face_transition(
+                world,
+                sphere,
+                body,
+                mesh.topology().edge_faces(handle.edge),
+                base,
+                time,
+            )
+        {
+            ScheduledEvent::consider(
+                best,
+                ScheduledEvent {
+                    poly_query: ledge_query,
+                    collision: false,
+                    elapsed,
+                    queued: ((world.clock.time_seconds + elapsed) - world.clock.last_psi_seconds)
+                        as f32,
+                    updated: base,
+                    priority: 0,
+                    key: ContactKey {
+                        a: sphere.id.min(body.id),
+                        b: sphere.id.max(body.id),
+                        feature: (handle.edge / 3) as u64,
+                        region: ContactRegion::Face,
+                    },
+                },
+            );
+        }
+        if !triangles.is_empty()
+            && matches!(body_shape, Shape::Convex(_))
+            && world
+                .bodies
+                .get(&body.id)
+                .is_some_and(|body| matches!(body.shape, Shape::Compound(_)))
+        {
+            // Keep the face's directed entry across changes in separation.
+            // Each convex child is a distinct compact ledge.
+            polyhedron::sphere_convex(world.query_context(), caches, sphere, body, mesh, true);
+        }
+        let clock = ccd::SweepClock::from_world(world);
+        let surface = ccd::StaticSurface::new(body, sphere, origin);
+        // PSI refresh dispatches exact synapses (0x1001777f), including BK
+        // sector events outside the swept bounds. For a terminal static mesh
+        // the other triangles are filtered out anyway. Each exact synapse
+        // has its own priority, independent of how it was reached here.
+        let query_tracked = world
+            .sphere_queries
+            .get(&(sphere.id, body.id))
+            .map(|q| &q.tracked);
+        let exact = exact_only.then(|| world.scheduled_sphere_triangles(sphere.id, body.id));
+        let triangles_iter = triangles.iter().copied().chain(exact.into_iter().flatten());
+        for triangle in triangles_iter {
+            if ledge_query.is_some_and(|(_, feature)| feature != triangle.feature) {
+                continue;
+            }
+            let tracked_face =
+                hull_face.filter(|(handle, _)| handle.edge / 3 == triangle.feature as usize);
+            let face_base = tracked_face.map(|(_, time)| time);
+            let tracked_edge = hull_edge
+                .filter(|(handle, _)| moving_hull && handle.edge / 3 == triangle.feature as usize);
+            let exact_triangle =
+                exact_only || world.sphere_query_is_exact(sphere.id, body.id, triangle.feature);
+            if !exact_triangle && !(moving_hull && face_base.is_some()) && tracked_edge.is_none() {
+                continue;
+            }
+            let tracked = query_tracked.and_then(|map| map.get(&triangle.feature));
+            let mut tracked_access = tracked.map(ccd::TrackedAccess::Read);
+            if body.fixed
+                && sphere.center_offset == [0.; 3]
+                && let Some(tracked_acc) = tracked_access.as_mut()
+                && let Some(t) =
+                    ccd::vertex_transition(clock, &surface, &triangle, tracked_acc, time, false)
+                        .or_else(|| {
+                            ccd::face_transition(
+                                clock,
+                                &surface,
+                                &triangle,
+                                tracked_acc,
+                                time,
+                                false,
+                            )
+                        })
+            {
+                let tracked = tracked.unwrap();
+                ScheduledEvent::consider(
+                    best,
+                    ScheduledEvent {
+                        poly_query: None,
+                        elapsed: t,
+                        queued: ((world.clock.time_seconds + t) - world.clock.last_psi_seconds)
+                            as f32,
+                        updated: tracked.event_base,
+                        priority: tracked.serial,
+                        key: ContactKey {
+                            a: sphere.id.min(body.id),
+                            b: sphere.id.max(body.id),
+                            feature: u64::from(triangle.feature),
+                            region: ContactRegion::Face,
+                        },
+                        collision: false,
+                    },
+                );
+            }
+            let precise = (body.fixed || body.sleeping) && sphere.center_offset == [0.; 3];
+            let inside_margin = !precise && {
+                let (p, _) = local_motion();
+                length(sub(p, triangle.closest(p))) <= radius
+            };
+            if inside_margin && face_base.is_none() && tracked_edge.is_none() {
+                continue;
+            }
+            let face = if ledge_query.is_some() && tracked_edge.is_some() {
+                None
+            } else if precise {
+                ccd::face_event(
+                    clock,
+                    &surface,
+                    &triangle,
+                    tracked_access.as_mut(),
+                    time,
+                    false,
+                )
+            } else {
+                // calc_next_event_BF uses the retained edge's start point as
+                // the face origin (0x1002b408), including on a single hull.
+                let triangle = tracked_face.map_or(triangle, |(handle, _)| collision::Triangle {
+                    vertices: std::array::from_fn(|i| triangle.vertices[(handle.edge + i) % 3]),
+                    feature: triangle.feature,
+                });
+                ccd::moving_face_event(world, sphere, body, &triangle, face_base, exact_hull, time)
+            };
+            let edge = if let Some((handle, base)) = tracked_edge {
+                ccd::moving_hull_edge_event(
+                    world,
+                    sphere,
+                    body,
+                    mesh.topology().edge_vertices(handle.edge),
+                    base,
+                    time,
+                )
+            } else if ledge_query.is_some() || !exact_triangle {
+                None
+            } else if precise {
+                ccd::feature_event(
+                    clock,
+                    &surface,
+                    &triangle,
+                    tracked_access.as_mut(),
+                    time,
+                    false,
+                )
+            } else if inside_margin {
+                None
+            } else {
+                ccd::moving_feature_event(world, sphere, body, &triangle, time)
+            };
+            let candidate = face.into_iter().chain(edge).min_by(f64::total_cmp);
+            // Queue rasterization and the short-interval conservative retry are
+            // manager semantics for movable partners as well as fixed surfaces.
+            let candidate = candidate
+                .and_then(|t| ccd::queued_collision(clock, &surface, &triangle, tracked, t, time));
+            if let Some(t) = candidate {
+                if trace::settings().collision.is_some_and(|start| {
+                    world.clock.time_seconds >= start && world.clock.time_seconds < start + 0.02
+                }) {
+                    eprintln!(
+                        "CANDIDATE now={} sphere={} mesh={} tri={} t={t:.17} queued={} tracked={:?} vertices={:?}",
+                        world.clock.time_seconds,
+                        sphere.id,
+                        body.id,
+                        triangle.feature,
+                        ((world.clock.time_seconds + t) - world.clock.last_psi_seconds) as f32,
+                        tracked,
+                        triangle.vertices
+                    );
+                }
+                let (p, v) = local_motion();
+                let region = triangle.closest_feature(add(p, scale(v, t))).1.into();
+                ScheduledEvent::consider(
+                    best,
+                    ScheduledEvent {
+                        poly_query: ledge_query,
+                        collision: true,
+                        elapsed: t,
+                        queued: ((world.clock.time_seconds + t) - world.clock.last_psi_seconds)
+                            as f32,
+                        // A sector event refreshes just this query. Equal-time
+                        // events insert before entries still queued by the PSI.
+                        updated: compound_feature.map(|(_, time)| time).unwrap_or_else(|| {
+                            tracked.map_or(world.clock.last_psi_seconds, |p| p.event_base)
+                        }),
+                        // Exact mindists are prepended, visited newest first, and
+                        // equal queue times insert before existing entries. After
+                        // that refresh the oldest surviving mindist runs first.
+                        priority: tracked.map_or(0, |p| p.serial),
+                        key: ContactKey {
+                            a: sphere.id.min(body.id),
+                            b: sphere.id.max(body.id),
+                            feature: u64::from(triangle.feature),
+                            region,
+                        },
+                    },
+                );
+            }
+        }
+    });
+}

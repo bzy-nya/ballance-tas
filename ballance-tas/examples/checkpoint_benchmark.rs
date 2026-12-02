@@ -19,10 +19,62 @@ use ballance_tas::{
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
+    alloc::{GlobalAlloc, Layout, System},
     path::Path,
-    sync::Barrier,
+    sync::{
+        Barrier,
+        atomic::{AtomicBool, AtomicIsize, Ordering},
+    },
     time::{Duration, Instant},
 };
+
+struct CountingAlloc;
+
+static TRACK_ALLOC: AtomicBool = AtomicBool::new(false);
+static LIVE_BYTES: AtomicIsize = AtomicIsize::new(0);
+
+#[global_allocator]
+static GLOBAL_ALLOC: CountingAlloc = CountingAlloc;
+
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() && TRACK_ALLOC.load(Ordering::Relaxed) {
+            LIVE_BYTES.fetch_add(layout.size() as isize, Ordering::Relaxed);
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if TRACK_ALLOC.load(Ordering::Relaxed) {
+            LIVE_BYTES.fetch_sub(layout.size() as isize, Ordering::Relaxed);
+        }
+        unsafe { System.dealloc(ptr, layout) };
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let ptr = unsafe { System.alloc_zeroed(layout) };
+        if !ptr.is_null() && TRACK_ALLOC.load(Ordering::Relaxed) {
+            LIVE_BYTES.fetch_add(layout.size() as isize, Ordering::Relaxed);
+        }
+        ptr
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let out = unsafe { System.realloc(ptr, layout, new_size) };
+        if !out.is_null() && TRACK_ALLOC.load(Ordering::Relaxed) {
+            LIVE_BYTES.fetch_add(
+                new_size as isize - layout.size() as isize,
+                Ordering::Relaxed,
+            );
+        }
+        out
+    }
+}
+
+fn live_bytes() -> isize {
+    LIVE_BYTES.load(Ordering::Relaxed)
+}
 
 fn stats_us(mut samples: Vec<f64>) -> serde_json::Value {
     samples.sort_by(f64::total_cmp);
@@ -157,16 +209,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .parse()?;
     let tas_path = &args[1];
     let prefix: usize = args[2].parse()?;
-    let iterations: usize = args
-        .get(3)
-        .map(|s| s.parse())
-        .transpose()?
-        .unwrap_or(500);
-    let dirty_steps: usize = args
-        .get(4)
-        .map(|s| s.parse())
-        .transpose()?
-        .unwrap_or(200);
+    let iterations: usize = args.get(3).map(|s| s.parse()).transpose()?.unwrap_or(500);
+    let dirty_steps: usize = args.get(4).map(|s| s.parse()).transpose()?.unwrap_or(200);
     if iterations == 0 || dirty_steps == 0 {
         return Err("ITERATIONS and DIRTY_STEPS must be positive".into());
     }
@@ -287,7 +331,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::hint::black_box(cloned);
     }
 
-    // 5. Measure multi-threaded parallel `restore_checkpoint + 1 step` scaling (1, 4, 8 threads).
+    // 5. Measure retained checkpoint pool (same state + stepped MCTS/beam pool).
+    let pool_count = iterations.min(200);
+    let mut same_pool = Vec::with_capacity(pool_count);
+    let mut retained_same_us = Vec::with_capacity(pool_count);
+    LIVE_BYTES.store(0, Ordering::Relaxed);
+    TRACK_ALLOC.store(true, Ordering::Relaxed);
+    let before_same = live_bytes();
+    for _ in 0..pool_count {
+        let start = Instant::now();
+        let cp = sim.checkpoint()?;
+        retained_same_us.push(start.elapsed().as_secs_f64() * 1e6);
+        same_pool.push(cp);
+    }
+    let after_same = live_bytes();
+    TRACK_ALLOC.store(false, Ordering::Relaxed);
+    let same_kib_per_cp = (after_same - before_same) as f64 / (pool_count as f64 * 1024.0);
+    std::hint::black_box(&same_pool);
+    drop(same_pool);
+
+    let step_stride = 2usize;
+    let stepped_count = pool_count.min((inputs.len() - prefix) / step_stride);
+    let mut stepped_pool = Vec::with_capacity(stepped_count);
+    let mut retained_stepped_us = Vec::with_capacity(stepped_count);
+    LIVE_BYTES.store(0, Ordering::Relaxed);
+    TRACK_ALLOC.store(true, Ordering::Relaxed);
+    let before_stepped = live_bytes();
+    for idx in 0..stepped_count {
+        let base = prefix + idx * step_stride;
+        for input in &inputs[base..base + step_stride] {
+            sim.step_headless(input)?;
+        }
+        let start = Instant::now();
+        let cp = sim.checkpoint()?;
+        retained_stepped_us.push(start.elapsed().as_secs_f64() * 1e6);
+        stepped_pool.push(cp);
+    }
+    let after_stepped = live_bytes();
+    TRACK_ALLOC.store(false, Ordering::Relaxed);
+    let stepped_kib_per_cp =
+        (after_stepped - before_stepped) as f64 / (stepped_count as f64 * 1024.0);
+    std::hint::black_box(&stepped_pool);
+    drop(stepped_pool);
+    sim.restore_checkpoint(&checkpoint)?;
+
+    // 6. Measure multi-threaded parallel `restore_checkpoint + 1 step` scaling (1, 4, 8 threads).
     let parallel_ops = 800usize;
     let mut parallel = Vec::new();
     for threads in [1usize, 4, 8] {
@@ -312,6 +400,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         "trace_sha256_after_dirty_steps": dirty_ref,
         "checkpoint_save": stats_us(save_us),
+        "retained_same_state": {
+            "count": pool_count,
+            "heap_kib_per_checkpoint": same_kib_per_cp,
+            "save": stats_us(retained_same_us),
+        },
+        "retained_stepped_pool": {
+            "count": stepped_count,
+            "step_stride": step_stride,
+            "heap_kib_per_checkpoint": stepped_kib_per_cp,
+            "save": stats_us(retained_stepped_us),
+        },
         "restore_after_1_step": stats_us(restore_1_us),
         "restore_after_dirty_steps": stats_us(restore_dirty_us),
         "dirty_rollout_mean_ms": step_dirty_ms.as_secs_f64() * 1000.0 / dirty_iters as f64,
