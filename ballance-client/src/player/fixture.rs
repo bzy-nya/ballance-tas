@@ -99,9 +99,8 @@ impl<R: ReplaySource> Player<R> {
                 presentation.observation = sim.observation().cloned();
                 presentation.counts = counts;
             } else {
-                let scene = std::rc::Rc::new(std::cell::RefCell::new(
-                    scene_ref.live_presentation_scene(),
-                ));
+                let scene =
+                    std::rc::Rc::new(std::cell::RefCell::new(scene_ref.live_presentation_scene()));
                 self.presentation = Some(crate::gui::replay::Presentation {
                     scene,
                     parameters,
@@ -317,20 +316,18 @@ impl<R: ReplaySource> Player<R> {
                 }
                 let input = InputFrame {
                     delta: match self.fixture.mode {
-                        Mode::Replay => match self
-                            .fixture
-                            .startup_deltas
-                            .get(self.fixture.startup_frames)
-                        {
-                            Some(&delta) => delta,
-                            None => {
-                                let Some(delta) = host_delta.take() else {
-                                    break;
-                                };
-                                self.fixture.startup_deltas.push(delta);
-                                delta
+                        Mode::Replay => {
+                            match self.fixture.startup_deltas.get(self.fixture.startup_frames) {
+                                Some(&delta) => delta,
+                                None => {
+                                    let Some(delta) = host_delta.take() else {
+                                        break;
+                                    };
+                                    self.fixture.startup_deltas.push(delta);
+                                    delta
+                                }
                             }
-                        },
+                        }
                         Mode::Game => DeltaTime::from_hz(120.).unwrap(),
                     },
                     state: Default::default(),
@@ -338,7 +335,10 @@ impl<R: ReplaySource> Player<R> {
                 match self.step_input(&input) {
                     Ok(_) => (),
                     Err(e) => {
-                        self.fail(format!("Startup frame {}: {e}", self.fixture.startup_frames));
+                        self.fail(format!(
+                            "Startup frame {}: {e}",
+                            self.fixture.startup_frames
+                        ));
                         break;
                     }
                 }

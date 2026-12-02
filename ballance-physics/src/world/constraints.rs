@@ -79,8 +79,7 @@ impl Spring {
         }
         let factor = ccd::inverse_sqrt(square, 4);
         let length = store_single(square * factor);
-        let direction =
-            direction.map(|value| load(f64::from(store_single(value * factor))));
+        let direction = direction.map(|value| load(f64::from(store_single(value * factor))));
         let velocity = std::array::from_fn::<_, 2, _>(|i| {
             let body = bodies[i];
             Core::at_anchor(body, anchors[i])
@@ -90,14 +89,12 @@ impl Spring {
             std::array::from_fn::<_, 3, _>(|i| load(f64::from(velocity[1][i] - velocity[0][i])));
         let parameter = |value: f64| load(f64::from(value as f32));
         let axial_force = store_double(
-            (load(f64::from(length)) - parameter(self.rest_length))
-                * parameter(self.stiffness),
+            (load(f64::from(length)) - parameter(self.rest_length)) * parameter(self.stiffness),
         );
         let [x, y, z] = std::array::from_fn(|i| direction[i] * relative[i]);
         let axial_speed = (z + y) + x;
         let dt = load(dt);
-        let axial =
-            (load(axial_force) - (axial_speed * parameter(self.damping))) * dt;
+        let axial = (load(axial_force) - (axial_speed * parameter(self.damping))) * dt;
         let lateral = -(parameter(self.global_damping) * dt);
         let force = std::array::from_fn::<_, 3, _>(|i| {
             let axial = direction[i] * axial;
@@ -145,8 +142,7 @@ fn anchor_position(body: &Body, anchor: [f32; 3]) -> V {
 fn transform_position(matrix: M, origin: V, anchor: [f32; 3]) -> V {
     let anchor = anchor.map(|v| load(f64::from(v)));
     std::array::from_fn(|axis| {
-        let products =
-            std::array::from_fn::<_, 3, _>(|i| load(matrix[axis][i]) * anchor[i]);
+        let products = std::array::from_fn::<_, 3, _>(|i| load(matrix[axis][i]) * anchor[i]);
         let mut sum = products[0];
         if axis != 2 {
             sum = load(store_double(sum));
@@ -230,9 +226,10 @@ impl Joint {
                 ]
             }
             JointKind::Slider { .. } => {
-                let initial = self
-                    .script_frames
-                    .map_or_else(|| constraint_product(local[0], self.relative), |frames| frames[1]);
+                let initial = self.script_frames.map_or_else(
+                    || constraint_product(local[0], self.relative),
+                    |frames| frames[1],
+                );
                 rotation_error(constraint_product(local[1], transpose(initial)))
             }
             JointKind::Fixed => unreachable!(),
@@ -347,8 +344,7 @@ impl Joint {
                 std::array::from_fn(|axis| add_single(body.velocity[axis], linear[axis]));
             body.set_core_angular(std::array::from_fn(|axis| {
                 let spin = add_single(spin[i][axis], angular[axis]);
-                let delta =
-                    load(f64::from(torque[axis])) * load(f64::from(inertia[i][axis]));
+                let delta = load(f64::from(torque[axis])) * load(f64::from(inertia[i][axis]));
                 let delta = if axis == 0 {
                     delta
                 } else {
@@ -388,9 +384,21 @@ mod tests {
         assert_eq!(
             frame.map(|axis| axis.map(f64::to_bits)),
             [
-                [0x3fe8_d0f5_f847_e709, 0xbfe4_2949_9499_d1a4, 0x3fa4_b757_5947_2743],
-                [0x3fe1_745d_1745_d174, 0x3fe4_5d17_45d1_745d, 0xbfe1_745d_1745_d174],
-                [0x3fd4_58a3_80d3_98d9, 0x3fdc_7c18_1ac1_d5fd, 0x3fea_ca0a_7ab0_33eb],
+                [
+                    0x3fe8_d0f5_f847_e709,
+                    0xbfe4_2949_9499_d1a4,
+                    0x3fa4_b757_5947_2743
+                ],
+                [
+                    0x3fe1_745d_1745_d174,
+                    0x3fe4_5d17_45d1_745d,
+                    0xbfe1_745d_1745_d174
+                ],
+                [
+                    0x3fd4_58a3_80d3_98d9,
+                    0x3fdc_7c18_1ac1_d5fd,
+                    0x3fea_ca0a_7ab0_33eb
+                ],
             ]
         );
     }
@@ -460,8 +468,7 @@ fn rotation_error(matrix: M) -> V {
             (square, cube)
         };
         let fifth = (cube * square) * quintic;
-        let error =
-            (fifth + (coefficient * cubic)) + (component + component);
+        let error = (fifth + (coefficient * cubic)) + (component + component);
         sign * store_double(error)
     })
 }
@@ -494,7 +501,10 @@ impl PhysicsWorld {
             frame::Frame { basis, origin }
         });
         let frames = frame::Frame::from_world_axis(objects, offsets, anchor, axis);
-        (frames.map(|frame| frame.basis), frames.map(frame::Frame::local_anchor))
+        (
+            frames.map(|frame| frame.basis),
+            frames.map(frame::Frame::local_anchor),
+        )
     }
 
     pub(super) fn constraint_order(&self) -> Vec<ConstraintId> {

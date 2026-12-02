@@ -1,6 +1,6 @@
 use super::{M, V, compact_vector, constraint_frame, constraint_product, sub, transpose};
-use crate::numerics::{load, store_double, store_single};
 use crate::numerics::Extended;
+use crate::numerics::{load, store_double, store_single};
 
 const IDENTITY: M = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
 
@@ -115,8 +115,7 @@ impl Frame {
     fn inverse_point(self, point: V) -> [Extended; 3] {
         // The two vimult4 overloads (0x1000f370 and 0x1000f3e0) also
         // retain the subtraction in x87 before multiplying by the basis.
-        let offset =
-            std::array::from_fn::<_, 3, _>(|i| load(point[i]) - load(self.origin[i]));
+        let offset = std::array::from_fn::<_, 3, _>(|i| load(point[i]) - load(self.origin[i]));
         std::array::from_fn(|axis| {
             let [z, y, x] = [2, 1, 0].map(|i| offset[i] * load(self.basis[i][axis]));
             (z + y) + x

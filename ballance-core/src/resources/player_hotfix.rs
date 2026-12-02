@@ -16,7 +16,7 @@ pub(crate) fn start_selected_level(pack: &mut ResourcePack, level: u8) -> Result
     skip_opening(pack)?;
     pack.prepare("base", "Desktop player level entry", |scene| {
         if let Some(parameter) = scene.game_bindings().startup_message {
-            set_message_parameter(scene,parameter,b"Load Level")
+            set_message_parameter(scene, parameter, b"Load Level")
         } else {
             let node = message_node(scene, b"Default Level", b"Start Menu")?;
             replace_message(scene, node, b"Load Level")
@@ -95,9 +95,9 @@ fn message_node(scene: &SceneResource, script: &[u8], message: &[u8]) -> Result<
 
 fn replace_message(scene: &mut SceneResource, node: u32, to: &[u8]) -> Result<()> {
     let parameter = Query::new(scene).input_source(node, 0)?;
-    set_message_parameter(scene,parameter,to)
+    set_message_parameter(scene, parameter, to)
 }
-fn set_message_parameter(scene: &mut SceneResource, parameter:u32,to:&[u8])->Result<()> {
+fn set_message_parameter(scene: &mut SceneResource, parameter: u32, to: &[u8]) -> Result<()> {
     let target = scene
         .messages
         .iter()

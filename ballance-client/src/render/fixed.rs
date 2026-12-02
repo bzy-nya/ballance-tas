@@ -499,7 +499,10 @@ fn spawn_prewarm_pipelines(
 ) {
     if !buffers.contains(LIGHTING_BUFFER.id()) {
         buffers
-            .insert(LIGHTING_BUFFER.id(), ShaderBuffer::from(Lighting::default()))
+            .insert(
+                LIGHTING_BUFFER.id(),
+                ShaderBuffer::from(Lighting::default()),
+            )
             .unwrap();
     }
     let mesh_uv = meshes.add(prewarm_degenerate_mesh(false));

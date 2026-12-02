@@ -3,9 +3,7 @@
 //! per-frame state hashing is deliberately outside them.
 use ballance_core::physics::{
     BodyParameters, DeltaTime, ForceController,
-    world::{
-        BodyDefinition, Material, PhysicsWorld, Shape, WorldConfig, collision::CollisionMesh,
-    },
+    world::{BodyDefinition, Material, PhysicsWorld, Shape, WorldConfig, collision::CollisionMesh},
 };
 use sha2::{Digest, Sha256};
 use std::{

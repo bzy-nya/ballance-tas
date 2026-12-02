@@ -12,7 +12,6 @@
 #[path = "support/level01_finish.rs"]
 mod level01_finish;
 
-use level01_finish::Level01Finish;
 use ballance_core::{
     Simulation,
     input::InputFrame,
@@ -26,6 +25,7 @@ use ballance_tas::{
     environment, replay,
     tas::{Buttons, KeyBindings, KeyboardSemantics, Recording},
 };
+use level01_finish::Level01Finish;
 use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -368,11 +368,10 @@ impl SharedPrefix {
         if let Some(id) = candidate.relative_to_body {
             // The target can be unloaded when the ball falls out of its sector.
             let body = sim.physics_world().body(id).ok();
-            result["relative_position"] =
-                json!(obs.ball.as_ref().zip(body).map(|(ball, body)| {
-                    let origin = body.origin();
-                    std::array::from_fn::<_, 3, _>(|i| ball.position[i] - origin[i] as f32)
-                }));
+            result["relative_position"] = json!(obs.ball.as_ref().zip(body).map(|(ball, body)| {
+                let origin = body.origin();
+                std::array::from_fn::<_, 3, _>(|i| ball.position[i] - origin[i] as f32)
+            }));
         }
         Ok(result)
     }
@@ -455,10 +454,8 @@ fn main() -> Result<()> {
     }
 
     player_hotfix::skip_opening(&mut assets)?;
-    let hooks =
-        BmlCompatibility::with_tas_startup(SrTimerVersion::BmlPlus034, 1)?.with_gameplay_runtime(
-            runtime,
-        )?;
+    let hooks = BmlCompatibility::with_tas_startup(SrTimerVersion::BmlPlus034, 1)?
+        .with_gameplay_runtime(runtime)?;
     let rewards = config.extra_rewards;
     let mut bootstrap = Simulation::with_hooks(assets, config, hooks)?;
     for input in replay::startup_inputs().take(20_000) {

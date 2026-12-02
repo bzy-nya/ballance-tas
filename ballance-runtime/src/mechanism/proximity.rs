@@ -261,7 +261,10 @@ impl Sensor {
             };
             let a = resolve(pair[0], &mut cached_player)?;
             let b = resolve(pair[1], &mut cached_target)?;
-            Ok((runtime.object_position(a, false)?, runtime.object_position(b, false)?))
+            Ok((
+                runtime.object_position(a, false)?,
+                runtime.object_position(b, false)?,
+            ))
         })?;
         self.cached_player = cached_player;
         self.cached_target = cached_target;

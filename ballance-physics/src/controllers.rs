@@ -35,8 +35,7 @@ impl ForceController {
             direction = [1.0, 0.0, 0.0];
         } else {
             let p = direction.map(load);
-            let square =
-                ((p[0] * p[0]) + (p[1] * p[1])) + (p[2] * p[2]);
+            let square = ((p[0] * p[0]) + (p[1] * p[1])) + (p[2] * p[2]);
             // IVP_Fast_Math::isqrt_extended(..., 3), including the binary64
             // seed and each PC64 refinement; this is not 1/sqrt(square).
             let high = (store_double(square).to_bits() >> 32) as u32;
@@ -82,16 +81,15 @@ impl ForceController {
         // constructs a Float_Point. Keep both stores, including double rounding.
         let impulse_cs: [f32; 3] = std::array::from_fn(|axis| {
             let order = if axis == 0 { [2, 1, 0] } else { [0, 2, 1] };
-            let p = order
-                .map(|row| load(matrix[row][axis]) * load(f64::from(self.impulse_ws[row])));
+            let p =
+                order.map(|row| load(matrix[row][axis]) * load(f64::from(self.impulse_ws[row])));
             store_double((p[0] + p[1]) + p[2]) as f32
         });
         let angular = std::array::from_fn(|axis| {
             let y = (axis + 1) % 3;
             let z = (axis + 2) % 3;
             let cross = (load(f64::from(point[y])) * load(f64::from(impulse_cs[z])))
-                - (load(f64::from(impulse_cs[y])) * load(f64::from(point[z])))
-                ;
+                - (load(f64::from(impulse_cs[y])) * load(f64::from(point[z])));
             let cross = if axis == 2 {
                 load(f64::from(store_single(cross)))
             } else {

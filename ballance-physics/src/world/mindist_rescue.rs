@@ -1,7 +1,7 @@
 //! Asynchronous velocity corrections for invalid collision mindists.
 use super::math::{M, V, compact_vector, cross_double, sub};
+use crate::numerics::Extended;
 use crate::numerics::{load, square_root, store_double, store_single};
-use crate::numerics::Extended as Extended;
 
 /// solve_inter_penetration_simple (0x1002f780) uses one application point for
 /// both objects and gives each simulated core a separate core-space spin.
@@ -13,7 +13,11 @@ pub(super) fn movable_pair_impulses(
 ) -> [[f32; 3]; 2] {
     let direction = std::array::from_fn(|axis| {
         let difference = load(centers[1][axis]) - load(centers[0][axis]);
-        store_single(if axis == 2 { load(store_double(difference)) } else { difference })
+        store_single(if axis == 2 {
+            load(store_double(difference))
+        } else {
+            difference
+        })
     });
     let direction = super::impact::norm(direction).map(|axis| load(f64::from(axis)));
     let speed = load(store_double(penetration_speed(gravity, psi)));
@@ -35,7 +39,11 @@ pub(super) fn impulse_changes(
     let (center, basis) = core_pose;
     let offset = std::array::from_fn(|axis| load(point[axis]) - load(center[axis]));
     let local_point = std::array::from_fn::<_, 3, _>(|axis| {
-        store_single(sum_products(offset, basis.map(|row| load(row[axis])), [2, 1, 0]))
+        store_single(sum_products(
+            offset,
+            basis.map(|row| load(row[axis])),
+            [2, 1, 0],
+        ))
     });
     let local_impulse = super::impact::project(basis, impulse, true);
     let point = local_point.map(|axis| load(f64::from(axis)));
@@ -48,14 +56,20 @@ pub(super) fn impulse_changes(
         // f32 and then its scaled z to f64.
         let inertia = load(f64::from(inverse_inertia[axis]));
         if axis == 2 {
-            store_single(load(store_double(load(f64::from(store_single(cross))) * inertia)))
+            store_single(load(store_double(
+                load(f64::from(store_single(cross))) * inertia,
+            )))
         } else {
             store_single(cross * inertia)
         }
     });
     let linear = std::array::from_fn(|axis| {
         let component = load(f64::from(impulse[axis])) * load(f64::from(inverse_mass));
-        store_single(if axis == 0 { component } else { load(store_double(component)) })
+        store_single(if axis == 0 {
+            component
+        } else {
+            load(store_double(component))
+        })
     });
     (linear, angular)
 }
@@ -141,11 +155,18 @@ mod tests {
             [0.1218693475364922, 0.0, 0.9925461511340566],
         ];
         let (linear, mut angular) = impulse_changes(
-            centers[0], impulses[1], (centers[1], basis), 1.0, [0.33941126; 3],
+            centers[0],
+            impulses[1],
+            (centers[1], basis),
+            1.0,
+            [0.33941126; 3],
         );
         angular[0] = crate::numerics::add_single(angular[0], psi as f32);
         assert_eq!(linear.map(f32::to_bits), expected);
-        assert_eq!(angular.map(f32::to_bits), [0x3c783e13, 0x2cde0b28, 0x309f18d5]);
+        assert_eq!(
+            angular.map(f32::to_bits),
+            [0x3c783e13, 0x2cde0b28, 0x309f18d5]
+        );
     }
 
     #[test]
@@ -154,7 +175,8 @@ mod tests {
             [-47.197235_f32, 6.4724007, 0.75654984],
             [-49.697235, 6.4723988, 3.256546],
             [-44.697235, 6.4723988, 3.2565575],
-        ].map(|vertex| vertex.map(f64::from));
+        ]
+        .map(|vertex| vertex.map(f64::from));
         let delta = against_terminal_triangle(
             [564.9964599609375, -18.249895476167413, -53.13727569580078],
             (
@@ -167,7 +189,11 @@ mod tests {
         );
         // Captured at the first call to async_add_speed_object_ws from the
         // original inter_penetration routine with these compact vertices.
-        let expected = [-1.058320315064365e-12_f32, 0.6060606241226196, 4.6238722006819444e-7];
+        let expected = [
+            -1.058320315064365e-12_f32,
+            0.6060606241226196,
+            4.6238722006819444e-7,
+        ];
         assert_eq!(delta.map(f32::to_bits), expected.map(f32::to_bits));
     }
 }

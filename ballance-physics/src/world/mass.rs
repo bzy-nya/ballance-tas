@@ -1,7 +1,7 @@
 //! Construction-time surface moments and the original inertia convention.
 use super::{Shape, math::*};
-use crate::numerics::{load, square_root, store_double, store_single};
 use crate::numerics::Extended as E;
+use crate::numerics::{load, square_root, store_double, store_single};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{

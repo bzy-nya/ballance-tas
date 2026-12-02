@@ -18,5 +18,7 @@ mod sky;
 pub mod sound;
 pub mod world;
 pub use game::{GameSettings, LevelProgress};
-pub use runtime::{DispatchedSignal, Runtime, RuntimeSnapshot, SceneInstance, Signal, SignalTarget};
+pub use runtime::{
+    DispatchedSignal, Runtime, RuntimeSnapshot, SceneInstance, Signal, SignalTarget,
+};
 pub use world::{NativeWorld, WorldSnapshot};

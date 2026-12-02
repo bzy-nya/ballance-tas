@@ -53,7 +53,12 @@ impl Label {
                 .chain([self.extents, self.line_count, self.flags])
                 .all(|id| s.parameters.entries.contains_key(&id))
     }
-    pub(super) fn show(&self, s: &mut SceneContext, key: &str, p: &ParameterView<'_>) -> Result<()> {
+    pub(super) fn show(
+        &self,
+        s: &mut SceneContext,
+        key: &str,
+        p: &ParameterView<'_>,
+    ) -> Result<()> {
         if !s.hud_render_bindings() {
             return Ok(());
         }
@@ -194,7 +199,11 @@ impl Navigation {
     }
     /// Only a level with an available successor offers Next Level. The end
     /// menu keeps its selection while visiting scores or options.
-    fn prepare_end(&self, p: &ParameterView<'_>, game: &mut ActionHost<'_, impl Host>) -> Result<()> {
+    fn prepare_end(
+        &self,
+        p: &ParameterView<'_>,
+        game: &mut ActionHost<'_, impl Host>,
+    ) -> Result<()> {
         let r = game.context();
         let mut s = r.scene.borrow_mut();
         let value = |binding, column| -> Result<Option<i32>> {

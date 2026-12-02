@@ -44,11 +44,7 @@ impl CoreVectors {
         }
     }
 
-    pub fn prune<'a>(
-        &mut self,
-        rows: impl Iterator<Item = &'a Contact>,
-        bodies: &BodyMap,
-    ) {
+    pub fn prune<'a>(&mut self, rows: impl Iterator<Item = &'a Contact>, bodies: &BodyMap) {
         let mut owners = BTreeMap::new();
         for (index, cores) in self.0.iter().enumerate() {
             for &id in cores {

@@ -1,10 +1,7 @@
 use super::*;
 use crate::{
-    BodyParameters,
-    world::{
-        BallJoint, BodyDefinition, JointDefinition, JointKind, Material, Shape, WorldConfig,
-    },
-    DeltaTime,
+    BodyParameters, DeltaTime,
+    world::{BallJoint, BodyDefinition, JointDefinition, JointKind, Material, Shape, WorldConfig},
 };
 
 #[test]
@@ -66,7 +63,9 @@ fn a_fast_psi_preserves_the_slowdown_flag() {
 fn four_disconnected_components_extract_the_second_before_the_first() {
     let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
     for id in 1..=4 {
-        world.insert(body(id, [f64::from(id), 0., 0.], [0.; 3], [0.; 3])).unwrap();
+        world
+            .insert(body(id, [f64::from(id), 0., 0.], [0.; 3], [0.; 3]))
+            .unwrap();
         let body = world.bodies.get_mut(&id).unwrap();
         body.sleeping = false;
         body.movement.serial = 1;
@@ -77,7 +76,9 @@ fn four_disconnected_components_extract_the_second_before_the_first() {
     world.split_units(None);
 
     let serial = [2, 1, 3, 4].map(|id| world.bodies[&id].movement.serial);
-    assert!(serial[3] == 1 && serial[3] < serial[0] && serial[0] < serial[1] && serial[1] < serial[2]);
+    assert!(
+        serial[3] == 1 && serial[3] < serial[0] && serial[0] < serial[1] && serial[1] < serial[2]
+    );
     assert!([1, 2, 3].iter().all(|id| !world.bodies[id].movement.fast));
     assert!(world.bodies[&4].movement.fast);
 }
@@ -177,12 +178,21 @@ fn an_impact_delta_is_committed_before_psi_damping() {
 fn friction_energy_uses_the_captured_environment_coefficient() {
     // Physics_RT env+0x148 in the independent original-world captures.
     let world = PhysicsWorld::new(WorldConfig::default()).unwrap();
-    assert_eq!(f64::from(world.friction_energy_damping).to_bits(), 0.9984049201011658_f64.to_bits());
+    assert_eq!(
+        f64::from(world.friction_energy_damping).to_bits(),
+        0.9984049201011658_f64.to_bits()
+    );
 
     let psi_seconds = 1. / 240.;
-    let world = PhysicsWorld::new(WorldConfig { psi_seconds, ..Default::default() }).unwrap();
-    assert_eq!(world.friction_energy_damping.to_bits(),
-        crate::numerics::friction_energy_damping(psi_seconds).to_bits());
+    let world = PhysicsWorld::new(WorldConfig {
+        psi_seconds,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        world.friction_energy_damping.to_bits(),
+        crate::numerics::friction_energy_damping(psi_seconds).to_bits()
+    );
 }
 
 #[test]

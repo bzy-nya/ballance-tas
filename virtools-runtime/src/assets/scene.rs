@@ -36,12 +36,22 @@ impl DerefMut for SceneResource {
     }
 }
 impl SceneResource {
-    pub(crate) fn main_menu_exit(&self, menu:u32)->Result<u32> {
-        let query=crate::query::Query::new(self);
-        query.unique(query.behavior(menu)?.children.iter().copied().filter(|&id|{
-            let child=&self.graph.behaviors[&id];
-            query.name(id).is_ok_and(|name|name==b"Exit") && child.input_ports.len()==1 && child.output_ports.is_empty()
-        }),"Menu_Main exit")
+    pub(crate) fn main_menu_exit(&self, menu: u32) -> Result<u32> {
+        let query = crate::query::Query::new(self);
+        query.unique(
+            query
+                .behavior(menu)?
+                .children
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    let child = &self.graph.behaviors[&id];
+                    query.name(id).is_ok_and(|name| name == b"Exit")
+                        && child.input_ports.len() == 1
+                        && child.output_ports.is_empty()
+                }),
+            "Menu_Main exit",
+        )
     }
 
     /// Rebind after an editor or a player patch changes the original graph.
@@ -324,8 +334,11 @@ pub fn game_bindings(source: &SceneResource) -> Result<ballance_host::binding::G
         ..Default::default()
     };
     if let Ok(id) = query.script(b"Menu_Init")
-        && let init=query.behavior(id)?
-        && let Some(&language)=init.local_parameters.iter().find(|&&p|query.name(p).is_ok_and(|name|name==b"Language ID"))
+        && let init = query.behavior(id)?
+        && let Some(&language) = init
+            .local_parameters
+            .iter()
+            .find(|&&p| query.name(p).is_ok_and(|name| name == b"Language ID"))
     {
         let mut labels = Vec::new();
         for &group in &init.children {

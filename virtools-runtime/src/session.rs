@@ -817,11 +817,11 @@ impl Session {
                 crate::host::Command::Send(message) => self.schedule.outgoing.push(message),
                 crate::host::Command::CloseMainMenu { menu } => {
                     let exit = {
-                        let scene=self.scene.borrow();
-                        let obj=scene.object(menu)?;
-                        let resource=&scene.resources[&obj.resource];
-                        let source=self.resources.definition(&resource.source)?;
-                        let id=source.main_menu_exit(obj.local)?;
+                        let scene = self.scene.borrow();
+                        let obj = scene.object(menu)?;
+                        let resource = &scene.resources[&obj.resource];
+                        let source = self.resources.definition(&resource.source)?;
+                        let id = source.main_menu_exit(obj.local)?;
                         resource.mapping[id as usize]
                     };
                     self.signal_inner(exit, 0, false)?
@@ -1267,7 +1267,9 @@ impl<R: Host> BlockRunner for SessionRunner<'_, R> {
                     .map(|v| v.boolean())
                     .transpose()?
                     .unwrap_or(false);
-                self.scene.borrow_mut().restore_initial_hierarchy(target, hierarchy)?;
+                self.scene
+                    .borrow_mut()
+                    .restore_initial_hierarchy(target, hierarchy)?;
                 c.consume_input(0)?;
                 c.activate_output(0)?;
             }

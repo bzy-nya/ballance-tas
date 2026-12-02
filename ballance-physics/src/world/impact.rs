@@ -3,11 +3,11 @@
 //! Algorithm derived from Ipion's IVP_Impact_Solver (1999–2000), as published
 //! in doyaGu/ivp c13d9697. Original-game samples remain the parity oracle.
 use super::{Body, Contact, math::*};
+use crate::numerics::Extended as E;
 use crate::numerics::{
     add, dot_single_xyz, load, load_single, mul, spill_double, square_root, store_double,
     store_single, sub, sub_double,
 };
-use crate::numerics::Extended as E;
 
 type F = [f32; 3];
 fn f(v: f32) -> E {
@@ -57,7 +57,8 @@ pub(super) fn project(matrix: M, p: F, inverse: bool) -> F {
     // The float-vector transforms at 0x1000f690 and 0x1000f7d0 add
     // Y + Z before X in the first row and spill the last row to f64.
     if (signed_diagonal(&matrix) && p.iter().all(|axis| axis.is_finite()))
-        || (p == [0.; 3] && matrix.iter().flatten().all(|axis| axis.is_finite())) {
+        || (p == [0.; 3] && matrix.iter().flatten().all(|axis| axis.is_finite()))
+    {
         let [x, y, z] = p.map(f64::from);
         return [
             ((a[1] * y + a[2] * z) + a[0] * x) as f32,
@@ -100,9 +101,10 @@ pub(super) struct Core {
     angular: F,
 }
 impl Core {
-    fn new(body: &Body, point: V, second:bool) -> Self {
+    fn new(body: &Body, point: V, second: bool) -> Self {
         let matrix = body.motion.core_matrix();
-        let delta = std::array::from_fn::<_, 3, _>(|i| load(point[i] - body.motion.core_position[i]));
+        let delta =
+            std::array::from_fn::<_, 3, _>(|i| load(point[i] - body.motion.core_position[i]));
         let point = std::array::from_fn(|axis| {
             let order = if axis == 0 || !second {
                 [1, 2, 0]
@@ -121,8 +123,11 @@ impl Core {
             point,
             inverse_mass: if body.fixed { 0. } else { 1.0_f32 / body.mass },
             inverse_inertia: body.inverse_inertia.map(|v| v as f32),
-            velocity: plus(body.velocity,body.motion.impact_velocity_change),
-            angular: plus(body.motion.core_angular(),body.motion.impact_angular_change),
+            velocity: plus(body.velocity, body.motion.impact_velocity_change),
+            angular: plus(
+                body.motion.core_angular(),
+                body.motion.impact_angular_change,
+            ),
         }
     }
     fn test_push(&self, world: F) -> (F, F) {
@@ -178,14 +183,25 @@ struct Solver {
     last_push: [(F, F); 2],
 }
 impl Solver {
-    fn delayed_core(&self, before:[Core;2], rescue:f32)->Option<usize> {
-        let mass=self.cores.map(|core|if core.fixed {f64::INFINITY}else {core.virtual_mass(self.normal)});
-        let delayed=if mass[0]>mass[1] {0}else {1};
-        if self.cores[delayed].fixed {return None;}
-        let mut speeds=self.cores.map(|core|core.surface_speed(core.velocity,core.angular));
-        speeds[delayed]=before[delayed].surface_speed(before[delayed].velocity,before[delayed].angular);
-        let closing=dot(minus(speeds[0],speeds[1]),self.normal);
-        (closing<mul(f(rescue),f(-0.8333333))).then_some(delayed)
+    fn delayed_core(&self, before: [Core; 2], rescue: f32) -> Option<usize> {
+        let mass = self.cores.map(|core| {
+            if core.fixed {
+                f64::INFINITY
+            } else {
+                core.virtual_mass(self.normal)
+            }
+        });
+        let delayed = if mass[0] > mass[1] { 0 } else { 1 };
+        if self.cores[delayed].fixed {
+            return None;
+        }
+        let mut speeds = self
+            .cores
+            .map(|core| core.surface_speed(core.velocity, core.angular));
+        speeds[delayed] =
+            before[delayed].surface_speed(before[delayed].velocity, before[delayed].angular);
+        let closing = dot(minus(speeds[0], speeds[1]), self.normal);
+        (closing < mul(f(rescue), f(-0.8333333))).then_some(delayed)
     }
     fn relative(&self) -> F {
         minus(
@@ -231,8 +247,11 @@ impl Solver {
         let opposite = direction.map(|v| -v);
         // The rescue projection subtracts the two stored surface speeds
         // directly in the accumulator, then projects the difference.
-        let [first, second] = self.cores.map(|core| core.surface_speed(core.velocity, core.angular));
-        let p = std::array::from_fn::<_, 3, _>(|i| mul(sub(f(second[i]), f(first[i])), f(opposite[i])));
+        let [first, second] = self
+            .cores
+            .map(|core| core.surface_speed(core.velocity, core.angular));
+        let p =
+            std::array::from_fn::<_, 3, _>(|i| mul(sub(f(second[i]), f(first[i])), f(opposite[i])));
         let mut velocity = add(add(p[2], p[1]), p[0]);
         if panic && velocity > load(0.) {
             velocity = load(0.);
@@ -282,7 +301,10 @@ impl Solver {
             ),
             load(masses[0]),
         )) * f64::from(0.1_f32);
-        let mut give_back = store_double(add(mul(initial, square_root(load(conservation))),mul(f(0.01),square_root(load(f64::from(system_pushes))))));
+        let mut give_back = store_double(add(
+            mul(initial, square_root(load(conservation))),
+            mul(f(0.01), square_root(load(f64::from(system_pushes)))),
+        ));
         let mut speed = store_double(initial);
         let mut pushes = 0;
         while speed > 0. && pushes < 100 {
@@ -311,11 +333,14 @@ impl Solver {
 /// Resolve a single impact. Keep the contact's synapse order for moving cores;
 /// a fixed core is moved to the first slot by the long-term solver.
 pub(super) struct Impact {
-    pub changed:bool,
-    pub pushed:[Option<u32>;2],
+    pub changed: bool,
+    pub pushed: [Option<u32>; 2],
 }
 pub(super) fn contact_anchors(a: &Body, b: &Body, contact: &Contact) -> [F; 2] {
-    let primary = contact.friction.as_ref().map_or(a.id, |state| state.body_id());
+    let primary = contact
+        .friction
+        .as_ref()
+        .map_or(a.id, |state| state.body_id());
     let point = contact.friction.as_ref().map_or(contact.point, |state| {
         state.surface_contact(if primary == a.id { a } else { b }).1
     });
@@ -332,18 +357,17 @@ pub(super) fn resolve(
     prepared: Option<([F; 2], f32)>,
 ) -> Impact {
     if let Some(friction) = &contact.friction {
-        let sphere = if friction.body_id()==a.id {
-            &*a
-        } else {
-            &*b
-        };
+        let sphere = if friction.body_id() == a.id { &*a } else { &*b };
         let (normal, point) = friction.surface_contact(sphere);
         contact.point = point;
         contact.normal = normal.map(|v| f64::from(if sphere.id == a.id { -v } else { v }));
     }
     super::friction::initialize(a, b, contact);
-    let contact_first=contact.friction.as_ref().map_or(a.id,|state|state.body_id());
-    let swap = b.fixed||(!a.fixed&&contact_first==b.id);
+    let contact_first = contact
+        .friction
+        .as_ref()
+        .map_or(a.id, |state| state.body_id());
+    let swap = b.fixed || (!a.fixed && contact_first == b.id);
     let (first, second, normal) = if swap {
         (&*b, &*a, contact.normal)
     } else {
@@ -360,55 +384,109 @@ pub(super) fn resolve(
     );
     let [first_anchor, second_anchor] =
         prepared.map_or_else(|| contact_anchors(a, b, contact), |(anchors, _)| anchors);
-    let points = if swap { [second_anchor, first_anchor] } else { [first_anchor, second_anchor] };
+    let points = if swap {
+        [second_anchor, first_anchor]
+    } else {
+        [first_anchor, second_anchor]
+    };
     let mut solver = Solver {
-        cores: [Core::at_anchor(first, points[0]), Core::at_anchor(second, points[1])],
+        cores: [
+            Core::at_anchor(first, points[0]),
+            Core::at_anchor(second, points[1]),
+        ],
         normal: normal.map(|v| v as f32),
         cos: store_single(cosine),
         sin: store_single(mul(cosine, impact_friction)),
         last_push: [([0.; 3], [0.; 3]); 2],
     };
-    let before=std::array::from_fn(|i| {
-        let body=if i==0 {first}else {second};
-        Core {velocity:body.velocity,angular:body.motion.core_angular(),..solver.cores[i]}
+    let before = std::array::from_fn(|i| {
+        let body = if i == 0 { first } else { second };
+        Core {
+            velocity: body.velocity,
+            angular: body.motion.core_angular(),
+            ..solver.cores[i]
+        }
     });
-    if !system&&dot(solver.relative(), solver.normal) >= load(0.) {
-        return Impact {changed:false,pushed:[None;2]};
+    if !system && dot(solver.relative(), solver.normal) >= load(0.) {
+        return Impact {
+            changed: false,
+            pushed: [None; 2],
+        };
     }
     let addon = prepared.map_or_else(|| rescue_addon(a, b, contact, psi), |(_, addon)| addon);
     let rescue = store_single(mul(add(f(0.02), f(addon)), f(1.2)));
-    let debug=super::trace::settings().impact.is_some_and(|t|contact.last_seen>=t&&contact.last_seen<t+0.02);
+    let debug = super::trace::settings()
+        .impact
+        .is_some_and(|t| contact.last_seen >= t && contact.last_seen < t + 0.02);
     if debug {
-        eprintln!("IMPACT_ANCHORS {:?}",[first.integration_state(),second.integration_state()]);
-        eprintln!("IMPACT pre cores={:?} normal={:?} cos={} sin={} conservation={conservation} rescue={rescue} addon={addon} pushes={pushes} contact={contact:?}",solver.cores,solver.normal,solver.cos,solver.sin);
-        eprintln!("IMPACT_INPUT {{\"inverse_masses\":{:?},\"inverse_inertias\":{:?},\"matrices\":{:?},\"points\":{:?},\"velocities\":{:?},\"angular\":{:?},\"fixed\":{:?},\"normal\":{:?},\"cos\":{},\"sin\":{},\"conservation\":{conservation},\"rescue\":{rescue},\"addon\":{addon},\"pushes\":{pushes}}}",solver.cores.map(|c|f64::from(c.inverse_mass)),solver.cores.map(|c|c.inverse_inertia.map(f64::from)),solver.cores.map(|c|c.matrix),solver.cores.map(|c|c.point.map(f64::from)),solver.cores.map(|c|c.velocity.map(f64::from)),solver.cores.map(|c|c.angular.map(f64::from)),solver.cores.map(|c|c.fixed),solver.normal.map(f64::from),f64::from(solver.cos),f64::from(solver.sin));
+        eprintln!(
+            "IMPACT_ANCHORS {:?}",
+            [first.integration_state(), second.integration_state()]
+        );
+        eprintln!(
+            "IMPACT pre cores={:?} normal={:?} cos={} sin={} conservation={conservation} rescue={rescue} addon={addon} pushes={pushes} contact={contact:?}",
+            solver.cores, solver.normal, solver.cos, solver.sin
+        );
+        eprintln!(
+            "IMPACT_INPUT {{\"inverse_masses\":{:?},\"inverse_inertias\":{:?},\"matrices\":{:?},\"points\":{:?},\"velocities\":{:?},\"angular\":{:?},\"fixed\":{:?},\"normal\":{:?},\"cos\":{},\"sin\":{},\"conservation\":{conservation},\"rescue\":{rescue},\"addon\":{addon},\"pushes\":{pushes}}}",
+            solver.cores.map(|c| f64::from(c.inverse_mass)),
+            solver.cores.map(|c| c.inverse_inertia.map(f64::from)),
+            solver.cores.map(|c| c.matrix),
+            solver.cores.map(|c| c.point.map(f64::from)),
+            solver.cores.map(|c| c.velocity.map(f64::from)),
+            solver.cores.map(|c| c.angular.map(f64::from)),
+            solver.cores.map(|c| c.fixed),
+            solver.normal.map(f64::from),
+            f64::from(solver.cos),
+            f64::from(solver.sin)
+        );
     }
-    let used=store_double(sub(load(1.),mul(div(load(1.),add(mul(load(f64::from(pushes)),load(0.5)),load(1.))),sub(load(1.),f(conservation)))));
+    let used = store_double(sub(
+        load(1.),
+        mul(
+            div(
+                load(1.),
+                add(mul(load(f64::from(pushes)), load(0.5)), load(1.)),
+            ),
+            sub(load(1.), f(conservation)),
+        ),
+    ));
     let allow_delay = solver.run(used, rescue, pushes);
-    let delayed = if allow_delay { solver.delayed_core(before, rescue) } else { None };
+    let delayed = if allow_delay {
+        solver.delayed_core(before, rescue)
+    } else {
+        None
+    };
     if debug {
-        eprintln!("IMPACT post cores={:?}",solver.cores);
-        eprintln!("IMPACT_OUTPUT {{\"velocities\":{:?},\"angular\":{:?}}}",solver.cores.map(|c|c.velocity.map(f64::from)),solver.cores.map(|c|c.angular.map(f64::from)));
+        eprintln!("IMPACT post cores={:?}", solver.cores);
+        eprintln!(
+            "IMPACT_OUTPUT {{\"velocities\":{:?},\"angular\":{:?}}}",
+            solver.cores.map(|c| c.velocity.map(f64::from)),
+            solver.cores.map(|c| c.angular.map(f64::from))
+        );
     }
-    let mut changed=false;
-    let mut pushed=[None;2];
-    for (index,(body, core)) in (if swap {
+    let mut changed = false;
+    let mut pushed = [None; 2];
+    for (index, (body, core)) in (if swap {
         [(&mut *b, solver.cores[0]), (&mut *a, solver.cores[1])]
     } else {
         [(&mut *a, solver.cores[0]), (&mut *b, solver.cores[1])]
-    }).into_iter().enumerate() {
+    })
+    .into_iter()
+    .enumerate()
+    {
         if core.fixed {
             continue;
         }
-        changed|=core.velocity!=body.velocity||core.angular!=body.motion.core_angular();
-        body.motion.impact_velocity_change=[0.;3];
-        body.motion.impact_angular_change=[0.;3];
-        if delayed==Some(index) {
-            body.motion.impact_velocity_change=minus(core.velocity,body.velocity);
-            body.motion.impact_angular_change=minus(core.angular,body.motion.core_angular());
+        changed |= core.velocity != body.velocity || core.angular != body.motion.core_angular();
+        body.motion.impact_velocity_change = [0.; 3];
+        body.motion.impact_angular_change = [0.; 3];
+        if delayed == Some(index) {
+            body.motion.impact_velocity_change = minus(core.velocity, body.velocity);
+            body.motion.impact_angular_change = minus(core.angular, body.motion.core_angular());
             continue;
         }
-        pushed[index]=Some(body.id);
+        pushed[index] = Some(body.id);
         let impulse = std::array::from_fn(|i| {
             (f64::from(core.velocity[i]) - f64::from(body.velocity[i]))
                 / f64::from(core.inverse_mass)
@@ -422,15 +500,15 @@ pub(super) fn resolve(
         body.set_core_angular(core.angular);
         body.sleeping = false;
     }
-    Impact {changed,pushed}
+    Impact { changed, pushed }
 }
-pub(super) fn rescue_addon(a:&Body,b:&Body,contact:&Contact,psi:f64)->f32 {
+pub(super) fn rescue_addon(a: &Body, b: &Body, contact: &Contact, psi: f64) -> f32 {
     let addon = contact
         .friction
         .as_ref()
         .map_or(0., |friction| friction.penetration_speed(psi));
     let mut uncertainty = load(0.);
-    for body in [a,b] {
+    for body in [a, b] {
         if body.fixed || matches!(body.shape, super::Shape::Sphere(_)) {
             continue;
         }
@@ -449,7 +527,7 @@ pub(super) fn rescue_addon(a:&Body,b:&Body,contact:&Contact,psi:f64)->f32 {
             ),
         );
     }
-    store_single(mul(add(load(addon),uncertainty),load(2.)))
+    store_single(mul(add(load(addon), uncertainty), load(2.)))
 }
 fn dot_f64(a: V, b: V) -> f64 {
     super::math::dot(a, b)
@@ -463,5 +541,8 @@ fn float_vector_projection_preserves_the_third_row_double_write() {
     let transpose = row.map(|axis| [axis; 3]);
     let expected = [0x3f80_0001, 0x3f80_0001, 0x3f80_0000];
     assert_eq!(project(matrix, [1.; 3], false).map(f32::to_bits), expected);
-    assert_eq!(project(transpose, [1.; 3], true).map(f32::to_bits), expected);
+    assert_eq!(
+        project(transpose, [1.; 3], true).map(f32::to_bits),
+        expected
+    );
 }

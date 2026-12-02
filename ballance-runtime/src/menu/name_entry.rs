@@ -3,7 +3,7 @@ use super::{Label, Menu};
 use crate::{FrameInput, Result, host::Host, runtime::ActionHost};
 use ballance_host::{
     assets::{parameter::Value, scene::SceneResource},
-    scene::{parameters::ParameterView},
+    scene::parameters::ParameterView,
 };
 use serde::{Deserialize, Serialize};
 

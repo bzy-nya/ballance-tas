@@ -19,10 +19,7 @@ pub fn deadline_reached(elapsed_ms: f32, deadline_ms: f32) -> bool {
 }
 
 use crate::Result;
-use ballance_host::{
-    assets::parameter::Value,
-    scene::parameters::ParameterView,
-};
+use ballance_host::{assets::parameter::Value, scene::parameters::ParameterView};
 
 pub(crate) fn read_interval(parameters: &ParameterView<'_>, def: &Countdown) -> Result<f32> {
     parameters.read_with(def.interval, time)

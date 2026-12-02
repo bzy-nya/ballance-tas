@@ -194,7 +194,10 @@ impl ParameterGraph {
                     disabled: *disabled,
                     source: source.map(map).transpose()?,
                 },
-                Parameter::Data { value, destinations } => {
+                Parameter::Data {
+                    value,
+                    destinations,
+                } => {
                     let mut live_val = value.clone();
                     match &mut live_val.stored {
                         StoredValue::Object(Some(obj)) => {
@@ -329,11 +332,7 @@ impl ParameterGraph {
         self.read_with_env(index, None, None, |value| Ok(value.into_owned()))
     }
 
-    pub fn read_with<T>(
-        &self,
-        index: u32,
-        convert: impl FnOnce(&Value) -> Result<T>,
-    ) -> Result<T> {
+    pub fn read_with<T>(&self, index: u32, convert: impl FnOnce(&Value) -> Result<T>) -> Result<T> {
         self.read_with_env(index, None, None, |value| convert(&value))
     }
 

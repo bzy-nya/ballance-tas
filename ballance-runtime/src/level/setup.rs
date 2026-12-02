@@ -13,7 +13,7 @@ use ballance_host::{
         scene::SceneResource,
     },
     rigid_body::RigidBody,
-    scene::{parameters::ParameterView},
+    scene::parameters::ParameterView,
 };
 use serde::{Deserialize, Serialize};
 
@@ -623,7 +623,11 @@ impl LevelSetup {
     }
 }
 
-fn music(d: &LevelSetup, p: &ParameterView<'_>, game: &mut ActionHost<'_, impl Host>) -> Result<()> {
+fn music(
+    d: &LevelSetup,
+    p: &ParameterView<'_>,
+    game: &mut ActionHost<'_, impl Host>,
+) -> Result<()> {
     let row = p.read(d.map.catalog_row)?.as_int()?;
     let catalog = game.required_object(b"AllLevel", 52)?;
     let theme = game.table_cell(catalog, row, 7)?.as_int()?;
@@ -668,7 +672,11 @@ fn music(d: &LevelSetup, p: &ParameterView<'_>, game: &mut ActionHost<'_, impl H
 }
 
 impl LevelSetup {
-    fn apply_materials(&self, p: &ParameterView<'_>, game: &ActionHost<'_, impl Host>) -> Result<()> {
+    fn apply_materials(
+        &self,
+        p: &ParameterView<'_>,
+        game: &ActionHost<'_, impl Host>,
+    ) -> Result<()> {
         let row = p.read(self.map.catalog_row)?.as_int()?;
         let sky = game.table_cell(game.required_object(b"AllLevel", 52)?, row, 3)?;
         let sky = sky.string()?;

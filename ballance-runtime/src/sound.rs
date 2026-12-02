@@ -437,15 +437,27 @@ impl SoundState {
 #[derive(Clone, Default)]
 pub(crate) struct SoundPreload(Option<(u32, [f32; 3])>);
 impl SoundPreload {
-    pub(crate) fn next(&mut self, scene: &mut ballance_host::scene::SceneContext, next: Option<u32>) {
-        if let Some((id, [gain,pitch,pan])) = self.0.take() {
+    pub(crate) fn next(
+        &mut self,
+        scene: &mut ballance_host::scene::SceneContext,
+        next: Option<u32>,
+    ) {
+        if let Some((id, [gain, pitch, pan])) = self.0.take() {
             crate::music::stop(scene, Some(id), 0.);
-            if let Some(sound) = scene.sounds.get_mut(&id) {sound.gain=gain;sound.pitch=pitch;sound.pan=pan;}
+            if let Some(sound) = scene.sounds.get_mut(&id) {
+                sound.gain = gain;
+                sound.pitch = pitch;
+                sound.pan = pan;
+            }
         }
-        if let Some(id)=next && let Some(sound)=scene.sounds.get_mut(&id) {
-            self.0=Some((id,[sound.gain,sound.pitch,sound.pan]));
-            sound.gain=0.;sound.pitch=0.;sound.pan=0.;
-            crate::music::play(scene, Some(id),false);
+        if let Some(id) = next
+            && let Some(sound) = scene.sounds.get_mut(&id)
+        {
+            self.0 = Some((id, [sound.gain, sound.pitch, sound.pan]));
+            sound.gain = 0.;
+            sound.pitch = 0.;
+            sound.pan = 0.;
+            crate::music::play(scene, Some(id), false);
         }
     }
 }

@@ -4,11 +4,7 @@ use ballance_host::{
     assets::parameter::Value,
     frame::ExtraRewardMode,
     host::{GameplayRuntimeStats, Host},
-    scene::{
-        Matrix, SceneContext,
-        parameters::ParameterGraph,
-        particles::ParticleMode,
-    },
+    scene::{Matrix, SceneContext, parameters::ParameterGraph, particles::ParticleMode},
 };
 use std::cell::RefCell;
 

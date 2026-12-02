@@ -28,7 +28,11 @@ pub fn compare_pack(
     compare_pack_with_addresses(assets, path, limit, matrices, keep_going, false)
 }
 fn compare_pack_with_addresses(
-    assets: &Path, path: &Path, limit: usize, matrices: bool, keep_going: bool,
+    assets: &Path,
+    path: &Path,
+    limit: usize,
+    matrices: bool,
+    keep_going: bool,
     native_addresses: bool,
 ) -> Result<Value, Error> {
     let manifest = metadata(path, "manifest.json")?;
@@ -254,7 +258,14 @@ pub fn command(args: &[String]) -> Result<bool, Error> {
         for file in files {
             eprintln!("comparing {}", file.display());
             reports.push(
-                match compare_pack_with_addresses(Path::new(&args[0]), &file, limit, matrices, keep_going, native_addresses) {
+                match compare_pack_with_addresses(
+                    Path::new(&args[0]),
+                    &file,
+                    limit,
+                    matrices,
+                    keep_going,
+                    native_addresses,
+                ) {
                     Ok(r) => r,
                     Err(e) => {
                         json!({"reference":file,"status":"comparison_error","error":e.to_string()})
@@ -264,7 +275,14 @@ pub fn command(args: &[String]) -> Result<bool, Error> {
         }
         json!({"schema":"ballance-world-corpus-comparison-v1","reports":reports})
     } else {
-        compare_pack_with_addresses(Path::new(&args[0]), path, limit, matrices, keep_going, native_addresses)?
+        compare_pack_with_addresses(
+            Path::new(&args[0]),
+            path,
+            limit,
+            matrices,
+            keep_going,
+            native_addresses,
+        )?
     };
     let executable = std::env::current_exe()?;
     report["runner"] = json!({"executable":executable,"sha256":format!("{:x}",Sha256::digest(std::fs::read(&executable)?))});

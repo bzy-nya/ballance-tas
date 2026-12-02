@@ -154,7 +154,8 @@ impl SystemExecutor for RenderExecutor {
         if needs_main_thread {
             self.multi.run(schedule, world, skip_systems, error_handler);
         } else {
-            self.single.run(schedule, world, skip_systems, error_handler);
+            self.single
+                .run(schedule, world, skip_systems, error_handler);
         }
     }
 
@@ -252,18 +253,21 @@ fn draw(
     // when available: on Apple Silicon Metal TBDR, render-pass endOfFragment
     // counters can return `MTLCounterErrorValue` on Discard+Resolve passes.
     #[cfg(test)]
-    let timestamp_writes = world.get_resource::<PassTimestamps>().and_then(|timestamps| {
-        if timestamps.inside_encoders {
-            ctx.command_encoder().write_timestamp(&timestamps.queries, 0);
-            None
-        } else {
-            Some(wgpu::RenderPassTimestampWrites {
-                query_set: &timestamps.queries,
-                beginning_of_pass_write_index: Some(0),
-                end_of_pass_write_index: Some(1),
-            })
-        }
-    });
+    let timestamp_writes = world
+        .get_resource::<PassTimestamps>()
+        .and_then(|timestamps| {
+            if timestamps.inside_encoders {
+                ctx.command_encoder()
+                    .write_timestamp(&timestamps.queries, 0);
+                None
+            } else {
+                Some(wgpu::RenderPassTimestampWrites {
+                    query_set: &timestamps.queries,
+                    beginning_of_pass_write_index: Some(0),
+                    end_of_pass_write_index: Some(1),
+                })
+            }
+        });
     let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some(label),
         color_attachments: &[Some(color)],
@@ -296,7 +300,8 @@ fn draw(
     #[cfg(test)]
     if let Some(timestamps) = world.get_resource::<PassTimestamps>() {
         if timestamps.inside_encoders {
-            ctx.command_encoder().write_timestamp(&timestamps.queries, 1);
+            ctx.command_encoder()
+                .write_timestamp(&timestamps.queries, 1);
         }
         ctx.command_encoder()
             .resolve_query_set(&timestamps.queries, 0..2, &timestamps.resolve, 0);

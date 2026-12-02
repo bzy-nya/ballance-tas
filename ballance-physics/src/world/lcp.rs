@@ -486,7 +486,8 @@ pub(super) fn warm_pressures<'a>(
                 continue;
             }
         }
-        let minimum = *minimum_wide.get_or_insert_with(|| mul(load(f64::from(0.01_f32)), load(f64::from(gravity))));
+        let minimum = *minimum_wide
+            .get_or_insert_with(|| mul(load(f64::from(0.01_f32)), load(f64::from(gravity))));
         let inverse_mass = load(f64::from(im_f32));
         let velocity_change = mul(mul(inverse_mass, load(impulse_scale)), load(impulse));
         if velocity_change < minimum {
@@ -537,9 +538,12 @@ pub(super) fn warm_pressures<'a>(
         dot.push(bi.abs(), tol_factor);
         dot.add_scalar(-bi);
         let failed = dot.finish_is_negative().unwrap_or_else(|| {
-            let response = row.iter().zip(result.iter()).fold(load(0.), |sum, (&coefficient, &impulse)| {
-                accumulate_product(sum, coefficient, impulse)
-            });
+            let response = row
+                .iter()
+                .zip(result.iter())
+                .fold(load(0.), |sum, (&coefficient, &impulse)| {
+                    accumulate_product(sum, coefficient, impulse)
+                });
             let tolerance = mul(load(bi.abs()), load(tol_factor));
             wide_add(response, tolerance) < load(bi)
         });
@@ -658,7 +662,11 @@ fn eliminate_in_place<Row: AsRef<[f64]> + AsMut<[f64]>>(
     for p in 0..n {
         let pivot_magnitude = |row: usize| m[row].as_ref()[p].abs();
         let best = (p + 1..n).rev().fold(p, |best, i| {
-            if pivot_magnitude(i) > pivot_magnitude(best) { i } else { best }
+            if pivot_magnitude(i) > pivot_magnitude(best) {
+                i
+            } else {
+                best
+            }
         });
         m.swap(p, best);
         x.swap(p, best);
@@ -681,7 +689,11 @@ fn eliminate_in_place<Row: AsRef<[f64]> + AsMut<[f64]>>(
             let wide_factor = load(factor);
             let factor_finite = factor.is_finite();
             for (&source, target) in pivot.iter().zip(&mut row[p + 1..n]) {
-                if source == 0. && factor_finite && target.is_finite() && target.to_bits() != (-0.0_f64).to_bits() {
+                if source == 0.
+                    && factor_finite
+                    && target.is_finite()
+                    && target.to_bits() != (-0.0_f64).to_bits()
+                {
                     continue;
                 }
                 *target = scaled_entry::<false>(*target, source, factor, wide_factor);
@@ -854,8 +866,14 @@ mod tests {
             let (a, b, c) = (number(), number(), number());
             for x in [a, (b * c).next_up(), b * c, -(b * c).next_down()] {
                 let product = mul(load(b), load(c));
-                assert_eq!(scaled_entry::<true>(x,b,c,load(c)).to_bits(), store_double(load(x)-product).to_bits());
-                assert_eq!(scaled_entry::<false>(x,b,c,load(c)).to_bits(), store_double(load(x)+product).to_bits());
+                assert_eq!(
+                    scaled_entry::<true>(x, b, c, load(c)).to_bits(),
+                    store_double(load(x) - product).to_bits()
+                );
+                assert_eq!(
+                    scaled_entry::<false>(x, b, c, load(c)).to_bits(),
+                    store_double(load(x) + product).to_bits()
+                );
             }
         }
     }
@@ -863,9 +881,18 @@ mod tests {
     #[test]
     fn warm_pressure_and_joint_thresholds_follow_their_original_callers() {
         let widened_single = f64::from(1e-9_f32);
-        let solve = |pivot| warm_pressures(
-            &FlatMatrix::from_rows(&[vec![pivot]]), &[2. * pivot], &[0], |_| 1., 1., 0., &mut WarmPressureScratch::default(),
-        ).map(<[f64]>::to_vec);
+        let solve = |pivot| {
+            warm_pressures(
+                &FlatMatrix::from_rows(&[vec![pivot]]),
+                &[2. * pivot],
+                &[0],
+                |_| 1.,
+                1.,
+                0.,
+                &mut WarmPressureScratch::default(),
+            )
+            .map(<[f64]>::to_vec)
+        };
         assert_eq!(solve(widened_single), Some(vec![0.]));
         assert_eq!(solve(MATRIX_EPS), Some(vec![2.]));
         let mut joint = [[widened_single, 0., 0., 0., 0., 0.]];
@@ -891,10 +918,16 @@ mod tests {
         let a = [[1., 1., 0., 0., 0., 0.]; 2];
         let mut consistent_matrix = a;
         let mut consistent = [2., 2.];
-        assert!(solve_joint_equalities(&mut consistent_matrix, &mut consistent));
+        assert!(solve_joint_equalities(
+            &mut consistent_matrix,
+            &mut consistent
+        ));
         assert_eq!(consistent, [2., 0.]);
         let mut contradictory_matrix = a;
-        assert!(!solve_joint_equalities(&mut contradictory_matrix, &mut [2., 3.]));
+        assert!(!solve_joint_equalities(
+            &mut contradictory_matrix,
+            &mut [2., 3.]
+        ));
     }
 
     #[test]
@@ -904,9 +937,10 @@ mod tests {
         let cross = f64::from_bits(0x3fe7_ffff_ffff_ffff);
         let pressure = f64::from_bits(0x3e74_21f5_f7ff_ffff);
         let mut scratch = IncrementalPressureScratch::default();
-        let matrix = FlatMatrix::from_rows(&[vec![1., 0., cross], vec![0., 1., 0.5], vec![cross, 0.5, 1.]]);
-        let result = incremental_pressures(&matrix, &[pressure, 1e-8, 2e-7], &[0, 1], &mut scratch)
-            .unwrap();
+        let matrix =
+            FlatMatrix::from_rows(&[vec![1., 0., cross], vec![0., 1., 0.5], vec![cross, 0.5, 1.]]);
+        let result =
+            incremental_pressures(&matrix, &[pressure, 1e-8, 2e-7], &[0, 1], &mut scratch).unwrap();
         // Physics_RT init_and_solve_lc at 0x100346e0.
         assert_eq!(result, [0., 0., f64::from_bits(0x3e8d_8724_77ab_2ae6)]);
 
@@ -932,8 +966,8 @@ mod tests {
             vec![0.5, -0.5, 0.25000001],
         ]);
         let mut scratch = IncrementalPressureScratch::default();
-        let result = incremental_pressures(&matrix, &[1., -0.9999, 0.5001], &[0, 1], &mut scratch)
-            .unwrap();
+        let result =
+            incremental_pressures(&matrix, &[1., -0.9999, 0.5001], &[0, 1], &mut scratch).unwrap();
         // Physics_RT enters full_setup at 0x100354e0 and falls back to
         // Gaussian because the reordered warm submatrix fails LU.
         assert_eq!(
@@ -964,8 +998,7 @@ mod tests {
         ];
         let matrix = FlatMatrix::from_rows(&matrix);
         let mut scratch = IncrementalPressureScratch::default();
-        let result = incremental_pressures(&matrix, &desired, &[0, 1, 2, 3], &mut scratch)
-            .unwrap();
+        let result = incremental_pressures(&matrix, &desired, &[0, 1, 2, 3], &mut scratch).unwrap();
         // The retail stability check rejects two completed bases at
         // 0x100343a0 before 0x100346e0 returns these pressures.
         assert_eq!(
@@ -1054,7 +1087,10 @@ mod tests {
             0,
             0x3fbf_7b46_c671_d524,
         ];
-        assert_eq!(pressure.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), expected);
+        assert_eq!(
+            pressure.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            expected
+        );
     }
 
     #[test]

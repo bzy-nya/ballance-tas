@@ -82,7 +82,9 @@ pub(super) fn reciprocal_sqrt_power_of_four(value: Extended) -> Option<Extended>
         && exponent & 1 != 0
     {
         let reciprocal_exponent = BIAS - (exponent - BIAS) / 2;
-        return Some(Extended::from_bits((reciprocal_exponent as u128) << 64 | (1 << 63)));
+        return Some(Extended::from_bits(
+            (reciprocal_exponent as u128) << 64 | (1 << 63),
+        ));
     }
     None
 }
@@ -155,7 +157,13 @@ pub(super) fn angular_damping_scale(factors: [f32; 3], delta: f64) -> [f32; 3] {
     let square = ((scaled[2] * scaled[2]) + (scaled[1] * scaled[1])) + (scaled[0] * scaled[0]);
     scaled[1] = spill_single(scaled[1]);
     scaled[2] = spill_single(scaled[2]);
-    scaled.map(|v| store_single(if square < load(0.5) { load(1.) - v } else { exp(-v) }))
+    scaled.map(|v| {
+        store_single(if square < load(0.5) {
+            load(1.) - v
+        } else {
+            exp(-v)
+        })
+    })
 }
 
 /// A binary64 result with an even low bit cannot change under an extra
@@ -255,11 +263,21 @@ impl SplitExtended {
                 if (64 << 52..1980 << 52).contains(&hi_exp) {
                     let lo = store_double(sub(wide, load(hi)));
                     if lo.is_finite() {
-                        return Self { wide, hi, lo, fast: true };
+                        return Self {
+                            wide,
+                            hi,
+                            lo,
+                            fast: true,
+                        };
                     }
                 }
             }
-            Self { wide, hi: 0., lo: 0., fast: false }
+            Self {
+                wide,
+                hi: 0.,
+                lo: 0.,
+                fast: false,
+            }
         }
     }
 
@@ -272,7 +290,11 @@ impl SplitExtended {
         #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
         {
             if a == 0. && self.wide.is_finite() && !self.wide.is_zero() {
-                return if a.is_sign_negative() ^ self.wide.is_negative() { -0. } else { 0. };
+                return if a.is_sign_negative() ^ self.wide.is_negative() {
+                    -0.
+                } else {
+                    0.
+                };
             }
             if self.fast {
                 let p = a * self.hi;
@@ -511,7 +533,10 @@ pub(super) fn dot_single(a: [f32; 3], b: [f32; 3]) -> Extended {
                 return add(load(yz), load(x));
             }
         }
-        add(add(mul_single(a[2], b[2]), mul_single(a[1], b[1])), mul_single(a[0], b[0]))
+        add(
+            add(mul_single(a[2], b[2]), mul_single(a[1], b[1])),
+            mul_single(a[0], b[0]),
+        )
     }
 }
 
@@ -538,7 +563,10 @@ pub(super) fn dot_single_xyz(a: [f32; 3], b: [f32; 3]) -> Extended {
                 return add(load(xy), load(z));
             }
         }
-        add(add(mul_single(a[0], b[0]), mul_single(a[1], b[1])), mul_single(a[2], b[2]))
+        add(
+            add(mul_single(a[0], b[0]), mul_single(a[1], b[1])),
+            mul_single(a[2], b[2]),
+        )
     }
 }
 
@@ -642,7 +670,8 @@ pub(super) fn dot3_to_double(a: [f64; 3], b: [f64; 3]) -> Option<f64> {
         }
         let (sum, t2) = two_sum(s01, p2);
         let tail = (t01 + t2) + ((e0 + e1) + e2);
-        let uncertainty = (p0.abs() + p1.abs() + p2.abs() + s01.abs() + sum.abs()) * 2.0_f64.powi(-61);
+        let uncertainty =
+            (p0.abs() + p1.abs() + p2.abs() + s01.abs() + sum.abs()) * 2.0_f64.powi(-61);
         certify_double_sum(sum, tail, uncertainty)
     }
 }
@@ -798,8 +827,8 @@ pub(super) fn dot3_add_to_double(a: [f64; 3], b: [f64; 3], c: f64) -> Option<f64
         }
         let (sum, t3) = two_sum(s012, c);
         let tail = ((t01 + t2) + t3) + ((e0 + e1) + e2);
-        let uncertainty =
-            (p0.abs() + p1.abs() + p2.abs() + s01.abs() + s012.abs() + sum.abs()) * 2.0_f64.powi(-60);
+        let uncertainty = (p0.abs() + p1.abs() + p2.abs() + s01.abs() + s012.abs() + sum.abs())
+            * 2.0_f64.powi(-60);
         certify_double_sum(sum, tail, uncertainty)
     }
 }
@@ -856,8 +885,9 @@ pub(super) fn transform_diff_to_double(
             let tail = (t21 + t0) + ((e2 + e1) + e0);
             let d_err = (ed[2].abs() * r2.abs() + ed[1].abs() * r1.abs() + ed[0].abs() * r0.abs())
                 * 2.0_f64.powi(-51);
-            let uncertainty =
-                (p2.abs() + p1.abs() + p0.abs() + s21.abs() + sum.abs()) * 2.0_f64.powi(-60) + d_err;
+            let uncertainty = (p2.abs() + p1.abs() + p0.abs() + s21.abs() + sum.abs())
+                * 2.0_f64.powi(-60)
+                + d_err;
             out[i] = certify_double_sum(sum, tail, uncertainty)?;
         }
         Some(out)
@@ -872,10 +902,18 @@ pub(super) fn add_scaled_double_f64(value: f64, speed: f32, delta: f64) -> f64 {
     }
     #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
     {
-        if (speed == 0. || delta == 0.) && speed.is_finite() && delta.is_finite() && value.is_finite() {
+        if (speed == 0. || delta == 0.)
+            && speed.is_finite()
+            && delta.is_finite()
+            && value.is_finite()
+        {
             if value == 0. {
                 let product_sign = speed.is_sign_negative() ^ delta.is_sign_negative();
-                return if value.is_sign_negative() && product_sign { -0. } else { 0. };
+                return if value.is_sign_negative() && product_sign {
+                    -0.
+                } else {
+                    0.
+                };
             }
             return value;
         }
@@ -908,7 +946,11 @@ pub(super) fn add_single(a: f32, b: f32) -> f32 {
 
 pub(super) fn linear_damping_scale(factor: f64, delta: f64) -> Extended {
     let translation = load(delta) * load(factor);
-    if translation < load(0.25) { load(1.) - translation } else { exp(-translation) }
+    if translation < load(0.25) {
+        load(1.) - translation
+    } else {
+        exp(-translation)
+    }
 }
 
 #[inline]
@@ -961,7 +1003,11 @@ pub(super) fn add_scaled_double(value: f64, speed: f32, delta: Extended) -> f64 
         {
             if value == 0. {
                 let product_sign = speed.is_sign_negative() ^ delta.is_negative();
-                return if value.is_sign_negative() && product_sign { -0. } else { 0. };
+                return if value.is_sign_negative() && product_sign {
+                    -0.
+                } else {
+                    0.
+                };
             }
             return value;
         }
@@ -993,9 +1039,15 @@ mod tests {
                 word
             };
             let a = f64::from_bits(next());
-            let b = if i % 2 == 0 { f64::from_bits(next()) }
-                else { f64::from_bits(1_f64.to_bits() + (next() & 0x0fff)) };
-            assert_eq!(multiply_to_double(a, b).to_bits(), store_double(mul(load(a), load(b))).to_bits());
+            let b = if i % 2 == 0 {
+                f64::from_bits(next())
+            } else {
+                f64::from_bits(1_f64.to_bits() + (next() & 0x0fff))
+            };
+            assert_eq!(
+                multiply_to_double(a, b).to_bits(),
+                store_double(mul(load(a), load(b))).to_bits()
+            );
         }
     }
 
@@ -1012,14 +1064,17 @@ mod tests {
             let a = std::array::from_fn(|_| next());
             let b = std::array::from_fn(|_| next());
             let p: [Extended; 3] = std::array::from_fn(|i| mul_single(a[i], b[i]));
-            assert_eq!(dot_single(a, b).to_bits(), add(add(p[2], p[1]), p[0]).to_bits());
+            assert_eq!(
+                dot_single(a, b).to_bits(),
+                add(add(p[2], p[1]), p[0]).to_bits()
+            );
         }
     }
 
     #[test]
     fn direct_small_sine_matches_the_full_instruction() {
         let mut state = 0x2987_abcd_3201_a5ef_u64;
-        for exp in 16383-32..16383-2 {
+        for exp in 16383 - 32..16383 - 2 {
             for _ in 0..128 {
                 state ^= state << 13;
                 state ^= state >> 7;
@@ -1037,9 +1092,15 @@ mod tests {
         for exponent in (-1022..=1022).step_by(2) {
             let square = f64::from_bits(((1023 + exponent) as u64) << 52);
             let expected = f64::from_bits(((1023 - exponent / 2) as u64) << 52);
-            assert_eq!(reciprocal_sqrt_power_of_four(load(square)), Some(load(expected)));
+            assert_eq!(
+                reciprocal_sqrt_power_of_four(load(square)),
+                Some(load(expected))
+            );
             assert_eq!(reciprocal_sqrt_power_of_four(load(-square)), None);
-            assert_eq!(reciprocal_sqrt_power_of_four(load(f64::from_bits(square.to_bits() | 1))), None);
+            assert_eq!(
+                reciprocal_sqrt_power_of_four(load(f64::from_bits(square.to_bits() | 1))),
+                None
+            );
         }
         assert_eq!(reciprocal_sqrt_power_of_four(load(2.)), None);
         assert_eq!(reciprocal_sqrt_power_of_four(load(f64::from_bits(1))), None);
@@ -1047,12 +1108,20 @@ mod tests {
 
     #[test]
     fn single_products_keep_the_exact_wide_bits() {
-        let check = |a, b| assert_eq!(
-            mul_single(a, b).to_bits(), mul(load_single(a), load_single(b)).to_bits()
-        );
+        let check = |a, b| {
+            assert_eq!(
+                mul_single(a, b).to_bits(),
+                mul(load_single(a), load_single(b)).to_bits()
+            )
+        };
         let limits = [
-            0., -0., f32::from_bits(1), -f32::MIN_POSITIVE, f32::MAX,
-            f32::NEG_INFINITY, f32::from_bits(0xffc0_0001),
+            0.,
+            -0.,
+            f32::from_bits(1),
+            -f32::MIN_POSITIVE,
+            f32::MAX,
+            f32::NEG_INFINITY,
+            f32::from_bits(0xffc0_0001),
         ];
         for a in limits {
             for b in limits {
@@ -1064,7 +1133,10 @@ mod tests {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
-            check(f32::from_bits(state as u32), f32::from_bits((state >> 32) as u32));
+            check(
+                f32::from_bits(state as u32),
+                f32::from_bits((state >> 32) as u32),
+            );
         }
     }
 
@@ -1075,10 +1147,22 @@ mod tests {
             assert_eq!(sqrt_floor(radicand), (root, radicand - root * root));
         };
         let mut state = 0xcd8a_9f71_712a_77ed_u64;
-        for root in [1 << 63, (1 << 63) + 1, (1 << 63) + (1 << 11), u64::MAX - 1, u64::MAX] {
+        for root in [
+            1 << 63,
+            (1 << 63) + 1,
+            (1 << 63) + (1 << 11),
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
             let root = u128::from(root);
             let square = root * root;
-            for radicand in [square - 1, square, square + root, square + root + 1, square + 2 * root] {
+            for radicand in [
+                square - 1,
+                square,
+                square + root,
+                square + root + 1,
+                square + 2 * root,
+            ] {
                 if radicand >= 1 << 126 {
                     check(radicand);
                 }
@@ -1096,15 +1180,25 @@ mod tests {
 
     #[test]
     fn zero_translation_preserves_x87_store_bits() {
-        let coordinates = [0., -0., 12., -1.5, f64::from_bits(1), f64::INFINITY, f64::NAN];
+        let coordinates = [
+            0.,
+            -0.,
+            12.,
+            -1.5,
+            f64::from_bits(1),
+            f64::INFINITY,
+            f64::NAN,
+        ];
         let speeds = [0., -0., 3., -2., f32::INFINITY, f32::NAN];
         let times = [0., -0., 0.015, -0.5, f64::INFINITY, f64::NAN];
         for coordinate in coordinates {
             for speed in speeds {
                 for time in times {
-                    let expected = store_double(load(coordinate) + load(f64::from(speed)) * load(time));
+                    let expected =
+                        store_double(load(coordinate) + load(f64::from(speed)) * load(time));
                     assert_eq!(
-                        add_scaled_double(coordinate, speed, load(time)).to_bits(), expected.to_bits(),
+                        add_scaled_double(coordinate, speed, load(time)).to_bits(),
+                        expected.to_bits(),
                         "{coordinate:?} + {speed:?} * {time:?}",
                     );
                 }
@@ -1153,7 +1247,11 @@ mod tests {
                 let head = exp as u128 | (u128::from(state & 1) << 15);
                 let x = Extended::from_bits((head << 64) | u128::from(state | (1 << 63)));
                 let reference = Extended::from_apfloat(trigonometry::cosine(x.to_apfloat()));
-                assert_eq!(cosine(x).to_bits(), reference.to_bits(), "exp={exp} x={x:?}");
+                assert_eq!(
+                    cosine(x).to_bits(),
+                    reference.to_bits(),
+                    "exp={exp} x={x:?}"
+                );
             }
         }
         // Very small arguments (< 2^-32) must match 1.0 exactly.
@@ -1300,7 +1398,16 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        let edge_a = [0.0, -0.0, 1.0, -1.0, f64::MIN_POSITIVE, f64::from_bits(1), f64::MAX, f64::INFINITY];
+        let edge_a = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            f64::MAX,
+            f64::INFINITY,
+        ];
         for _ in 0..2000 {
             let d = f64::from_bits(next());
             let recip = load(1.0) / load(d);
@@ -1383,8 +1490,28 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        let specials_f32 = [0.0, -0.0, 1.0, -1.0, f32::MIN_POSITIVE, f32::from_bits(1), f32::MAX, f32::INFINITY, f32::NAN];
-        let specials_f64 = [0.0, -0.0, 1.0, -1.0, 0.015, f64::MIN_POSITIVE, f64::MAX, f64::INFINITY, f64::NAN];
+        let specials_f32 = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            f32::MAX,
+            f32::INFINITY,
+            f32::NAN,
+        ];
+        let specials_f64 = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.015,
+            f64::MIN_POSITIVE,
+            f64::MAX,
+            f64::INFINITY,
+            f64::NAN,
+        ];
         for v in specials_f32 {
             for s in specials_f32 {
                 for d in specials_f64 {

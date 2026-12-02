@@ -274,7 +274,14 @@ fn authored_exit_game_cleans_up_and_stops_the_player() {
             .iter()
             .any(|event| event.name == "OnExitGame")
     );
-    assert!(player.simulation.runtime_state().scene().borrow().exit_requested());
+    assert!(
+        player
+            .simulation
+            .runtime_state()
+            .scene()
+            .borrow()
+            .exit_requested()
+    );
     assert!(
         player
             .simulation

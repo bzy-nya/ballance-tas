@@ -61,7 +61,10 @@ fn main() -> Result<()> {
         warm.push(elapsed);
     }
     println!("first (initial catalog): {:.2} ms", median(&mut samples[0]));
-    println!("second (initial catalog): {:.2} ms", median(&mut samples[1]));
+    println!(
+        "second (initial catalog): {:.2} ms",
+        median(&mut samples[1])
+    );
     println!(
         "second (shared catalog already loaded): {:.2} ms",
         median(&mut warm)

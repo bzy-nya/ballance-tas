@@ -80,11 +80,7 @@ impl PlayerApp {
             && let Some(millis) = game.timer_millis()
         {
             overlays.extend(level_timer_overlays(
-                &scene,
-                parameters,
-                view,
-                images,
-                millis,
+                &scene, parameters, view, images, millis,
             ));
         }
         overlays

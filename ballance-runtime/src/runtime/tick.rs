@@ -132,7 +132,8 @@ impl Runtime {
         self.progress.clone_from(&snapshot.progress);
         self.settings.clone_from(&snapshot.settings);
         self.stats.clone_from(&snapshot.stats);
-        self.scheduled_objects.clone_from(&snapshot.scheduled_objects);
+        self.scheduled_objects
+            .clone_from(&snapshot.scheduled_objects);
         self.gameplay_frame.clone_from(&snapshot.gameplay_frame);
         self.schedule_revision = snapshot.schedule_revision;
         self.frame = snapshot.frame;

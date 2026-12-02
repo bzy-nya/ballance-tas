@@ -662,18 +662,20 @@ fn rust_sr01_matches_the_complete_original_replay() {
                             assert!(stats.energy_frames > 20_000, "{stats:?}");
                             assert_eq!(stats.map_objects_loaded, 356, "{stats:?}");
                         }
-                        saw_hud_binding |= scene.render_bindings.iter().any(
-                            |((resource, node), binding)| {
-                                binding.proportional_text.is_some()
-                                    || matches!(
-                                        scene.resources[resource].source.effect(*node),
-                                        Some(
-                                            ballance_host::binding::Effect::Ui2TextV1
-                                                | ballance_host::binding::Effect::Ui2TextV2
+                        saw_hud_binding |=
+                            scene
+                                .render_bindings
+                                .iter()
+                                .any(|((resource, node), binding)| {
+                                    binding.proportional_text.is_some()
+                                        || matches!(
+                                            scene.resources[resource].source.effect(*node),
+                                            Some(
+                                                ballance_host::binding::Effect::Ui2TextV1
+                                                    | ballance_host::binding::Effect::Ui2TextV2
+                                            )
                                         )
-                                    )
-                            },
-                        );
+                                });
                         if music_manager.is_none() && scene.resources.contains_key("Sound") {
                             music_manager = Some(scene.find("Sound", b"Music_Manager", 8).unwrap());
                             sound_manager = Some(scene.find("Sound", b"Sound_Manager", 8).unwrap());

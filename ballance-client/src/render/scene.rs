@@ -1071,7 +1071,8 @@ impl SceneView {
                 commands.entity(batch.entity).despawn();
                 empty_keys.push(key);
             } else {
-                let combined = build_batched_mesh(&batch.members, key.has_uv, key.has_color, meshes);
+                let combined =
+                    build_batched_mesh(&batch.members, key.has_uv, key.has_color, meshes);
                 if let Some(mut current) = meshes.get_mut(&batch.mesh) {
                     *current = combined;
                 }
@@ -1110,7 +1111,11 @@ impl SceneView {
         Some(false)
     }
 
-    fn sync_all_live_materials(&mut self, scene: &SceneContext, materials: &mut Assets<FixedMaterial>) {
+    fn sync_all_live_materials(
+        &mut self,
+        scene: &SceneContext,
+        materials: &mut Assets<FixedMaterial>,
+    ) {
         let mut removed = Vec::new();
         for (&id, binding) in &self.live_materials {
             if Self::update_live_material_entry(id, binding, scene, materials).is_none() {
@@ -1260,7 +1265,12 @@ impl SceneView {
             object_id: u32,
             mesh_id: Option<u32>,
             matrix: [[f32; 4]; 4],
-            parts: Vec<(Option<BatchKey>, Handle<Mesh>, Handle<FixedMaterial>, Option<u32>)>,
+            parts: Vec<(
+                Option<BatchKey>,
+                Handle<Mesh>,
+                Handle<FixedMaterial>,
+                Option<u32>,
+            )>,
         }
         let mut batch_counts: HashMap<BatchKey, usize> = HashMap::new();
         let mut candidates: Vec<BatchCandidate> = Vec::new();
@@ -1321,7 +1331,8 @@ impl SceneView {
                     );
                 }
                 let mat_val_key = materials.get(&mat_handle).and_then(|m| {
-                    (!matches!(m.alpha, AlphaMode::Blend)).then(|| MaterialValueKey::from_material(m))
+                    (!matches!(m.alpha, AlphaMode::Blend))
+                        .then(|| MaterialValueKey::from_material(m))
                 });
                 let mesh_layout = meshes.get(&mesh_handle).and_then(|m| {
                     if !matches!(m.indices(), Some(Indices::U32(_)))
@@ -1534,14 +1545,7 @@ impl SceneView {
         self.visible = 0;
         for object in objects {
             self.upsert_draw_object(
-                object,
-                live,
-                frame,
-                false,
-                commands,
-                meshes,
-                materials,
-                images,
+                object, live, frame, false, commands, meshes, materials, images,
             );
         }
         self.objects.retain(|_, draw| {

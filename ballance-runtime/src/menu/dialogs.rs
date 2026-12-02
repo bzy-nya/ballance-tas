@@ -16,7 +16,13 @@ pub struct Buttons {
     pub normal: u32,
 }
 impl Buttons {
-    fn focus(&self, yes: bool, s: &mut SceneContext, key: &str, p: &ParameterView<'_>) -> Result<()> {
+    fn focus(
+        &self,
+        yes: bool,
+        s: &mut SceneContext,
+        key: &str,
+        p: &ParameterView<'_>,
+    ) -> Result<()> {
         for (index, label) in self.labels.iter().enumerate() {
             let id = s.resolve(key, label.sprite)?;
             let material = if (index == 0) == yes {

@@ -6,6 +6,7 @@ pub mod host;
 pub mod query;
 pub mod session;
 
+use ballance_host::binding as effect;
 #[cfg(feature = "runtime-profile")]
 pub use ballance_host::profiling;
 pub use ballance_host::{
@@ -14,7 +15,6 @@ pub use ballance_host::{
         self as context, database, media, parameters, particles, system, table, timing, value,
     },
 };
-use ballance_host::binding as effect;
 
 /// Original operation IDs can be evaluated against the same live scene as building blocks.
 pub mod operation {

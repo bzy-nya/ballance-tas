@@ -189,7 +189,11 @@ fn sum64(a: u128, b: u128) -> u128 {
         let significand = |bits: u128| (1_i128 << 66) | ((bits & ((1 << 112) - 1)) >> 46) as i128;
         let x = significand(big) << gap;
         let y = significand(small);
-        let sum = if (big ^ small) >> 127 == 0 { x + y } else { x - y };
+        let sum = if (big ^ small) >> 127 == 0 {
+            x + y
+        } else {
+            x - y
+        };
         if sum != 0 {
             let magnitude = sum.unsigned_abs();
             let shift = magnitude.leading_zeros();

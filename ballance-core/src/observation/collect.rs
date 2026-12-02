@@ -144,9 +144,12 @@ impl ObservationCache {
         mode: ObservationMode,
     ) -> Result<()> {
         let ball_entity = progress.active_ball;
-        let level_values = progress
-            .ready
-            .then_some((progress.level_id, progress.sector, progress.score, progress.lives));
+        let level_values = progress.ready.then_some((
+            progress.level_id,
+            progress.sector,
+            progress.score,
+            progress.lives,
+        ));
         self.populate(
             scene,
             physics,

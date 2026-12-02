@@ -46,7 +46,8 @@ impl ActiveSet {
         if free >= 2 {
             *c %= free;
             *d %= free;
-            self.order.swap(self.ignored + 1 + *c, self.ignored + 1 + *d);
+            self.order
+                .swap(self.ignored + 1 + *c, self.ignored + 1 + *d);
         }
     }
 
@@ -132,7 +133,13 @@ impl ActiveSet {
         }
     }
 
-    fn is_stable(&self, matrix: &super::FlatMatrix, desired: &[f64], x: &[f64], residual: &[f64]) -> bool {
+    fn is_stable(
+        &self,
+        matrix: &super::FlatMatrix,
+        desired: &[f64],
+        x: &[f64],
+        residual: &[f64],
+    ) -> bool {
         // The stability check accumulates from the last column and stores
         // the residual after FSUB (0x10034340–0x10034385). The subsequent
         // comparison of inactive residuals keeps its subtraction in x87.
@@ -210,7 +217,10 @@ impl ActiveSet {
                 }
             }
             let error = load(stored) - load(residual[id]);
-            !matches!(error.abs().partial_cmp(&epsilon), Some(std::cmp::Ordering::Greater))
+            !matches!(
+                error.abs().partial_cmp(&epsilon),
+                Some(std::cmp::Ordering::Greater)
+            )
         })
     }
 }
@@ -275,7 +285,10 @@ fn subtract_row(
     let factor_finite = factor.is_finite();
     let (source, target) = if from < to {
         let (lo, hi) = matrix.split_at_mut(to * stride);
-        (&lo[from * stride + start..from * stride + n], &mut hi[start..n])
+        (
+            &lo[from * stride + start..from * stride + n],
+            &mut hi[start..n],
+        )
     } else {
         let (lo, hi) = matrix.split_at_mut(from * stride);
         (&hi[start..n], &mut lo[to * stride + start..to * stride + n])
@@ -357,7 +370,8 @@ impl Basis {
         }
         for pivot in 0..self.size {
             let row = (pivot + 1..self.size).rev().fold(pivot, |best, row| {
-                if self.upper[row * stride + pivot].abs() > self.upper[best * stride + pivot].abs() {
+                if self.upper[row * stride + pivot].abs() > self.upper[best * stride + pivot].abs()
+                {
                     row
                 } else {
                     best
@@ -386,7 +400,15 @@ impl Basis {
                 let factor = self.upper[row * stride + pivot];
                 if factor != 0. {
                     self.upper[row * stride + pivot] = 0.;
-                    subtract_row(&mut self.upper, stride, pivot, row, pivot + 1, self.size, factor);
+                    subtract_row(
+                        &mut self.upper,
+                        stride,
+                        pivot,
+                        row,
+                        pivot + 1,
+                        self.size,
+                        factor,
+                    );
                     if factor.is_finite() && self.l_clean[row] {
                         let factor_wide = load(factor);
                         self.l_clean[row] = subtract_row_sparse(
@@ -454,7 +476,15 @@ impl Basis {
     fn eliminate(&mut self, from: usize, to: usize, factor: f64) {
         let stride = self.stride;
         self.upper[to * stride + from] = 0.;
-        subtract_row(&mut self.upper, stride, from, to, from + 1, self.size, factor);
+        subtract_row(
+            &mut self.upper,
+            stride,
+            from,
+            to,
+            from + 1,
+            self.size,
+            factor,
+        );
         subtract_row(&mut self.left, stride, from, to, 0, self.size, factor);
     }
 
@@ -467,7 +497,8 @@ impl Basis {
         let col_finite = active[..row].iter().all(|&j| matrix[j][index].is_finite());
         for (i, &other) in active[..row].iter().enumerate() {
             let l_i = &self.left[i * stride..i * stride + row];
-            self.upper[i * stride + row] = dot_reversed(l_i, col_finite, |j| matrix[active[j]][index]);
+            self.upper[i * stride + row] =
+                dot_reversed(l_i, col_finite, |j| matrix[active[j]][index]);
             let val = src_row[other];
             row_has_neg_zero |= val.to_bits() == (-0.0_f64).to_bits();
             self.upper[row * stride + i] = val;
@@ -600,7 +631,15 @@ pub(super) fn solve<'a>(
     prior: &[usize],
     scratch: &'a mut Scratch,
 ) -> Option<&'a [f64]> {
-    let Scratch { set, basis, x, residual, work, seen, elim } = scratch;
+    let Scratch {
+        set,
+        basis,
+        x,
+        residual,
+        work,
+        seen,
+        elim,
+    } = scratch;
     let n = desired.len();
     seen.resize(n, false);
     seen.fill(false);
@@ -688,14 +727,7 @@ pub(super) fn solve<'a>(
             if steps > MAX_STEPS {
                 return None;
             }
-            set.restart(
-                basis,
-                matrix,
-                desired,
-                x,
-                residual,
-                (rhs, linear, elim),
-            )?;
+            set.restart(basis, matrix, desired, x, residual, (rhs, linear, elim))?;
             zero_steps = 0;
             stability_countdown = STABILITY_INTERVAL;
             restart_requested = false;
@@ -727,13 +759,9 @@ pub(super) fn solve<'a>(
                 for (value, row) in rhs.iter_mut().zip(matrix.rows()) {
                     *value = -row[current];
                 }
-                let Some(result) = super::eliminate_active(
-                    matrix,
-                    rhs,
-                    &set.order[..set.active],
-                    EPS,
-                    elim,
-                ) else {
+                let Some(result) =
+                    super::eliminate_active(matrix, rhs, &set.order[..set.active], EPS, elim)
+                else {
                     restart_requested = true;
                     continue;
                 };
@@ -748,31 +776,31 @@ pub(super) fn solve<'a>(
             dw.fill(0.);
             for &id in &set.order[set.active..] {
                 let row = &matrix[id];
-                let certified = if let Some(cols) = matrix.nonzero_cols(id).filter(|_| dx_all_finite) {
-                    let mut dot = CertifiedDot::new();
-                    for &col in cols {
-                        dot.push(row[col], dx[col]);
-                    }
-                    dot.add_scalar(row[current]);
-                    dot.finish_double_unordered()
-                } else {
-                    let mut dot = CertifiedDot::new();
-                    for &i in &set.order[..set.active] {
-                        dot.push(row[i], dx[i]);
-                    }
-                    dot.add_scalar(row[current]);
-                    dot.finish_double()
-                };
+                let certified =
+                    if let Some(cols) = matrix.nonzero_cols(id).filter(|_| dx_all_finite) {
+                        let mut dot = CertifiedDot::new();
+                        for &col in cols {
+                            dot.push(row[col], dx[col]);
+                        }
+                        dot.add_scalar(row[current]);
+                        dot.finish_double_unordered()
+                    } else {
+                        let mut dot = CertifiedDot::new();
+                        for &i in &set.order[..set.active] {
+                            dot.push(row[i], dx[i]);
+                        }
+                        dot.add_scalar(row[current]);
+                        dot.finish_double()
+                    };
                 dw[id] = certified.unwrap_or_else(|| {
-                    let sum = set.order[..set.active].iter().fold(load(0.), |sum, &i| {
-                        sum + (load(row[i]) * load(dx[i]))
-                    });
+                    let sum = set.order[..set.active]
+                        .iter()
+                        .fold(load(0.), |sum, &i| sum + (load(row[i]) * load(dx[i])));
                     store_double(sum + load(row[current]))
                 });
             }
             dx[current] = 1.;
-            let mut step = if load(-residual[current]) < (load(dw[current]) * load(MAX_STEP))
-            {
+            let mut step = if load(-residual[current]) < (load(dw[current]) * load(MAX_STEP)) {
                 div_to_double(-residual[current], dw[current])
             } else {
                 bound = n;
@@ -804,11 +832,21 @@ pub(super) fn solve<'a>(
                 }
             }
             if !remove_negligible {
-                for (i, &id) in set.order.iter().enumerate().take(set.ignored).skip(set.active) {
+                for (i, &id) in set
+                    .order
+                    .iter()
+                    .enumerate()
+                    .take(set.ignored)
+                    .skip(set.active)
+                {
                     if dw[id] >= -EPS {
                         continue;
                     }
-                    if step >= 2. * EPS && step.is_finite() && residual[id].is_finite() && dw[id].is_finite() {
+                    if step >= 2. * EPS
+                        && step.is_finite()
+                        && residual[id].is_finite()
+                        && dw[id].is_finite()
+                    {
                         let thresh = (-dw[id]) * (step - EPS) * (1. + 1e-12);
                         if thresh.is_finite() && residual[id] > thresh {
                             continue;
@@ -875,7 +913,9 @@ pub(super) fn solve<'a>(
                 residual[set.order[bound]] = 0.;
                 set.order.swap(set.active, bound);
                 set.active += 1;
-                if set.basis_state == BasisState::Ready && !basis.add(matrix, &set.order[..set.active]) {
+                if set.basis_state == BasisState::Ready
+                    && !basis.add(matrix, &set.order[..set.active])
+                {
                     set.basis_state = BasisState::UseGaussian;
                 }
                 continue;
@@ -916,7 +956,9 @@ pub(super) fn solve<'a>(
         }
         if set.ignored == n {
             stability_countdown = 0;
-        } else if set.basis_state == BasisState::Ready && !basis.add(matrix, &set.order[..set.active]) {
+        } else if set.basis_state == BasisState::Ready
+            && !basis.add(matrix, &set.order[..set.active])
+        {
             set.basis_state = BasisState::UseGaussian;
         }
     }

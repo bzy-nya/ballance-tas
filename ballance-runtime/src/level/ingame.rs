@@ -423,7 +423,9 @@ impl PlayState {
         p: &mut ParameterView<'_>,
         game: &mut ActionHost<'_, impl Host>,
     ) -> Result<()> {
-        let result = d.fall.poll(&mut self.fall_check, self.depth_restart, p, game)?;
+        let result = d
+            .fall
+            .poll(&mut self.fall_check, self.depth_restart, p, game)?;
         self.depth_restart = matches!(result, None | Some(Outcome::End));
         if let Some(Outcome::Hit(id)) = result {
             game.host.mechanism_body(id, None, &game.context())?;
@@ -521,10 +523,10 @@ impl PlayState {
                 self.phase = Phase::Wake;
             }
         } else if matches!(self.phase, Phase::Playing) {
-            let result = d
-                .ingame
-                .ball_loss
-                .poll(&mut self.loss_check, self.contact_restart, p, game)?;
+            let result =
+                d.ingame
+                    .ball_loss
+                    .poll(&mut self.loss_check, self.contact_restart, p, game)?;
             self.contact_restart = matches!(result, None | Some(Outcome::End));
             if matches!(result, Some(Outcome::Hit(_))) {
                 self.loss(d, game)?;

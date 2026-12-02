@@ -1,6 +1,8 @@
 use ballance_core::level::definition::LevelData;
 use ballance_core::simulation::ExtraRewardMode;
-use ballance_core::{resources::ResourcePack, runtime::GameplayRuntime, tas_support::PlayMinionMode};
+use ballance_core::{
+    resources::ResourcePack, runtime::GameplayRuntime, tas_support::PlayMinionMode,
+};
 use std::io::Write;
 use std::path::{Component, Path};
 

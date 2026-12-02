@@ -49,7 +49,9 @@ pub(super) fn narrow(value: Quad) -> Extended {
 
 #[inline]
 fn quad_from_64_bits(head: u128, significand: u64) -> Quad {
-    Quad::from_bits((head << 112) | (u128::from(significand & X87_FRACTION_MASK) << QUAD_TO_X87_SHIFT))
+    Quad::from_bits(
+        (head << 112) | (u128::from(significand & X87_FRACTION_MASK) << QUAD_TO_X87_SHIFT),
+    )
 }
 
 #[inline]

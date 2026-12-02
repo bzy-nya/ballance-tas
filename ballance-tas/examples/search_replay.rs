@@ -82,7 +82,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 checkpoints.push(index);
             }
             let finished = result_state.observe(index, &observation.events, rewards);
-            if request.contact_window.is_some_and(|[lo, hi]| (lo..=hi).contains(&index)) {
+            if request
+                .contact_window
+                .is_some_and(|[lo, hi]| (lo..=hi).contains(&index))
+            {
                 let level = observation.world.as_ref().and_then(|w| w.level.as_ref());
                 let player = level.and_then(|l| l.ball_entity);
                 let resources = level.map(|l| [l.score, l.lives]);
@@ -98,15 +101,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         return None;
                     };
-                    Some(scene.object(id).map(|o| String::from_utf8_lossy(&o.name).into_owned())
-                        .unwrap_or_else(|_| id.to_string()))
+                    Some(
+                        scene
+                            .object(id)
+                            .map(|o| String::from_utf8_lossy(&o.name).into_owned())
+                            .unwrap_or_else(|_| id.to_string()),
+                    )
                 };
-                let contacts: Vec<_> = world.contacts().filter_map(|c| {
-                    Some(json!([other(c.key.a, c.key.b)?, c.point, c.normal, c.normal_impulse]))
-                }).collect();
-                let impacts: Vec<_> = world.collisions().iter().filter_map(|e| {
-                    Some(json!([other(e.a, e.b)?, e.time_seconds, e.point, e.normal, e.relative_velocity]))
-                }).collect();
+                let contacts: Vec<_> = world
+                    .contacts()
+                    .filter_map(|c| {
+                        Some(json!([
+                            other(c.key.a, c.key.b)?,
+                            c.point,
+                            c.normal,
+                            c.normal_impulse
+                        ]))
+                    })
+                    .collect();
+                let impacts: Vec<_> = world
+                    .collisions()
+                    .iter()
+                    .filter_map(|e| {
+                        Some(json!([
+                            other(e.a, e.b)?,
+                            e.time_seconds,
+                            e.point,
+                            e.normal,
+                            e.relative_velocity
+                        ]))
+                    })
+                    .collect();
                 contact_trace.push(json!({"input":index, "psi":world.progress().psi_steps,
                     "ball":ball, "resources":resources, "contacts":contacts, "impacts":impacts}));
             }

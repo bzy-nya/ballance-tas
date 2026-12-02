@@ -485,7 +485,10 @@ fn metal_drawable_tracker_reapplies_after_surface_reconfigure() {
     // Disabling VSync triggers Bevy's configure_surface on this frame, so we
     // defer applying double buffering until the next extract when render is idle.
     assert_eq!(tracker.step(PresentMode::AutoNoVsync, 1440, 900, 2), None);
-    assert_eq!(tracker.step(PresentMode::AutoNoVsync, 1440, 900, 2), Some(2));
+    assert_eq!(
+        tracker.step(PresentMode::AutoNoVsync, 1440, 900, 2),
+        Some(2)
+    );
     assert_eq!(tracker.step(PresentMode::AutoNoVsync, 1440, 900, 2), None);
     // Resizing while VSync is off also triggers configure_surface, so re-apply 2.
     assert_eq!(tracker.step(PresentMode::AutoNoVsync, 1600, 1000, 2), None);
@@ -827,8 +830,7 @@ fn check_recorded_game_camera(runtime: ballance_core::runtime::GameplayRuntime) 
     let mut g = Gui::empty(Options::default());
     g.player = Some(p);
     g.live_view = true;
-    let horizontal =
-        |view: Transform| Vec2::new(view.forward().x, view.forward().z).normalize();
+    let horizontal = |view: Transform| Vec2::new(view.forward().x, view.forward().z).normalize();
     let start = authored_view(&g).unwrap().0;
     let ball = g
         .player
@@ -902,9 +904,7 @@ fn live_scene_submits_ball_reward_sprites_and_particle_modes() {
     }
 }
 
-fn check_live_scene_submits_ball_reward_sprites(
-    runtime: ballance_core::runtime::GameplayRuntime,
-) {
+fn check_live_scene_submits_ball_reward_sprites(runtime: ballance_core::runtime::GameplayRuntime) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
     let (pack, config) =
         ballance_core::resources::load_for_runtime(&root, b"..", 1, runtime).unwrap();
@@ -1012,9 +1012,7 @@ fn check_live_scene_submits_ball_reward_sprites(
         world.query_filtered::<(&Transform, &Visibility, &Mesh3d), With<scene::GameMesh>>();
     let models = query
         .iter(world)
-        .filter(|(t, v, _)| {
-            t.translation.distance(position) < 0.001 && **v == Visibility::Visible
-        })
+        .filter(|(t, v, _)| t.translation.distance(position) < 0.001 && **v == Visibility::Visible)
         .collect::<Vec<_>>();
     assert!(
         !models.is_empty(),
@@ -1033,8 +1031,8 @@ fn check_live_scene_submits_ball_reward_sprites(
             .any(|(_, m)| m.blend == Some([2, 2]) && !m.depth_write),
         "the authored cloud layer must use One/One blending without depth writes"
     );
-    let mut sprites = world
-        .query_filtered::<&MeshMaterial3d<fixed::FixedMaterial>, With<sprites::GameSprite>>();
+    let mut sprites =
+        world.query_filtered::<&MeshMaterial3d<fixed::FixedMaterial>, With<sprites::GameSprite>>();
     assert!(
         sprites.iter(world).count() >= 21,
         "the three point rewards need their seven sprites each"
@@ -1061,8 +1059,7 @@ fn check_live_scene_submits_ball_reward_sprites(
     {
         let mut scene = shared.borrow_mut();
         for object in scene.objects().filter(|o| {
-            o.class == 30
-                && (o.name == b"P_Extra_Point_SilverBall" || o.name == b"ShadowPolyBig")
+            o.class == 30 && (o.name == b"P_Extra_Point_SilverBall" || o.name == b"ShadowPolyBig")
         }) {
             changed.push(object.id);
         }
@@ -1087,8 +1084,8 @@ fn check_live_scene_submits_ball_reward_sprites(
         0,
         "material edits must not rewrite every stationary mesh transform"
     );
-    let mut changed_sprites = world
-        .query_filtered::<&MeshMaterial3d<fixed::FixedMaterial>, With<sprites::GameSprite>>();
+    let mut changed_sprites =
+        world.query_filtered::<&MeshMaterial3d<fixed::FixedMaterial>, With<sprites::GameSprite>>();
     assert!(changed_sprites.iter(world).any(|m| {
         world
             .resource::<Assets<fixed::FixedMaterial>>()
@@ -1217,12 +1214,18 @@ fn player_setup_renders_3d_directly_to_primary_window_with_egui_on_view_camera()
         "direct swapchain mode must not allocate an offscreen viewport image"
     );
     assert_eq!(
-        app.world_mut().query::<&Camera2d>().iter(app.world()).count(),
+        app.world_mut()
+            .query::<&Camera2d>()
+            .iter(app.world())
+            .count(),
         0,
         "direct swapchain mode must not spawn a separate Camera2d pass"
     );
     assert_eq!(
-        app.world_mut().query::<&Camera3d>().iter(app.world()).count(),
+        app.world_mut()
+            .query::<&Camera3d>()
+            .iter(app.world())
+            .count(),
         1,
         "sky and world must share a single Camera3d view"
     );
@@ -1254,7 +1257,9 @@ fn incremental_live_presentation_sync_tracks_object_mutations_and_deletions() {
 
     let mut src = SceneContext::default();
     let entity = src.create(33, b"Ball".to_vec(), "Level_01", false).unwrap();
-    let hud = src.create(27, b"HudLabel".to_vec(), "Level_01", false).unwrap();
+    let hud = src
+        .create(27, b"HudLabel".to_vec(), "Level_01", false)
+        .unwrap();
     let mut dst = src.live_presentation_scene();
 
     let mut moved = ballance_host::scene::identity();

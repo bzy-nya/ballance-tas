@@ -1,9 +1,9 @@
 //! Restore polygonal facets before the surface builder's 2D triangulation.
 //! An incremental hull's arbitrary coplanar diagonals change sector events.
 use super::math::*;
+use crate::numerics::Extended;
 use crate::numerics::{load, square_root, store_double};
 use crate::{Error, Result};
-use crate::numerics::Extended;
 
 fn plane_dot(a: V, b: V) -> Extended {
     let [x, y, z] = std::array::from_fn(|i| load(a[i]) * load(b[i]));
@@ -21,8 +21,7 @@ fn gaussian_plane(a: V, b: V, c: V, orientation: V) -> (V, f64) {
     if first[0] != 0. {
         let factor = load(second[0]) / load(first[0]);
         for axis in 1..3 {
-            second[axis] =
-                store_double(load(second[axis]) - (factor * load(first[axis])));
+            second[axis] = store_double(load(second[axis]) - (factor * load(first[axis])));
         }
     }
     let mut normal = [0., 0., 1.];
@@ -34,9 +33,7 @@ fn gaussian_plane(a: V, b: V, c: V, orientation: V) -> (V, f64) {
         }
         let mut component = 0.;
         for axis in (i + 1)..3 {
-            component = store_double(
-                load(component) - (load(row[axis]) * load(normal[axis])),
-            );
+            component = store_double(load(component) - (load(row[axis]) * load(normal[axis])));
         }
         normal[i] = store_double(load(component) / load(row[i]));
     }
@@ -190,9 +187,7 @@ impl Hull<'_> {
             store_double(load(sum) / load(f.vertices.len() as f64))
         });
         let dist = load(self.distance_from(id, center));
-        std::array::from_fn(|i| {
-            store_double(load(center[i]) - (dist * load(f.normal[i])))
-        })
+        std::array::from_fn(|i| store_double(load(center[i]) - (dist * load(f.normal[i]))))
     }
     fn checkzero(&self, horizons: &[(usize, usize)]) -> bool {
         // Ordinary 3D check for the horizon/simplex paths.
@@ -786,9 +781,7 @@ pub(super) fn build(points: &[V]) -> Result<Vec<[usize; 3]>> {
                 // qh_determinant expands the 3x3 determinant along the
                 // first column, with these x87 evaluation boundaries.
                 let c = row(2);
-                let yz = |x: [Extended; 3], y: [Extended; 3]| {
-                    (x[1] * y[2]) - (x[2] * y[1])
-                };
+                let yz = |x: [Extended; 3], y: [Extended; 3]| (x[1] * y[2]) - (x[2] * y[1]);
                 let x = a[0] * yz(b, c);
                 let y = b[0] * yz(a, c);
                 let z = c[0] * yz(a, b);

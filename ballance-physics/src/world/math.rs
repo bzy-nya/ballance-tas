@@ -94,9 +94,8 @@ pub(super) fn compact_vector(matrix: M, vector: V, transposed: bool) -> V {
         return [rx, ry, rz];
     }
     let [x, y, z] = vector.map(load);
-    let sum = |row: V| {
-        store_double((mul(load(row[0]), x) + mul(load(row[2]), z)) + mul(load(row[1]), y))
-    };
+    let sum =
+        |row: V| store_double((mul(load(row[0]), x) + mul(load(row[2]), z)) + mul(load(row[1]), y));
     [
         store_double((mul(load(a[2]), z) + mul(load(a[1]), y)) + mul(load(a[0]), x)),
         sum(b),
@@ -111,8 +110,14 @@ fn compact_rotation_keeps_the_native_accumulation_order() {
     let matrix = [[-1., small, 1.], [-1., small, 1.], [0., 0., 1.]];
     let transposed = [[-1., -1., 0.], [small, small, 0.], [1., 1., 1.]];
     let expected = [0., small, 1.].map(f64::to_bits);
-    assert_eq!(compact_vector(matrix, [1.; 3], false).map(f64::to_bits), expected);
-    assert_eq!(compact_vector(transposed, [1.; 3], true).map(f64::to_bits), expected);
+    assert_eq!(
+        compact_vector(matrix, [1.; 3], false).map(f64::to_bits),
+        expected
+    );
+    assert_eq!(
+        compact_vector(transposed, [1.; 3], true).map(f64::to_bits),
+        expected
+    );
 }
 
 #[cfg(test)]
@@ -130,7 +135,11 @@ fn diagonal_rotation_preserves_x87_zero_and_subnormal_bits() {
                     let expected: V = std::array::from_fn(|axis| {
                         let order = if axis == 0 { [2, 1, 0] } else { [0, 2, 1] };
                         let [a, b, c] = order.map(|i| {
-                            let factor = if transposed { matrix[i][axis] } else { matrix[axis][i] };
+                            let factor = if transposed {
+                                matrix[i][axis]
+                            } else {
+                                matrix[axis][i]
+                            };
                             mul(load(factor), load(vector[i]))
                         });
                         store_double((a + b) + c)
@@ -146,7 +155,9 @@ fn diagonal_rotation_preserves_x87_zero_and_subnormal_bits() {
 }
 
 pub(super) fn signed_diagonal_vertex_world(origin: V, matrix: M, point: V) -> V {
-    std::array::from_fn(|axis| crate::numerics::add_to_double(dot(matrix[axis], point), origin[axis]))
+    std::array::from_fn(|axis| {
+        crate::numerics::add_to_double(dot(matrix[axis], point), origin[axis])
+    })
 }
 
 pub(super) fn compact_vertex_world(origin: V, matrix: M, point: V) -> V {
@@ -186,7 +197,11 @@ pub(super) fn compact_vertex_world(origin: V, matrix: M, point: V) -> V {
             x + y
         };
         let sum = xy + z;
-        let sum = if axis == 0 { load(store_double(sum)) } else { sum };
+        let sum = if axis == 0 {
+            load(store_double(sum))
+        } else {
+            sum
+        };
         store_double(sum + load(origin[axis]))
     })
 }
@@ -279,7 +294,11 @@ impl Aabb {
             out.include(transform(
                 basis,
                 std::array::from_fn(|i| {
-                    if mask & (1 << i) == 0 { self.min[i] } else { self.max[i] }
+                    if mask & (1 << i) == 0 {
+                        self.min[i]
+                    } else {
+                        self.max[i]
+                    }
                 }),
             ));
         }

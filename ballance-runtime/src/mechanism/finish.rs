@@ -11,7 +11,7 @@ use crate::{
 use ballance_host::{
     assets::{parameter::Value, scene::SceneResource},
     rigid_body::AppliedForce,
-    scene::{parameters::ParameterView},
+    scene::parameters::ParameterView,
 };
 use serde::{Deserialize, Serialize};
 

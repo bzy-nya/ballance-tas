@@ -12,8 +12,8 @@ use ballance_host::{
     },
     frame::ExtraRewardMode,
     scene::{
-        self, Matrix, SceneContext, inverse, parameters::ParameterView, point,
-        rotation_matrix, vector,
+        self, Matrix, SceneContext, inverse, parameters::ParameterView, point, rotation_matrix,
+        vector,
     },
 };
 use serde::{Deserialize, Serialize};

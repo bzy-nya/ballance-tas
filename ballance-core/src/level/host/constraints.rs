@@ -109,7 +109,11 @@ impl LevelHost {
                 // three fixed rotation axes (Physics_RT 0x100060c5).
                 world_axis = Some((start, direction));
                 let kind = JointKind::Slider {
-                    axis_a: self.world.body(target).map_err(physics_error)?.constraint_axis(direction),
+                    axis_a: self
+                        .world
+                        .body(target)
+                        .map_err(physics_error)?
+                        .constraint_axis(direction),
                 };
                 let limits = if block.input(p, 3)?.as_word()? != 0 {
                     Some((
@@ -141,9 +145,14 @@ impl LevelHost {
             }
             _ => unreachable!(),
         };
-        let handle = self.world.add_script_constraint(definition, world_axis).map_err(physics_error)?;
+        let handle = self
+            .world
+            .add_script_constraint(definition, world_axis)
+            .map_err(physics_error)?;
         if let Some((lower, upper)) = limits {
-            self.world.set_constraint_limits(handle, lower, upper).map_err(physics_error)?;
+            self.world
+                .set_constraint_limits(handle, lower, upper)
+                .map_err(physics_error)?;
         }
         self.handles.insert(block.id, Handle::Constraint(handle));
         Ok(true)

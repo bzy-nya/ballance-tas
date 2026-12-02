@@ -29,7 +29,10 @@ pub(super) fn execute(c: &mut BlockContext<'_>, r: &RuntimeContext<'_>) -> Resul
         .object_id()?
         .ok_or_else(|| Error("null proximity object B".into()))?;
     let barycenter = c.input_value(3)?.boolean()?;
-    let (a, b) = (r.object_position(a, barycenter)?, r.object_position(b, barycenter)?);
+    let (a, b) = (
+        r.object_position(a, barycenter)?,
+        r.object_position(b, barycenter)?,
+    );
     let axes = c.local_value(3)?.as_word()?;
     let mut vector = [0.0; 3];
     let mut current = 0.0;

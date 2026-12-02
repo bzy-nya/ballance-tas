@@ -11,8 +11,7 @@ use ballance_core::{
 use ballance_host::{
     assets::parameter::Value,
     scene::{
-        PresentationSnapshot, SceneContext, SharedScene, media::Sound,
-        parameters::ParameterContext,
+        PresentationSnapshot, SceneContext, SharedScene, media::Sound, parameters::ParameterContext,
     },
 };
 use std::{

@@ -19,7 +19,7 @@ use ballance_host::{
         scene::SceneResource,
         table::{Cell, ColumnType},
     },
-    scene::{LoadPolicy},
+    scene::LoadPolicy,
 };
 use serde::{Deserialize, Serialize};
 

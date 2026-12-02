@@ -129,7 +129,11 @@ pub(super) fn run(mut player: Player, channel: Channel<Recording>) {
                     });
                 }
                 let audio_started = Instant::now();
-                audio.observe_scene(&sim.runtime_state().scene().borrow(), step.delta_ms, step.audible);
+                audio.observe_scene(
+                    &sim.runtime_state().scene().borrow(),
+                    step.delta_ms,
+                    step.audible,
+                );
                 timings.record_audio(audio_started.elapsed());
             }),
         );

@@ -86,7 +86,10 @@ impl PlayerController {
         }
     }
 
-    fn resolve_handles(&mut self, game: &ActionHost<'_, impl Host>) -> Result<ResolvedDriveHandles> {
+    fn resolve_handles(
+        &mut self,
+        game: &ActionHost<'_, impl Host>,
+    ) -> Result<ResolvedDriveHandles> {
         if let Some(handles) = self.resolved {
             return Ok(handles);
         }

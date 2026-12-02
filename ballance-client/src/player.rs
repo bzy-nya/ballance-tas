@@ -193,9 +193,8 @@ impl<R: ReplaySource> Player<R> {
             presentation.observation = simulation.observation().cloned();
             presentation.counts = counts;
         } else {
-            let scene = std::rc::Rc::new(std::cell::RefCell::new(
-                scene_ref.live_presentation_scene(),
-            ));
+            let scene =
+                std::rc::Rc::new(std::cell::RefCell::new(scene_ref.live_presentation_scene()));
             self.presentation = Some(crate::gui::replay::Presentation {
                 scene,
                 parameters,

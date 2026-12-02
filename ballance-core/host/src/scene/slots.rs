@@ -117,8 +117,8 @@ impl<T: Clone> Slots<T> {
                 if page_idx >= pages.len() {
                     pages.resize_with(page_idx + 1, || None);
                 }
-                let page = pages[page_idx]
-                    .get_or_insert_with(|| Arc::new(std::array::from_fn(|_| None)));
+                let page =
+                    pages[page_idx].get_or_insert_with(|| Arc::new(std::array::from_fn(|_| None)));
                 Arc::make_mut(page)[(id & MASK) as usize].replace(value)
             }
             Self::Indexed { overflow, .. } => overflow.insert(id, value),
@@ -136,8 +136,8 @@ impl<T: Clone> Slots<T> {
                 if page_idx >= pages.len() {
                     pages.resize_with(page_idx + 1, || None);
                 }
-                let page = pages[page_idx]
-                    .get_or_insert_with(|| Arc::new(std::array::from_fn(|_| None)));
+                let page =
+                    pages[page_idx].get_or_insert_with(|| Arc::new(std::array::from_fn(|_| None)));
                 Arc::make_mut(page)[(id & MASK) as usize].get_or_insert_with(T::default)
             }
             Self::Indexed { overflow, .. } => overflow.entry(id).or_default(),
@@ -267,9 +267,12 @@ impl<T: Clone> Slots<Arc<T>> {
 }
 
 impl<T: Clone> Slots<T> {
-
     /// Visit only slots matching a read-only predicate, avoiding unnecessary CoW on untouched pages.
-    pub fn mutate_matching(&mut self, mut predicate: impl FnMut(u32, &T) -> bool, mut mutate: impl FnMut(u32, &mut T)) {
+    pub fn mutate_matching(
+        &mut self,
+        mut predicate: impl FnMut(u32, &T) -> bool,
+        mut mutate: impl FnMut(u32, &mut T),
+    ) {
         match self {
             Self::Sparse(values) => {
                 for (&id, value) in values.iter_mut() {

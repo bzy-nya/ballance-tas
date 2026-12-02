@@ -5,9 +5,9 @@ pub mod assets;
 pub mod binding;
 pub mod frame;
 pub mod host;
-pub mod rigid_body;
 #[cfg(feature = "runtime-profile")]
 pub mod profiling;
+pub mod rigid_body;
 pub mod scene;
 pub use host::FrameInput;
 

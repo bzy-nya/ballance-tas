@@ -1,15 +1,15 @@
 //! Persistent contact pressure and the two-dimensional friction spring.
 //! Arithmetic follows Physics_RT's single-contact controllers; this state lives
 //! with the contact, rather than being reset at each input or solver iteration.
-use super::{Body, Contact, ContactKey, collision::Triangle, math::*};
 use super::ccd::inverse_sqrt as inverse_sqrt_wide;
+use super::{Body, Contact, ContactKey, collision::Triangle, math::*};
+use crate::numerics::Extended as E;
 use crate::numerics::{
     SplitExtended, add, add_single, certify_double_sum, certify_single, div_to_double,
     exact_mul_ok, load, load_single, mul, mul_single, multiply_to_double, spill_double,
     spill_single, square_root, store_double, store_single, sub, sub_double, sub_double_spilled,
     two_sum,
 };
-use crate::numerics::Extended as E;
 type F = [f32; 3];
 fn f(v: f32) -> E {
     load_single(v)
@@ -110,9 +110,9 @@ pub(super) struct Friction {
     last_time: f64,
     inverse_worst_mass: f32,
     pressure: f32,
-    pull_since:i32,
-    old_energy:f32,
-    energy_change:f32,
+    pull_since: i32,
+    old_energy: f32,
+    energy_change: f32,
     local_normal: V,
     vertices: [V; 3],
     broken: bool,
@@ -124,8 +124,10 @@ pub(super) struct Friction {
     poly: Option<PolyContact>,
 }
 impl Friction {
-    pub fn body_id(&self)->u32 {self.sphere}
-    fn update(&mut self, sphere: &Body, mesh: &Body, time:f64, cache_result:bool) {
+    pub fn body_id(&self) -> u32 {
+        self.sphere
+    }
+    fn update(&mut self, sphere: &Body, mesh: &Body, time: f64, cache_result: bool) {
         if let Some(poly) = &mut self.poly {
             use super::polyhedron::Feature;
             let [a, b] = poly.features;
@@ -138,7 +140,7 @@ impl Friction {
             // recalc_friction_s_vals dispatches on the saved synapse types
             // (0x1001f9ef–0x1001facd). PP, PF and PK use the native point
             // transform, and KK computes its own contact anchor.
-            let point = match (a,b) {
+            let point = match (a, b) {
                 (Feature::Point(vertex), Feature::Point(other)) => {
                     // Both vertices go through give_world_coords_AT. PP
                     // keeps the first vertex as its anchor (0x1001f050).
@@ -150,37 +152,47 @@ impl Friction {
                     self.tangent = ContactTangent::new(tangent);
                     point
                 }
-                (Feature::Point(vertex), Feature::Face(v)) |
-                (Feature::Face(v), Feature::Point(vertex)) => {
+                (Feature::Point(vertex), Feature::Face(v))
+                | (Feature::Face(v), Feature::Point(vertex)) => {
                     let face = usize::from(matches!(b, Feature::Face(_)));
                     let point = vertex_world(1 - face, vertex);
-                    let edge=super::math::sub(v[1],v[0]);
+                    let edge = super::math::sub(v[1], v[0]);
                     let local = poly.face_normal;
                     let (origin, matrix) = poses[face];
                     // p_calc_friction_qr_PF keeps the directed face normal
                     // when the point crosses the plane (0x1001ef73).
-                    self.plane_normal=compact_vector(matrix,local,false);
+                    self.plane_normal = compact_vector(matrix, local, false);
                     self.tangent = ContactTangent::new(super::impact::project(
-                        matrix, edge.map(|v| v as f32), false,
+                        matrix,
+                        edge.map(|v| v as f32),
+                        false,
                     ));
-                    let offset=std::array::from_fn::<_,3,_>(|axis|sub(load(point[axis]),load(origin[axis])));
-                    let local_point=std::array::from_fn(|axis| {
-                        let [x,y,z]=std::array::from_fn(|row|mul(load(matrix[row][axis]),offset[row]));
-                        store_double(add(add(z,y),x))
+                    let offset = std::array::from_fn::<_, 3, _>(|axis| {
+                        sub(load(point[axis]), load(origin[axis]))
                     });
-                    let [x,y,z]=std::array::from_fn(|axis|mul(load(local[axis]),load(v[0][axis])));
-                    let face_offset=add(add(y,x),z);
+                    let local_point = std::array::from_fn(|axis| {
+                        let [x, y, z] =
+                            std::array::from_fn(|row| mul(load(matrix[row][axis]), offset[row]));
+                        store_double(add(add(z, y), x))
+                    });
+                    let [x, y, z] =
+                        std::array::from_fn(|axis| mul(load(local[axis]), load(v[0][axis])));
+                    let face_offset = add(add(y, x), z);
                     // recalc_friction_s_vals clamps a negative gap to zero
                     // after updating the point and normal (0x1001fb31).
-                    self.separation=store_single(sub(dot_double(local,local_point),face_offset)).max(0.);
-                    let triangle=Triangle {vertices:v,feature:0};
+                    self.separation =
+                        store_single(sub(dot_double(local, local_point), face_offset)).max(0.);
+                    let triangle = Triangle {
+                        vertices: v,
+                        feature: 0,
+                    };
                     self.broken |= std::mem::take(&mut self.check_geometry)
                         && !triangle.contains_projection(local_point);
                     point
                 }
-                (Feature::Edge(x),Feature::Edge(y))=> {
+                (Feature::Edge(x), Feature::Edge(y)) => {
                     let recheck = std::mem::take(&mut self.check_geometry);
-                    let geometry=edge_contact(poses, [x, y], first, recheck);
+                    let geometry = edge_contact(poses, [x, y], first, recheck);
                     let point = geometry.0;
                     self.plane_normal = geometry.1;
                     self.tangent = ContactTangent::new(geometry.2);
@@ -188,10 +200,25 @@ impl Friction {
                     // The impact system can refresh a row again after its
                     // one-shot containment check. Keep it broken until removal.
                     self.broken |= geometry.4;
-                    if super::trace::settings().ccd_samples.is_some_and(|id|id==sphere.id||id==mesh.id)
-                        &&super::trace::settings().collision.is_some_and(|t|time>=t&&time<t+0.001) {
-                        let normal=geometry.1.map(|v| if first==0 {-v}else {v});
-                        eprintln!("EDGE_CONTACT {{\"time\":{time},\"a\":{},\"b\":{},\"positions\":{:?},\"rotations\":{:?},\"edges\":{:?},\"first\":{first},\"point\":{point:?},\"normal\":{normal:?},\"tangent\":{:?},\"gap\":{},\"recheck\":{recheck},\"broken\":{}}}",sphere.id,mesh.id,poses.map(|p|p.0),poses.map(|p|p.1),[x,y],geometry.2,geometry.3,geometry.4);
+                    if super::trace::settings()
+                        .ccd_samples
+                        .is_some_and(|id| id == sphere.id || id == mesh.id)
+                        && super::trace::settings()
+                            .collision
+                            .is_some_and(|t| time >= t && time < t + 0.001)
+                    {
+                        let normal = geometry.1.map(|v| if first == 0 { -v } else { v });
+                        eprintln!(
+                            "EDGE_CONTACT {{\"time\":{time},\"a\":{},\"b\":{},\"positions\":{:?},\"rotations\":{:?},\"edges\":{:?},\"first\":{first},\"point\":{point:?},\"normal\":{normal:?},\"tangent\":{:?},\"gap\":{},\"recheck\":{recheck},\"broken\":{}}}",
+                            sphere.id,
+                            mesh.id,
+                            poses.map(|p| p.0),
+                            poses.map(|p| p.1),
+                            [x, y],
+                            geometry.2,
+                            geometry.3,
+                            geometry.4
+                        );
                     }
                     point
                 }
@@ -200,24 +227,28 @@ impl Friction {
                     let (origin, matrix) = poses[1];
                     let [a, b] = edge.map(|p| compact_vertex_world(origin, matrix, p));
                     let recheck = std::mem::take(&mut self.check_geometry);
-                    let (normal, tangent, distance, broken) = point_edge_contact(point, a, b, recheck);
+                    let (normal, tangent, distance, broken) =
+                        point_edge_contact(point, a, b, recheck);
                     self.plane_normal = normal.map(|v| -f64::from(v));
                     self.tangent = ContactTangent::new(tangent);
                     self.separation = distance;
                     self.broken |= broken;
                     point
                 }
-                _=> {
+                _ => {
                     let query = super::polyhedron::evaluate(poses[0], poses[1], a, b);
                     let delta = super::math::sub(query.points[0], query.points[1]);
-                    let normal=normalize(delta.map(|v|v as f32));
-                    self.plane_normal=normal.map(f64::from);
-                    let axis=match b {
-                        Feature::Edge(v)=>transform(poses[1].1,super::math::sub(v[1],v[0])).map(|v|v as f32),
-                        _=>[1.,0.,0.],
+                    let normal = normalize(delta.map(|v| v as f32));
+                    self.plane_normal = normal.map(f64::from);
+                    let axis = match b {
+                        Feature::Edge(v) => {
+                            transform(poses[1].1, super::math::sub(v[1], v[0])).map(|v| v as f32)
+                        }
+                        _ => [1., 0., 0.],
                     };
-                    self.tangent = ContactTangent::new(normalize(cross(axis, normal).map(store_single)));
-                    self.separation=query.distance as f32;
+                    self.tangent =
+                        ContactTangent::new(normalize(cross(axis, normal).map(store_single)));
+                    self.separation = query.distance as f32;
                     query.points[usize::from(matches!(b, Feature::Point(_)))]
                 }
             };
@@ -238,7 +269,11 @@ impl Friction {
             SurfaceKind::Sphere => {
                 let (normal, distance, tangent) = point_pair_geometry(sphere_origin, mesh.origin());
                 self.plane_normal = normal.map(|v| -f64::from(v));
-                self.separation = store_single(sub(f(distance), add(f(sphere.radius() as f32), f(mesh.radius() as f32)))).max(0.);
+                self.separation = store_single(sub(
+                    f(distance),
+                    add(f(sphere.radius() as f32), f(mesh.radius() as f32)),
+                ))
+                .max(0.);
                 self.tangent = ContactTangent::new(tangent);
                 self.broken = false;
             }
@@ -247,8 +282,7 @@ impl Friction {
                 let center = inverse(matrix, super::math::sub(sphere_origin, mesh_origin));
                 if !mesh.fixed {
                     self.plane_normal = transform(matrix, self.local_normal);
-                    self.plane_point =
-                        add_world(mesh_origin, transform(matrix, self.vertices[0]));
+                    self.plane_point = add_world(mesh_origin, transform(matrix, self.vertices[0]));
                     self.tangent = ContactTangent::new(super::impact::project(
                         matrix,
                         super::math::sub(self.vertices[1], self.vertices[0]).map(|v| v as f32),
@@ -270,7 +304,8 @@ impl Friction {
                 let (mesh_origin, matrix) = mesh_pose();
                 let a = compact_vertex_world(mesh_origin, matrix, self.vertices[0]);
                 let b = compact_vertex_world(mesh_origin, matrix, self.vertices[1]);
-                let (normal, tangent, distance, broken) = point_edge_contact(sphere_origin, a, b, true);
+                let (normal, tangent, distance, broken) =
+                    point_edge_contact(sphere_origin, a, b, true);
                 self.separation = (distance - sphere.radius() as f32).max(0.);
                 self.plane_normal = normal.map(|v| -f64::from(v));
                 self.tangent = ContactTangent::new(tangent);
@@ -310,9 +345,8 @@ impl Friction {
         }
         let origin = sphere.origin();
         let radius = f(sphere.radius() as f32);
-        let point = std::array::from_fn(|i| {
-            store_double(add(load(origin[i]), mul(f(normal[i]), radius)))
-        });
+        let point =
+            std::array::from_fn(|i| store_double(add(load(origin[i]), mul(f(normal[i]), radius))));
         (normal, point)
     }
 
@@ -331,16 +365,18 @@ impl Friction {
         let vertices = triangle.vertices;
         let feature = triangle.closest_feature(center).1;
         let (kind, edge_index) = match feature {
-            super::proximity::Feature::Vertex(i) => (SurfaceKind::Vertex, i%3),
+            super::proximity::Feature::Vertex(i) => (SurfaceKind::Vertex, i % 3),
             super::proximity::Feature::Edge(i) => (SurfaceKind::Edge, i),
             super::proximity::Feature::Face(_) => (
                 SurfaceKind::Face,
-                entry.map(|f| f.advance(triangle,center).edge() % 3).unwrap_or_else(|| {
-                    super::proximity::Feature::Vertex(0)
-                        .advance(triangle, center)
-                        .edge()
-                        % 3
-                }),
+                entry
+                    .map(|f| f.advance(triangle, center).edge() % 3)
+                    .unwrap_or_else(|| {
+                        super::proximity::Feature::Vertex(0)
+                            .advance(triangle, center)
+                            .edge()
+                            % 3
+                    }),
             ),
         };
         let (start, finish) = entry
@@ -375,8 +411,9 @@ impl Friction {
             last_time: time,
             inverse_worst_mass: 0.,
             pressure: 0.,
-            pull_since:0,
-            old_energy:0.,energy_change:0.,
+            pull_since: 0,
+            old_energy: 0.,
+            energy_change: 0.,
             local_normal: if super::math::dot(transform(matrix, local), outward) < 0. {
                 local.map(|v| -v)
             } else {
@@ -387,38 +424,65 @@ impl Friction {
             check_geometry: true,
             kind,
             separation: 0.,
-            poly:None,
+            poly: None,
         };
-        state.update(sphere, mesh,time,false);
+        state.update(sphere, mesh, time, false);
         state
     }
     pub fn spheres(a: &Body, b: &Body, time: f64) -> Self {
         // Physics_RT compares CK3dEntity addresses as unsigned values
         // (0x100164c1–0x100164d5).
-        let (a, b) = if a.entity_address >= b.entity_address { (a, b) } else { (b, a) };
-        let mut state = Self {
-            sphere: a.id, plane_normal: [0.; 3], plane_point: [0.; 3],
-            tangent: ContactTangent::new([0.; 3]), spans: [0.; 2], last_time: time,
-            inverse_worst_mass: 0., pressure: 0., pull_since: 0,
-            old_energy: 0., energy_change: 0., local_normal: [0.; 3],
-            vertices: [[0.; 3]; 3], broken: false, check_geometry: true,
-            kind: SurfaceKind::Sphere, separation: 0., poly: None,
+        let (a, b) = if a.entity_address >= b.entity_address {
+            (a, b)
+        } else {
+            (b, a)
         };
-        state.update(a, b, time,false);
+        let mut state = Self {
+            sphere: a.id,
+            plane_normal: [0.; 3],
+            plane_point: [0.; 3],
+            tangent: ContactTangent::new([0.; 3]),
+            spans: [0.; 2],
+            last_time: time,
+            inverse_worst_mass: 0.,
+            pressure: 0.,
+            pull_since: 0,
+            old_energy: 0.,
+            energy_change: 0.,
+            local_normal: [0.; 3],
+            vertices: [[0.; 3]; 3],
+            broken: false,
+            check_geometry: true,
+            kind: SurfaceKind::Sphere,
+            separation: 0.,
+            poly: None,
+        };
+        state.update(a, b, time, false);
         state
     }
     pub fn matches_polyhedron(&self, primary: u32, query: &super::polyhedron::Closest) -> bool {
-        let features = if query.first == 0 { [query.a, query.b] } else { [query.b, query.a] };
-        self.sphere == primary && self.poly.as_ref().is_some_and(|p| {
-            p.first == 0 && p.features.iter().zip(features).all(|(a, b)| a.same_geometry(b))
-        })
+        let features = if query.first == 0 {
+            [query.a, query.b]
+        } else {
+            [query.b, query.a]
+        };
+        self.sphere == primary
+            && self.poly.as_ref().is_some_and(|p| {
+                p.first == 0
+                    && p.features
+                        .iter()
+                        .zip(features)
+                        .all(|(a, b)| a.same_geometry(b))
+            })
     }
 
-    pub fn polyhedron(a:&Body,b:&Body,query:super::polyhedron::Closest,time:f64)->Self {
+    pub fn polyhedron(a: &Body, b: &Body, query: super::polyhedron::Closest, time: f64) -> Self {
         use super::polyhedron::Feature;
-        let (a,b,first_feature,second_feature,point)=if query.first==0 {
-            (a,b,query.a,query.b,query.points[0])
-        }else {(b,a,query.b,query.a,query.points[1])};
+        let (a, b, first_feature, second_feature, point) = if query.first == 0 {
+            (a, b, query.a, query.b, query.points[0])
+        } else {
+            (b, a, query.b, query.a, query.points[1])
+        };
         // IVP_Contact_Point computes the inverse face length once at
         // 0x1001a9cb–0x1001a9d6. The scaled local face normal is also
         // invariant for the lifetime of these directed vertices.
@@ -428,25 +492,42 @@ impl Friction {
             }
             _ => [0.; 3],
         };
-        let mut state=Self {
-            sphere:a.id,plane_normal:[0.;3],plane_point:query.points[1],tangent:ContactTangent::new([0.;3]),spans:[0.;2],last_time:time,pull_since:0,old_energy:0.,energy_change:0.,
-            inverse_worst_mass:0.,pressure:0.,local_normal:[0.;3],vertices:[[0.;3];3],broken:false,check_geometry:true,kind:SurfaceKind::Face,
-            separation:0.,
-            poly:Some(PolyContact {
+        let mut state = Self {
+            sphere: a.id,
+            plane_normal: [0.; 3],
+            plane_point: query.points[1],
+            tangent: ContactTangent::new([0.; 3]),
+            spans: [0.; 2],
+            last_time: time,
+            pull_since: 0,
+            old_energy: 0.,
+            energy_change: 0.,
+            inverse_worst_mass: 0.,
+            pressure: 0.,
+            local_normal: [0.; 3],
+            vertices: [[0.; 3]; 3],
+            broken: false,
+            check_geometry: true,
+            kind: SurfaceKind::Face,
+            separation: 0.,
+            poly: Some(PolyContact {
                 features: [first_feature, second_feature],
                 first: 0,
                 point,
                 face_normal: local_normal,
             }),
         };
-        state.update(a, b, time,false);
+        state.update(a, b, time, false);
         state
     }
 }
 
 fn local_face_normal([a, b, c]: [V; 3]) -> V {
     let raw = cross_double(super::math::sub(b, a), super::math::sub(c, a));
-    let square = add(add(mul(raw[0], raw[0]), mul(raw[1], raw[1])), mul(raw[2], raw[2]));
+    let square = add(
+        add(mul(raw[0], raw[0]), mul(raw[1], raw[1])),
+        mul(raw[2], raw[2]),
+    );
     let inverse = spill_single(div(load(1.), square_root(square)));
     raw.map(|component| store_double(mul(component, inverse)))
 }
@@ -454,17 +535,22 @@ fn local_face_normal([a, b, c]: [V; 3]) -> V {
 fn point_pair_geometry(first: V, second: V) -> (F, f32, F) {
     // p_calc_friction_s_PP (0x1001f061–0x1001f07f) computes each
     // displacement in x87 and stores it in f64 before normalization.
-    let p: [E; 3] = std::array::from_fn(|i| {
-        spill_double(sub(load(second[i]), load(first[i])))
-    });
+    let p: [E; 3] = std::array::from_fn(|i| spill_double(sub(load(second[i]), load(first[i]))));
     let square = add(add(mul(p[0], p[0]), mul(p[1], p[1])), mul(p[2], p[2]));
     let (normal, distance) = if square < load(1e-19) || square.is_nan() {
         (p.map(store_single), 0.)
     } else {
         let inverse = inverse_sqrt_wide(square, 4);
-        (p.map(|v| store_single(spill_double(mul(v, inverse)))), store_single(mul(square, inverse)))
+        (
+            p.map(|v| store_single(spill_double(mul(v, inverse)))),
+            store_single(mul(square, inverse)),
+        )
     };
-    let (x, z) = if mul_single(normal[0], normal[0]) < f(0.9) { (1., 0.) } else { (0., 1.) };
+    let (x, z) = if mul_single(normal[0], normal[0]) < f(0.9) {
+        (1., 0.)
+    } else {
+        (0., 1.)
+    };
     let tangent = normalize([
         store_single(mul(f(normal[1]), load(z))),
         store_single(sub(mul(f(normal[2]), load(x)), mul(f(normal[0]), load(z)))),
@@ -505,7 +591,11 @@ fn point_edge_contact(point: V, a: V, b: V, recheck: bool) -> (F, F, f32, bool) 
         let scale = div(inverse, distance);
         let [x, y, z] = perpendicular.map(|v| mul(f(v), scale));
         // The Z product passes through f64 before its f32 write.
-        [store_single(x), store_single(y), store_single(spill_double(z))]
+        [
+            store_single(x),
+            store_single(y),
+            store_single(spill_double(z)),
+        ]
     } else {
         [1., 0., 0.]
     };
@@ -519,18 +609,19 @@ fn point_edge_contact(point: V, a: V, b: V, recheck: bool) -> (F, F, f32, bool) 
     (normal, tangent, store_single(distance), broken)
 }
 
-fn edge_contact(poses: [(V, M); 2], edges: [[V; 2]; 2], first: usize, recheck: bool) -> (V, V, F, f32, bool) {
+fn edge_contact(
+    poses: [(V, M); 2],
+    edges: [[V; 2]; 2],
+    first: usize,
+    recheck: bool,
+) -> (V, V, F, f32, bool) {
     let world = |(origin, matrix): (V, M), edge: [V; 2]| {
         edge.map(|p| compact_vertex_world(origin, matrix, p).map(load))
     };
     let k = world(poses[first], edges[first]);
     let l = world(poses[1 - first], edges[1 - first]);
-    let difference = |a: [E; 3], b: [E; 3]| {
-        std::array::from_fn(|i| spill_double(sub(a[i], b[i])))
-    };
-    let squared_length = |v: [E; 3]| {
-        add(add(mul(v[0], v[0]), mul(v[1], v[1])), mul(v[2], v[2]))
-    };
+    let difference = |a: [E; 3], b: [E; 3]| std::array::from_fn(|i| spill_double(sub(a[i], b[i])));
+    let squared_length = |v: [E; 3]| add(add(mul(v[0], v[0]), mul(v[1], v[1])), mul(v[2], v[2]));
     let normalize_edge = |[start, end]: [[E; 3]; 2]| {
         let direction = difference(end, start);
         let square = squared_length(direction);
@@ -548,14 +639,23 @@ fn edge_contact(poses: [(V, M); 2], edges: [[V; 2]; 2], first: usize, recheck: b
     if square <= load(1e-24) || square.is_nan() {
         // The parallel branch reads keeper_dist (0x1001f809). The
         // retail settings constructor initializes it to 0.023_f32.
-        return (k[0].map(store_double), [1., 0., 0.], [0., 1., 0.], 0.023, true);
+        return (
+            k[0].map(store_double),
+            [1., 0., 0.],
+            [0., 1., 0.],
+            0.023,
+            true,
+        );
     }
     let ka = cross_wide(kv, normal).map(spill_double);
     let la = cross_wide(lv, normal).map(spill_double);
     let fraction = |area: [E; 3], edge: [[E; 3]; 2], point: [E; 3]| {
         let start = dot_wide(area, edge[0]);
         let end = dot_wide(area, edge[1]);
-        spill_double(mul(sub(start, dot_wide(area, point)), div(load(1.), sub(start, end))))
+        spill_double(mul(
+            sub(start, dot_wide(area, point)),
+            div(load(1.), sub(start, end)),
+        ))
     };
     let sl = fraction(ka, l, k[0]);
     let sk = fraction(la, k, l[0]);
@@ -564,7 +664,11 @@ fn edge_contact(poses: [(V, M); 2], edges: [[V; 2]; 2], first: usize, recheck: b
         std::array::from_fn(|i| {
             let a = mul(complement, edge[0][i]);
             let b = mul(s, edge[1][i]);
-            spill_double(if i == 2 { add(spill_double(a), spill_double(b)) } else { add(a, b) })
+            spill_double(if i == 2 {
+                add(spill_double(a), spill_double(b))
+            } else {
+                add(a, b)
+            })
         })
     };
     let pk = interpolate(k, sk);
@@ -573,17 +677,26 @@ fn edge_contact(poses: [(V, M); 2], edges: [[V; 2]; 2], first: usize, recheck: b
     let length = square_root(squared_length(delta));
     let (direction, gap) = if length > load(1e-19) {
         let inverse = div(load(1.), length);
-        (delta.map(|v| store_single(mul(v, inverse))), store_single(length))
+        (
+            delta.map(|v| store_single(mul(v, inverse))),
+            store_single(length),
+        )
     } else {
         // The small-gap branch reads the f64 normal square saved before
         // the parallel test and explicitly clears the gap (0x1001f704).
         let inverse = div(load(1.), square_root(spill_double(square)));
         (normal.map(|v| store_single(mul(v, inverse))), 0.)
     };
-    let toward_a=direction.map(|v|f64::from(if first==0 {-v}else {v}));
+    let toward_a = direction.map(|v| f64::from(if first == 0 { -v } else { v }));
     let outside = |fraction: E| !(fraction >= load(0.) && fraction <= load(1.));
     let broken = recheck && (outside(sl) || outside(sk));
-    (pk.map(store_double), toward_a, kv.map(store_single), gap, broken)
+    (
+        pk.map(store_double),
+        toward_a,
+        kv.map(store_single),
+        gap,
+        broken,
+    )
 }
 #[derive(Debug)]
 struct Core {
@@ -595,7 +708,7 @@ struct Core {
     velocity: F,
     angular: F,
     fixed: bool,
-    second:bool,
+    second: bool,
 }
 impl Core {
     fn controller(body: &Body, second: bool) -> Self {
@@ -658,7 +771,11 @@ impl Core {
             let x = mul(load(matrix[0][axis]), dx);
             let y = mul(load(matrix[1][axis]), dy);
             let z = mul(load(matrix[2][axis]), dz);
-            store_single(if first_x { add(add(x, y), z) } else { add(add(y, z), x) })
+            store_single(if first_x {
+                add(add(x, y), z)
+            } else {
+                add(add(y, z), x)
+            })
         };
         [project(0, false), project(1, second), project(2, second)]
     }
@@ -698,13 +815,19 @@ impl Core {
             }
         }
         let [nx, ny, nz] = normal.map(f);
-        let project = |axis| [
-            mul(load(matrix[0][axis]), nx),
-            mul(load(matrix[1][axis]), ny),
-            mul(load(matrix[2][axis]), nz),
-        ];
+        let project = |axis| {
+            [
+                mul(load(matrix[0][axis]), nx),
+                mul(load(matrix[1][axis]), ny),
+                mul(load(matrix[2][axis]), nz),
+            ]
+        };
         let [x, y, z] = project(0);
-        let nx = if second { add(add(x, y), z) } else { add(add(z, y), x) };
+        let nx = if second {
+            add(add(x, y), z)
+        } else {
+            add(add(z, y), x)
+        };
         let project_spilled = |axis| {
             let [x, y, z] = project(axis);
             spill_single(add(add(y, x), z))
@@ -715,10 +838,7 @@ impl Core {
         [
             store_single(sub(mul(nz, py), mul(ny, pz))),
             store_single(sub(mul(nx, pz), mul(nz, px))),
-            store_single(sub(
-                spill_double(mul(ny, px)),
-                spill_double(mul(nx, py)),
-            )),
+            store_single(sub(spill_double(mul(ny, px)), spill_double(mul(nx, py)))),
         ]
     }
     fn inverse_normal_mass(&self) -> E {
@@ -774,7 +894,10 @@ impl Core {
         let p2a = a[0] * p[1];
         let p2b = a[1] * p[0];
         let c2_raw = p2a - p2b;
-        let c2_f32 = certify_single(c2_raw, (p2a.abs() + p2b.abs()) * (8. * f64::EPSILON) + f64::MIN_POSITIVE)?;
+        let c2_f32 = certify_single(
+            c2_raw,
+            (p2a.abs() + p2b.abs()) * (8. * f64::EPSILON) + f64::MIN_POSITIVE,
+        )?;
         let c2 = f64::from(c2_f32);
 
         let mut out = [0.0_f32; 3];
@@ -809,7 +932,10 @@ impl Core {
         } else {
             // The singleton keeps both angular dot products in x87
             // (0x1001ae64–0x1001aeaa and 0x1001aec6–0x1001aee9).
-            add(dot(self.angular, self.normal_cross), dot(self.velocity, normal))
+            add(
+                dot(self.angular, self.normal_cross),
+                dot(self.velocity, normal),
+            )
         }
     }
     fn normal_push(&mut self, normal: F, impulse: f64) {
@@ -822,7 +948,11 @@ impl Core {
         // The first side passes a double scale to add_multiple, while
         // the second keeps the scale in x87 and stores Y and Z to f64
         // between adding the velocity and writing f32 (0x1001aff2–0x1001b037).
-        let translation = if self.second { translation } else { spill_double(translation) };
+        let translation = if self.second {
+            translation
+        } else {
+            spill_double(translation)
+        };
         for i in 0..3 {
             let angular = add(f(self.angular[i]), mul(f(hp[i]), impulse));
             self.angular[i] = store_single(if i == 2 {
@@ -845,15 +975,14 @@ impl Core {
         let x = f(self.point[0] * self.point[0]);
         let y = f(self.point[1] * self.point[1]);
         let z = mul_single(self.point[2], self.point[2]);
-        let sums = [
-            spill_single(add(y, z)),
-            spill_single(add(x, z)),
-            add(x, y),
-        ];
+        let sums = [spill_single(add(y, z)), spill_single(add(x, z)), add(x, y)];
         let v = std::array::from_fn::<_, 3, _>(|i| {
             store_single(mul(sums[i], f(self.inverse_inertia[i])))
         });
-        div(load(1.),add(f(v[0].max(v[1]).max(v[2])), f(self.inverse_mass)))
+        div(
+            load(1.),
+            add(f(v[0].max(v[1]).max(v[2])), f(self.inverse_mass)),
+        )
     }
 }
 
@@ -863,14 +992,16 @@ fn inverse_virtual_mass(cores: &[Core; 2]) -> f32 {
     let first = store_single(cores[0].inverse_normal_mass());
     store_single(add(cores[1].inverse_normal_mass(), f(first)))
 }
-fn inverse_worst_pair(cores:&[Core;2])->f32 {
-    let mass=if cores[0].fixed {cores[1].worst_mass()}
-        else if cores[1].fixed {cores[0].worst_mass()}
-        else {
-            let [a,b]=cores.each_ref().map(|core|spill_double(core.worst_mass()));
-            div(mul(a,b),add(a,b))
-        };
-    store_single(div(load(1.),mass))
+fn inverse_worst_pair(cores: &[Core; 2]) -> f32 {
+    let mass = if cores[0].fixed {
+        cores[1].worst_mass()
+    } else if cores[1].fixed {
+        cores[0].worst_mass()
+    } else {
+        let [a, b] = cores.each_ref().map(|core| spill_double(core.worst_mass()));
+        div(mul(a, b), add(a, b))
+    };
+    store_single(div(load(1.), mass))
 }
 struct Reaction {
     matrix: [[f64; 2]; 2],
@@ -909,7 +1040,10 @@ fn certified_cross_projected(offset: F, axis: F, matrix: M) -> Option<(F, f64, f
     let p2a = o[0] * a[1];
     let p2b = o[1] * a[0];
     let r2_raw = p2a - p2b;
-    let r2_f32 = certify_single(r2_raw, (p2a.abs() + p2b.abs()) * (8. * f64::EPSILON) + f64::MIN_POSITIVE)?;
+    let r2_f32 = certify_single(
+        r2_raw,
+        (p2a.abs() + p2b.abs()) * (8. * f64::EPSILON) + f64::MIN_POSITIVE,
+    )?;
     let r2 = f64::from(r2_f32);
 
     let mut out = [0.0_f32; 3];
@@ -940,7 +1074,11 @@ fn certified_cross_projected(offset: F, axis: F, matrix: M) -> Option<(F, f64, f
     let (s21, et21) = two_sum(t2, t1);
     let (proj2_s, et0) = two_sum(s21, t0);
     let proj2_e = (et21 + et0) + ((e2 + e1) + e0);
-    let proj2_abs = t2.abs() + t1.abs() + t0.abs() + s21.abs() + proj2_s.abs()
+    let proj2_abs = t2.abs()
+        + t1.abs()
+        + t0.abs()
+        + s21.abs()
+        + proj2_s.abs()
         + (r1_e.abs() * m12.abs() + r0_e.abs() * m02.abs()) * 2.0_f64.powi(10);
     let err2 = (t2.abs() + t1.abs() + t0.abs()) * (16. * f64::EPSILON)
         + r1_err * m12.abs()
@@ -983,7 +1121,11 @@ fn accumulate_normal_matrix_entry(
     }
     let sign = if negate { load(-1.) } else { load(1.) };
     let rot = dot(rotation, row_normal_cross);
-    let rot = if spill_rotation { spill_double(rot) } else { rot };
+    let rot = if spill_rotation {
+        spill_double(rot)
+    } else {
+        rot
+    };
     store_double(add(
         load(current),
         mul(add(dot(translation, row_normal), rot), sign),
@@ -1061,7 +1203,8 @@ impl Reaction {
             }
             let offset = std::array::from_fn(|i| {
                 let d = point[i] - positions[index][i];
-                let err = (point[i].abs() + positions[index][i].abs()) * (8. * f64::EPSILON) + f64::MIN_POSITIVE;
+                let err = (point[i].abs() + positions[index][i].abs()) * (8. * f64::EPSILON)
+                    + f64::MIN_POSITIVE;
                 certify_single(d, err)
                     .unwrap_or_else(|| store_single(sub(load(point[i]), load(positions[index][i]))))
             });
@@ -1103,7 +1246,8 @@ impl Reaction {
                             0.
                         } else {
                             let iz_tail = proj2_s.mul_add(inv_iz, -iz_p) + proj2_e * inv_iz;
-                            let iz_unc = (proj2_abs * inv_iz.abs() + iz_p.abs()) * 2.0_f64.powi(-60);
+                            let iz_unc =
+                                (proj2_abs * inv_iz.abs() + iz_p.abs()) * 2.0_f64.powi(-60);
                             certify_double_sum(iz_p, iz_tail, iz_unc)?
                         };
                         let iz_f32 = iz_f64 as f32;
@@ -1128,7 +1272,14 @@ impl Reaction {
                         let (s3, e3) = two_sum(s2, t0);
                         let (sum, e4) = two_sum(s3, out.matrix[0][0]);
                         let tail = ((e1 + e2) + (e3 + e4)) + (e_t1 + e_t2);
-                        let mag = t1.abs() + im.abs() + s1.abs() + t2.abs() + s2.abs() + t0.abs() + s3.abs() + sum.abs();
+                        let mag = t1.abs()
+                            + im.abs()
+                            + s1.abs()
+                            + t2.abs()
+                            + s2.abs()
+                            + t0.abs()
+                            + s3.abs()
+                            + sum.abs();
                         let m00 = certify_double_sum(sum, tail, mag * 2.0_f64.powi(-60))?;
                         Some((iz_f32, m00))
                     });
@@ -1174,7 +1325,14 @@ impl Reaction {
                         let (s3, e3) = two_sum(s2, p0);
                         let (sum, e4) = two_sum(out.matrix[1][1], s3);
                         let tail = ((e1 + e2) + e3) + e4;
-                        let mag = im.abs() + p2.abs() + p1.abs() + p0.abs() + s1.abs() + s2.abs() + s3.abs() + sum.abs();
+                        let mag = im.abs()
+                            + p2.abs()
+                            + p1.abs()
+                            + p0.abs()
+                            + s1.abs()
+                            + s2.abs()
+                            + s3.abs()
+                            + sum.abs();
                         certify_double_sum(sum, tail, mag * 2.0_f64.powi(-60))
                     };
                     out.matrix[1][1] = m11_fast.unwrap_or_else(|| {
@@ -1196,9 +1354,12 @@ impl Reaction {
                         let (d_s, d_e) = certified_dot_f32(out.angular[index][1], crosses[0]);
                         let (sum, e_s) = two_sum(out.matrix[0][1], d_s);
                         let mag = out.matrix[0][1].abs()
-                            + (f64::from(out.angular[index][1][0]) * f64::from(crosses[0][0])).abs()
-                            + (f64::from(out.angular[index][1][1]) * f64::from(crosses[0][1])).abs()
-                            + (f64::from(out.angular[index][1][2]) * f64::from(crosses[0][2])).abs()
+                            + (f64::from(out.angular[index][1][0]) * f64::from(crosses[0][0]))
+                                .abs()
+                            + (f64::from(out.angular[index][1][1]) * f64::from(crosses[0][1]))
+                                .abs()
+                            + (f64::from(out.angular[index][1][2]) * f64::from(crosses[0][2]))
+                                .abs()
                             + d_s.abs()
                             + sum.abs();
                         certify_double_sum(sum, d_e + e_s, mag * 2.0_f64.powi(-60))
@@ -1221,7 +1382,13 @@ impl Reaction {
                     let s = ((a2 + a1) + a0) + ((v2 + v1) + v0);
                     let signed = if index == 0 { s } else { -s };
                     let total = f64::from(out.speed[k]) + signed;
-                    let mag = a0.abs() + a1.abs() + a2.abs() + v0.abs() + v1.abs() + v2.abs() + total.abs();
+                    let mag = a0.abs()
+                        + a1.abs()
+                        + a2.abs()
+                        + v0.abs()
+                        + v1.abs()
+                        + v2.abs()
+                        + total.abs();
                     certify_single(total, mag * (32. * f64::EPSILON) + f64::MIN_POSITIVE)
                 };
                 out.speed[k] = speed_fast.unwrap_or_else(|| {
@@ -1253,15 +1420,14 @@ impl Reaction {
                     store_double(mul_single(impulse, core.inverse_mass))
                 };
                 for i in 0..3 {
-                    if let Some(v) = certified_add_scaled_single(core.velocity[i], self.axes[k][i], scale) {
+                    if let Some(v) =
+                        certified_add_scaled_single(core.velocity[i], self.axes[k][i], scale)
+                    {
                         core.velocity[i] = v;
                     } else {
                         let value = add(f(core.velocity[i]), mul(f(self.axes[k][i]), load(scale)));
-                        core.velocity[i] = store_single(if i == 2 {
-                            spill_double(value)
-                        } else {
-                            value
-                        });
+                        core.velocity[i] =
+                            store_single(if i == 2 { spill_double(value) } else { value });
                     }
                 }
             }
@@ -1273,18 +1439,19 @@ impl Reaction {
                 };
                 let impulse_f64 = f64::from(impulse);
                 for i in 0..3 {
-                    if let Some(v) = certified_add_scaled_single(core.angular[i], self.angular[index][k][i], impulse_f64) {
+                    if let Some(v) = certified_add_scaled_single(
+                        core.angular[i],
+                        self.angular[index][k][i],
+                        impulse_f64,
+                    ) {
                         core.angular[i] = v;
                     } else {
                         let value = add(
                             f(core.angular[i]),
                             mul_single(self.angular[index][k][i], impulse),
                         );
-                        core.angular[i] = store_single(if i != 0 {
-                            spill_double(value)
-                        } else {
-                            value
-                        });
+                        core.angular[i] =
+                            store_single(if i != 0 { spill_double(value) } else { value });
                     }
                 }
             }
@@ -1315,7 +1482,9 @@ pub(super) struct ContactGeometry {
 
 impl ContactGeometry {
     pub(super) fn find(rows: &[(ContactKey, Self)], key: ContactKey) -> Option<Self> {
-        rows.binary_search_by_key(&key, |row| row.0).ok().map(|index| rows[index].1)
+        rows.binary_search_by_key(&key, |row| row.0)
+            .ok()
+            .map(|index| rows[index].1)
     }
 }
 
@@ -1328,9 +1497,9 @@ pub(super) fn prepare(
     let Some(state) = contact.friction.as_mut() else {
         return (load(0.), None);
     };
-    let previous_gap=state.separation;
+    let previous_gap = state.separation;
     let (sphere, mesh) = if state.sphere == a.id { (a, b) } else { (b, a) };
-    state.update(sphere, mesh,time,true);
+    state.update(sphere, mesh, time, true);
     let (normal, point) = state.surface_contact(sphere);
     let axes = state.tangent.axes(normal);
     let cores = [
@@ -1344,37 +1513,52 @@ pub(super) fn prepare(
     let elapsed = sub_double_spilled(time, state.last_time);
     state.last_time = time;
     for i in 0..2 {
-        state.spans[i] = store_single(sub(
-            f(state.spans[i]),
-            mul(dot(velocity, axes[i]), elapsed),
-        ));
+        state.spans[i] = store_single(sub(f(state.spans[i]), mul(dot(velocity, axes[i]), elapsed)));
     }
     if state.inverse_worst_mass == 0. {
         state.inverse_worst_mass = inverse_worst_pair(&cores);
     }
     let energy = mul(f(state.pressure), sub(f(previous_gap), f(state.separation)));
-    (energy, Some(ContactGeometry { normal, point, anchors: cores.each_ref().map(|core| core.point) }))
+    (
+        energy,
+        Some(ContactGeometry {
+            normal,
+            point,
+            anchors: cores.each_ref().map(|core| core.point),
+        }),
+    )
 }
-pub(super) fn refresh_contact(a:&Body,b:&Body,contact:&mut Contact,time:f64) {
-    if let Some(state)=&mut contact.friction {
-        let (primary,other)=if state.body_id()==a.id {(a,b)}else {(b,a)};
-        state.update(primary,other,time,true);
-        let primary=if state.body_id()==a.id {a}else{b};
-        let (normal,point)=state.surface_contact(primary);
-        contact.point=point;
-        contact.normal=normal.map(|v|f64::from(if primary.id==a.id {-v}else {v}));
+pub(super) fn refresh_contact(a: &Body, b: &Body, contact: &mut Contact, time: f64) {
+    if let Some(state) = &mut contact.friction {
+        let (primary, other) = if state.body_id() == a.id {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        state.update(primary, other, time, true);
+        let primary = if state.body_id() == a.id { a } else { b };
+        let (normal, point) = state.surface_contact(primary);
+        contact.point = point;
+        contact.normal = normal.map(|v| f64::from(if primary.id == a.id { -v } else { v }));
     }
 }
-pub(super) fn expire_after_tangent(contact:&mut Contact) {
+pub(super) fn expire_after_tangent(contact: &mut Contact) {
     // 0x10036b80 removes over-separated CPs after the tangent controller.
     // Impact geometry refreshes do not apply this PSI-only distance test.
-    if let Some(state)=&mut contact.friction {
+    if let Some(state) = &mut contact.friction {
         state.broken |= state.separation >= 0.045_f32;
     }
 }
 fn closing_speed(velocity: F, angular: F, normal: F, normal_cross: F, second: bool) -> E {
     let rotation = dot(angular, normal_cross);
-    add(dot(velocity, normal), if second { spill_double(rotation) } else { rotation })
+    add(
+        dot(velocity, normal),
+        if second {
+            spill_double(rotation)
+        } else {
+            rotation
+        },
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -1396,7 +1580,11 @@ pub(super) fn impact_geometry(a: &Body, b: &Body, contact: &Contact) -> Option<I
         Core::local_point(second, matrices[1], point, true),
     ];
     Some(ImpactGeometry {
-        anchors: if primary_is_a { anchors } else { [anchors[1], anchors[0]] },
+        anchors: if primary_is_a {
+            anchors
+        } else {
+            [anchors[1], anchors[0]]
+        },
         normal,
         normal_cross: [
             Core::normal_lever(matrices[0], anchors[0], normal, false),
@@ -1405,20 +1593,47 @@ pub(super) fn impact_geometry(a: &Body, b: &Body, contact: &Contact) -> Option<I
     })
 }
 
-pub(super) fn impact_prediction(a: &Body, b: &Body, contact: &Contact, geometry: ImpactGeometry, psi: f64) -> Option<(f32, f32)> {
+pub(super) fn impact_prediction(
+    a: &Body,
+    b: &Body,
+    contact: &Contact,
+    geometry: ImpactGeometry,
+    psi: f64,
+) -> Option<(f32, f32)> {
     let state = contact.friction.as_ref()?;
-    if state.separation > 0.22_f32 || state.broken { return None; }
-    let (first, second) = if state.body_id() == a.id { (a, b) } else { (b, a) };
+    if state.separation > 0.22_f32 || state.broken {
+        return None;
+    }
+    let (first, second) = if state.body_id() == a.id {
+        (a, b)
+    } else {
+        (b, a)
+    };
     let close = |body: &Body, index: usize| {
-        if body.fixed { return load(0.); }
-        closing_speed(body.velocity, body.motion.core_angular(), geometry.normal, geometry.normal_cross[index], index == 1)
+        if body.fixed {
+            return load(0.);
+        }
+        closing_speed(
+            body.velocity,
+            body.motion.core_angular(),
+            geometry.normal,
+            geometry.normal_cross[index],
+            index == 1,
+        )
     };
     let first_closing = close(first, 0);
-    let closing = if second.fixed { first_closing } else { sub(spill_double(first_closing), close(second, 1)) };
-    let addon=super::impact::rescue_addon(a,b,contact,psi);
+    let closing = if second.fixed {
+        first_closing
+    } else {
+        sub(spill_double(first_closing), close(second, 1))
+    };
+    let addon = super::impact::rescue_addon(a, b, contact, psi);
     // The impact system stores this prediction in a float before comparing
     // contacts. Retaining a double changes which equal-pressure row is chosen.
-    let distance = store_single(sub(f(state.separation), mul(add(closing, mul(f(addon), load(0.5))), load(psi))));
+    let distance = store_single(sub(
+        f(state.separation),
+        mul(add(closing, mul(f(addon), load(0.5))), load(psi)),
+    ));
     Some((distance, addon))
 }
 fn tangent_impulse_limit(pressure: f32, friction: f32, dt: f64) -> Option<f64> {
@@ -1441,7 +1656,10 @@ impl SpringLimit {
         // (0x1001bc9d–0x1001bcab). The singleton keeps it in x87
         // through the comparison at 0x1001d7a0.
         let squared_cutoff = if shared { spill_single(cutoff) } else { cutoff };
-        Self { length, squared_cutoff }
+        Self {
+            length,
+            squared_cutoff,
+        }
     }
 }
 
@@ -1562,15 +1780,19 @@ pub(super) fn solve_tangent(
     geometry: Option<ContactGeometry>,
 ) {
     let state = contact.friction.as_mut().unwrap();
-    state.energy_change=0.;
+    state.energy_change = 0.;
     let (sphere, mesh) = if state.sphere == a.id {
         (&mut *a, &mut *b)
     } else {
         (&mut *b, &mut *a)
     };
-    let (normal, point) = geometry.map_or_else(|| state.surface_contact(sphere), |g| (g.normal, g.point));
+    let (normal, point) =
+        geometry.map_or_else(|| state.surface_contact(sphere), |g| (g.normal, g.point));
     let axes = state.tangent.axes(normal);
-    let mut cores = [Core::controller(sphere, false), Core::controller(mesh, true)];
+    let mut cores = [
+        Core::controller(sphere, false),
+        Core::controller(mesh, true),
+    ];
     let friction = sphere.material.friction * mesh.material.friction;
     let spring = pair_spring.unwrap_or_else(|| {
         let length = store_single(mul(
@@ -1595,7 +1817,12 @@ pub(super) fn solve_tangent(
         state.spans = state.spans.map(|v| store_single(mul(f(v), factor)));
     }
     if let Some(maximum) = tangent_impulse_limit(state.pressure, friction, dt) {
-        let reaction = Reaction::new(&cores, point, [sphere.motion.core_position, mesh.motion.core_position], axes);
+        let reaction = Reaction::new(
+            &cores,
+            point,
+            [sphere.motion.core_position, mesh.motion.core_position],
+            axes,
+        );
         let trace = super::trace::settings()
             .normal
             .is_some_and(|time| state.last_time >= time && state.last_time < time + 0.001);
@@ -1643,13 +1870,33 @@ pub(super) fn solve_tangent(
                     let factor = mul(load(maximum), inverse_sqrt(store_single(square)));
                     impulses = impulses.map(|v| store_single(mul(f(v), factor)));
                 }
-                if trace {eprintln!("TANGENT_INPUT primary={} feature={} point={point:?} positions={:?} axes={axes:?} spans={:?} pressure={} cores={cores:?} impulses={impulses:?}",sphere.id,contact.key.feature,[sphere.position,mesh.position],state.spans,state.pressure);}
+                if trace {
+                    eprintln!(
+                        "TANGENT_INPUT primary={} feature={} point={point:?} positions={:?} axes={axes:?} spans={:?} pressure={} cores={cores:?} impulses={impulses:?}",
+                        sphere.id,
+                        contact.key.feature,
+                        [sphere.position, mesh.position],
+                        state.spans,
+                        state.pressure
+                    );
+                }
                 reaction.apply(&mut cores, impulses);
-                if trace {eprintln!("TANGENT_RESULT cores={cores:?}");}
-                let spring_square=add(mul(f(state.spans[0]),f(state.spans[0])),mul(f(state.spans[1]),f(state.spans[1])));
-                let energy=mul(load(0.5),square_root(mul(spring_square,mul(mul(load(dt),load(dt)),spill_double(square)))));
-                state.energy_change=store_single(sub(energy,f(state.old_energy)));
-                state.old_energy=store_single(energy);
+                if trace {
+                    eprintln!("TANGENT_RESULT cores={cores:?}");
+                }
+                let spring_square = add(
+                    mul(f(state.spans[0]), f(state.spans[0])),
+                    mul(f(state.spans[1]), f(state.spans[1])),
+                );
+                let energy = mul(
+                    load(0.5),
+                    square_root(mul(
+                        spring_square,
+                        mul(mul(load(dt), load(dt)), spill_double(square)),
+                    )),
+                );
+                state.energy_change = store_single(sub(energy, f(state.old_energy)));
+                state.old_energy = store_single(energy);
             }
         }
     }
@@ -1668,14 +1915,18 @@ fn pressure_geometry(
     second: &Body,
     cached: Option<ContactGeometry>,
 ) -> (F, [Core; 2]) {
-    let (normal, point) = cached.map_or_else(|| state.surface_contact(first), |g| (g.normal, g.point));
+    let (normal, point) =
+        cached.map_or_else(|| state.surface_contact(first), |g| (g.normal, g.point));
     let bodies = [first, second];
     let cores = std::array::from_fn(|side| {
         let body = bodies[side];
         let second = side == 1;
         let mut core = Core::controller(body, second);
         if !core.fixed {
-            core.point = cached.map_or_else(|| Core::local_point(body, core.matrix, point, second), |g| g.anchors[side]);
+            core.point = cached.map_or_else(
+                || Core::local_point(body, core.matrix, point, second),
+                |g| g.anchors[side],
+            );
             core.normal_cross = Core::normal_lever(core.matrix, core.point, normal, second);
         }
         core
@@ -1743,13 +1994,26 @@ pub(super) fn solve_normal(
     contact.normal_impulse = impulse;
 }
 pub(super) fn persistent(contact: &Contact) -> bool {
-    contact.friction.as_ref().is_some_and(|s| !s.broken && s.separation < 0.045_f32)
+    contact
+        .friction
+        .as_ref()
+        .is_some_and(|s| !s.broken && s.separation < 0.045_f32)
 }
 pub(super) fn broken(contact: &Contact) -> bool {
     contact.friction.as_ref().is_some_and(|s| s.broken)
 }
-pub(super) fn importance(contact:&Contact)->i32 {contact.friction.as_ref().map_or(0,|state|state.pull_since)}
-pub(super) fn energy_change(contact:&Contact)->f32 {contact.friction.as_ref().map_or(0.,|state|state.energy_change)}
+pub(super) fn importance(contact: &Contact) -> i32 {
+    contact
+        .friction
+        .as_ref()
+        .map_or(0, |state| state.pull_since)
+}
+pub(super) fn energy_change(contact: &Contact) -> f32 {
+    contact
+        .friction
+        .as_ref()
+        .map_or(0., |state| state.energy_change)
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct PairEnergy {
@@ -1758,11 +2022,17 @@ pub(super) struct PairEnergy {
 }
 impl PairEnergy {
     pub fn new(first: u32) -> Self {
-        Self { first, integrated: 0. }
+        Self {
+            first,
+            integrated: 0.,
+        }
     }
 }
-#[derive(Debug,Default,Clone,Copy)]
-pub(super) struct EnergyPush {pub linear:F,pub angular:F}
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct EnergyPush {
+    pub linear: F,
+    pub angular: F,
+}
 pub(super) fn reduce_energy(
     a: &Body,
     b: &Body,
@@ -1771,7 +2041,9 @@ pub(super) fn reduce_energy(
     fast: bool,
     pending: &mut std::collections::BTreeMap<u32, EnergyPush>,
 ) {
-    if fast {return;}
+    if fast {
+        return;
+    }
     // Retail reads env+0x148, stores the damped f32 accumulator and passes
     // the positive ordered amount as f64 (0x1001ccd9–0x1001ccfa). The
     // environment widens its f32 coefficient, so the product is exact in f64.
@@ -1780,75 +2052,127 @@ pub(super) fn reduce_energy(
     if amount.partial_cmp(&load(0.)) != Some(std::cmp::Ordering::Greater) {
         return;
     }
-    let bodies=if b.fixed {[b,a]}else {[a,b]};
-    let normalize_len=|mut v:F| {
-        let square=add(add(mul(f(v[0]),f(v[0])),mul(f(v[1]),f(v[1]))),mul(f(v[2]),f(v[2])));
-        if square<load(1e-19) {return (v,0.);}
-        let inverse=inverse_sqrt_wide(square,4);
-        v=v.map(|x|store_single(mul(f(x),inverse)));
-        (v,store_double(mul(inverse,square)))
-    };
-    let (linear_axis,linear_speed)=normalize_len(std::array::from_fn(|i|store_single(sub(f(bodies[1].velocity[i]),f(bodies[0].velocity[i])))));
-    let matrices=bodies.map(|body|body.motion.core_matrix());
-    let rotation_world=std::array::from_fn::<_,2,_>(|i|super::impact::project(matrices[i],bodies[i].motion.core_angular(),false));
-    let (rotation_axis,rotation_speed)=normalize_len(std::array::from_fn(|i|store_single(sub(f(rotation_world[1][i]),f(rotation_world[0][i])))));
-    let rotation_local=[super::impact::project(matrices[0],rotation_axis,true),super::impact::project(matrices[1],rotation_axis.map(|v|-v),true)];
-    let mut mass=bodies.map(|body|f64::from(body.mass));
-    let mut inv_mass=bodies.map(|body|if body.fixed {0.}else{f64::from(1.0_f32/body.mass)});
-    let lengths=std::array::from_fn::<_,2,_>(|i| {
-        if bodies[i].fixed {return load(1.);}
-        let moments = bodies[i].motion.inertia();
-        let scaled=std::array::from_fn::<_,3,_>(|j|store_single(mul(f(rotation_local[i][j]),f(moments[j]))));
-        let square=add(add(mul(f(scaled[0]),f(scaled[0])),mul(f(scaled[1]),f(scaled[1]))),mul(f(scaled[2]),f(scaled[2])));
-        let length=square_root(square);
-        if length<load(1e-19) {load(1.)}else {length}
-    });
-    let mut inertia=lengths.map(store_double);
-    let mut inv_inertia=lengths.map(|v|store_double(div(load(1.),v)));
-    if bodies[0].fixed {
-        mass[0]=10000.*mass[1];inv_mass[0]=inv_mass[1]*0.0001;
-        inertia[0]=10000.*inertia[1];inv_inertia[0]=inv_inertia[1]*0.0001;
-    }
-    let potential=|speed:f64,mass:[f64;2],inverse:[f64;2]| {
-        let speed=load(speed);let impulse=div(speed,add(load(inverse[0]),load(inverse[1])));
-        let s1=sub(speed,mul(impulse,load(inverse[1])));
-        let e1=spill_double(mul(mul(s1,s1),load(mass[1])));
-        let s0=mul(impulse,load(inverse[0]));let e0=mul(mul(s0,s0),load(mass[0]));
-        mul(sub(sub(mul(mul(speed,speed),load(mass[1])),e0),e1),load(0.5))
-    };
-    let linear_energy=potential(linear_speed,mass,inv_mass);
-    let rotation_energy=spill_double(potential(rotation_speed,inertia,inv_inertia));
-    let total=spill_double(add(linear_energy,rotation_energy));
-    if total<load(1e-19) {return;}
-    let maximum=mul(f(0.1),total);
-    let amount=spill_double(if amount>maximum {maximum}else {amount});
-    let fraction=spill_double(div(amount,total));
-    let impulse=|speed:f64,inverse:[f64;2],energy:E| {
-        let sum=add(load(inverse[0]),load(inverse[1]));let speed=load(speed);
-        let de=spill_double(mul(fraction,energy));
-        let raw=sub(mul(speed,speed),mul(add(de,de),sum));
-        let root=square_root(if raw<load(0.) {-raw}else {raw});
-        mul(sub(speed,root),div(load(1.),sum))
-    };
-    let linear_impulse=impulse(linear_speed,inv_mass,spill_double(linear_energy));
-    let angular_impulse=spill_double(impulse(rotation_speed,inv_inertia,rotation_energy));
-    for i in 0..2 {if !bodies[i].fixed {
-        let sign=if i==0 {1.}else {-1.};
-        let trans_factor=mul(load(inv_mass[i]),linear_impulse);
-        let rot_factor=mul(load(inv_inertia[i]),angular_impulse);
-        let push = pending.entry(bodies[i].id).or_default();
-        let accumulate = |axis, previous, delta| {
-            let sum = add(f(previous), delta);
-            store_single(if axis == 0 { sum } else { spill_double(sum) })
-        };
-        for axis in 0..3 {
-            push.linear[axis] = accumulate(axis, push.linear[axis],
-                mul(load(sign*f64::from(linear_axis[axis])),trans_factor));
-            push.angular[axis] = accumulate(axis, push.angular[axis],
-                mul(f(rotation_local[i][axis]),rot_factor));
+    let bodies = if b.fixed { [b, a] } else { [a, b] };
+    let normalize_len = |mut v: F| {
+        let square = add(
+            add(mul(f(v[0]), f(v[0])), mul(f(v[1]), f(v[1]))),
+            mul(f(v[2]), f(v[2])),
+        );
+        if square < load(1e-19) {
+            return (v, 0.);
         }
-    }}
-    state.integrated=store_single(sub(f(state.integrated),amount));
+        let inverse = inverse_sqrt_wide(square, 4);
+        v = v.map(|x| store_single(mul(f(x), inverse)));
+        (v, store_double(mul(inverse, square)))
+    };
+    let (linear_axis, linear_speed) = normalize_len(std::array::from_fn(|i| {
+        store_single(sub(f(bodies[1].velocity[i]), f(bodies[0].velocity[i])))
+    }));
+    let matrices = bodies.map(|body| body.motion.core_matrix());
+    let rotation_world = std::array::from_fn::<_, 2, _>(|i| {
+        super::impact::project(matrices[i], bodies[i].motion.core_angular(), false)
+    });
+    let (rotation_axis, rotation_speed) = normalize_len(std::array::from_fn(|i| {
+        store_single(sub(f(rotation_world[1][i]), f(rotation_world[0][i])))
+    }));
+    let rotation_local = [
+        super::impact::project(matrices[0], rotation_axis, true),
+        super::impact::project(matrices[1], rotation_axis.map(|v| -v), true),
+    ];
+    let mut mass = bodies.map(|body| f64::from(body.mass));
+    let mut inv_mass = bodies.map(|body| {
+        if body.fixed {
+            0.
+        } else {
+            f64::from(1.0_f32 / body.mass)
+        }
+    });
+    let lengths = std::array::from_fn::<_, 2, _>(|i| {
+        if bodies[i].fixed {
+            return load(1.);
+        }
+        let moments = bodies[i].motion.inertia();
+        let scaled = std::array::from_fn::<_, 3, _>(|j| {
+            store_single(mul(f(rotation_local[i][j]), f(moments[j])))
+        });
+        let square = add(
+            add(
+                mul(f(scaled[0]), f(scaled[0])),
+                mul(f(scaled[1]), f(scaled[1])),
+            ),
+            mul(f(scaled[2]), f(scaled[2])),
+        );
+        let length = square_root(square);
+        if length < load(1e-19) {
+            load(1.)
+        } else {
+            length
+        }
+    });
+    let mut inertia = lengths.map(store_double);
+    let mut inv_inertia = lengths.map(|v| store_double(div(load(1.), v)));
+    if bodies[0].fixed {
+        mass[0] = 10000. * mass[1];
+        inv_mass[0] = inv_mass[1] * 0.0001;
+        inertia[0] = 10000. * inertia[1];
+        inv_inertia[0] = inv_inertia[1] * 0.0001;
+    }
+    let potential = |speed: f64, mass: [f64; 2], inverse: [f64; 2]| {
+        let speed = load(speed);
+        let impulse = div(speed, add(load(inverse[0]), load(inverse[1])));
+        let s1 = sub(speed, mul(impulse, load(inverse[1])));
+        let e1 = spill_double(mul(mul(s1, s1), load(mass[1])));
+        let s0 = mul(impulse, load(inverse[0]));
+        let e0 = mul(mul(s0, s0), load(mass[0]));
+        mul(
+            sub(sub(mul(mul(speed, speed), load(mass[1])), e0), e1),
+            load(0.5),
+        )
+    };
+    let linear_energy = potential(linear_speed, mass, inv_mass);
+    let rotation_energy = spill_double(potential(rotation_speed, inertia, inv_inertia));
+    let total = spill_double(add(linear_energy, rotation_energy));
+    if total < load(1e-19) {
+        return;
+    }
+    let maximum = mul(f(0.1), total);
+    let amount = spill_double(if amount > maximum { maximum } else { amount });
+    let fraction = spill_double(div(amount, total));
+    let impulse = |speed: f64, inverse: [f64; 2], energy: E| {
+        let sum = add(load(inverse[0]), load(inverse[1]));
+        let speed = load(speed);
+        let de = spill_double(mul(fraction, energy));
+        let raw = sub(mul(speed, speed), mul(add(de, de), sum));
+        let root = square_root(if raw < load(0.) { -raw } else { raw });
+        mul(sub(speed, root), div(load(1.), sum))
+    };
+    let linear_impulse = impulse(linear_speed, inv_mass, spill_double(linear_energy));
+    let angular_impulse = spill_double(impulse(rotation_speed, inv_inertia, rotation_energy));
+    for i in 0..2 {
+        if !bodies[i].fixed {
+            let sign = if i == 0 { 1. } else { -1. };
+            let trans_factor = mul(load(inv_mass[i]), linear_impulse);
+            let rot_factor = mul(load(inv_inertia[i]), angular_impulse);
+            let push = pending.entry(bodies[i].id).or_default();
+            let accumulate = |axis, previous, delta| {
+                let sum = add(f(previous), delta);
+                store_single(if axis == 0 { sum } else { spill_double(sum) })
+            };
+            for axis in 0..3 {
+                push.linear[axis] = accumulate(
+                    axis,
+                    push.linear[axis],
+                    mul(load(sign * f64::from(linear_axis[axis])), trans_factor),
+                );
+                push.angular[axis] = accumulate(
+                    axis,
+                    push.angular[axis],
+                    mul(f(rotation_local[i][axis]), rot_factor),
+                );
+            }
+        }
+    }
+    state.integrated = store_single(sub(f(state.integrated), amount));
 }
 pub(super) fn shared_spring<'a>(
     contacts: impl Iterator<Item = &'a Contact>,
@@ -1936,67 +2260,129 @@ pub(super) fn systems<'a>(
             *rows_by_owner.entry(*owner).or_default() += 1;
         }
     }
-    FrictionSystems { owners, rows_by_owner, total_rows }
+    FrictionSystems {
+        owners,
+        rows_by_owner,
+        total_rows,
+    }
 }
 /// Exchange the component of neighboring springs along their connection.
 /// The accumulated changes are committed only after all pairs are visited.
-pub(super) fn ease_pair(contacts:&mut [Contact],indices:&[usize],a:&Body,b:&Body,transferred:bool) {
-    let mut indices=indices.to_vec();
+pub(super) fn ease_pair(
+    contacts: &mut [Contact],
+    indices: &[usize],
+    a: &Body,
+    b: &Body,
+    transferred: bool,
+) {
+    let mut indices = indices.to_vec();
     if transferred {
         indices.reverse();
     } else {
-        indices.sort_by(|i,j|contacts[*i].first_seen.total_cmp(&contacts[*j].first_seen).then(i.cmp(j)));
+        indices.sort_by(|i, j| {
+            contacts[*i]
+                .first_seen
+                .total_cmp(&contacts[*j].first_seen)
+                .then(i.cmp(j))
+        });
     }
-    let rows=indices.iter().map(|i| {
-        let state=contacts[*i].friction.as_mut().unwrap();
-        let primary=if state.body_id()==a.id {a}else{b};
-        let (normal,point)=state.surface_contact(primary);
-        let axes = state.tangent.axes(normal);
-        let vector=std::array::from_fn::<_,3,_>(|j|store_single(add(spill_single(mul(f(axes[0][j]),f(state.spans[0]))),mul(f(axes[1][j]),f(state.spans[1])))));
-        (axes,normal,point,vector,state.body_id())
-    }).collect::<Vec<_>>();
+    let rows = indices
+        .iter()
+        .map(|i| {
+            let state = contacts[*i].friction.as_mut().unwrap();
+            let primary = if state.body_id() == a.id { a } else { b };
+            let (normal, point) = state.surface_contact(primary);
+            let axes = state.tangent.axes(normal);
+            let vector = std::array::from_fn::<_, 3, _>(|j| {
+                store_single(add(
+                    spill_single(mul(f(axes[0][j]), f(state.spans[0]))),
+                    mul(f(axes[1][j]), f(state.spans[1])),
+                ))
+            });
+            (axes, normal, point, vector, state.body_id())
+        })
+        .collect::<Vec<_>>();
     // The pair controller stores this reciprocal as a double before each
     // two-contact easing call.
     let factor = spill_double(div(load(1.), add(load(rows.len() as f64), load(1e-19))));
-    let time=contacts[indices[0]].friction.as_ref().unwrap().last_time;
-    let trace=super::trace::settings().easing.is_some_and(|start|time>=start&&time<start+0.1);
-    if trace {eprintln!("EASE_INPUT time={time} rows={rows:?} spans={:?}",indices.iter().map(|i|contacts[*i].friction.as_ref().unwrap().spans).collect::<Vec<_>>());}
-    let mut changes=vec![[0.;3];rows.len()];
-    for i in 0..rows.len() {for j in i+1..rows.len() {
-        // Native visits (newer, older) for each stored pair.
-        let (r0,r1)=(&rows[j],&rows[i]);
-        if (store_double(dot(r0.1,r1.1)).abs()-1.).abs()>=f64::from(1e-3_f32) {continue;}
-        let connection=normalize(std::array::from_fn(|axis|store_single(sub(load(r0.2[axis]),load(r1.2[axis])))));
-        let reverse=if r0.4==r1.4 {1.}else {-1.};
-        let p0=dot(connection,r0.3);let p1=mul(dot(connection,r1.3),load(reverse));
-        for axis in 0..3 {
-            let part0=mul(f(connection[axis]),p0);
-            let part0=if axis!=2 {spill_single(part0)}else {part0};
-            let part1=spill_single(mul(f(connection[axis]),p1));
-            let average=add(part1,part0);
-            let average=if axis!=1 {spill_single(average)}else {average};
-            let average=mul(average,load(0.5));
-            let average=spill_single(if axis==2 {spill_double(average)}else {average});
-            let d0=store_single(mul(sub(average,part0),factor));
-            let d1=store_single(mul(sub(average,part1),mul(load(reverse),factor)));
-            changes[j][axis]=store_single(add(f(changes[j][axis]),f(d0)));
-            changes[i][axis]=store_single(add(f(changes[i][axis]),f(d1)));
-        }
-    }}
-    for (row,&index)in indices.iter().enumerate() {
-        let state=contacts[index].friction.as_mut().unwrap();
-        for axis in 0..2 {state.spans[axis]=store_single(add(f(state.spans[axis]),dot(changes[row],rows[row].0[axis])));}
+    let time = contacts[indices[0]].friction.as_ref().unwrap().last_time;
+    let trace = super::trace::settings()
+        .easing
+        .is_some_and(|start| time >= start && time < start + 0.1);
+    if trace {
+        eprintln!(
+            "EASE_INPUT time={time} rows={rows:?} spans={:?}",
+            indices
+                .iter()
+                .map(|i| contacts[*i].friction.as_ref().unwrap().spans)
+                .collect::<Vec<_>>()
+        );
     }
-    if trace {eprintln!("EASE_RESULT changes={changes:?} spans={:?}",indices.iter().map(|i|contacts[*i].friction.as_ref().unwrap().spans).collect::<Vec<_>>());}
+    let mut changes = vec![[0.; 3]; rows.len()];
+    for i in 0..rows.len() {
+        for j in i + 1..rows.len() {
+            // Native visits (newer, older) for each stored pair.
+            let (r0, r1) = (&rows[j], &rows[i]);
+            if (store_double(dot(r0.1, r1.1)).abs() - 1.).abs() >= f64::from(1e-3_f32) {
+                continue;
+            }
+            let connection = normalize(std::array::from_fn(|axis| {
+                store_single(sub(load(r0.2[axis]), load(r1.2[axis])))
+            }));
+            let reverse = if r0.4 == r1.4 { 1. } else { -1. };
+            let p0 = dot(connection, r0.3);
+            let p1 = mul(dot(connection, r1.3), load(reverse));
+            for axis in 0..3 {
+                let part0 = mul(f(connection[axis]), p0);
+                let part0 = if axis != 2 {
+                    spill_single(part0)
+                } else {
+                    part0
+                };
+                let part1 = spill_single(mul(f(connection[axis]), p1));
+                let average = add(part1, part0);
+                let average = if axis != 1 {
+                    spill_single(average)
+                } else {
+                    average
+                };
+                let average = mul(average, load(0.5));
+                let average = spill_single(if axis == 2 {
+                    spill_double(average)
+                } else {
+                    average
+                });
+                let d0 = store_single(mul(sub(average, part0), factor));
+                let d1 = store_single(mul(sub(average, part1), mul(load(reverse), factor)));
+                changes[j][axis] = store_single(add(f(changes[j][axis]), f(d0)));
+                changes[i][axis] = store_single(add(f(changes[i][axis]), f(d1)));
+            }
+        }
+    }
+    for (row, &index) in indices.iter().enumerate() {
+        let state = contacts[index].friction.as_mut().unwrap();
+        for axis in 0..2 {
+            state.spans[axis] = store_single(add(
+                f(state.spans[axis]),
+                dot(changes[row], rows[row].0[axis]),
+            ));
+        }
+    }
+    if trace {
+        eprintln!(
+            "EASE_RESULT changes={changes:?} spans={:?}",
+            indices
+                .iter()
+                .map(|i| contacts[*i].friction.as_ref().unwrap().spans)
+                .collect::<Vec<_>>()
+        );
+    }
 }
 fn dot_double(a: V, b: V) -> E {
     dot_wide(a.map(load), b.map(load))
 }
 fn dot_wide(a: [E; 3], b: [E; 3]) -> E {
-    add(
-        add(mul(a[2], b[2]), mul(a[1], b[1])),
-        mul(a[0], b[0]),
-    )
+    add(add(mul(a[2], b[2]), mul(a[1], b[1])), mul(a[0], b[0]))
 }
 
 fn accumulate_normal_impulse(core: &Core, normal: F, impulse: f64, change: &mut EnergyPush) {
@@ -2055,7 +2441,11 @@ fn accumulate_normal_impulse(core: &Core, normal: F, impulse: f64, change: &mut 
                 (imp, if core.second { t } else { spill_double(t) })
             });
             let lever = mul_single(core.normal_cross[axis], core.inverse_inertia[axis]);
-            let lever = if core.second && axis == 0 { lever } else { spill_single(lever) };
+            let lever = if core.second && axis == 0 {
+                lever
+            } else {
+                spill_single(lever)
+            };
             let angular = add(f(change.angular[axis]), mul(lever, imp));
             change.angular[axis] = store_single(if !core.second && axis == 2 {
                 spill_double(angular)
@@ -2066,7 +2456,13 @@ fn accumulate_normal_impulse(core: &Core, normal: F, impulse: f64, change: &mut 
     }
 }
 
-fn pressure_kinetic_energy<T>(mass: T, inertia: [T; 3], linear: [T; 3], angular: [T; 3], half: T) -> T
+fn pressure_kinetic_energy<T>(
+    mass: T,
+    inertia: [T; 3],
+    linear: [T; 3],
+    angular: [T; 3],
+    half: T,
+) -> T
 where
     T: Copy + std::ops::Add<Output = T> + std::ops::Mul<Output = T>,
 {
@@ -2114,12 +2510,20 @@ fn pressure_energy_accepted(
         let inertia = body.motion.inertia().map(f64::from);
         let energy = |motion: EnergyPush| {
             pressure_kinetic_energy(
-                mass, inertia, motion.linear.map(f64::from), motion.angular.map(f64::from), 0.5,
+                mass,
+                inertia,
+                motion.linear.map(f64::from),
+                motion.angular.map(f64::from),
+                0.5,
             )
         };
         let pending = EnergyPush::pending(body);
         let before = energy(pending.added_to(body));
-        let after = if core.movable { energy(core.change.added_to(body)) } else { before };
+        let after = if core.movable {
+            energy(core.change.added_to(body))
+        } else {
+            before
+        };
         totals[0] += before;
         totals[1] += after;
         if core.movable {
@@ -2157,7 +2561,9 @@ fn pressure_energy_near_threshold(
     let mut gain = load(0.);
     for id in order.iter().rev() {
         // Rows removed before the pressure phase no longer contribute.
-        let Ok(slot) = cores.binary_search_by_key(id, |core| core.id) else { continue };
+        let Ok(slot) = cores.binary_search_by_key(id, |core| core.id) else {
+            continue;
+        };
         let core = &cores[slot];
         let body = &bodies[&core.id];
         let energy = |change: EnergyPush| {
@@ -2171,7 +2577,11 @@ fn pressure_energy_near_threshold(
             )
         };
         let before = energy(EnergyPush::pending(body));
-        let after = if core.movable { energy(core.change) } else { before };
+        let after = if core.movable {
+            energy(core.change)
+        } else {
+            before
+        };
         // FST m64 after every addition (0x10036f67) and FSTP m64
         // at both callers (0x10036467, 0x1003647a).
         for (total, term) in totals.iter_mut().zip([before, after]) {
@@ -2216,27 +2626,35 @@ pub(super) fn solve_normal_system(
     scratch: &mut PressureScratch,
 ) {
     scratch.indices.clear();
-    scratch.indices.extend(indices
-        .iter()
-        .copied()
-        .filter(|i| !broken(&contacts[*i])));
+    scratch
+        .indices
+        .extend(indices.iter().copied().filter(|i| !broken(&contacts[*i])));
     let indices = &scratch.indices;
     if indices.is_empty() {
         return;
     }
     scratch.rows.clear();
     scratch.rows.extend(indices.iter().map(|i| {
-            let state = contacts[*i].friction.as_ref().unwrap();
-            let sphere=&bodies[&state.body_id()];
-            let other=if contacts[*i].key.a==sphere.id {contacts[*i].key.b}else {contacts[*i].key.a};
-            let mesh=&bodies[&other];
-            let cached = ContactGeometry::find(geometry, contacts[*i].key);
-            let (normal, cores) = pressure_geometry(state, sphere, mesh, cached);
-            (normal, cores, state.gap(sphere),[sphere.id,mesh.id])
-        }));
+        let state = contacts[*i].friction.as_ref().unwrap();
+        let sphere = &bodies[&state.body_id()];
+        let other = if contacts[*i].key.a == sphere.id {
+            contacts[*i].key.b
+        } else {
+            contacts[*i].key.a
+        };
+        let mesh = &bodies[&other];
+        let cached = ContactGeometry::find(geometry, contacts[*i].key);
+        let (normal, cores) = pressure_geometry(state, sphere, mesh, cached);
+        (normal, cores, state.gap(sphere), [sphere.id, mesh.id])
+    }));
     let infos = &scratch.rows;
     let n = infos.len();
-    let trace=super::trace::settings().normal.is_some_and(|time|contacts[indices[0]].friction.as_ref().is_some_and(|state|state.last_time>=time&&state.last_time<time+0.001));
+    let trace = super::trace::settings().normal.is_some_and(|time| {
+        contacts[indices[0]]
+            .friction
+            .as_ref()
+            .is_some_and(|state| state.last_time >= time && state.last_time < time + 0.001)
+    });
     // IVP_Friction_Solver takes its matrix and desired vector from the
     // environment's scratch arena (0x10036316–0x10036399 in the PSI solver).
     // Retain row capacity across systems and clear only the active square.
@@ -2359,7 +2777,8 @@ pub(super) fn solve_normal_system(
             let rotation =
                 std::array::from_fn(|axis| core.normal_cross[axis] * core.inverse_inertia[axis]);
             let translation = normal.map(|v| v * core.inverse_mass);
-            for &(_, row, row_side) in &rows_by_core[scratch.core_row_ranges[column][side].clone()] {
+            for &(_, row, row_side) in &rows_by_core[scratch.core_row_ranges[column][side].clone()]
+            {
                 let (row_normal, row_cores, _, _) = &infos[row];
                 let row_core = &row_cores[row_side];
                 matrix[row][column] = accumulate_normal_matrix_entry(
@@ -2399,15 +2818,24 @@ pub(super) fn solve_normal_system(
             *v = multiply_to_double(*v, desired_scale);
         }
     }
-    if trace {eprintln!("NORMAL_SYSTEM indices={indices:?} matrix={matrix:?} desired={desired:?} result_scale={result_scale} infos={infos:?}");}
+    if trace {
+        eprintln!(
+            "NORMAL_SYSTEM indices={indices:?} matrix={matrix:?} desired={desired:?} result_scale={result_scale} infos={infos:?}"
+        );
+    }
     // Try the preceding pressure solution before adding inactive rows. Solving
     // every closing row at once can turn a supported box into a singular system.
     let active = &mut scratch.active;
     active.clear();
-    active.extend((0..n).filter(|i| contacts[indices[*i]].friction.as_ref().unwrap().pull_since != 0));
+    active.extend(
+        (0..n).filter(|i| contacts[indices[*i]].friction.as_ref().unwrap().pull_since != 0),
+    );
     // The Gaussian attempt includes nonzero counters. If it fails, the
     // unilateral solver only takes the leading negative counters (0x100362c0).
-    let supported = indices.iter().take_while(|&&i| importance(&contacts[i]) < 0).count();
+    let supported = indices
+        .iter()
+        .take_while(|&&i| importance(&contacts[i]) < 0)
+        .count();
     let result = if let Some(result) = super::lcp::warm_pressures(
         matrix,
         desired,
@@ -2422,7 +2850,10 @@ pub(super) fn solve_normal_system(
         result
     } else {
         let Some(result) = super::lcp::incremental_pressures(
-            matrix, desired, &active[..supported], &mut scratch.incremental,
+            matrix,
+            desired,
+            &active[..supported],
+            &mut scratch.incremental,
         ) else {
             // On IVP_FAULT the retail skips factor_result_vec,
             // do_resulting_pushes and core commit (0x10036454–0x100364ad).
@@ -2438,15 +2869,31 @@ pub(super) fn solve_normal_system(
     pressure_cores.extend(rows_by_core.chunk_by(|a, b| a.0 == b.0).map(|rows| {
         let id = rows[0].0;
         let body = &bodies[&id];
-        PressureCore { id, movable: !body.fixed, change: EnergyPush::pending(body) }
+        PressureCore {
+            id,
+            movable: !body.fixed,
+            change: EnergyPush::pending(body),
+        }
     }));
-    if trace {eprintln!("NORMAL_RESULT result={result:?}");}
-    for (index, (normal, cores, _,ids)) in infos.iter().enumerate() {
+    if trace {
+        eprintln!("NORMAL_RESULT result={result:?}");
+    }
+    for (index, (normal, cores, _, ids)) in infos.iter().enumerate() {
         let impulse = multiply_to_double(result[index], result_scale);
         let c = &mut contacts[indices[index]];
         let state = c.friction.as_mut().unwrap();
-        state.pull_since=if impulse>0. {if state.pull_since>=0 {-1}else {state.pull_since-1}}
-            else if impulse==0. {0}else {let value=state.pull_since.max(0)+1;if value>9 {0}else {value}};
+        state.pull_since = if impulse > 0. {
+            if state.pull_since >= 0 {
+                -1
+            } else {
+                state.pull_since - 1
+            }
+        } else if impulse == 0. {
+            0
+        } else {
+            let value = state.pull_since.max(0) + 1;
+            if value > 9 { 0 } else { value }
+        };
         state.pressure = store_single(mul(load(impulse.max(0.)), inverse_psi));
         c.normal_impulse = impulse;
         // Inactive rows bypass the impulse application at 0x10036536.
@@ -2458,7 +2905,9 @@ pub(super) fn solve_normal_system(
                 continue;
             }
             let signed = if side == 0 { -impulse } else { impulse };
-            let slot = pressure_cores.binary_search_by_key(&ids[side], |core| core.id).unwrap();
+            let slot = pressure_cores
+                .binary_search_by_key(&ids[side], |core| core.id)
+                .unwrap();
             accumulate_normal_impulse(core, *normal, signed, &mut pressure_cores[slot].change);
         }
     }
@@ -2486,7 +2935,9 @@ mod tests {
     use super::*;
     use crate::{
         BodyParameters,
-        world::{BodyDefinition, ContactKey, ContactRegion, Material, PhysicsWorld, Shape, WorldConfig},
+        world::{
+            BodyDefinition, ContactKey, ContactRegion, Material, PhysicsWorld, Shape, WorldConfig,
+        },
     };
 
     #[test]
@@ -2519,7 +2970,10 @@ mod tests {
         let (normal, gap, tangent) = point_pair_geometry(first, second);
         assert_eq!(normal, [1., 0., 0.]);
         assert_eq!(gap.to_bits(), 0.25_f32.to_bits());
-        assert_eq!(((second[0] - first[0]) as f32).to_bits(), 0.25_f32.to_bits() + 1);
+        assert_eq!(
+            ((second[0] - first[0]) as f32).to_bits(),
+            0.25_f32.to_bits() + 1
+        );
         assert_eq!(tangent.map(f32::to_bits), [0, (-1.0_f32).to_bits(), 0]);
     }
 
@@ -2529,7 +2983,10 @@ mod tests {
         use std::sync::Arc;
 
         let vertices = [[0., 0., 0.], [1., 0., 0.], [0., 0., 1.]];
-        let triangle = Triangle { vertices, feature: 0 };
+        let triangle = Triangle {
+            vertices,
+            feature: 0,
+        };
         let mesh = Arc::new(CollisionMesh::new(&vertices, &[[0, 1, 2]]).unwrap());
         let center = [-f64::from_bits(0x3c80_0010_0000_0000), 0., 0.];
         let origin = [0.25 + 2.0_f64.powi(-26), 0., 0.];
@@ -2538,16 +2995,24 @@ mod tests {
             (1, center, Shape::Sphere(0.25), false),
             (2, origin, Shape::TriangleMesh(mesh), true),
         ] {
-            world.insert(BodyDefinition {
-                id,
-                body: BodyParameters { position, ..Default::default() },
-                shape,
-                material: Material { friction: 0.8, elasticity: 0.2 },
-                fixed,
-                frozen: false,
-                collision_enabled: true,
-                group: String::new(),
-            }).unwrap();
+            world
+                .insert(BodyDefinition {
+                    id,
+                    body: BodyParameters {
+                        position,
+                        ..Default::default()
+                    },
+                    shape,
+                    material: Material {
+                        friction: 0.8,
+                        elasticity: 0.2,
+                    },
+                    fixed,
+                    frozen: false,
+                    collision_enabled: true,
+                    group: String::new(),
+                })
+                .unwrap();
         }
         let (sphere, mesh) = (world.body(1).unwrap(), world.body(2).unwrap());
         let state = Friction::triangle(&triangle, mesh, sphere, [-1., 0., 0.], 0., None);
@@ -2556,7 +3021,10 @@ mod tests {
         let (normal, point) = state.surface_contact(sphere);
         assert_eq!(normal, [1., 0., 0.]);
         assert_eq!(point.map(f64::to_bits), [0.25_f64.to_bits() - 1, 0, 0]);
-        assert_eq!(state.tangent.raw.map(f32::to_bits), [0, (-1.0_f32).to_bits(), 0]);
+        assert_eq!(
+            state.tangent.raw.map(f32::to_bits),
+            [0, (-1.0_f32).to_bits(), 0]
+        );
     }
 
     #[test]
@@ -2605,8 +3073,14 @@ mod tests {
 
         let (normal, tangent, gap, broken) =
             point_edge_contact([1., -1., 1.], start, [3., 4., 5.], true);
-        assert_eq!(normal.map(f32::to_bits), [0xbeed_b161, 0x3f4e_6ae1, 0xbebb_a6fb]);
-        assert_eq!(tangent.map(f32::to_bits), [0x3f47_0908, 0x3e30_eb96, 0xbf1a_ce23]);
+        assert_eq!(
+            normal.map(f32::to_bits),
+            [0xbeed_b161, 0x3f4e_6ae1, 0xbebb_a6fb]
+        );
+        assert_eq!(
+            tangent.map(f32::to_bits),
+            [0x3f47_0908, 0x3e30_eb96, 0xbf1a_ce23]
+        );
         assert_eq!(gap.to_bits(), 0x3fd1_8b87);
         assert!(!broken);
     }
@@ -2635,25 +3109,23 @@ mod tests {
                 .unwrap();
         }
         // Opposed contacts ask the same core to separate in both directions.
-        let contacts = [1, 2].map(|id| {
-            Contact {
-                key: ContactKey {
-                    a: id,
-                    b: 3,
-                    feature: 0,
-                    region: ContactRegion::Face,
-                },
-                point: [0.; 3],
-                normal: [0.; 3],
-                penetration: 0.,
-                normal_impulse: 0.,
-                friction_impulse: [0.; 3],
-                first_seen: 0.,
-                last_seen: 0.,
-                target_velocity: 0.,
-                friction: Some(Friction::spheres(&world.bodies[&3], &world.bodies[&id], 0.)),
-                exact_convex_order: None,
-            }
+        let contacts = [1, 2].map(|id| Contact {
+            key: ContactKey {
+                a: id,
+                b: 3,
+                feature: 0,
+                region: ContactRegion::Face,
+            },
+            point: [0.; 3],
+            normal: [0.; 3],
+            penetration: 0.,
+            normal_impulse: 0.,
+            friction_impulse: [0.; 3],
+            first_seen: 0.,
+            last_seen: 0.,
+            target_velocity: 0.,
+            friction: Some(Friction::spheres(&world.bodies[&3], &world.bodies[&id], 0.)),
+            exact_convex_order: None,
         });
         world.core_vectors.connect(3, 1, &world.bodies);
         world.core_vectors.connect(3, 2, &world.bodies);
@@ -2669,7 +3141,12 @@ mod tests {
             friction.pressure = 1.25;
             contact.normal_impulse = 0.75;
         }
-        world.bodies.get_mut(&3).unwrap().motion.impact_velocity_change = [0., 0., 0.125];
+        world
+            .bodies
+            .get_mut(&3)
+            .unwrap()
+            .motion
+            .impact_velocity_change = [0., 0., 0.125];
         let body = &world.bodies[&3];
         let velocity = body.velocity.map(f32::to_bits);
         let angular = body.motion.core_angular().map(f32::to_bits);
@@ -2686,8 +3163,12 @@ mod tests {
         );
         assert!(
             super::super::lcp::incremental_pressures(
-                &scratch.matrix, &scratch.desired, &[0, 1], &mut scratch.incremental,
-            ).is_none()
+                &scratch.matrix,
+                &scratch.desired,
+                &[0, 1],
+                &mut scratch.incremental,
+            )
+            .is_none()
         );
         for contact in &contacts {
             let state = contact.friction.as_ref().unwrap();
@@ -2722,7 +3203,12 @@ mod tests {
         let cosine = 0.9998_f64;
         let sine = (1. - cosine * cosine).sqrt();
         let (mut world, mut contacts) = opposed_contacts([2. * cosine, -2. * sine, 0.], [0.; 3]);
-        world.bodies.get_mut(&3).unwrap().motion.impact_angular_change = [0., 0., 0.125];
+        world
+            .bodies
+            .get_mut(&3)
+            .unwrap()
+            .motion
+            .impact_angular_change = [0., 0., 0.125];
         solve_normal_system(
             &mut world.bodies,
             &mut contacts,
@@ -2787,17 +3273,30 @@ mod tests {
             world.bodies.get_mut(&1).unwrap().velocity = [2.0_f32.powi(30), fixed_y, 0.];
             world.bodies.get_mut(&3).unwrap().velocity = [0., velocity, 0.];
             let cores = [
-                PressureCore { id: 1, movable: false, change: EnergyPush::default() },
+                PressureCore {
+                    id: 1,
+                    movable: false,
+                    change: EnergyPush::default(),
+                },
                 PressureCore {
                     id: 3,
                     movable: true,
-                    change: EnergyPush { linear: [0., change, 0.], angular: [0.; 3] },
+                    change: EnergyPush {
+                        linear: [0., change, 0.],
+                        angular: [0.; 3],
+                    },
                 },
             ];
-            for ([a, b], accepted) in [([3, 1], expected.unwrap_or(true)), ([1, 3], expected.unwrap_or(false))] {
+            for ([a, b], accepted) in [
+                ([3, 1], expected.unwrap_or(true)),
+                ([1, 3], expected.unwrap_or(false)),
+            ] {
                 let mut order = super::super::friction_cores::CoreVectors::default();
                 order.connect(a, b, &world.bodies);
-                assert_eq!(pressure_energy_accepted(&world.bodies, &cores, &order), accepted);
+                assert_eq!(
+                    pressure_energy_accepted(&world.bodies, &cores, &order),
+                    accepted
+                );
             }
         }
     }
@@ -2827,7 +3326,10 @@ mod tests {
         core.velocity = [0.; 3];
         core.inverse_mass = 1.1;
         core.normal_push([1.; 3], f64::from_bits(0x3fed_1745_e3f7_897f));
-        assert_eq!(core.velocity.map(f32::to_bits), [0x3f80_0001, 0x3f80_0000, 0x3f80_0000]);
+        assert_eq!(
+            core.velocity.map(f32::to_bits),
+            [0x3f80_0001, 0x3f80_0000, 0x3f80_0000]
+        );
     }
 
     #[test]
@@ -2842,29 +3344,38 @@ mod tests {
         assert_eq!(contact.normal_impulse.to_bits(), 0);
         assert_eq!(contact.friction.unwrap().pressure.to_bits(), 0);
         assert!(b.sleeping);
-        assert_eq!(b.velocity.map(f32::to_bits), [1.0_f32.to_bits(), 0x8000_0000, 0x8000_0000]);
+        assert_eq!(
+            b.velocity.map(f32::to_bits),
+            [1.0_f32.to_bits(), 0x8000_0000, 0x8000_0000]
+        );
     }
 
     #[test]
     fn contact_lever_retains_the_extended_difference_until_projection() {
         let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
-        world.insert(BodyDefinition {
-            id: 1,
-            body: BodyParameters {
-                position: [2.0_f64.powi(-55), 0., 0.],
-                ..BodyParameters::default()
-            },
-            shape: Shape::Sphere(1.),
-            material: Material { friction: 0.5, elasticity: 0. },
-            fixed: false,
-            frozen: false,
-            collision_enabled: true,
-            group: String::new(),
-        }).unwrap();
+        world
+            .insert(BodyDefinition {
+                id: 1,
+                body: BodyParameters {
+                    position: [2.0_f64.powi(-55), 0., 0.],
+                    ..BodyParameters::default()
+                },
+                shape: Shape::Sphere(1.),
+                material: Material {
+                    friction: 0.5,
+                    elasticity: 0.,
+                },
+                fixed: false,
+                frozen: false,
+                collision_enabled: true,
+                group: String::new(),
+            })
+            .unwrap();
         let h = std::f64::consts::FRAC_1_SQRT_2;
         let matrix = [[0.5, -h, 0.5], [0.5, h, 0.5], [-h, 0., h]];
         for second in [false, true] {
-            let projected = Core::local_point(world.body(1).unwrap(), matrix, [1., -1., 0.], second);
+            let projected =
+                Core::local_point(world.body(1).unwrap(), matrix, [1., -1., 0.], second);
             assert_eq!(projected[0].to_bits(), (-2.0_f32.powi(-56)).to_bits());
         }
 
@@ -2876,7 +3387,10 @@ mod tests {
         let first = Core::local_point(world.body(1).unwrap(), matrix, normal.map(f64::from), false);
         let second = Core::local_point(world.body(1).unwrap(), matrix, normal.map(f64::from), true);
         assert_eq!(first, [normal[1]; 3]);
-        assert_eq!(second.map(f32::to_bits), [normal[1].to_bits(), 0, normal[1].to_bits()]);
+        assert_eq!(
+            second.map(f32::to_bits),
+            [normal[1].to_bits(), 0, normal[1].to_bits()]
+        );
         assert_eq!(
             Core::normal_lever(matrix, first, normal, false).map(f32::to_bits),
             [0x0020_0000, 0, 0x8020_0000],
@@ -2902,14 +3416,34 @@ mod tests {
             second: false,
         };
         let impulse = 0.6495190451388715;
-        let mut first = EnergyPush { linear: [0.125; 3], angular: [0.1, -0.12, 0.01] };
-        let mut second = EnergyPush { linear: [-0.125; 3], angular: [0.1, -0.12, 0.01] };
+        let mut first = EnergyPush {
+            linear: [0.125; 3],
+            angular: [0.1, -0.12, 0.01],
+        };
+        let mut second = EnergyPush {
+            linear: [-0.125; 3],
+            angular: [0.1, -0.12, 0.01],
+        };
         accumulate_normal_impulse(&core, normal, -impulse, &mut first);
-        accumulate_normal_impulse(&Core { second: true, ..core }, normal, impulse, &mut second);
+        accumulate_normal_impulse(
+            &Core {
+                second: true,
+                ..core
+            },
+            normal,
+            impulse,
+            &mut second,
+        );
         assert_eq!(first.linear.map(f32::to_bits), [0x22f6_4000; 3]);
-        assert_eq!(first.angular.map(f32::to_bits), [0xbd41_47b1, 0xbe5a_155f, 0x3d0c_c783]);
+        assert_eq!(
+            first.angular.map(f32::to_bits),
+            [0xbd41_47b1, 0xbe5a_155f, 0x3d0c_c783]
+        );
         assert_eq!(second.linear.map(f32::to_bits), [0xa345_2000; 3]);
-        assert_eq!(second.angular.map(f32::to_bits), [0x3e7d_1eb9, 0xbcdd_697d, 0xbc6b_6ff7]);
+        assert_eq!(
+            second.angular.map(f32::to_bits),
+            [0x3e7d_1eb9, 0xbcdd_697d, 0xbc6b_6ff7]
+        );
     }
 
     #[test]
@@ -2917,7 +3451,10 @@ mod tests {
         let below = [1e-10_f32, -2e-10, 0.];
         assert_eq!(normalize(below).map(f32::to_bits), below.map(f32::to_bits));
         let above = [3e-10_f32, -2e-10, 0.];
-        assert_eq!(normalize(above).map(f32::to_bits), [0x3f55013f, 0xbf0e00d5, 0]);
+        assert_eq!(
+            normalize(above).map(f32::to_bits),
+            [0x3f55013f, 0xbf0e00d5, 0]
+        );
     }
 
     #[test]
@@ -2927,21 +3464,62 @@ mod tests {
         // used as the expected geometry.
         let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
         for (id, position) in [
-            (1, [-65.53092158694267, 21.86557068888452, -366.02839533145567]),
-            (2, [-62.306929233397405, 20.929847131042088, -363.83513412633266]),
+            (
+                1,
+                [-65.53092158694267, 21.86557068888452, -366.02839533145567],
+            ),
+            (
+                2,
+                [-62.306929233397405, 20.929847131042088, -363.83513412633266],
+            ),
         ] {
-            world.insert(BodyDefinition {
-                id, body: BodyParameters { position, ..Default::default() },
-                shape: Shape::Sphere(2.), material: Material { friction: 0.8, elasticity: 0.2 },
-                fixed: false, frozen: false, collision_enabled: true, group: String::new(),
-            }).unwrap();
+            world
+                .insert(BodyDefinition {
+                    id,
+                    body: BodyParameters {
+                        position,
+                        ..Default::default()
+                    },
+                    shape: Shape::Sphere(2.),
+                    material: Material {
+                        friction: 0.8,
+                        elasticity: 0.2,
+                    },
+                    fixed: false,
+                    frozen: false,
+                    collision_enabled: true,
+                    group: String::new(),
+                })
+                .unwrap();
         }
         let state = Friction::spheres(world.body(1).unwrap(), world.body(2).unwrap(), 0.);
         let (normal, point) = state.surface_contact(world.body(2).unwrap());
-        assert_eq!(normal.map(f32::to_bits), [-0.8039880990982056_f32, 0.23334752023220062, -0.5469479560852051].map(f32::to_bits));
-        assert_eq!(point.map(f64::to_bits), [-63.914905431593816_f64, 21.39654217150649, -364.9290300385031].map(f64::to_bits));
-        assert_eq!(state.separation.to_bits(), 0.010000228881835938_f32.to_bits());
-        assert_eq!(state.tangent.raw.map(f32::to_bits), [0.0_f32, -0.9197884798049927, -0.39241456985473633].map(f32::to_bits));
+        assert_eq!(
+            normal.map(f32::to_bits),
+            [
+                -0.8039880990982056_f32,
+                0.23334752023220062,
+                -0.5469479560852051
+            ]
+            .map(f32::to_bits)
+        );
+        assert_eq!(
+            point.map(f64::to_bits),
+            [
+                -63.914905431593816_f64,
+                21.39654217150649,
+                -364.9290300385031
+            ]
+            .map(f64::to_bits)
+        );
+        assert_eq!(
+            state.separation.to_bits(),
+            0.010000228881835938_f32.to_bits()
+        );
+        assert_eq!(
+            state.tangent.raw.map(f32::to_bits),
+            [0.0_f32, -0.9197884798049927, -0.39241456985473633].map(f32::to_bits)
+        );
     }
 
     #[test]
@@ -2954,16 +3532,24 @@ mod tests {
             super::super::collision::CollisionMesh::new(&face, &[[0, 1, 2]]).unwrap(),
         );
         for (id, position) in [(1, [0.25, 0.02, 0.25]), (2, [0.; 3])] {
-            world.insert(BodyDefinition {
-                id,
-                body: BodyParameters { position, ..Default::default() },
-                shape: Shape::TriangleMesh(mesh.clone()),
-                material: Material { friction: 0.5, elasticity: 0. },
-                fixed: true,
-                frozen: false,
-                collision_enabled: true,
-                group: String::new(),
-            }).unwrap();
+            world
+                .insert(BodyDefinition {
+                    id,
+                    body: BodyParameters {
+                        position,
+                        ..Default::default()
+                    },
+                    shape: Shape::TriangleMesh(mesh.clone()),
+                    material: Material {
+                        friction: 0.5,
+                        elasticity: 0.,
+                    },
+                    fixed: true,
+                    frozen: false,
+                    collision_enabled: true,
+                    group: String::new(),
+                })
+                .unwrap();
         }
         let (point_body, face_body) = (world.body(1).unwrap(), world.body(2).unwrap());
         let query = Closest {
@@ -3005,9 +3591,18 @@ mod tests {
         let matrix = super::super::lcp::FlatMatrix::from_rows(&[vec![1.]]);
         let desired = [f64::from_bits(0x3fb0_9f95_9223_d663)];
         let mut scratch = super::super::lcp::WarmPressureScratch::default();
-        let mut solve = |inverse| super::super::lcp::warm_pressures(
-            &matrix, &desired, &[0], |_| inverse, 1., 10., &mut scratch,
-        ).is_some();
+        let mut solve = |inverse| {
+            super::super::lcp::warm_pressures(
+                &matrix,
+                &desired,
+                &[0],
+                |_| inverse,
+                1.,
+                10.,
+                &mut scratch,
+            )
+            .is_some()
+        };
         // The normalized Gaussian proposal fails with the value from
         // contact+0x74. The rounded pressure diagonal would accept it.
         assert!(!solve(inverse));
@@ -3034,15 +3629,41 @@ mod tests {
             f64::from_bits((bits & 0x800f_ffff_ffff_ffff) | ((exp as u64) << 52))
         }
         for trial in 0..10_000 {
-            let current = if trial % 2 == 0 { 0.0 } else { next_f64(&mut seed) };
-            let translation = [next_f32(&mut seed), next_f32(&mut seed), next_f32(&mut seed)];
-            let row_normal = [next_f32(&mut seed), next_f32(&mut seed), next_f32(&mut seed)];
-            let rotation = [next_f32(&mut seed), next_f32(&mut seed), next_f32(&mut seed)];
-            let row_cross = [next_f32(&mut seed), next_f32(&mut seed), next_f32(&mut seed)];
+            let current = if trial % 2 == 0 {
+                0.0
+            } else {
+                next_f64(&mut seed)
+            };
+            let translation = [
+                next_f32(&mut seed),
+                next_f32(&mut seed),
+                next_f32(&mut seed),
+            ];
+            let row_normal = [
+                next_f32(&mut seed),
+                next_f32(&mut seed),
+                next_f32(&mut seed),
+            ];
+            let rotation = [
+                next_f32(&mut seed),
+                next_f32(&mut seed),
+                next_f32(&mut seed),
+            ];
+            let row_cross = [
+                next_f32(&mut seed),
+                next_f32(&mut seed),
+                next_f32(&mut seed),
+            ];
             let spill = trial % 2 == 0;
             let negate = trial % 3 == 0;
             let got = accumulate_normal_matrix_entry(
-                current, translation, row_normal, rotation, row_cross, spill, negate,
+                current,
+                translation,
+                row_normal,
+                rotation,
+                row_cross,
+                spill,
+                negate,
             );
             let sign = if negate { load(-1.) } else { load(1.) };
             let rot = dot(rotation, row_cross);
@@ -3055,17 +3676,31 @@ mod tests {
 
             // Verify surface_speed_fast against exact PC64 reference.
             let core = Core {
-                matrix: std::array::from_fn(|_| [
-                    next_f64(&mut seed),
-                    next_f64(&mut seed),
-                    next_f64(&mut seed),
-                ]),
-                point: [next_f32(&mut seed), next_f32(&mut seed), next_f32(&mut seed)],
+                matrix: std::array::from_fn(|_| {
+                    [
+                        next_f64(&mut seed),
+                        next_f64(&mut seed),
+                        next_f64(&mut seed),
+                    ]
+                }),
+                point: [
+                    next_f32(&mut seed),
+                    next_f32(&mut seed),
+                    next_f32(&mut seed),
+                ],
                 normal_cross: [0.; 3],
                 inverse_mass: 1.,
                 inverse_inertia: [1.; 3],
-                velocity: [next_f32(&mut seed), next_f32(&mut seed), next_f32(&mut seed)],
-                angular: [next_f32(&mut seed), next_f32(&mut seed), next_f32(&mut seed)],
+                velocity: [
+                    next_f32(&mut seed),
+                    next_f32(&mut seed),
+                    next_f32(&mut seed),
+                ],
+                angular: [
+                    next_f32(&mut seed),
+                    next_f32(&mut seed),
+                    next_f32(&mut seed),
+                ],
                 fixed: false,
                 second: false,
             };

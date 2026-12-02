@@ -123,9 +123,7 @@ impl GameSettings {
     }
 
     pub(crate) fn on_removed(&mut self, removed: &BTreeSet<u32>) {
-        if self
-            .settings_table
-            .is_some_and(|id| removed.contains(&id))
+        if self.settings_table.is_some_and(|id| removed.contains(&id))
             || self.options_table.is_some_and(|id| removed.contains(&id))
             || self.keyboard_table.is_some_and(|id| removed.contains(&id))
             || self

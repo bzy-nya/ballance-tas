@@ -41,19 +41,14 @@ fn pack_identity_hashes_supplied_bytes_and_is_independent_of_input_order() {
 fn preparations_are_private_atomic_and_recorded_in_identity() {
     let original = ResourcePack::decode(files(&["base.cmo"])).unwrap();
     let mut prepared = original.clone();
-    let old_name = original.resource("base").unwrap().objects[0]
-        .name
-        .clone();
+    let old_name = original.resource("base").unwrap().objects[0].name.clone();
     prepared
         .prepare("base", "test host edit", |scene| {
             scene.objects[0].name = b"prepared".to_vec();
             Ok(())
         })
         .unwrap();
-    assert_eq!(
-        original.resource("base").unwrap().objects[0].name,
-        old_name
-    );
+    assert_eq!(original.resource("base").unwrap().objects[0].name, old_name);
     assert_eq!(
         prepared.resource("base").unwrap().objects[0].name,
         b"prepared"

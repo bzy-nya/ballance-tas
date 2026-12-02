@@ -1,9 +1,6 @@
 use super::proximity::{DistanceRule, Sensor, Trigger};
 use crate::{Result, host::Host, runtime::ActionHost};
-use ballance_host::{
-    assets::parameter::Value,
-    scene::{parameters::ParameterView},
-};
+use ballance_host::{assets::parameter::Value, scene::parameters::ParameterView};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -45,10 +42,9 @@ impl CheckpointState {
     pub(crate) fn sleep_frames(&self) -> u32 {
         match self.phase {
             Phase::Armed { near: false } => self.approach.sleep_frames(),
-            Phase::Armed { near: true } => self
-                .approach
-                .sleep_frames()
-                .min(self.touch.sleep_frames()),
+            Phase::Armed { near: true } => {
+                self.approach.sleep_frames().min(self.touch.sleep_frames())
+            }
             Phase::Reached => self.after_touch.sleep_frames(),
             Phase::Disabled => 0,
         }

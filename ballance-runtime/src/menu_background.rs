@@ -255,7 +255,13 @@ impl BackgroundState {
         if let Some(zone) = changed {
             // The active sky tracks the camera before the menu changes its tint.
             if let Some(sky) = self.sky {
-                crate::sky::update(&mut s,sky,&self.materials,def.color[self.zone as usize],false)?;
+                crate::sky::update(
+                    &mut s,
+                    sky,
+                    &self.materials,
+                    def.color[self.zone as usize],
+                    false,
+                )?;
             }
             self.zone = zone;
             self.new_sky = true;

@@ -34,8 +34,7 @@ impl VirtualFiles {
     pub fn insert(&mut self, name: &[u8], bytes: impl Into<Arc<[u8]>>) {
         let bytes = bytes.into();
         let sha256 = format!("{:x}", Sha256::digest(&bytes));
-        Arc::make_mut(&mut self.0)
-            .insert(Self::key(name), Arc::new(VirtualFile { bytes, sha256 }));
+        Arc::make_mut(&mut self.0).insert(Self::key(name), Arc::new(VirtualFile { bytes, sha256 }));
     }
     pub fn get(&self, name: &[u8]) -> Option<Arc<[u8]>> {
         self.0.get(&Self::key(name)).map(|file| file.bytes.clone())

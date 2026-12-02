@@ -1,6 +1,9 @@
 //! Process-isolated external physics diagnostics. Protocol data crosses this
 //! boundary; no third-party behavior interpreter is involved.
-use ballance_core::{Error, Result, physics::{self, world::*}};
+use ballance_core::{
+    Error, Result,
+    physics::{self, world::*},
+};
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, BufWriter, Write},

@@ -5,13 +5,11 @@ use crate::{
     FrameInput, Result,
     host::{Host, LevelEvent},
 };
-use ballance_host::{
-    assets::{
-        curve::Curve,
-        lifecycle::Dependencies,
-        parameter::{COLOR, OBJECT, Value},
-        table::Cell,
-    },
+use ballance_host::assets::{
+    curve::Curve,
+    lifecycle::Dependencies,
+    parameter::{COLOR, OBJECT, Value},
+    table::Cell,
 };
 use serde::{Deserialize, Serialize};
 

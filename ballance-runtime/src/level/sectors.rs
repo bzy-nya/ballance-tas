@@ -220,7 +220,14 @@ impl Sectors {
                 }
             } else if on {
                 let sphere = kind == 3;
-                let table = object(p, if sphere {self.sphere_bodies} else {self.convex_bodies})?;
+                let table = object(
+                    p,
+                    if sphere {
+                        self.sphere_bodies
+                    } else {
+                        self.convex_bodies
+                    },
+                )?;
                 if !Self::install_body(entity, sphere, &name, table, self.convex_mesh, p, game)? {
                     return Ok(false);
                 }

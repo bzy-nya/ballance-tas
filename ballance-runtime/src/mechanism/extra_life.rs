@@ -359,8 +359,7 @@ impl LifeState {
                 for (i, (uv, xy)) in uvs.iter_mut().zip(bytes.chunks_exact(8)).enumerate() {
                     let x = f32::from_le_bytes(xy[..4].try_into().unwrap());
                     let y = f32::from_le_bytes(xy[4..].try_into().unwrap());
-                    let phase =
-                        (i as f32 / count as f32 - 0.5) * 4.0 + time * def.texture_velocity;
+                    let phase = (i as f32 / count as f32 - 0.5) * 4.0 + time * def.texture_velocity;
                     *uv = ballance_host::assets::geometry::wave_uv(
                         [x, y],
                         def.texture_amplitude,
@@ -373,8 +372,7 @@ impl LifeState {
             if def.texture_velocity != 0.
                 && f64::from((time * def.texture_velocity).abs()) > std::f64::consts::TAU
             {
-                time = (f64::from(time)
-                    - std::f64::consts::TAU / f64::from(def.texture_velocity))
+                time = (f64::from(time) - std::f64::consts::TAU / f64::from(def.texture_velocity))
                     as f32;
             }
             p.write(

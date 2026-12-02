@@ -428,7 +428,8 @@ impl Runtime {
                         continue;
                     };
                     if let Some(row) = keys.find_row(0, 1, &code, 0, &self.world.values)?
-                        && let Some(text) = keys.cell_value(row as i32, key_column, &self.world.values)?
+                        && let Some(text) =
+                            keys.cell_value(row as i32, key_column, &self.world.values)?
                     {
                         key_names.push((names, slot, text));
                     }
@@ -443,7 +444,9 @@ impl Runtime {
                 key_names,
             )
         };
-        self.world.values.write(language_id, Value::integer(column))?;
+        self.world
+            .values
+            .write(language_id, Value::integer(column))?;
         for (id, text) in strings {
             self.world.values.write(id, text)?;
         }
@@ -566,13 +569,8 @@ impl Runtime {
             self.resources
                 .suppress_loaded_scripts(&mut scene, key, &mut self.schedule)?;
             let mapping = scene.resources[key].mapping.clone();
-            let executor = SceneInstance::from_scene(
-                &scene,
-                key,
-                resource,
-                &self.world.values,
-                mapping,
-            )?;
+            let executor =
+                SceneInstance::from_scene(&scene, key, resource, &self.world.values, mapping)?;
             scene.bind_structured_parameters(key, &self.world.values)?;
             executor
         };
@@ -778,7 +776,10 @@ impl Runtime {
         }
     }
     fn sample_devices(&mut self, input: &dyn FrameInput, host: &mut impl Host) -> Result<()> {
-        self.world.scene.borrow_mut().sample_devices_and_media(input);
+        self.world
+            .scene
+            .borrow_mut()
+            .sample_devices_and_media(input);
         host.preprocess(input, &self.world.scene, &self.world.values)?;
         Ok(())
     }
@@ -833,7 +834,8 @@ impl Runtime {
         // The same CK sort is used for equal-priority owners and graph children.
         if added {
             ballance_host::scene::sort_objects(&mut self.scheduled_objects, |a, b| {
-                self.world.scene
+                self.world
+                    .scene
                     .borrow()
                     .object(*b)
                     .unwrap()
@@ -974,7 +976,8 @@ impl Runtime {
                 &self.world.scene,
                 &self.world.values,
             )?;
-            self.world.scene
+            self.world
+                .scene
                 .borrow_mut()
                 .delete_scheduled(&destroyed, normal, reusable, dynamic);
             self.world.values.remove(&destroyed);
@@ -1036,8 +1039,7 @@ impl Runtime {
             for &id in &recipients {
                 let recipient = scene.object(id)?;
                 if let Some(executor) = self.resources.executors.get_mut(&recipient.resource)
-                    && let Some(controller) =
-                        executor.receive_signal(recipient.local, signal.kind)
+                    && let Some(controller) = executor.receive_signal(recipient.local, signal.kind)
                 {
                     let live = scene.resources[&recipient.resource].mapping[controller as usize];
                     if !self.schedule.suppressed.contains(&live) {

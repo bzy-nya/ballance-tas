@@ -35,7 +35,10 @@ fn suppress_unchanged_modifiers(
 pub(super) struct UiDrawCache {
     style_initialized: bool,
     overlay_textures: std::collections::HashMap<AssetId<Image>, egui::TextureId>,
-    overlay_labels: std::collections::HashMap<OverlayLabelKey, Option<(std::sync::Arc<egui::Galley>, egui::Pos2)>>,
+    overlay_labels: std::collections::HashMap<
+        OverlayLabelKey,
+        Option<(std::sync::Arc<egui::Galley>, egui::Pos2)>,
+    >,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -169,9 +172,10 @@ fn paint_overlays(
     for overlay in overlays {
         let texture = overlay.image.as_ref().map(|h| {
             let asset_id = h.id();
-            *cache.overlay_textures.entry(asset_id).or_insert_with(|| {
-                contexts.add_image(bevy_egui::EguiTextureHandle::Weak(asset_id))
-            })
+            *cache
+                .overlay_textures
+                .entry(asset_id)
+                .or_insert_with(|| contexts.add_image(bevy_egui::EguiTextureHandle::Weak(asset_id)))
         });
         let [x0, y0, x1, y1] = overlay.bounds;
         let rect = egui::Rect::from_min_max(screen_point(x0, y0), screen_point(x1, y1));

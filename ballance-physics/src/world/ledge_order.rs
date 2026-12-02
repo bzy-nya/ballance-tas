@@ -20,13 +20,11 @@ impl Leaf {
     fn new(bounds: Aabb) -> Self {
         let center = std::array::from_fn(|i| bounds.max[i] * 0.5 + bounds.min[i] * 0.5);
         let delta = sub(bounds.max, center).map(load);
-        let square = ((delta[0] * delta[0]) + (delta[1] * delta[1]))
-            + (delta[2] * delta[2]);
+        let square = ((delta[0] * delta[0]) + (delta[1] * delta[1])) + (delta[2] * delta[2]);
         let radius = store_double(square_root(square));
         let step = load(radius) * load(1. / 250.);
         let size = std::array::from_fn::<_, 3, _>(|i| {
             (((load(bounds.max[i]) - load(center[i])) / step)
-
                 .to_i128_r(32, Round::TowardZero, &mut false)
                 .value
                 + 1)
@@ -54,9 +52,8 @@ impl Leaf {
         let negative_min_rounded_to_zero = std::array::from_fn(|axis| {
             rounded_min[axis].to_bits() == (-0.0_f32).to_bits() && !min[axis].is_zero()
         });
-        let positive_max_rounded_to_zero = std::array::from_fn(|axis| {
-            rounded_max[axis].to_bits() == 0 && !max[axis].is_zero()
-        });
+        let positive_max_rounded_to_zero =
+            std::array::from_fn(|axis| rounded_max[axis].to_bits() == 0 && !max[axis].is_zero());
         Self {
             center,
             min: rounded_min,
@@ -88,7 +85,10 @@ impl Tree {
     pub fn new(triangles: &[Triangle]) -> Self {
         let mut input = triangles.to_vec();
         input.sort_by_key(|t| t.feature);
-        let leaves = input.iter().map(|triangle| Leaf::new(triangle.bounds())).collect::<Vec<_>>();
+        let leaves = input
+            .iter()
+            .map(|triangle| Leaf::new(triangle.bounds()))
+            .collect::<Vec<_>>();
         let mut ordered = Vec::new();
         let mut nodes = Vec::new();
         partition(
@@ -103,7 +103,11 @@ impl Tree {
             .enumerate()
             .map(|(rank, index)| (input[index].feature, rank))
             .collect();
-        Self { triangles: input, nodes, ranks }
+        Self {
+            triangles: input,
+            nodes,
+            ranks,
+        }
     }
     pub fn ranks(&self) -> &BTreeMap<u32, usize> {
         &self.ranks
@@ -131,17 +135,23 @@ fn bounds(leaves: &[Leaf], ids: &[usize]) -> Aabb {
     for &index in ids {
         let leaf = &leaves[index];
         for i in 0..3 {
-            if leaf.min[i] < min[i] || (min[i].to_bits() == 0 && leaf.negative_min_rounded_to_zero[i]) {
+            if leaf.min[i] < min[i]
+                || (min[i].to_bits() == 0 && leaf.negative_min_rounded_to_zero[i])
+            {
                 min[i] = leaf.min[i];
             }
             if leaf.max[i] > max[i]
-                || (max[i].to_bits() == (-0.0_f32).to_bits() && leaf.positive_max_rounded_to_zero[i])
+                || (max[i].to_bits() == (-0.0_f32).to_bits()
+                    && leaf.positive_max_rounded_to_zero[i])
             {
                 max[i] = leaf.max[i];
             }
         }
     }
-    Aabb { min: min.map(f64::from), max: max.map(f64::from) }
+    Aabb {
+        min: min.map(f64::from),
+        max: max.map(f64::from),
+    }
 }
 
 fn cost(leaves: &[Leaf], ids: &[usize]) -> crate::numerics::Extended {
@@ -149,14 +159,26 @@ fn cost(leaves: &[Leaf], ids: &[usize]) -> crate::numerics::Extended {
     let d = std::array::from_fn::<_, 3, _>(|i| (load(b.max[i]) - load(b.min[i])).abs());
     (d[2] * d[1]) * d[0]
 }
-fn partition(triangles: &[Triangle], leaves: &[Leaf], ids: &[usize], out: &mut Vec<usize>, nodes: &mut Vec<Node>) {
+fn partition(
+    triangles: &[Triangle],
+    leaves: &[Leaf],
+    ids: &[usize],
+    out: &mut Vec<usize>,
+    nodes: &mut Vec<Node>,
+) {
     if let [index] = ids {
         out.push(*index);
-        nodes.push(Node { bounds: CompactLeaf::new(&triangles[*index]), item: CompactItem::Triangle(*index) });
+        nodes.push(Node {
+            bounds: CompactLeaf::new(&triangles[*index]),
+            item: CompactItem::Triangle(*index),
+        });
         return;
     }
     let id = nodes.len();
-    nodes.push(Node { bounds: CompactLeaf::from_bounds(bounds(leaves, ids)), item: CompactItem::Branch { end: 0 } });
+    nodes.push(Node {
+        bounds: CompactLeaf::from_bounds(bounds(leaves, ids)),
+        item: CompactItem::Branch { end: 0 },
+    });
     let [left, right] = split(leaves, ids);
     partition(triangles, leaves, &left, out, nodes);
     partition(triangles, leaves, &right, out, nodes);
@@ -238,7 +260,6 @@ fn split<'a>(leaves: &[Leaf], ids: &'a [usize]) -> [Cow<'a, [usize]>; 2] {
         [Cow::Owned(left), Cow::Owned(right)]
     }
 }
-
 
 #[cfg(test)]
 mod tests {

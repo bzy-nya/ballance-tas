@@ -512,7 +512,11 @@ mod tests {
             ([-1., -1.], 0),
             ([0.5, 0.5], 1),
         ] {
-            game.simulation.runtime_state().scene().borrow_mut().mouse_position = position;
+            game.simulation
+                .runtime_state()
+                .scene()
+                .borrow_mut()
+                .mouse_position = position;
             update_hover(&mut hovered, &mut game, None, false);
             let voices = game.audio.take_instances();
             assert_eq!(voices.len(), expected);

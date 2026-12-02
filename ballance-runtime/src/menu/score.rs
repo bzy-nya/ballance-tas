@@ -417,16 +417,17 @@ impl ScorePage {
                 .ok_or_else(|| Error("missing score value".into()))?
                 .as_int()
         };
-        let set = |s: &mut SceneContext, progress: &mut crate::LevelProgress, col, v| -> Result<()> {
-            if let Some(id) = energy
-                && let Some(tab) = s.tables.get_mut(&id)
-            {
-                let value = Value::integer(v);
-                tab.set_cell(0, col, &value, params)?;
-                progress.on_table_write(id, 0, col, &value);
-            }
-            Ok(())
-        };
+        let set =
+            |s: &mut SceneContext, progress: &mut crate::LevelProgress, col, v| -> Result<()> {
+                if let Some(id) = energy
+                    && let Some(tab) = s.tables.get_mut(&id)
+                {
+                    let value = Value::integer(v);
+                    tab.set_cell(0, col, &value, params)?;
+                    progress.on_table_write(id, 0, col, &value);
+                }
+                Ok(())
+            };
         let dong = |game: &mut ActionHost<'_, _>| menu_message(game, sender, sound, b"Menu_Dong");
         if matches!(self.stage, Stage::StartCounting) {
             self.stage = Stage::Delay {

@@ -166,7 +166,12 @@ pub struct TextureFont {
     pub handle: u32,
 }
 impl TextureFont {
-    fn install(&self, key: &str, scene: &mut SceneContext, p: &mut ParameterView<'_>) -> Result<()> {
+    fn install(
+        &self,
+        key: &str,
+        scene: &mut SceneContext,
+        p: &mut ParameterView<'_>,
+    ) -> Result<()> {
         let texture = scene.resolve(key, self.texture)?;
         let mut properties = self.properties.clone();
         for value in properties.values_mut() {
