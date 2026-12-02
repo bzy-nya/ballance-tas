@@ -1,4 +1,9 @@
 //! Process settings for the optional physics diagnostics.
+//!
+//! Disabled at compile time unless the `physics-trace` Cargo feature is
+//! enabled, allowing MIR/LLVM constant propagation to strip all diagnostic
+//! branches and formatting calls from hot solver paths.
+#[cfg(feature = "physics-trace")]
 use std::{str::FromStr, sync::OnceLock};
 
 pub(super) struct Settings {
@@ -15,6 +20,7 @@ pub(super) struct Settings {
     pub sleep: bool,
 }
 
+#[cfg(feature = "physics-trace")]
 impl Settings {
     #[cold]
     fn read() -> Self {
@@ -39,11 +45,30 @@ impl Settings {
     }
 }
 
-#[inline]
+#[cfg(not(feature = "physics-trace"))]
+const DISABLED: Settings = Settings {
+    ccd_samples: None,
+    collision: None,
+    easing: None,
+    impact: None,
+    normal: None,
+    query: None,
+    query_feature: None,
+    query_features: None,
+    query_history: None,
+    query_walk: false,
+    sleep: false,
+};
+
+#[inline(always)]
 pub(super) fn settings() -> &'static Settings {
-    // Retail uses IVP_IF for development logging and compiles those tests
-    // out of the collision and pressure loops. Keep Rust's process-level
-    // filters available without looking up the environment in those loops.
-    static SETTINGS: OnceLock<Settings> = OnceLock::new();
-    SETTINGS.get_or_init(Settings::read)
+    #[cfg(feature = "physics-trace")]
+    {
+        static SETTINGS: OnceLock<Settings> = OnceLock::new();
+        SETTINGS.get_or_init(Settings::read)
+    }
+    #[cfg(not(feature = "physics-trace"))]
+    {
+        &DISABLED
+    }
 }

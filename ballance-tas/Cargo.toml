@@ -10,6 +10,7 @@ default-run = "ballance-tas"
 default = []
 gui = ["dep:ballance-client", "ballance-client/gui", "dep:rfd", "dep:tempfile"]
 physics-profile = ["ballance-core/physics-profile"]
+physics-trace = ["ballance-core/physics-trace"]
 runtime-profile = ["ballance-core/runtime-profile"]
 x87-native = ["ballance-core/x87-native"]
 

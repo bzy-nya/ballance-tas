@@ -11,6 +11,7 @@ virtools = ["dep:virtools-runtime"]
 ballance-runtime = ["dep:ballance-runtime", "dep:serde_json"]
 runtime-profile = ["ballance-runtime?/runtime-profile", "virtools-runtime?/runtime-profile"]
 physics-profile = ["ballance-physics/physics-profile"]
+physics-trace = ["ballance-physics/physics-trace"]
 x87-native = ["ballance-physics/x87-native"]
 
 [dependencies]

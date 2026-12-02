@@ -116,19 +116,19 @@ pub(super) struct CompactLeaf {
     extent: V,
 }
 impl CompactLeaf {
-    pub(super) fn new(triangle: &Triangle) -> Self { Self::from_bounds(triangle.bounds()) }
+    pub(super) fn new(triangle: &Triangle) -> Self {
+        Self::from_bounds(triangle.bounds())
+    }
     pub(super) fn from_bounds(bounds: Aabb) -> Self {
         use crate::numerics::{load, square_root, store_double, store_single};
         use rustc_apfloat::Round;
         let center = std::array::from_fn(|i| bounds.min[i] * 0.5 + bounds.max[i] * 0.5);
         let delta = sub(bounds.max, center).map(load);
-        let square = ((delta[0] * delta[0]) + (delta[1] * delta[1]))
-            + (delta[2] * delta[2]);
+        let square = ((delta[0] * delta[0]) + (delta[1] * delta[1])) + (delta[2] * delta[2]);
         let radius = store_double(square_root(square));
         let step = load(radius) * load(0.004);
         let size = std::array::from_fn::<_, 3, _>(|i| {
             (((load(bounds.max[i]) - load(center[i])) / step)
-
                 .to_i128_r(32, Round::TowardZero, &mut false)
                 .value
                 + 1)
@@ -139,8 +139,7 @@ impl CompactLeaf {
         Self {
             center: center.map(|v| f64::from(v as f32)),
             radius,
-            extent: size
-                .map(|v| store_double(load(f64::from(v)) * load(f64::from(stored_step)))),
+            extent: size.map(|v| store_double(load(f64::from(v)) * load(f64::from(stored_step)))),
         }
     }
     pub(super) fn intersects(&self, center: V, radius: f64) -> bool {
@@ -161,8 +160,7 @@ impl CompactLeaf {
             return true;
         }
         let d = std::array::from_fn::<_, 3, _>(|i| load(self.center[i]) - load(center[i]));
-        let square =
-            ((d[2] * d[2]) + (d[1] * d[1])) + (d[0] * d[0]);
+        let square = ((d[2] * d[2]) + (d[1] * d[1])) + (d[0] * d[0]);
         let range = load(f64::from(self.radius)) + load(radius);
         square <= (range * range)
             && (0..3).all(|i| d[i].abs() < (load(self.extent[i]) + load(radius)))
@@ -303,25 +301,42 @@ impl CollisionMesh {
     }
 
     pub fn from_image(image: MeshImage) -> Result<Self> {
-        let MeshImage { vertices, triangles, nodes } = image;
+        let MeshImage {
+            vertices,
+            triangles,
+            nodes,
+        } = image;
         let finite = |v: &f64| v.is_finite();
-        if vertices.is_empty() || triangles.is_empty()
+        if vertices.is_empty()
+            || triangles.is_empty()
             || !vertices.iter().flatten().all(finite)
-            || !triangles.iter().flat_map(|t| t.vertices.iter().flatten()).all(finite)
-            || nodes.first().is_none_or(|n| n.start != 0 || n.end != triangles.len())
+            || !triangles
+                .iter()
+                .flat_map(|t| t.vertices.iter().flatten())
+                .all(finite)
+            || nodes
+                .first()
+                .is_none_or(|n| n.start != 0 || n.end != triangles.len())
         {
             return Err(Error("invalid prepared collision mesh".into()));
         }
         let mut parents = vec![false; nodes.len()];
         for (index, node) in nodes.iter().enumerate() {
-            let valid_bounds = node.bounds.min.iter().zip(node.bounds.max)
+            let valid_bounds = node
+                .bounds
+                .min
+                .iter()
+                .zip(node.bounds.max)
                 .all(|(min, max)| min.is_finite() && max.is_finite() && *min <= max);
             if !valid_bounds || node.start >= node.end || node.end > triangles.len() {
                 return Err(Error("invalid prepared collision bounds".into()));
             }
             if let Some([left, right]) = node.children {
-                if left <= index || right <= left || right >= nodes.len()
-                    || parents[left] || parents[right]
+                if left <= index
+                    || right <= left
+                    || right >= nodes.len()
+                    || parents[left]
+                    || parents[right]
                     || nodes[left].start != node.start
                     || nodes[left].end != nodes[right].start
                     || nodes[right].end != node.end
@@ -406,7 +421,9 @@ impl CollisionMesh {
         if self.bounds.min.map(f64::to_bits) == built.min.map(f64::to_bits)
             && self.bounds.max.map(f64::to_bits) == built.max.map(f64::to_bits)
         {
-            self.compact_leaf.get_or_init(|| CompactLeaf::from_bounds(built)).intersects(center, radius)
+            self.compact_leaf
+                .get_or_init(|| CompactLeaf::from_bounds(built))
+                .intersects(center, radius)
         } else {
             CompactLeaf::from_bounds(self.bounds).intersects(center, radius)
         }
@@ -498,7 +515,17 @@ impl CollisionMesh {
                 }
             } else {
                 // Pathological depth fallback: preserve exact order recursively.
-                self.query_qbvh_recursive(idx as usize, bounds, qmin_x, qmin_y, qmin_z, qmax_x, qmax_y, qmax_z, visit);
+                self.query_qbvh_recursive(
+                    idx as usize,
+                    bounds,
+                    qmin_x,
+                    qmin_y,
+                    qmin_z,
+                    qmax_x,
+                    qmax_y,
+                    qmax_z,
+                    visit,
+                );
             }
         }
     }
@@ -567,7 +594,8 @@ impl CollisionMesh {
         }
     }
     fn compact_tree(&self) -> &super::ledge_order::Tree {
-        self.compact_tree.get_or_init(|| super::ledge_order::Tree::new(&self.triangles))
+        self.compact_tree
+            .get_or_init(|| super::ledge_order::Tree::new(&self.triangles))
     }
     pub(super) fn ledge_ranks(&self) -> &std::collections::BTreeMap<u32, usize> {
         self.compact_tree().ranks()
@@ -580,7 +608,12 @@ impl CollisionMesh {
         self.query_terminal_sphere_into(center, radius, &mut out);
         out
     }
-    pub(super) fn query_terminal_sphere_into(&self, center: V, radius: f64, out: &mut Vec<Triangle>) {
+    pub(super) fn query_terminal_sphere_into(
+        &self,
+        center: V,
+        radius: f64,
+        out: &mut Vec<Triangle>,
+    ) {
         self.compact_tree().query_into(center, radius, out);
     }
     pub fn triangle_count(&self) -> usize {
@@ -590,7 +623,9 @@ impl CollisionMesh {
         &self.triangles
     }
     pub(super) fn topology(&self) -> super::poly_query::TopologyView<'_> {
-        self.topology.get_or_init(|| super::poly_query::Topology::hull(self)).view()
+        self.topology
+            .get_or_init(|| super::poly_query::Topology::hull(self))
+            .view()
     }
 
     pub(super) fn terminal_geometry(
@@ -598,21 +633,31 @@ impl CollisionMesh {
         triangle: &Triangle,
     ) -> Option<&super::poly_query::TriangleGeometry> {
         let slots = self.terminal_geometry.get_or_init(|| {
-            let mut slots = self.triangles.iter().enumerate().map(|(index, triangle)| {
-                TerminalGeometrySlot {
+            let mut slots = self
+                .triangles
+                .iter()
+                .enumerate()
+                .map(|(index, triangle)| TerminalGeometrySlot {
                     feature: triangle.feature,
                     triangle: index,
                     geometry: OnceLock::new(),
-                }
-            }).collect::<Vec<_>>();
+                })
+                .collect::<Vec<_>>();
             slots.sort_unstable_by_key(|slot| slot.feature);
             slots
         });
-        let index = slots.binary_search_by_key(&triangle.feature, |slot| slot.feature).ok()?;
+        let index = slots
+            .binary_search_by_key(&triangle.feature, |slot| slot.feature)
+            .ok()?;
         let slot = &slots[index];
         let bits = |vertices: [V; 3]| vertices.map(|p| p.map(f64::to_bits));
-        (bits(triangle.vertices) == bits(self.triangles[slot.triangle].vertices))
-            .then(|| slot.geometry.get_or_init(Box::default).as_ref())
+        (bits(triangle.vertices) == bits(self.triangles[slot.triangle].vertices)).then(|| {
+            slot.geometry
+                .get_or_init(|| {
+                    Box::new(super::poly_query::TriangleGeometry::new(triangle.vertices))
+                })
+                .as_ref()
+        })
     }
 
     /// Deterministic incremental convex hull for Physicalize's point-cloud
@@ -638,7 +683,10 @@ impl CollisionMesh {
         if p.len() < 4 || p.len() > u16::MAX as usize {
             return Err(Error("invalid convex point count".into()));
         }
-        let indices: Vec<_> = super::hull::build(&p)?.into_iter().map(|f| f.map(|i| i as u16)).collect();
+        let indices: Vec<_> = super::hull::build(&p)?
+            .into_iter()
+            .map(|f| f.map(|i| i as u16))
+            .collect();
         if compact {
             // Hull topology is constructed from the double input. Only the
             // finalized compact ledge converts its points to single precision.
@@ -872,11 +920,7 @@ impl<'a> ConvexQuery<'a> {
         if self.edges.len() * b.edges.len() > 20000 {
             // Each chunk begins with the same face-axis bound. Collect in edge
             // order and keep the first equal minimum, matching sequential SAT.
-            let chunks: Vec<_> = self
-                .edges
-                .par_chunks(64)
-                .map(scan_edges)
-                .collect();
+            let chunks: Vec<_> = self.edges.par_chunks(64).map(scan_edges).collect();
             for result in chunks {
                 let candidate = result?;
                 if candidate.0 < best.0 {
@@ -1122,9 +1166,9 @@ pub fn sphere_toi(offset: V, velocity: V, radius: f64, max_time: f64) -> Option<
 }
 
 pub(super) fn physics_plane(triangle: &Triangle) -> V {
-    physics_plane_refined(triangle,4)
+    physics_plane_refined(triangle, 4)
 }
-fn physics_plane_refined(triangle: &Triangle, refinements:usize) -> V {
+fn physics_plane_refined(triangle: &Triangle, refinements: usize) -> V {
     use crate::numerics::{load, store_double};
     let (raw, square) = plane_normal(triangle);
     let inverse = super::ccd::inverse_sqrt(square, refinements);
@@ -1152,15 +1196,12 @@ fn plane_normal(triangle: &Triangle) -> (V, crate::numerics::Extended) {
         store_double((load(a[j]) * load(b[k])) - (load(a[k]) * load(b[j])))
     });
     let square = raw.map(load);
-    let square = ((square[0] * square[0]) + (square[1] * square[1]))
-        + (square[2] * square[2]);
+    let square = ((square[0] * square[0]) + (square[1] * square[1])) + (square[2] * square[2]);
     (raw, square)
 }
 fn plane_dot(a: V, b: V) -> crate::numerics::Extended {
     use crate::numerics::load;
-    ((load(a[2]) * load(b[2])) + (load(a[1]) * load(b[1])))
-        + (load(a[0]) * load(b[0]))
-
+    ((load(a[2]) * load(b[2])) + (load(a[1]) * load(b[1]))) + (load(a[0]) * load(b[0]))
 }
 pub fn triangle_toi(
     center: V,
@@ -1228,14 +1269,14 @@ mod tests {
 
     #[test]
     fn terminal_geometry_reuses_only_the_same_vertex_bits() {
-        let mesh = CollisionMesh::new(
-            &[[0.; 3], [1., 0., 0.], [0., 1., 0.]],
-            &[[0, 1, 2]],
-        )
-        .unwrap();
+        let mesh =
+            CollisionMesh::new(&[[0.; 3], [1., 0., 0.], [0., 1., 0.]], &[[0, 1, 2]]).unwrap();
         let mut triangle = mesh.triangles()[0];
         let original = mesh.terminal_geometry(&triangle).unwrap();
-        assert!(std::ptr::eq(original, mesh.terminal_geometry(&triangle).unwrap()));
+        assert!(std::ptr::eq(
+            original,
+            mesh.terminal_geometry(&triangle).unwrap()
+        ));
         triangle.vertices[0][0] = -0.;
         assert!(mesh.terminal_geometry(&triangle).is_none());
     }
@@ -1245,17 +1286,24 @@ mod tests {
         // Retail 0x1000b950 returns this ledge: the stored radius is
         // 1.4142135381698608, with extent bytes [177, 1, 177]. In particular
         // a flat triangle's compact box still has a nonzero Y extent.
-        let mesh = CollisionMesh::new(
-            &[[0., 0., 0.], [2., 0., 0.], [0., 0., 2.]],
-            &[[0, 1, 2]],
-        ).unwrap();
+        let mesh =
+            CollisionMesh::new(&[[0., 0., 0.], [2., 0., 0.], [0., 0., 2.]], &[[0, 1, 2]]).unwrap();
         let center = [1., 0.004, 1.];
         let radius = 0.0001;
         let mut geometric = Vec::new();
         mesh.query(Aabb::point(center).expanded(radius), &mut geometric);
         assert!(geometric.is_empty());
-        assert_eq!(mesh.query_terminal_sphere(center, radius).iter().map(|t| t.feature).collect::<Vec<_>>(), [0]);
-        assert!(mesh.query_terminal_sphere([1., 0.006, 1.], radius).is_empty());
+        assert_eq!(
+            mesh.query_terminal_sphere(center, radius)
+                .iter()
+                .map(|t| t.feature)
+                .collect::<Vec<_>>(),
+            [0]
+        );
+        assert!(
+            mesh.query_terminal_sphere([1., 0.006, 1.], radius)
+                .is_empty()
+        );
     }
 
     #[test]
