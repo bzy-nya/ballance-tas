@@ -1,6 +1,6 @@
 # ballance-runtime 架构与执行流程
 
-`ballance-core` 用 Cargo feature 选择运行时。默认的 `virtools` 编译原版行为图执行器。`--no-default-features --features ballance-runtime` 只编译原生执行器。Player 转发同名 feature。TAS 同时编入两种后端，回放时用 `--ballance-runtime` 选择原生关卡包。 [Core 依赖](../ballance-core/Cargo.toml) · [后端选择](../ballance-core/src/simulation/backend.rs)
+`ballance-core` 用 Cargo feature 选择运行时，默认启用 `ballance-runtime`（不编译 `virtools-runtime`），需要原版行为图执行器时再启用 `virtools`。`ballance-player` 与 `ballance-client` 同样默认走原生后端；`ballance-tas` 默认仅编入 `ballance-runtime`，传入 `--features virtools` 后同时编入两种后端（可用 `--ballance-runtime` 切换原生关卡包）。 [Core 依赖](../ballance-core/Cargo.toml) · [后端选择](../ballance-core/src/simulation/backend.rs)
 
 两个后端共用 `ballance-host` 的场景对象、帧输入和物理接口，各自持有运行状态。Virtools 的 `Session` 解释零售版行为图。原生的 `ballance_runtime::Runtime` 直接调用 Rust 实现的关卡流程、玩家控制和机关。复制原生模拟时，进行中的变球、待投递的消息、计分时钟和机关进度会随实例一起复制。 [宿主接口](../ballance-core/host/src/host.rs) · [原版执行器](../virtools-runtime/src/session.rs) · [原生执行器](../ballance-runtime/src/runtime/mod.rs)
 
@@ -50,7 +50,7 @@ GUI 使用完整音效、粒子和 HUD。无界面 TAS 可跳过只用于显示�
 从仓库根目录执行完整 SR01 对照。
 
 ```sh
-cargo run --offline --release -p ballance-tas --example reference_replay -- \
+cargo run --offline --release -p ballance-tas --features virtools --example reference_replay -- \
   assets fixtures/reference/SR01_e51759cef1e6-env-A.reference.tar.gz \
   --ballance-runtime
 ```
@@ -60,11 +60,11 @@ cargo run --offline --release -p ballance-tas --example reference_replay -- \
 13 个关卡在开球前分别对照机关、模板数量、检查点和重生点表，以及进入游戏的帧号。HS01-4741 的双后端回归使用相同的启动时长和录制输入，逐帧比较球、物理刚体、相机、扇区、计分、生命、事件顺序和 BML 计时。 [逐帧对照](../ballance-tas/tests/native_checkpoint.rs)
 
 ```sh
-cargo test --offline --locked --release -p ballance-tas --test native_checkpoint
+cargo test --offline --locked --release -p ballance-tas --features virtools --test native_checkpoint
 ```
 
 要检查所有关卡，用仓库的 13 个原生地图包和 35 条归档录像运行全量对照。两套后端使用相同的启动帧时长、BML+ 0.3.4 计时和 `LegacyHeldOnly` 按键语义，逐帧比较相机、玩家球、每个刚体的运动与休眠状态、计分、事件和计时，并核对随机数状态、粒子源以及声音的播放状态。该命令也会运行 HS01-4741、中间状态恢复、零售版碎球、完整片头和菜单背景对照。第 12 关通关录像另外追加了 2,400 个 16 毫秒的空白输入帧，以核对飞碟的抓球、离场和结算。菜单对照等待相机走完整个循环，再点击进入 Twilight Zone，逐帧核对天空、灯光、对象变换、声音和关卡加载时点。片头对照从加载开始，按帧检查视频帧号、材质、云层坐标、声音和菜单出现的时点。指定环境变量 `BALLANCE_TAS_MOVIE` 可以单独检查清单中的某个文件。 [录像清单](../fixtures/tas/manifest.json) · [对照实现](../ballance-tas/tests/native_checkpoint.rs)
 
 ```sh
-cargo test --offline --locked --release -p ballance-tas --test native_checkpoint -- --include-ignored
+cargo test --offline --locked --release -p ballance-tas --features virtools --test native_checkpoint -- --include-ignored
 ```

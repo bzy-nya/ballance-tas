@@ -15,14 +15,14 @@
 每份回放从新的 `Simulation` 实例启动。默认 Virtools 回放按包内环境标识选择原版显示模式，并应用 Player 0.3.3 的屏幕同步补丁。起播前使用实际帧间隔。原版 Env_A 的菜单会初始化并移除 51 个临时球碎片，31 份参考包在 TAS 起播时的物理运动检查计数均为 4。另用两次原版短采样直接读取了 HS01 和 SR04 的随机状态，均为 3,560,118,427。Core 在首次 `OnPreLoadLevel` 交接时恢复这对状态，复现菜单预热的结果。随后按原版时序重置物理时钟，并以 `LegacyHeldOnly` 键盘语义执行 TAS 记录的逐帧输入。
 
 ```sh
-cargo run --release --offline -p ballance-tas --example reference_replay -- \
+cargo run --release --offline -p ballance-tas --features virtools --example reference_replay -- \
   assets fixtures/reference/HS04_994dbbab450e-env-A.reference.tar.gz
 ```
 
 给 `reference_replay` 加上 `--ballance-runtime`，可用原生关卡规则和场景包重放同一份 TAS，逐帧核对玩家球状态和通关条件。完整匹配至通关时，报告状态为 `matched_to_level_finish`，原版结束于输入耗尽时为 `matched_to_input_exhaustion`。
 
 ```sh
-cargo run --release --offline -p ballance-tas --example reference_replay -- \
+cargo run --release --offline -p ballance-tas --features virtools --example reference_replay -- \
   assets fixtures/reference/SR01_e51759cef1e6-env-A.reference.tar.gz \
   --ballance-runtime
 ```
@@ -30,7 +30,7 @@ cargo run --release --offline -p ballance-tas --example reference_replay -- \
 除原版参考包外，`native_checkpoint` 测试套件（`native_and_virtools_match_archived_recordings`）还对全部 13 关的 35 份归档 TAS 逐帧对照 `ballance-runtime` 与 Virtools 的全场物理刚体（位置、姿态、速度、休眠状态与矩阵）、事件、相机、渲染呈现、检查点、TAS 计时器及帧末检查点恢复一致性：
 
 ```sh
-cargo test --release --offline -p ballance-tas --test native_checkpoint -- --include-ignored
+cargo test --release --offline -p ballance-tas --features virtools --test native_checkpoint -- --include-ignored
 ```
 
 `compare-world` 读取同一参考包里的原版世界流，核对物理对象成员、动态刚体 core 字段和休眠状态。`--matrices` 加入物理实体矩阵，按归档中场景实体的存活记录追踪矩阵增量。实体消失后，复用同一 CK ID 的对象须有自己的矩阵记录。`--keep-going` 记录各对象和字段的最早差异。影响后续运动的接触缓存、求解顺序和运动检查参考状态需要结合原版指令或局部采样核对。
@@ -42,7 +42,7 @@ cargo run --release --offline -p ballance-tas -- compare-world \
 
 ## 当前完成度
 
-原生运行时 `ballance-runtime` 已覆盖 `Level_01` 至 `Level_13` 全部 13 关（[assets/runtime/](../assets/runtime/)），全部 31 份 Env_A 原版参考包（973,411 个输入）均通过 `reference_replay --ballance-runtime` 逐帧原版对照（30 份为 `matched_to_level_finish`，`SR03_b5a3100f60ef` 为 `matched_to_input_exhaustion`，均与原版终止条件一致）；同时全部 13 关 35 份归档 TAS、原生检查点恢复（含多线程 `SearchTracker` 并行搜索）及第 12 关 UFO 结局均通过 `native_checkpoint`（21/21）。
+原生运行时 `ballance-runtime` 已覆盖 `Level_01` 至 `Level_13` 全部 13 关（[assets/runtime/](../assets/runtime/)），全部 31 份 Env_A 原版参考包（973,411 个输入）均通过 `reference_replay --ballance-runtime` 逐帧原版对照（30 份为 `matched_to_level_finish`，`SR03_b5a3100f60ef` 为 `matched_to_input_exhaustion`，均与原版终止条件一致）；同时全部 13 关 35 份归档 TAS、原生检查点恢复（含多线程 `SearchTracker` 并行搜索与 Level 12 多刚体 RL 回归）及第 12 关 UFO 结局均通过 `native_checkpoint`（23/23）。
 
 「环境一致性」记录 Env_A 下全场物理对象的核验进度，覆盖玩家球、活动机关、休眠刚体和固定碰撞体。
 

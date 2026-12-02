@@ -28,6 +28,6 @@
 
 ```sh
 cargo test -p virtools-runtime --test assets --offline
-cargo test -p ballance-core --test resources --test simulation --offline
-cargo test -p ballance-tas --test playback pacing_preserves_every_observation_and_original_variable_dt --offline
+cargo test -p ballance-core --features virtools --test resources --test simulation --offline
+cargo test -p ballance-tas --features virtools --test playback pacing_preserves_every_observation_and_original_variable_dt --offline
 ```

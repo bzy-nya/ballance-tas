@@ -1,154 +1,142 @@
-# Ballance TAS 优化的 Workspace
+<div align="center">
 
-用于研究原版 Ballance 的 TAS 工具、验证回放可重复性，以及逐步开展输入序列和路线优化。
+# Ballance TAS
 
-当前已建立 Rust API、TAS 输入编解码、回放驱动、SR 计时算术和轨迹验证工具。功能性多物体世界支持旋转、碰撞、持续接触/摩擦、球铰、固定/铰链/滑轨及弹簧。31 份 Env_A TAS 已通过原版全场物理和玩家球回放对照。
+纯 Rust 打造的 Ballance 确定性物理与模拟内核、现代桌面端，以及高吞吐并行 TAS 搜索平台
 
-本机安装内容与第 13 关 SuDu 补丁已合入 [assets](assets/README.md)，共 426 份文件、152,479,076 字节，包含 Level 1～13 的 52 份 NMO/CMO，以及纹理、音效、音乐、教程和帮助素材。`Simulation` 按所选后端执行原版行为图或加载关卡包并调用 Rust 实现的玩法。物理实现见[物理模拟](docs/physics.md)，与原版的对照范围及验收要求见[一致性说明](docs/consistency.md)。
+![Rust](https://img.shields.io/badge/Rust-2024-DEA584?style=flat-square&logo=rust&logoColor=white)
+![Platforms](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-2F363D?style=flat-square)
+![Arch](https://img.shields.io/badge/Arch-x86__64%20%7C%20ARM64-3B82F6?style=flat-square)
+![Graphics](https://img.shields.io/badge/Graphics-Metal%20%7C%20Vulkan-8B5CF6?style=flat-square)
+![Parity](https://img.shields.io/badge/Env__A%20Parity-31%2F31%20Bit--Exact-10B981?style=flat-square)
 
-## Rust workspace
+[快速开始](#快速开始) · [Core API](docs/core-api.md) · [性能基准](docs/benchmark.md) · [一致性说明](docs/consistency.md) · [HS01 4741 路线](results/tas-search/level01/README.md)
 
-- `ballance-core/`：共享资源加载和模拟内核，提供 `Simulation::new`、`step` 与等价的 `step_batch`；每次消费一个原始 dt 的输入帧。
-- `ballance-host` 定义两个后端交给 Core 和客户端的场景、参数、帧输入及宿主回调。每个运行实例单独持有这些数据。 [宿主接口](ballance-core/host/src/host.rs)
-- `ballance-physics/`：独立的刚体世界与求解器，提供碰撞、约束、物理时钟和外部 `PhysicsDriver` 接口。Core 将关卡操作转换为物理调用。 [物理模拟](docs/physics.md)
-- `ballance-runtime/` 实现原生游戏逻辑。`Runtime` 推进每一帧，`game` 管理从启动到结算的流程，`level` 组装并运行当前地图。 [运行时结构](docs/ballance-runtime.md) · [13 关的原生资源](assets/runtime/README.md)
-- `ballance-client/`：播放器和 TAS Studio 共用的桌面客户端。由 `gui` feature 启用 Bevy 渲染、桌面窗口、设备输入、音频和场景快照交接。
-- [`ballance-player/`](ballance-player/README.md)：独立游戏播放器，管理游戏循环、菜单、设置和语言资源。编译时可选择原始 Virtools 行为图或 `ballance-runtime`。
-- [`ballance-tas/`](ballance-tas/README.md)：TAS 回放驱动、时钟、录制编解码及轨迹对照工具。启用 `gui` 时通过 `ballance-client` 提供回放和编辑界面。
-- [`virtools-runtime/`](virtools-runtime/README.md)：读取 NMO/CMO，按原版节点优先级、端口和延迟连线执行行为图。
-- `tools/transfer/` 从原版场景提取对象、资源引用和玩法参数，生成 `ballance-runtime` 的关卡包。 [转换器](tools/transfer/src/compiler/mod.rs)
+</div>
 
-## 使用
+> 覆盖原版 Level 1–13 全部关卡，从刚体物理到关卡逻辑全栈 Rust 重写，默认构建零 `virtools-runtime` 依赖。
 
-```bash
-cargo test --workspace --offline
-cargo run -p ballance-tas -- inspect fixtures/tas/SR01_e51759cef1e6.tas
-cargo run -p ballance-tas --offline -- inspect-level assets Level_01.NMO
-cargo run -p ballance-tas --release --offline -- replay-level assets fixtures/tas/SR04_315944aed766.tas --level Level_04
-# 纯 Rust，保留录制 dt，显式选择归档 Player 的启动策略，回放至真实检查点
-cargo run -p ballance-tas --example rust_replay --release --offline -- assets fixtures/tas/SR04_315944aed766.tas 4 sr04-rust.jsonl 10218 skip-opening
-# 回放全部原始输入，只接受终点
-cargo run -p ballance-tas --example rust_replay --release --offline -- assets fixtures/tas/SR04_315944aed766.tas 4 - 33918 skip-opening until-finish
+| 原版对齐 | 运行时提速 | 物理吞吐 | 检查点与搜索 | 原生渲染 |
+| :---: | :---: | :---: | :---: | :---: |
+| `31 / 31` Env_A | `27×` vs Virtools | `126 万+` 帧/秒 | `6.1 μs` 恢复 / `54.5 KiB` | `1,100+` FPS |
+| 97 万+ 帧逐位一致 | SR01 脚本 1603→59 ms | HS01 物理 15.5 万帧/秒 | 8 线程 `58 万+` 帧/秒 | Windows / macOS / Linux |
+
+## 核心特性
+
+- 原版逐位对齐 · [一致性说明](docs/consistency.md)<br>
+  独立实现刚体物理求解器与完整行为运行时，覆盖 Level 1–13 全部关卡。31 份 Env_A 原版参考包全关通过玩家球与全场物理世界逐位对照，片头、菜单、机关、碎球与第 12 关飞碟结局均与原版一致。
+
+- 对原版物理引擎的极致优化 · [物理模拟](docs/physics.md)<br>
+  严格保留原版 x87 PC64 舍入语义，引入 4 路保守 QBVH 零分配遍历、`x86_64` 硬件 x87 指令、`ARM64` 误差界认证 `f64` 快路径与连续内存 `FlatMatrix` 接触求解。球与三角网格合成负载达 126 万+ 帧/秒（0.79 μs/帧），HS01 实际关卡物理阶段单线程达 15.5 万+ 帧/秒（单帧 P95 仅 0.021 ms）。
+
+- 兼容原版 Virtools 的高性能原生运行时与关卡包 · [ballance-runtime](docs/ballance-runtime.md) · [原生关卡包](assets/runtime/README.md)<br>
+  提供覆盖全 13 关的纯 Rust 原生运行时与预编译关卡包，同时支持通过可选 `virtools` feature 直接解释执行原版 Virtools `.nmo`/`.cmo` 行为图。脚本与机关执行阶段相比 Virtools 实现约 27× 提速，默认构建不依赖 `virtools-runtime`，以极简依赖树嵌入外部工具与训练环境。
+
+- 高吞吐并行搜索与写时复制检查点 · [Core API 接入指南](docs/core-api.md) · [HS01 4741 路线](results/tas-search/level01/README.md)<br>
+  面向 RL、MCTS 与 Beam Search 提供零表现开销的无头模式与 `Send + Sync` 写时复制（CoW）内存检查点——HS01 单次保存仅 8.5 μs、就地恢复 6.1 μs、保留型快照低至 54.5 KiB/份，8 线程并行推演达 58 万+ 帧/秒；基于该引擎已探索并验证产出 HS01 4741 路线（较原 4740 纪录提前 95 帧）。
+
+- 高性能现代图形管线原生客户端 · [客户端文档](ballance-client/README.md)<br>
+  基于 Bevy 与 egui 提供独立游戏客户端 `ballance-player` 与 TAS 回放/逐帧编辑器 `ballance-tas-gui`，采用单视图融合渲染通道与自定义 WGSL 着色器还原原版画面与音频。支持 Metal / Vulkan 图形后端，全面覆盖 Windows、Linux、macOS 三大操作系统及 x86-64 / ARM64 双架构，在 Windows 桌面端开启原生 x87 编译后可达 1,100+ FPS，Apple Silicon Metal 离屏绘制吞吐同样超过 1,130 FPS。
+
+---
+
+## 快速开始
+
+以下命令均从仓库根目录运行，默认使用仓库内置的 `assets/`（包含 Level 1–13 资产与原生关卡包）。
+
+### 1. 启动原生游戏（Ballance Player）
+
+```sh
+# 默认使用纯 Rust ballance-runtime（不编译 virtools-runtime）
+cargo run --release --offline -p ballance-player
+
+# 如需运行原版 Virtools 行为图
+cargo run --release --offline -p ballance-player --features virtools
 ```
 
-公开验证集包含 35 份原版关卡 TAS、1,193,200 输入帧，已检查原文件哈希、编解码保真度及清单中的帧数、输入时长和帧率。原版轨迹和物理采样见[原版参考](fixtures/reference/README.md)。示例默认接受真实检查点或通关，`until-finish` 仅接受终点；达到帧数上限不算成功。
+完整说明与菜单包导出见 [Ballance Player](ballance-player/README.md)。
 
-31 份 Env_A 参考回放共用 Core 的 TASSupport 起播交接。起播前使用实际帧间隔，进入录制时恢复原版菜单预热留下的运动检查计数和随机状态，再按 TAS 文件的逐帧时长回放。检测范围及逐份进度见[与原版的一致性](docs/consistency.md#当前完成度)。
+### 2. 启动 TAS Studio（回放与逐帧编辑）
 
-```bash
-# 回放至首检查点
-cargo run -p ballance-tas --example rust_replay --release --offline -- assets fixtures/tas/HS01_37c3b04d633b.tas 1 - 8838 skip-opening
-# 与原版逐帧比较输入 0～11329
-cargo run -p ballance-tas --example reference_replay --release --offline -- assets fixtures/reference/HS01_37c3b04d633b-env-A.reference.tar.gz 11330
-# 使用 ballance-runtime 的关卡规则，对照 Level_01 至通关
-cargo run -p ballance-tas --example reference_replay --release --offline -- assets fixtures/reference/SR01_e51759cef1e6-env-A.reference.tar.gz --ballance-runtime
+```sh
+# 默认使用原生 ballance-runtime 与 Vulkan
+cargo run --release --offline -p ballance-tas --features gui --bin ballance-tas-gui
+
+# macOS 使用 Metal 直接播放指定录制
+cargo run --release --offline -p ballance-tas --features gui --bin ballance-tas-gui -- \
+  --renderer metal --tas fixtures/tas/SR01_e51759cef1e6.tas --play
 ```
 
-## 原版完整物理世界比较
+快捷键、逐帧编辑与截屏/剖析参数见 [TAS Studio 与 CLI](ballance-tas/README.md)，图形后端与 macOS MoltenVK 配置见 [Ballance Client](ballance-client/README.md)。
 
-`compare-world` 从参考包流式读取原始 `BTASWRL2` 世界流，逐帧比较所有物理物体的成员、固定标志，以及活动和休眠物体的 15 项 core 字段与休眠状态。对象按原始名称字节匹配；重名会明确报错，进程内 ID 和指针仅作诊断。浮点比较保留 f32/f64 位模式和正负零。
+### 3. 无 UI 回放、并行搜索与 SDK 接入
 
-```bash
-cargo run -p ballance-tas --release --offline --bin ballance-tas -- \
-  compare-world assets fixtures/reference/HS01_37c3b04d633b-env-A.reference.tar.gz \
-  --out world-first.json
+```sh
+# 纯原生无 UI 回放（默认构建不含 virtools-runtime 与图形库）
+cargo run --release --offline -p ballance-tas -- \
+  replay-level assets fixtures/tas/SR04_315944aed766.tas --level Level_04
 
-# 批量执行前 300 帧，并继续收集每个物体、每个字段的首次分歧
-cargo run -p ballance-tas --release --offline --bin ballance-tas -- \
-  compare-world assets fixtures/reference --frames 300 --keep-going \
-  --out world-corpus.json
-```
-
-默认在世界首差停止；`--matrices` 另比较全部物理实体的世界矩阵。报告列出缺失/新增物体、字段原值与位模式、原版帧号及输入索引，并区分前缀一致、参考段一致、分歧与运行错误。达到帧数上限表示该前缀一致；报告不据此认定整关通过。原生私有接触缓存、未暴露的运动分类参考与非物理场景状态不在该比较范围内。
-
-原版 DLL 的汇编分析涵盖管理器、PSI、休眠、碰撞入队与冲击提交，并逐项说明 109 个离线指令用例的验证范围。 [Physics_RT 汇编分析](docs/physics-rt-analysis.md)
-
-## 原生 GUI
-
-| Crate | 职责 |
-| --- | --- |
-| `ballance-client` | 共享桌面库，负责窗口、场景渲染、设备输入、音频和快照交接。Player 默认启用客户端的 `gui`，TAS Studio 通过 TAS 的 `gui` feature 启用它。 [客户端文档](ballance-client/README.md) |
-| `ballance-player` | 自由游玩的桌面入口，管理游戏循环、主菜单、选关、设置和语言。 [播放器文档](ballance-player/README.md) |
-| `ballance-tas` | 管理录制、回放时钟和逐帧执行。启用 `gui` 后可从 `ballance-tas-gui` 打开 TAS Studio，回放、观察和编辑录制。 [Studio 使用指南](ballance-tas/README.md) |
-
-Player 把实时设备输入交给 Core。TAS Studio 在工作线程按录制推进 Core，客户端读取场景快照并接收有序事件。默认 TAS 命令行仅启用无界面功能，依赖树中没有 `ballance-client` 或图形库。
-
-### 启动 Player
-
-从仓库根目录运行。Player 会查找 `assets`，打开主菜单后即可选关。
-
-```bash
-# 默认使用原版 Virtools 行为图
-cargo run -p ballance-player --release
-
-# 使用 ballance-runtime 的关卡规则和场景包
-cargo run -p ballance-player --release --no-default-features --features ballance-runtime
-```
-
-Core 的 `virtools` 和 `ballance-runtime` feature 分别引入对应的执行器。两种 Player 构建共用场景宿主接口和 Rust 物理。仓库已提供 Level 1～13 全部 13 关的原生规则与场景包。 [原生关卡资产](assets/runtime/README.md)
-
-### 高吞吐无头搜索与 PGO 构建
-
-工作区提供 `--profile perf`（Fat LTO + `codegen-units = 1` + `panic = "abort"`）和自动化 PGO 脚本，用于构建无头回放与多线程并行搜索工具（`search_replay`、`branch_probe`）。在 `x86_64` 平台上还可附加 `--features x87-native` 启用硬件 x87 PC64 路径。 [性能基准](docs/benchmark.md#无头并行搜索与-pgo-构建2026-11-30) · [PGO 脚本](tools/build_pgo.sh)
-
-```bash
-# 构建 PGO + Fat LTO + native CPU 搜索二进制
+# 构建 PGO + Fat LTO + native CPU 搜索二进制，并以 8 线程评估 HS01 分支
 tools/build_pgo.sh
-
-# 使用 8 线程并行评估 HS01 分支
 target/perf/examples/branch_probe fixtures/tas/HS01_6f53e941c213.tas 4390 --threads 8
 ```
 
-### 启动 TAS Studio
+将 `ballance-core` 嵌入自研 RL 环境、MCTS 或优化器，见 [Core API 接入指南](docs/core-api.md)。
 
-```bash
-# 打开 Studio，默认使用 Vulkan
-cargo run -p ballance-tas --release --features gui --bin ballance-tas-gui
+### 4. 测试与原版一致性验证
 
-# 在 macOS 上使用 Metal
-cargo run -p ballance-tas --release --features gui --bin ballance-tas-gui -- --renderer metal
+```sh
+# 工作区默认测试（原生路径 + virtools-runtime 单元测试）
+cargo test --workspace --offline
+
+# 使用 ballance-runtime 对照原版参考包至通关
+cargo run --release --offline -p ballance-tas --features virtools --example reference_replay -- \
+  assets fixtures/reference/SR01_e51759cef1e6-env-A.reference.tar.gz --ballance-runtime
+
+# 流式比对原版 BTASWRL2 全场物理世界与实体矩阵
+cargo run --release --offline -p ballance-tas -- \
+  compare-world assets fixtures/reference/HS04_994dbbab450e-env-A.reference.tar.gz --matrices
 ```
 
-可以在窗口中选取录制，也可以用 `--tas FILE` 打开文件并加 `--play` 立即播放。已收录的文件按内容匹配关卡，外部文件可在界面中选关或通过 `--level N` 指定初始关卡（1～13）。用 `--assets DIR` 可指定资源目录。Studio 默认执行 Virtools 行为图，用程序参数 `--ballance-runtime` 可切换到原生关卡规则。
+---
 
-```bash
-# 在 macOS 上用 Metal 和原生规则回放 Level_01
-cargo run -p ballance-tas --release --features gui --bin ballance-tas-gui -- \
-  --renderer metal --ballance-runtime --tas fixtures/tas/SR01_e51759cef1e6.tas --play
+## 工作区结构
+
+```mermaid
+flowchart LR
+    Assets["assets/ · 原版资源与原生包"] --> Transfer["tools/transfer (离线编译)"]
+    Assets --> Core["ballance-core + ballance-host"]
+    Core --> Runtime["ballance-runtime (默认)"]
+    Core -. "可选 virtools" .-> Virtools["virtools-runtime"]
+    Core --> Physics["ballance-physics (x87 / QBVH / LCP)"]
+    Core --> Client["ballance-client (Bevy + egui)"]
+    Client --> Player["ballance-player"]
+    Client --> Studio["ballance-tas-gui (TAS Studio)"]
+    Core --> Search["ballance-tas CLI / 并行搜索 / RL"]
 ```
 
-快捷键、跳帧和逐帧编辑见 [TAS Studio 使用指南](ballance-tas/README.md)。
+| 路径 | 职责 | 文档 |
+| --- | --- | --- |
+| `ballance-core/` | 共享模拟内核（`Simulation`、观测、资源加载、BML/TAS 兼容与检查点）；内含 `ballance-host` 公共宿主接口 | [Core API](docs/core-api.md) |
+| `ballance-physics/` | 独立刚体物理世界与求解器（碰撞、持续接触/摩擦、约束、x87 PC64 数值语义与 `PhysicsDriver`） | [物理模拟](docs/physics.md) |
+| `ballance-runtime/` | 原生 Rust 关卡与游戏流程运行时（覆盖 Level 1–13 玩法、机关、计分、菜单与结算） | [运行时架构](docs/ballance-runtime.md) |
+| `virtools-runtime/` | NMO/CMO 解码器与原版 Virtools 行为图执行器（`virtools` feature 可选启用） | [crate 文档](virtools-runtime/README.md) |
+| `ballance-client/` | Player 与 TAS Studio 共用的 Bevy/egui 桌面渲染、输入、音频与快照交接库 | [客户端文档](ballance-client/README.md) |
+| `ballance-player/` | 独立桌面游戏播放器入口（主菜单、选关、设置与多语言） | [播放器文档](ballance-player/README.md) |
+| `ballance-tas/` | `.tas` 编解码、命令行验证工具、`ballance-tas-gui`（TAS Studio）及搜索/基准示例 | [Studio 与 CLI](ballance-tas/README.md) |
+| `tools/transfer/` | 离线转换器：从原版 NMO/CMO 提取几何、碰撞表面与玩法参数，导出原生关卡包 | [原生关卡包](assets/runtime/README.md) |
+| `assets/` · `fixtures/` · `results/` | 原版游戏资产与原生包、35 份公开 TAS 与 31 份原版参考包、路线搜索成果 | [资源](assets/README.md) · [测试数据](fixtures/README.md) |
 
-### 渲染框架和图形后端
+---
 
-客户端使用 Bevy 管理窗口和 3D 渲染，以 egui 绘制界面并合成游戏视口。两款应用共用这条渲染路径。场景先绘制到离屏纹理，尺寸随视口的物理像素调整，Player 同时保持游戏画面的宽高比。客户端用自定义 WGSL 材质还原原版的顶点光照和纹理混合，天空单独绘制。
+## 文档导航
 
-| 应用 | 图形后端 |
-| --- | --- |
-| Player | macOS 使用 Metal，其他平台使用 Vulkan。 |
-| TAS Studio | 默认使用 Vulkan，可用 `--renderer vulkan` 显式指定，在 macOS 上可用 `--renderer metal`。 |
+- 使用与客户端：[Ballance Player](ballance-player/README.md) · [TAS Studio 与 CLI](ballance-tas/README.md) · [共享桌面客户端](ballance-client/README.md)
+- 架构与开发接入：[Core API 接入指南](docs/core-api.md) · [ballance-runtime 架构](docs/ballance-runtime.md) · [物理模拟](docs/physics.md) · [virtools-runtime](virtools-runtime/README.md)
+- 验证、性能与成果：[与原版的一致性](docs/consistency.md) · [性能基准与检查点内存](docs/benchmark.md) · [HS01 4741 路线报告](results/tas-search/level01/README.md)
+- 资产、语料与逆向归档：[游戏资产](assets/README.md) · [原生关卡包](assets/runtime/README.md) · [公开 TAS 集](fixtures/tas/README.md) · [原版参考包](fixtures/reference/README.md) · [NMO 合成样本](fixtures/assets/README.md) · [Physics_RT 汇编分析](docs/physics-rt-analysis.md)
 
-Bevy 通过 wgpu 使用选定的图形后端。日常在 macOS 上可直接使用 Metal，需要走 Vulkan 时可通过 Vulkan Loader 和 MoltenVK 运行。图形后端选项和关卡运行时选项可独立使用。 [MoltenVK](https://github.com/KhronosGroup/MoltenVK) · [Vulkan Loader 配置](https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderDriverInterface.md)
-
-在 macOS 上使用 Homebrew 配置 Vulkan。 [Vulkan Loader 软件包](https://formulae.brew.sh/formula/vulkan-loader) · [MoltenVK 安装路径](https://github.com/Homebrew/homebrew-core/blob/HEAD/Formula/m/molten-vk.rb)
-
-```bash
-brew install vulkan-loader molten-vk
-DYLD_LIBRARY_PATH="$(brew --prefix vulkan-loader)/lib" \
-VK_DRIVER_FILES="$(brew --prefix molten-vk)/etc/vulkan/icd.d/MoltenVK_icd.json" \
-cargo run -p ballance-tas --release --features gui --bin ballance-tas-gui -- --renderer vulkan
-```
-
-## 文档
-
-- [Core API 设计目标](docs/core-api.md)
-- [物理模拟](docs/physics.md)
-- [Physics_RT 汇编分析](docs/physics-rt-analysis.md)
-- [性能基准与组件耗时](docs/benchmark.md)
-- [与原版的一致性](docs/consistency.md)
-- [公开 TAS 输入集与来源](fixtures/tas/README.md)
-- [真实状态参考采集要求](fixtures/reference/README.md)
-- [模型、关卡资源与解码验证](fixtures/assets/README.md)
+---
 
 ## Acknowledgements
 

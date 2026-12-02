@@ -113,7 +113,7 @@ flowchart TD
 | ContactPoint | `0x78`，调用点 `0x10020071` | `0x90` |
 | TmpContactInfo | `0xe0`，调用点 `0x1001f872` | `0x160` |
 
-例如，`0x1000b364` 明确把 FrictionSystem 指针写到 ContactPoint `+0x70`。归档里也能读到 `+0x80`，但它已在 ContactPoint 的分配之外。对临时接触块，还必须确认采集时 unit 事务有效。事务结束后，留在 `+0x40` 的指针只能作为线索。 [结构映射与分配证据](../ballance-tas/tests/fixtures/physics-rt-map.json)
+例如，`0x1000b364` 明确把 FrictionSystem 指针写到 ContactPoint `+0x70`。归档里也能读到 `+0x80`，但它已在 ContactPoint 的分配之外。对临时接触块，还必须确认采集时 unit 事务有效。事务结束后，留在 `+0x40` 的指针只能作为线索。结构映射与分配证据存放在本地目录 `local/research/physics-rt/physics-rt-map.json`。
 
 ## 活动 unit 与控制器
 

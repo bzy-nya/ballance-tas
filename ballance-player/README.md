@@ -4,7 +4,7 @@ Ballance Player 是独立的桌面播放器。它管理游戏循环、菜单、�
 
 ## 启动
 
-在工作区根目录运行以下命令。默认构建执行原版 Virtools 行为图。
+在工作区根目录运行以下命令。默认构建使用纯 Rust `ballance-runtime` 与预编译关卡包（不依赖 `virtools-runtime`）。
 
 ```sh
 cargo run -p ballance-player --release --offline
@@ -12,17 +12,17 @@ cargo run -p ballance-player --release --offline
 
 打开菜单后，选择 **开始** 进入选关，默认用方向键控制球。播放器依次查找可执行文件旁、当前工作目录和工作区中的 `assets`。资源加载失败时，可以在窗口里重新选择资产目录。
 
-## 使用原生关卡规则
-
-启用 `ballance-runtime` feature 后，播放器使用编译后的规则与场景包。
-
-```sh
-cargo run -p ballance-player --release --offline --no-default-features --features ballance-runtime
-```
-
 开场、主菜单和选关界面由独立的 `assets/player/Menu.scene.json.gz` 加载。压缩 JSON 保存原版布局和显示数据，菜单清单将原版对象绑定到桌面状态机。菜单纹理、音效和数据库仍从资产目录加载。 [菜单清单](../assets/player/menu.json)
 
 菜单可以在没有关卡包时启动。确认选关后，播放器在后台加载 `runtime/Level_XX.pack` 和同目录的 `shared.pack`。仓库附带全部 13 关，它们共用这一份资源。 [原生关卡资产](../assets/runtime/README.md)
+
+## 使用原版 Virtools 行为图
+
+如需直接解释执行原版 NMO/CMO 行为图，可通过 `virtools` feature 切换：
+
+```sh
+cargo run -p ballance-player --release --offline --features virtools
+```
 
 ## 重新生成菜单包
 

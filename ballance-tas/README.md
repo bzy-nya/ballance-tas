@@ -1,8 +1,83 @@
-# TAS Studio 使用指南
+# ballance-tas
 
-TAS Studio 用来回放和编辑 Ballance 的 `.tas` 录制。窗口加载资源后，可以从左侧录制库选择示例，也可以用 `Open TAS...` 打开本地文件。程序按文件内容匹配录制库里的关卡信息。`.tas` 文件本身没有关卡编号，打开自制或修改后的录制时，可在左侧 `ORIGINAL LEVELS` 选择对应关卡。[启动命令与参数](../README.md#原生-gui)
+`ballance-tas` 提供 Ballance `.tas` 录制的编解码、命令行回放与原版世界对照工具（`ballance-tas`），以及基于 `ballance-client` 的桌面回放与逐帧编辑器 TAS Studio（`ballance-tas-gui`）。
 
-## 回放与定位
+## Cargo Features
+
+| Feature | 默认启用 | 说明 |
+| --- | :---: | --- |
+| `virtools` | 否 | 可选编入 `virtools-runtime`，支持运行原版 Virtools 行为图、`inspect-level`、`reference_replay` 与双后端对照测试 |
+| `gui` | 否 | 启用 `ballance-client` 与 `ballance-tas-gui` 桌面客户端（无界面 CLI 默认不引入任何图形库） |
+| `physics-profile` / `runtime-profile` | 否 | 分别启用物理组件或运行时阶段分项计时 |
+| `physics-trace` | 否 | 启用底层物理诊断日志 |
+| `x87-native` | 否 | 转发 `ballance-physics/x87-native` 硬件 x87 PC64 路径 |
+
+默认构建仅使用原生 `ballance-runtime`（依赖树不含 `virtools-runtime`）：
+
+```sh
+# 纯原生无头构建
+cargo build --release --offline -p ballance-tas
+
+# 纯原生 TAS Studio
+cargo run --release --offline --features gui \
+  -p ballance-tas --bin ballance-tas-gui -- --renderer metal
+```
+
+---
+
+## 命令行工具（`ballance-tas`）
+
+```sh
+# 检查 .tas 录制帧数与输入时长
+cargo run --offline -p ballance-tas -- inspect fixtures/tas/SR01_e51759cef1e6.tas
+
+# 检查原版 NMO 关卡资产摘要（需 virtools feature）
+cargo run --offline -p ballance-tas --features virtools -- inspect-level assets Level_01.NMO
+
+# 回放关卡（默认原生 ballance-runtime；启用 --features virtools 时默认 Virtools，可加 --ballance-runtime 切换）
+cargo run --release --offline -p ballance-tas -- \
+  replay-level assets fixtures/tas/SR04_315944aed766.tas --level Level_04
+
+# 与原版参考包逐帧比对全场物理世界（加 --matrices 比对实体矩阵，--keep-going 收集全部首差）
+cargo run --release --offline -p ballance-tas -- \
+  compare-world assets fixtures/reference/HS04_994dbbab450e-env-A.reference.tar.gz --matrices
+
+# 比较两份 JSON 轨迹 / 导入原版文本转储
+cargo run --offline -p ballance-tas -- compare REFERENCE.json ACTUAL.json
+cargo run --offline -p ballance-tas -- import-dump DUMP.txt METADATA.json OUTPUT.json
+```
+
+`replay-level` 额外支持 `--instant-extra-rewards`（即时发放奖励得分）以及 Virtools 兼容选项 `--suppress-sound-instances` / `--rewrite-play-minion`。
+
+常用示例程序（位于 `examples/`）：
+- `rust_replay` / `reference_replay`：完整回放与原版参考包逐帧比对（`reference_replay` 需 `--features virtools`）。
+- `search_replay` / `branch_probe`：面向路线搜索的常驻进程回放器与多线程并行分支评估器。
+- `checkpoint_benchmark` / `world_benchmark` / `physics_benchmark` / `level_benchmark`：性能基准工具（`physics_benchmark`、`level_benchmark` 需 `--features virtools`），用法见 [性能基准](../docs/benchmark.md)。
+
+---
+
+## TAS Studio（`ballance-tas-gui`）
+
+### 启动与命令行参数
+
+```sh
+# 默认使用原生 ballance-runtime 与 Vulkan
+cargo run --release --offline -p ballance-tas --features gui --bin ballance-tas-gui
+
+# macOS 使用 Metal 直接播放录制
+cargo run --release --offline -p ballance-tas --features gui --bin ballance-tas-gui -- \
+  --renderer metal --tas fixtures/tas/SR01_e51759cef1e6.tas --play
+```
+
+可用参数：
+- `--assets DIR`：指定游戏资源目录（默认当前目录下的 `assets`）。
+- `--tas FILE`、`--level 1..13`、`--play`：打开指定 `.tas` 文件、指定关卡（外部文件无法自动匹配时使用）并立即播放。
+- `--ballance-runtime`：切换到原生规则与关卡包（无 `virtools` 构建下默认即为此模式）。
+- `--renderer vulkan|metal`：选择图形后端（`metal` 仅 macOS 可用）。
+- `--screenshot FILE.png [--screenshot-frame N] [--exit-after-screenshot]`：跳至指定帧截屏并在完成后退出。
+- `--profile OUTPUT.jsonl`：记录模拟启动后 90 秒内的逐帧耗时剖析日志，指标口径见 [GUI 与渲染基准](../docs/benchmark.md#gui-与渲染)。
+
+### 回放与定位
 
 | 快捷键 | 操作 |
 | --- | --- |
@@ -11,32 +86,19 @@ TAS Studio 用来回放和编辑 Ballance 的 `.tas` 录制。窗口加载资源
 | `F7` | 执行下一帧输入 |
 | `Home` | 切换到自由相机，关闭跟随并回到关卡起点 |
 
-在底部 `Input` 中输入编号并按回车，或在时间轴上点击、拖动后松开，即可跳到指定位置。编号表示已执行的输入帧数。`0` 是第一帧执行前，`1` 是第一帧执行后。跳帧完成后停在目标位置，重建期间音频静音。
+- 在底部 `Input` 输入编号并回车，或拖动时间轴松开，即可跳转到指定输入帧（`0` 为第一帧执行前，`1` 为第一帧执行后；重建期间音频静音）。
+- `Observation` 面板展示球位置、速度、角速度与当帧事件；右侧虚拟键盘展示当前帧输入；时间轴黄色标记为检查点，紫色区间为游戏内暂停。
+- 勾选 `Use game camera` 切换游戏原视角；自由视角下左键平移、右键旋转、滚轮缩放，可开启 `Follow ball in free view` 跟随玩家球。
 
-`Observation` 显示当前画面对应的球位置、速度、角速度和当帧事件。右侧虚拟键盘显示该帧的输入。时间轴上的黄色标记表示已回放到的检查点，紫色区间表示录制中游戏内的暂停。
+### 逐帧编辑与保存
 
-使用 `Use game camera` 可以查看关卡原有视角。在场景里按住鼠标左键拖动可平移，按住右键拖动可绕视点旋转，滚轮可缩放。自由视角可通过 `Follow ball in free view` 跟随球。
+1. 点击 `New TAS`（创建含 1 帧 60 Hz 空白输入的新录制）或载入已有文件后点击 `Edit TAS` 进入编辑模式。
+2. 暂停并定位到目标输入帧（编辑器选中刚执行的那一帧；位于 `Input 0` 时选中第 1 帧）。
+3. 点击虚拟键盘或按下对应实体键切换按键状态，在 `Frame duration` 修改帧时长（ms），点击 `Apply` 生效或 `Reset` 撤销未应用更改。
+4. 使用 `Insert blank after`、`Duplicate`、`Delete` 增删帧；修改已执行的历史输入后，Studio 会从头重放至当前游标并更新 `Observation`。
+5. 通过 `Save` / `Save as…` 写出标准 `.tas` 文件。
 
-## 编辑与保存
+### 架构与自定义回放后端
 
-1. 点击 `New TAS` 新建录制并进入编辑模式。新录制包含一帧 60 Hz 的空白输入。载入已有文件后，点击 `Edit TAS` 进入同一模式。
-2. 暂停并定位到要改的输入。编辑器选中刚执行的那一帧，在 `Input 0` 则选中第一帧。编辑时仍可查看 `Observation`。
-3. 点击虚拟键盘或按下对应实体键来切换该帧的按键状态。在 `Frame duration` 中可修改帧时长，单位为毫秒。点击 `Apply` 应用修改，或用 `Reset` 撤销尚未应用的修改。
-4. 使用 `Insert blank after`、`Duplicate` 和 `Delete` 插入空白帧、复制或删除当前帧。已执行的输入发生变化时，Studio 会从头按修改后的输入回放到当前定位，并更新 `Observation`。
-
-`Save` 将录制写入当前文件，新录制首次保存时会询问路径。用 `Save as…` 可以另存为标准 `.tas` 文件。
-
-## 回放如何更新界面
-
-回放工作线程负责推进 Core 的脚本和物理。到达录制起点后，每一步使用文件中保存的帧时长和按键状态。倍速控制每秒推进多少录制时间，模拟仍按录制逐帧执行。重播或向后跳帧会从关卡启动阶段重建模拟，并复用本次打开录制以来已采集的启动帧时长。
-
-GUI 读取最近完成的场景快照，并按顺序接收检查点、暂停和继续等事件。物理某一步耗时较长时，界面和自由相机可以继续用上一份快照更新，时间轴仍会记录两次显示更新之间收到的事件。
-
-## 截图
-
-- 在 TAS Studio 启动时加上 `--screenshot FILE.png --exit-after-screenshot`，可保存截图后退出。再加 `--tas FILE --screenshot-frame 900`，可先跳到指定输入帧。
-- 使用 `--tas FILE --play --profile replay.jsonl` 检查回放掉帧。它会记录模拟启动后 90 秒内的逐帧耗时，包括模拟、场景同步、音频和渲染。 [GUI 性能基准](docs/benchmark.md#gui-与渲染)
-
-## 回放接口
-
-要让 `replay::Session` 驱动其他整帧模拟实现，可以实现 `ballance_tas::replay::Backend` 的 `identity`、`reset` 和 `step`。每次 `step` 接收帧号和输入，并可按 `Capture` 请求的采样阶段和粒度返回观测。 [接口定义](src/replay.rs)
+- 回放工作线程在后台按录制逐帧推进 `ballance_core::Simulation`，GUI 线程读取最新完成的场景快照并按序消费事件；重播或向后跳帧会复用已采集的启动帧时长以保证一致性。
+- 若需让 `replay::Session` 驱动自定义模拟后端，可实现 [replay::Backend](src/replay.rs) 的 `identity`、`reset` 与 `step`。
