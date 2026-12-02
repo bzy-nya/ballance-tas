@@ -2347,7 +2347,14 @@ impl PhysicsWorld {
                     for row in &rows {
                         let pair = (row.a, row.b);
                         if added.insert(pair) {
-                            let first = previous[row].friction.as_ref().unwrap().body_id();
+                            let first = previous
+                                .get(row)
+                                .or_else(|| new.iter().copied().find(|c| c.key == *row))
+                                .expect("transferred friction row must exist in previous or new contacts")
+                                .friction
+                                .as_ref()
+                                .unwrap()
+                                .body_id();
                             self.friction_energy
                                 .insert(pair, friction::PairEnergy::new(first));
                             self.friction_pairs.retain(|existing| *existing != pair);

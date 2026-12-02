@@ -70,6 +70,9 @@ impl Movement {
     pub(super) fn reset_reference_times(&mut self, time: f64) {
         self.time = [time; 2];
     }
+    pub(super) fn rebase_clock(&mut self, old_time: f64) {
+        self.time = self.time.map(|t| (t - old_time).min(0.));
+    }
     fn moved(&self, index: usize, position: V, orientation: [f64; 4], radius: f32) -> bool {
         let d = std::array::from_fn::<_, 3, _>(|i| {
             load(position[i]) - load(f64::from(self.position[index][i]))

@@ -199,6 +199,18 @@ impl PolyQueueMap {
         }
     }
 
+    pub(super) fn rebase_clock(&mut self, old_time: f64) {
+        for queue in self.entries.values_mut() {
+            queue.stamp = None;
+            queue.revival = queue.revival.map(|t| (t - old_time).min(0.));
+            queue.events.clear();
+            match &mut queue.lifecycle {
+                LedgeLifecycle::Surface(lc) => lc.rebase_clock(old_time),
+                LedgeLifecycle::Terminal(lc) => lc.rebase_clock(old_time),
+            }
+        }
+    }
+
     pub(super) fn restore_from(&mut self, src: &Self) {
         self.entries.restore_from(&src.entries);
         if !std::sync::Arc::ptr_eq(&self.by_bodies, &src.by_bodies) {
@@ -416,6 +428,17 @@ impl SphereCompound {
         }
     }
 
+    pub(super) fn rebase_clock(&mut self, old_time: f64) {
+        self.stamp = None;
+        self.parent.rebase_clock(old_time);
+        for (_, child) in &mut self.children {
+            child.lifecycle.rebase_clock(old_time);
+            if let Some((_, _, base)) = &mut child.last {
+                *base = (*base - old_time).min(0.);
+            }
+        }
+    }
+
     pub fn is_current(&self, ctx: QueryContext<'_>, sphere: &Body, body: &Body) -> bool {
         let stamp = stamp(ctx, sphere, body);
         self.stamp.as_ref() == Some(&stamp) && self.children.iter().all(|(_, child)| !child.recheck)
@@ -602,6 +625,10 @@ pub(super) struct ConvexCompound {
 }
 
 impl ConvexCompound {
+    pub(super) fn rebase_clock(&mut self, old_time: f64) {
+        self.watcher.rebase_clock(old_time);
+    }
+
     pub fn is_current(&self, ctx: QueryContext<'_>, a: &Body, b: &Body) -> bool {
         let (owner, other) = if ctx.broadphase.pair_owner(a.id, b.id) == Some(b.id) {
             (b, a)

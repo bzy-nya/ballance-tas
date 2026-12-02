@@ -177,6 +177,18 @@ impl Broadphase {
             self.hull_events.store(true, Ordering::Relaxed);
         }
     }
+    pub fn rebase_clock(&mut self, old_time: f64) {
+        for proxy in self.proxies.values_mut() {
+            proxy.clock.rebase_clock(old_time);
+            proxy.stamp = None;
+        }
+        if self.pairs.values().any(|p| p.revived_at.is_some()) {
+            for pair in Arc::make_mut(&mut self.pairs).values_mut() {
+                pair.revived_at = pair.revived_at.map(|t| (t - old_time).min(0.));
+            }
+        }
+    }
+
     pub fn remove(&mut self, id: u32) {
         self.pending_enable.remove(&id);
         if self.spheres.contains(&id) {

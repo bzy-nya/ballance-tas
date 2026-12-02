@@ -43,6 +43,8 @@ pub struct PhysicsCheckpoint {
     world: PhysicsWorld,
     /// Per-body CoW snapshots aligned with the world's sorted body table.
     bodies: Vec<Arc<BodySnapshot>>,
+    /// Lock-free copy of cached exact sphere-convex face roots (usually empty).
+    convex_face_roots: Vec<((u32, u32), Option<f64>)>,
 }
 
 const _: fn() = || {
@@ -66,6 +68,9 @@ impl PhysicsCheckpoint {
             })
             .collect();
         self.world.bodies.set_entries(entries);
+        let roots = self.world.convex_face_roots.get_mut().unwrap();
+        roots.clear();
+        roots.extend(self.convex_face_roots);
         self.world
     }
 
@@ -80,6 +85,13 @@ impl PhysicsCheckpoint {
             .collect();
         world.bodies.set_entries(entries);
         *world.body_snap_cache.get_mut().unwrap() = self.bodies.clone();
+        if !self.convex_face_roots.is_empty() {
+            world
+                .convex_face_roots
+                .get_mut()
+                .unwrap()
+                .extend(self.convex_face_roots.iter().copied());
+        }
         Ok(world)
     }
 
@@ -88,6 +100,7 @@ impl PhysicsCheckpoint {
         Ok(Self {
             world: self.world.copy_checkpoint_shell()?,
             bodies: self.bodies.clone(),
+            convex_face_roots: self.convex_face_roots.clone(),
         })
     }
 }
@@ -309,7 +322,19 @@ impl PhysicsWorld {
             *cache = bodies.clone();
         }
         drop(cache);
-        Ok(PhysicsCheckpoint { world, bodies })
+        let convex_face_roots = {
+            let roots = self.convex_face_roots.lock().unwrap();
+            if roots.is_empty() {
+                Vec::new()
+            } else {
+                roots.iter().map(|(&k, &v)| (k, v)).collect()
+            }
+        };
+        Ok(PhysicsCheckpoint {
+            world,
+            bodies,
+            convex_face_roots,
+        })
     }
 
     /// Replace the current Rust solver state in place and retain the checkpoint for reuse.
@@ -328,6 +353,7 @@ impl PhysicsWorld {
             self.inertia_cache = src.inertia_cache.clone();
         }
         self.driver_commands.clear();
+        let mut body_layout_changed = false;
         if self.bodies.as_slice().len() == checkpoint.bodies.len()
             && self
                 .bodies
@@ -350,6 +376,7 @@ impl PhysicsWorld {
                 );
             }
         } else {
+            body_layout_changed = true;
             self.bodies.retain(|id, _| src.bodies.contains_key(id));
             for src_snap in &checkpoint.bodies {
                 let id = src_snap.body.id;
@@ -416,9 +443,10 @@ impl PhysicsWorld {
         self.checks = src.checks;
         self.next_body_serial = src.next_body_serial;
         restore_vec(&mut self.pending_revivals, &src.pending_revivals);
-        // `bounds_cache` self-validates each entry against `bounds_pose(body)`.
-        // Keep warm entries for existing bodies and prune only if body membership changed.
-        if self.bounds_cache.len() > self.bodies.as_slice().len() {
+        // `bounds_cache` self-validates each entry against `bounds_pose(body)`
+        // (including `creation_epoch`). Prune removed body IDs whenever body
+        // layout changed or the cache grew past the current body count.
+        if body_layout_changed || self.bounds_cache.len() > self.bodies.as_slice().len() {
             self.bounds_cache
                 .retain(|id, _| self.bodies.contains_key(id));
         }
@@ -429,6 +457,11 @@ impl PhysicsWorld {
         self.fixed_states_valid = src.fixed_states_valid;
         self.fixed_query_stamps_dirty = src.fixed_query_stamps_dirty;
         self.sphere_queries.restore_from(&src.sphere_queries);
+        let dst_roots = self.convex_face_roots.get_mut().unwrap();
+        if !dst_roots.is_empty() || !checkpoint.convex_face_roots.is_empty() {
+            dst_roots.clear();
+            dst_roots.extend(checkpoint.convex_face_roots.iter().copied());
+        }
         self.caches
             .sphere_compounds
             .restore_from(&src.caches.sphere_compounds);
@@ -511,6 +544,7 @@ impl PhysicsWorld {
             fixed_states_valid: self.fixed_states_valid,
             fixed_query_stamps_dirty: self.fixed_query_stamps_dirty,
             sphere_queries: self.sphere_queries.clone(),
+            convex_face_roots: std::sync::Mutex::new(FastMap::default()),
             broadphase: self.broadphase.clone(),
             proximity_serial: self.proximity_serial,
             failed_convex_events: self.failed_convex_events.clone(),

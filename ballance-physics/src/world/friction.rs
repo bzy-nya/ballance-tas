@@ -127,6 +127,9 @@ impl Friction {
     pub fn body_id(&self) -> u32 {
         self.sphere
     }
+    pub(super) fn rebase_clock(&mut self, old_time: f64) {
+        self.last_time = (self.last_time - old_time).min(0.);
+    }
     fn update(&mut self, sphere: &Body, mesh: &Body, time: f64, cache_result: bool) {
         if let Some(poly) = &mut self.poly {
             use super::polyhedron::Feature;

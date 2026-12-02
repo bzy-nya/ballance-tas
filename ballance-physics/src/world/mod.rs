@@ -113,6 +113,7 @@ pub struct PhysicsWorld {
     fixed_states_valid: bool,
     fixed_query_stamps_dirty: bool,
     sphere_queries: CowFastMap<(u32, u32), proximity::Queries>,
+    convex_face_roots: std::sync::Mutex<FastMap<(u32, u32), Option<f64>>>,
     broadphase: broadphase::Broadphase,
     proximity_serial: u64,
     failed_convex_events: Vec<polyhedron::LedgePair>,
@@ -209,6 +210,7 @@ impl PhysicsWorld {
             fixed_states_valid: true,
             fixed_query_stamps_dirty: false,
             sphere_queries: CowFastMap::default(),
+            convex_face_roots: std::sync::Mutex::new(FastMap::default()),
             broadphase: Default::default(),
             proximity_serial: 0,
             failed_convex_events: Vec::new(),
@@ -432,6 +434,7 @@ impl PhysicsWorld {
                 motion,
             },
         );
+        self.bounds_cache.remove(&id);
         if collision_enabled {
             if fixed {
                 // IVP stores the registered fixed bounds with the overlap
@@ -505,6 +508,10 @@ impl PhysicsWorld {
                 self.broadphase.queue_enable(id);
             }
             self.sphere_queries.retain(|(a, b), _| *a != id && *b != id);
+            self.convex_face_roots
+                .get_mut()
+                .unwrap()
+                .retain(|&(a, b), _| a != id && b != id);
             self.caches
                 .sphere_compounds
                 .retain(|(a, b), _| *a != id && *b != id);
@@ -587,6 +594,10 @@ impl PhysicsWorld {
         self.transferred_friction_rows
             .retain(|&(a, b), _| a != id && b != id);
         self.sphere_queries.retain(|(a, b), _| *a != id && *b != id);
+        self.convex_face_roots
+            .get_mut()
+            .unwrap()
+            .retain(|&(a, b), _| a != id && b != id);
         self.caches
             .sphere_compounds
             .retain(|(a, b), _| *a != id && *b != id);
@@ -777,9 +788,14 @@ impl PhysicsWorld {
     }
 
     pub fn wake(&mut self, id: u32) -> Result<()> {
-        let sleeping = self.body(id)?.sleeping;
+        let body = self.body(id)?;
+        let fixed = body.fixed;
+        let sleeping = body.sleeping;
         self.pending_revivals.retain(|&pending| pending != id);
         self.record(WorldCommand::Wake(id));
+        if fixed {
+            return Ok(());
+        }
         if !sleeping {
             // EnsureInSimulation advances the awake target's reference
             // clocks without changing any core's movement classification.
@@ -907,18 +923,51 @@ impl PhysicsWorld {
     /// Explicitly reset the manager clock and smoothed delta, retaining bodies.
     /// Callers choose whether and at which execution phase to request this.
     pub fn reset_simulation_clock(&mut self, delta: DeltaTime) {
+        let old_time = self.clock.time_seconds;
+        let old_last_psi = self.clock.last_psi_seconds;
+        let rebase = old_time != 0.0 || old_last_psi != 0.0;
         self.prepared_horizon = None;
+        self.event_queue.clear();
+        self.caches.convex_walks.clear();
+        self.convex_face_roots.get_mut().unwrap().clear();
         // Cached roots use the previous absolute clock and PSI horizon.
         for query in self.sphere_queries.values_mut() {
-            for tracked in query.tracked.values_mut() {
-                tracked.invalidate_predictions();
+            if rebase {
+                query.rebase_clock(old_time);
+            } else {
+                query.sweep_cache.invalidate();
+                for tracked in query.tracked.values_mut() {
+                    tracked.invalidate_predictions();
+                }
+            }
+        }
+        if rebase {
+            for body in self.bodies.values_mut() {
+                body.motion.rebase_clock(old_time);
+                body.movement.rebase_clock(old_time);
+                body.query_stamp = None;
+            }
+            self.broadphase.rebase_clock(old_time);
+            for contact in self.contacts.values_mut() {
+                contact.first_seen = (contact.first_seen - old_time).min(0.0);
+                contact.last_seen = (contact.last_seen - old_time).min(0.0);
+                if let Some(friction) = &mut contact.friction {
+                    friction.rebase_clock(old_time);
+                }
+            }
+            self.caches.poly_queue.rebase_clock(old_time);
+            for compound in self.caches.sphere_compounds.values_mut() {
+                compound.rebase_clock(old_time);
+            }
+            for compound in self.caches.convex_compounds.values_mut() {
+                compound.rebase_clock(old_time);
             }
         }
         // The manager resets the event queue's base, retaining the queued
         // f32 offset. Replacing it with an unrounded PSI interval moves a PSI
         // just before an exact frame boundary and advances newly created bodies
         // one input frame late.
-        self.next_psi = f64::from((self.next_psi - self.clock.last_psi_seconds) as f32);
+        self.next_psi = f64::from((self.next_psi - old_last_psi) as f32);
         self.next_psi_nominal = self.psi;
         self.clock.time_seconds = 0.0;
         self.clock.last_psi_seconds = 0.0;

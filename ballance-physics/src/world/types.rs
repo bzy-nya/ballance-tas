@@ -700,10 +700,11 @@ pub struct Contact {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ConstraintId(pub(super) u64);
 
-pub(super) type BoundsPose = ([u64; 3], [u64; 4], [u64; 3]);
+pub(super) type BoundsPose = (u64, [u64; 3], [u64; 4], [u64; 3]);
 
 pub(super) fn bounds_pose(body: &Body) -> BoundsPose {
     (
+        body.creation_epoch,
         body.position.map(f64::to_bits),
         body.orientation.map(f64::to_bits),
         body.center_offset.map(f64::to_bits),
@@ -760,6 +761,11 @@ impl ContactMap {
     pub(super) fn get_mut(&mut self, key: &ContactKey) -> Option<&mut Contact> {
         let idx = self.entries.binary_search_by_key(key, |(k, _)| *k).ok()?;
         Some(&mut self.entries[idx].1)
+    }
+
+    #[inline]
+    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut Contact> {
+        self.entries.iter_mut().map(|(_, v)| v)
     }
 
     #[inline]

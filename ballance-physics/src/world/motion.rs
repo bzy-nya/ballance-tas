@@ -130,6 +130,13 @@ pub(super) struct Motion {
     published_sample_time: Option<u64>,
 }
 impl Motion {
+    pub(super) fn rebase_clock(&mut self, old_time: f64) {
+        self.time = (self.time - old_time).min(0.);
+        *self.object_cache.value.get_mut().unwrap() = None;
+        *self.sampled_pose.0.get_mut().unwrap() = None;
+        self.published_sample_time = None;
+    }
+
     pub(super) fn rebind_pose_clock(&mut self, clock: &Arc<AtomicU64>) {
         self.object_cache.clock = Arc::clone(clock);
     }

@@ -818,3 +818,222 @@ fn shifted_mass_centers_invalidate_cached_bounds() {
     assert_eq!(cached.min.map(f64::to_bits), current.min.map(f64::to_bits));
     assert_eq!(cached.max.map(f64::to_bits), current.max.map(f64::to_bits));
 }
+
+#[test]
+fn transfer_friction_rows_handles_same_step_new_contact_merged_between_movables() {
+    let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+    // Fixed floor 1, movable sphere 3 resting on floor 1, movable sphere 2 touching both floor 1 and sphere 3.
+    let mut floor = ball();
+    floor.id = 1;
+    floor.shape = Shape::Sphere(5.0);
+    floor.body.position = [0.0, 0.0, 0.0];
+    floor.fixed = true;
+    world.insert(floor).unwrap();
+    let mut s2 = ball();
+    s2.id = 2;
+    s2.body.position = [0.0, 5.49, 0.0];
+    s2.frozen = false;
+    world.insert(s2).unwrap();
+    let mut s3 = ball();
+    s3.id = 3;
+    s3.body.position = [0.99, 5.49, 0.0];
+    s3.frozen = false;
+    world.insert(s3).unwrap();
+
+    let make_contact = |a: u32, b: u32, first: u32, second: u32| Contact {
+        key: ContactKey {
+            a,
+            b,
+            feature: 0,
+            region: ContactRegion::Face,
+        },
+        point: [0.0, 5.0, 0.0],
+        normal: [0.0, 1.0, 0.0],
+        penetration: 0.01,
+        normal_impulse: 0.0,
+        friction_impulse: [0.0; 3],
+        first_seen: 0.0,
+        last_seen: 0.0,
+        target_velocity: 0.0,
+        friction: Some(friction::Friction::spheres(
+            &world.bodies[&first],
+            &world.bodies[&second],
+            0.0,
+        )),
+        exact_convex_order: None,
+    };
+
+    // Establish initial contact between floor 1 and sphere 3 only.
+    let c13 = make_contact(1, 3, 3, 1);
+    world.contacts.insert(c13.key, c13.clone());
+    world.friction_order.push(c13.key);
+
+    // Same step introduces BOTH (1, 2) and (2, 3) (first=3, second=2) so (1, 2) is retired
+    // during the merge while not yet present in `previous`.
+    let c12 = make_contact(1, 2, 2, 1);
+    let c23 = make_contact(2, 3, 3, 2);
+    let contacts = [c13, c12, c23];
+    let newly_added = world.transfer_friction_rows(&contacts);
+    assert_eq!(newly_added.len(), 2);
+    assert!(world.friction_energy.contains_key(&(1, 2)));
+}
+
+#[test]
+fn sphere_face_root_is_isolated_across_checkpoint_branches() {
+    let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+    world.insert(cube(1, 2.0)).unwrap();
+    world.insert(ball()).unwrap();
+    let cp = world.checkpoint().unwrap();
+
+    // Branch A populates a cached root without mutating the checkpoint.
+    let branch_a = world.sphere_face_root(2, 1, || Some(1.25));
+    assert_eq!(branch_a, Some(1.25));
+
+    // Restoring the checkpoint must not leak Branch A's cached root into Branch B.
+    world.restore_checkpoint(&cp).unwrap();
+    let branch_b = world.sphere_face_root(2, 1, || Some(2.75));
+    assert_eq!(branch_b, Some(2.75));
+
+    // Cloning a fresh world from the checkpoint must also see an empty cache.
+    let cloned = cp.clone_world().unwrap();
+    assert_eq!(cloned.sphere_face_root(2, 1, || Some(3.5)), Some(3.5));
+}
+
+#[test]
+fn bounds_cache_does_not_serve_stale_aabb_after_body_replacement_and_restore() {
+    let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+    world.insert(cube(1, 2.0)).unwrap();
+    let mut small = ball();
+    small.id = 2;
+    small.shape = Shape::Sphere(0.5);
+    small.body.position = [0.0, 3.0, 0.0];
+    small.frozen = false;
+    world.insert(small).unwrap();
+    let cp = world.checkpoint().unwrap();
+
+    // Replace body 2 with a much larger sphere at the exact same pose and populate bounds_cache.
+    world.remove(2).unwrap();
+    let mut large = ball();
+    large.id = 2;
+    large.shape = Shape::Sphere(5.0);
+    large.body.position = [0.0, 3.0, 0.0];
+    large.frozen = false;
+    world.insert(large).unwrap();
+    world.wake(2).unwrap();
+    let _ = world.detect_contacts(None, None, &[]);
+    assert!(world.bounds_cache.contains_key(&2));
+
+    // Restoring the checkpoint brings back the r=0.5 sphere; bounds_pose must distinguish its creation_epoch.
+    world.restore_checkpoint(&cp).unwrap();
+    let restored = world.body(2).unwrap();
+    let cached = world.bounds_cache.get(&2);
+    assert!(
+        cached.is_none_or(|(pose, _)| *pose != bounds_pose(restored)),
+        "restored smaller sphere must not hit stale larger-sphere bounds_cache entry"
+    );
+}
+
+#[test]
+fn wake_on_fixed_body_does_not_revive_sleeping_bodies_resting_on_it() {
+    let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+    world.insert(cube(1, 5.0)).unwrap();
+    let mut sleeper = ball();
+    sleeper.id = 2;
+    sleeper.body.position = [0.0, 5.49, 0.0];
+    sleeper.frozen = true;
+    world.insert(sleeper).unwrap();
+
+    // Link sleeping body 2 to fixed body 1 via a contact.
+    world.contacts.insert(
+        ContactKey {
+            a: 1,
+            b: 2,
+            feature: 0,
+            region: ContactRegion::Face,
+        },
+        Contact {
+            key: ContactKey {
+                a: 1,
+                b: 2,
+                feature: 0,
+                region: ContactRegion::Face,
+            },
+            point: [0.0, 5.0, 0.0],
+            normal: [0.0, 1.0, 0.0],
+            penetration: 0.01,
+            normal_impulse: 0.0,
+            friction_impulse: [0.0; 3],
+            first_seen: 0.0,
+            last_seen: 0.0,
+            target_velocity: 0.0,
+            friction: None,
+            exact_convex_order: None,
+        },
+    );
+    assert!(world.body(2).unwrap().sleeping);
+    world.wake(1).unwrap();
+    assert!(
+        world.body(2).unwrap().sleeping,
+        "waking a fixed floor must not wake sleeping bodies resting on it"
+    );
+}
+
+#[test]
+fn reset_simulation_clock_mid_run_rebases_timestamps_and_clears_caches() {
+    let mut world = PhysicsWorld::new(WorldConfig {
+        gravity: [0., -20., 0.],
+        initial_average_delta: DeltaTime::from_hz(264.).unwrap(),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut b = ball();
+    b.id = 1;
+    b.body.position = [0.0, 10.0, 0.0];
+    b.frozen = false;
+    world.insert(b).unwrap();
+
+    let dt = DeltaTime::from_millis(8.0).unwrap();
+    for _ in 0..10 {
+        world.advance(dt).unwrap();
+    }
+    let y_before_reset = world.body(1).unwrap().position[1];
+    let vy_before_reset = world.body(1).unwrap().velocity[1];
+    assert!(world.progress().time_seconds > 0.05);
+    assert!(vy_before_reset < 0.0);
+
+    world.sphere_face_root(1, 99, || Some(0.5));
+    world.reset_simulation_clock(dt);
+    assert!(world.convex_face_roots.lock().unwrap().is_empty());
+
+    // Advancing a small step right after clock reset must continue falling (no negative-dt upward jump).
+    world.advance(DeltaTime::from_millis(2.0).unwrap()).unwrap();
+    let y_after = world.body(1).unwrap().position[1];
+    assert!(
+        y_after <= y_before_reset,
+        "body jumped backwards after clock reset: {y_before_reset} -> {y_after}"
+    );
+}
+
+#[test]
+fn remove_and_re_enable_proxy_in_same_prepare_retires_old_mindist_caches() {
+    let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+    world.insert(cube(1, 2.0)).unwrap();
+    let mut b = ball();
+    b.id = 2;
+    b.body.position = [0.0, 2.6, 0.0];
+    b.frozen = false;
+    world.insert(b).unwrap();
+    world.advance(DeltaTime::from_millis(8.0).unwrap()).unwrap();
+    assert!(world.broadphase.contains(1, 2));
+    assert!(world.sphere_queries.contains_key(&(2, 1)));
+
+    // Simulate collision disable + re-enable before the next prepare pass:
+    // broadphase rebuilds proxy 2 with a fresh clock (`resets.len() == 0`) and
+    // immediately re-adds (1, 2) to `pairs`.
+    world.broadphase.remove(2);
+    world.broadphase.queue_enable(2);
+    world.refresh_proximities(0.0);
+    assert!(world.broadphase.contains(1, 2));
+    // Advancing further must not panic even if the old proxy had accumulated hull resets.
+    world.advance(DeltaTime::from_millis(8.0).unwrap()).unwrap();
+}

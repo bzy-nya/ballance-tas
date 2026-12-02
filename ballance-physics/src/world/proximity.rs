@@ -35,8 +35,23 @@ pub(super) struct Queries {
     convex_handles: Option<[super::poly_query::Handle; 2]>,
     convex_event_base: f64,
     convex_recheck: bool,
-    convex_face_root: std::sync::OnceLock<Option<f64>>,
     pub dirty: Vec<u32>,
+}
+
+impl Queries {
+    pub(super) fn rebase_clock(&mut self, old_time: f64) {
+        self.stamp = None;
+        self.revival = self.revival.map(|t| (t - old_time).min(0.));
+        self.lifecycle.rebase_clock(old_time);
+        self.convex_lifecycle.rebase_clock(old_time);
+        self.convex_event_base = (self.convex_event_base - old_time).min(0.);
+        self.sweep_cache.invalidate();
+        for tracked in self.tracked.values_mut() {
+            tracked.invalidate_predictions();
+            tracked.event_base = (tracked.event_base - old_time).min(0.);
+            tracked.last_collision = tracked.last_collision.map(|t| (t - old_time).min(0.));
+        }
+    }
 }
 
 impl Clone for Queries {
@@ -53,7 +68,6 @@ impl Clone for Queries {
             convex_handles: self.convex_handles,
             convex_event_base: self.convex_event_base,
             convex_recheck: self.convex_recheck,
-            convex_face_root: self.convex_face_root.clone(),
             dirty: self.dirty.clone(),
         }
     }
@@ -326,20 +340,26 @@ impl PhysicsWorld {
         // The timed event keeps its prediction until that mindist is
         // consumed or updated. Only affected cores update their exact
         // mindists after impact (IVP_Real_Object, 0x10009610).
-        *self.sphere_queries[&(sphere, hull)]
-            .convex_face_root
-            .get_or_init(solve)
+        // Stored per-world rather than inside `Arc<Queries>` so immutable
+        // checkpoints are never mutated across branches or threads.
+        let key = (sphere, hull);
+        if let Some(&cached) = self.convex_face_roots.lock().unwrap().get(&key) {
+            return cached;
+        }
+        let solved = solve();
+        *self
+            .convex_face_roots
+            .lock()
+            .unwrap()
+            .entry(key)
+            .or_insert(solved)
     }
 
     pub(super) fn consume_sphere_face_root(&mut self, sphere: u32, hull: u32) {
-        if self
-            .sphere_queries
-            .get(&(sphere, hull))
-            .is_some_and(|query| query.convex_face_root.get().is_some())
-            && let Some(query) = self.sphere_queries.get_mut(&(sphere, hull))
-        {
-            query.convex_face_root.take();
-        }
+        self.convex_face_roots
+            .get_mut()
+            .unwrap()
+            .remove(&(sphere, hull));
     }
 
     pub(super) fn initialize_revived_convex_watchers(&mut self) {
@@ -454,6 +474,10 @@ impl PhysicsWorld {
             for (sphere, mesh) in [(a, b), (b, a)] {
                 self.caches.sphere_compounds.remove(&(sphere, mesh));
                 self.sphere_queries.remove(&(sphere, mesh));
+                self.convex_face_roots
+                    .get_mut()
+                    .unwrap()
+                    .remove(&(sphere, mesh));
                 self.caches.poly_queue.remove_bodies(sphere, mesh);
                 self.caches.poly_features.remove_bodies(sphere, mesh);
             }
@@ -519,7 +543,10 @@ impl PhysicsWorld {
                     continue;
                 }
                 queries.sweep_cache.invalidate();
-                queries.convex_face_root.take();
+                self.convex_face_roots
+                    .get_mut()
+                    .unwrap()
+                    .remove(&(sphere.id, mesh.id));
                 let local_pose = OnceCell::new();
                 let threshold = OnceCell::new();
                 let clocks = self.broadphase.clocks(sphere.id, mesh.id);

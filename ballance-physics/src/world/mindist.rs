@@ -225,6 +225,12 @@ pub(super) struct HullClock {
     resets: Option<Arc<Vec<(f32, f32)>>>,
 }
 impl HullClock {
+    pub(super) fn rebase_clock(&mut self, old_time: f64) {
+        if let Some(time) = &mut self.time {
+            *time = (*time - old_time).min(0.);
+        }
+    }
+
     fn same_bits(&self, other: &Self) -> bool {
         self.time.map(f64::to_bits) == other.time.map(f64::to_bits)
             && self.gradient.to_bits() == other.gradient.to_bits()
@@ -235,7 +241,13 @@ impl HullClock {
             && self.reset == other.reset
             && match (&self.resets, &other.resets) {
                 (None, None) => true,
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.len() == b.len(),
+                (Some(a), Some(b)) => {
+                    Arc::ptr_eq(a, b)
+                        || (a.len() == b.len()
+                            && a.iter().zip(b.iter()).all(|(&(da, ca), &(db, cb))| {
+                                da.to_bits() == db.to_bits() && ca.to_bits() == cb.to_bits()
+                            }))
+                }
                 _ => false,
             }
     }
@@ -567,6 +579,15 @@ fn shares(distance: f32, a: &Body, b: &Body) -> [f64; 2] {
     [first_distance, second_distance].map(f64::from)
 }
 impl<T: Clone> Lifecycle<T> {
+    pub fn rebase_clock(&mut self, old_time: f64) {
+        for clock in &mut self.clocks {
+            clock.rebase_clock(old_time);
+        }
+        self.entries.for_each_mut(|entry| {
+            entry.invalid_at = entry.invalid_at.map(|t| (t - old_time).min(0.));
+        });
+    }
+
     pub fn reviving() -> Self {
         Self {
             reviving: true,
