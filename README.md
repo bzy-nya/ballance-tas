@@ -18,12 +18,11 @@
 
 </div>
 
-> 覆盖原版 Level 1–13 全部关卡，从刚体物理到关卡逻辑全栈 Rust 重写，默认构建零 `virtools-runtime` 依赖。
+> 覆盖原版 Level 1–13 全部关卡，从刚体物理到关卡逻辑全栈 Rust 重写。
 
-| 原版对齐 | 运行时提速 | 物理吞吐 | 检查点与搜索 | 原生渲染 |
+| 原版对齐 | 物理阶段 | 原生运行时 | 检查点与搜索 | 原生渲染 |
 | :---: | :---: | :---: | :---: | :---: |
-| `31 / 31` Env_A | `27×` vs Virtools | `126 万+` 帧/秒 | `6.1 μs` 恢复 / `54.5 KiB` | `1,100+` FPS |
-| 97 万+ 帧逐位一致 | SR01 脚本 1603→59 ms | HS01 物理 15.5 万帧/秒 | 8 线程 `58 万+` 帧/秒 | Windows / macOS / Linux |
+| 31 / 31 Env_A<br><sub>97 万+ 帧逐位一致</sub> | 极致优化 <br><sub>155k 帧/秒</sub> | 27× 提速<br><sub>不再使用 Virtools</sub> | 583k 帧/秒（8 线程）<br><sub>6.1 μs 恢复 · 54.5 KiB</sub> | 1,100+ FPS<br><sub>Win/Linux/MacOS 三端支持</sub> |
 
 ## 核心特性
 
@@ -40,7 +39,7 @@
   面向 RL、MCTS 与 Beam Search 提供零表现开销的无头模式与 `Send + Sync` 写时复制（CoW）内存检查点——HS01 单次保存仅 8.5 μs、就地恢复 6.1 μs、保留型快照低至 54.5 KiB/份，8 线程并行推演达 58 万+ 帧/秒；基于该引擎已探索并验证产出 HS01 4741 路线（较原 4740 纪录提前 95 帧）。
 
 - 高性能现代图形管线原生客户端 · [客户端文档](ballance-client/README.md)<br>
-  基于 Bevy 与 egui 提供独立游戏客户端 `ballance-player` 与 TAS 回放/逐帧编辑器 `ballance-tas-gui`，采用单视图融合渲染通道与自定义 WGSL 着色器还原原版画面与音频。支持 Metal / Vulkan 图形后端，全面覆盖 Windows、Linux、macOS 三大操作系统及 x86-64 / ARM64 双架构，在 Windows 桌面端开启原生 x87 编译后可达 1,100+ FPS，Apple Silicon Metal 离屏绘制吞吐同样超过 1,130 FPS。
+  基于 Bevy 与 egui 提供独立游戏客户端 `ballance-player` 与 TAS 回放/逐帧编辑器 `ballance-tas-gui`，采用单视图融合渲染通道与自定义 WGSL 着色器还原原版画面与音频，并可选开启现代渲染增强：支持 `4:3` / `16:9` / 铺满多比例 Hor+ 宽屏与全屏切换、线性 Mipmap 与 `16x` 各向异性过滤，以及基于 Metal / Vulkan 原生硬件光线追踪（`Ray Query` + 统一静态 BLAS/TLAS）的逐像素光照、实时硬件阴影、金属表面反射与粒子动态发光效果。支持 Metal / Vulkan 图形后端，全面覆盖 Windows、Linux、macOS 三大操作系统及 x86-64 / ARM64 双架构，在 Windows 桌面端开启原生 x87 编译后可达 1,100+ FPS，Apple Silicon Metal 离屏绘制吞吐同样超过 1,130 FPS。
 
 ---
 

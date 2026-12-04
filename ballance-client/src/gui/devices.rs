@@ -24,18 +24,21 @@ pub(super) fn sample<'a, R: ReplaySource>(
 ) -> DeviceInput<'a> {
     let window_focused = window.is_some_and(|w| w.focused);
     let focused = window_focused && !g.keyboard_captured;
-    let position = window.and_then(|window| {
+    let cursor = window.and_then(|window| {
         let p = window.cursor_position()? * (window.scale_factor() / g.ui_scale);
-        g.guest_position(egui::pos2(p.x, p.y))
+        Some(egui::pos2(p.x, p.y))
     });
+    let over_viewport = cursor.is_some_and(|p| g.viewport.contains(p));
+    let position = cursor.and_then(|p| g.guest_position(p));
     let mut state = InputState::default();
     if focused {
         state.keyboard = keyboard::sample(keys);
         if let Some(position) = position {
+            let overlay = g.overlay_viewport();
             state.mouse.absolute_position = Some(position);
             state.mouse.relative_motion = [
-                motion.delta.x * g.guest_size[0] / g.viewport.width(),
-                motion.delta.y * g.guest_size[1] / g.viewport.height(),
+                motion.delta.x * g.guest_size[0] / overlay.width().max(1.),
+                motion.delta.y * g.guest_size[1] / overlay.height().max(1.),
             ];
             state.mouse.wheel = scroll.delta.y;
             for (index, button) in [MouseButton::Left, MouseButton::Right, MouseButton::Middle]
@@ -57,7 +60,7 @@ pub(super) fn sample<'a, R: ReplaySource>(
         state,
         focused,
         window_focused,
-        over_viewport: position.is_some(),
+        over_viewport,
         left_pressed: mouse.just_pressed(MouseButton::Left),
         left_held: mouse.pressed(MouseButton::Left),
     }

@@ -60,6 +60,9 @@ fn material(key: RenderKey, texture: Option<Handle<Image>>) -> fixed::FixedMater
         ..default()
     };
     material.surface.settings.w = 4.;
+    // Tag luminous additive/spark particles (1) vs soft alpha particles (2)
+    // so ray-tracing mode can add bloom glow without affecting smoke/clouds.
+    material.surface.alpha_test.w = if dst == 2 || simple { 1 } else { 2 };
     material
 }
 

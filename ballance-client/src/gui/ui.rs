@@ -52,6 +52,41 @@ struct OverlayLabelKey {
     ppp_bits: u32,
 }
 
+pub(super) fn fit_rect(
+    available: egui::Rect,
+    [width, height]: [f32; 2],
+    ui_scale: f32,
+) -> egui::Rect {
+    let width = width.max(1.);
+    let height = height.max(1.);
+    let scale = (available.width() / width).min(available.height() / height);
+    egui::Rect::from_center_size(
+        available.center(),
+        egui::vec2(width * scale, height * scale),
+    )
+    .round_to_pixels(ui_scale)
+}
+
+fn paint_letterbox_bars(painter: &egui::Painter, outer: egui::Rect, inner: egui::Rect) {
+    let bars = [
+        egui::Rect::from_min_max(outer.min, egui::pos2(outer.max.x, inner.min.y)),
+        egui::Rect::from_min_max(egui::pos2(outer.min.x, inner.max.y), outer.max),
+        egui::Rect::from_min_max(
+            egui::pos2(outer.min.x, inner.min.y),
+            egui::pos2(inner.min.x, inner.max.y),
+        ),
+        egui::Rect::from_min_max(
+            egui::pos2(inner.max.x, inner.min.y),
+            egui::pos2(outer.max.x, inner.max.y),
+        ),
+    ];
+    for bar in bars {
+        if bar.is_positive() {
+            painter.rect_filled(bar, 0., egui::Color32::BLACK);
+        }
+    }
+}
+
 pub(super) fn draw<R: ReplaySource>(
     trace: Option<Res<super::trace::Trace>>,
     mut g: NonSendMut<Gui<R>>,
@@ -109,25 +144,29 @@ pub(super) fn draw<R: ReplaySource>(
     }
     let available = root.available_rect_before_wrap();
     let ui_scale = ctx.pixels_per_point();
-    let viewport = if g.fit_guest_viewport {
-        let [width, height] = g.guest_size;
-        let scale = (available.width() / width).min(available.height() / height);
-        egui::Rect::from_center_size(
-            available.center(),
-            egui::vec2(width * scale, height * scale),
-        )
-        .round_to_pixels(ui_scale)
+    let (viewport, overlay_viewport) = if g.fit_guest_viewport {
+        let viewport = match g.aspect_ratio {
+            AspectRatio::Classic4x3 => fit_rect(available, g.guest_size, ui_scale),
+            AspectRatio::Wide16x9 => fit_rect(available, [16., 9.], ui_scale),
+            AspectRatio::Fill => available.round_to_pixels(ui_scale),
+        };
+        let overlay = fit_rect(viewport, g.guest_size, ui_scale);
+        (viewport, overlay)
     } else {
-        available
+        (available, available)
     };
-    if g.viewport != viewport || g.ui_scale != ui_scale {
+    if g.viewport != viewport || g.overlay_viewport != overlay_viewport || g.ui_scale != ui_scale {
         // The render target and camera consume this layout on the next Update.
         ctx.request_repaint();
     }
-    g.set_viewport(viewport, ui_scale);
-    if g.fit_guest_viewport && g.target.is_some() {
-        root.painter()
-            .rect_filled(available, 0., egui::Color32::BLACK);
+    g.set_viewports(viewport, overlay_viewport, ui_scale);
+    if g.fit_guest_viewport {
+        if g.target.is_some() {
+            root.painter()
+                .rect_filled(available, 0., egui::Color32::BLACK);
+        } else {
+            paint_letterbox_bars(root.painter(), available, viewport);
+        }
     }
     if let Some(id) = g.target_id {
         root.painter().image(
@@ -168,6 +207,7 @@ pub(super) fn draw<R: ReplaySource>(
             paint_overlays(
                 &root,
                 viewport,
+                overlay_viewport,
                 g.guest_size,
                 overlays,
                 &mut contexts,
@@ -182,18 +222,61 @@ pub(super) fn draw<R: ReplaySource>(
     Ok(())
 }
 
+fn overlay_rect_and_clip(
+    bounds: [f32; 4],
+    has_texture: bool,
+    has_text: bool,
+    viewport: egui::Rect,
+    overlay_viewport: egui::Rect,
+    [width, height]: [f32; 2],
+) -> (egui::Rect, egui::Rect) {
+    let scale = egui::vec2(
+        overlay_viewport.width() / width,
+        overlay_viewport.height() / height,
+    );
+    let screen_point = |x, y| overlay_viewport.min + egui::vec2(x * scale.x, y * scale.y);
+    let [x0, y0, x1, y1] = bounds;
+    // Full-width untextured curtains (level enter/restart/exit Blackfade,
+    // intro fade/letterbox bars) must cover the entire 3D display viewport
+    // rather than stopping at the centered 4:3 UI band.
+    if !has_texture && !has_text && x0 <= 1.0 && x1 >= width - 1.0 {
+        let top = if y0 <= 1.0 {
+            viewport.min.y
+        } else {
+            screen_point(0., y0).y
+        };
+        let bottom = if y1 >= height - 1.0 {
+            viewport.max.y
+        } else {
+            screen_point(0., y1).y
+        };
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(viewport.min.x, top),
+            egui::pos2(viewport.max.x, bottom),
+        );
+        (rect, viewport)
+    } else {
+        // Regular 2D guest overlays (menus, HUD, intro clouds Wolke_1/Wolke_2)
+        // are authored for the 4:3 guest canvas; clip them to `overlay_viewport`
+        // so off-screen animation edges never bleed into widescreen side bars.
+        let rect = egui::Rect::from_min_max(screen_point(x0, y0), screen_point(x1, y1));
+        (rect, overlay_viewport)
+    }
+}
+
 fn paint_overlays(
     root: &egui::Ui,
     viewport: egui::Rect,
+    overlay_viewport: egui::Rect,
     [width, height]: [f32; 2],
     overlays: Vec<crate::render::overlay::Overlay>,
     contexts: &mut EguiContexts,
     cache: &mut UiDrawCache,
 ) {
-    let painter = root.painter().with_clip_rect(viewport);
-    let scale = egui::vec2(viewport.width() / width, viewport.height() / height);
+    let viewport_painter = root.painter().with_clip_rect(viewport);
+    let overlay_painter = root.painter().with_clip_rect(overlay_viewport);
+    let scale_y = overlay_viewport.height() / height;
     let color = |[r, g, b, a]: [f32; 4]| egui::Rgba::from_rgba_unmultiplied(r, g, b, a).into();
-    let screen_point = |x, y| viewport.min + egui::vec2(x * scale.x, y * scale.y);
     for overlay in overlays {
         let texture = overlay.image.as_ref().map(|h| {
             let asset_id = h.id();
@@ -202,8 +285,19 @@ fn paint_overlays(
                 .entry(asset_id)
                 .or_insert_with(|| contexts.add_image(bevy_egui::EguiTextureHandle::Weak(asset_id)))
         });
-        let [x0, y0, x1, y1] = overlay.bounds;
-        let rect = egui::Rect::from_min_max(screen_point(x0, y0), screen_point(x1, y1));
+        let (rect, clip) = overlay_rect_and_clip(
+            overlay.bounds,
+            texture.is_some(),
+            overlay.text.is_some(),
+            viewport,
+            overlay_viewport,
+            [width, height],
+        );
+        let painter = if clip == viewport {
+            &viewport_painter
+        } else {
+            &overlay_painter
+        };
         if let Some(texture) = texture {
             let [u0, v0, u1, v1] = overlay.uv;
             let uv = egui::Rect::from_min_max(egui::pos2(u0, v0), egui::pos2(u1, v1));
@@ -212,7 +306,13 @@ fn paint_overlays(
             painter.rect_filled(rect, 0., color(overlay.color));
         }
         if let Some(label) = overlay.text {
-            draw_overlay_label(&painter, rect.intersect(viewport), label, scale.y, cache);
+            draw_overlay_label(
+                &overlay_painter,
+                rect.intersect(overlay_viewport),
+                label,
+                scale_y,
+                cache,
+            );
         }
     }
 }
@@ -360,5 +460,49 @@ mod tests {
                 egui::Event::ModifiersChanged(plain),
             ]
         );
+    }
+
+    #[test]
+    fn widescreen_overlay_clips_overflowing_sprites_but_stretches_full_curtains() {
+        let viewport = egui::Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(1920., 1080.));
+        let overlay_viewport = fit_rect(viewport, [640., 480.], 1.);
+        assert_eq!(overlay_viewport.min.x, 240.);
+        assert_eq!(overlay_viewport.max.x, 1680.);
+
+        // Intro clouds extend past [0, 640] on both sides; their clip rect must stay
+        // confined to the 4:3 overlay viewport so they never bleed into the side bars.
+        let (wolke1_rect, wolke1_clip) = overlay_rect_and_clip(
+            [-32., 181.392, 480., 373.392],
+            true,
+            false,
+            viewport,
+            overlay_viewport,
+            [640., 480.],
+        );
+        assert!(wolke1_rect.min.x < overlay_viewport.min.x);
+        assert_eq!(wolke1_clip, overlay_viewport);
+
+        let (wolke2_rect, wolke2_clip) = overlay_rect_and_clip(
+            [433.216, 196.8, 753.216, 364.8],
+            true,
+            false,
+            viewport,
+            overlay_viewport,
+            [640., 480.],
+        );
+        assert!(wolke2_rect.max.x > overlay_viewport.max.x);
+        assert_eq!(wolke2_clip, overlay_viewport);
+
+        // Full-width untextured curtains (Blackfade) still cover the entire widescreen viewport.
+        let (fade_rect, fade_clip) = overlay_rect_and_clip(
+            [0., 0., 640., 480.],
+            false,
+            false,
+            viewport,
+            overlay_viewport,
+            [640., 480.],
+        );
+        assert_eq!(fade_rect, viewport);
+        assert_eq!(fade_clip, viewport);
     }
 }

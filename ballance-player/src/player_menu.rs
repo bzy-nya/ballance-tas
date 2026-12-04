@@ -80,6 +80,23 @@ impl PlayerApp {
         if game.return_to_menu {
             menu.reopen();
             self.open_menu(g, true);
+        } else if let Some(level) = game.next_level.take() {
+            match menu.select_level(level, &g.options.assets) {
+                PlayerMenuClick::LoadLevel(next) => {
+                    self.level = next;
+                    self.open_level(g);
+                }
+                PlayerMenuClick::MissingLevel(missing) => {
+                    menu.reopen();
+                    self.open_menu(g, true);
+                    self.unavailable_level =
+                        Some((missing, Instant::now() + Duration::from_secs(4)));
+                }
+                PlayerMenuClick::Forward | PlayerMenuClick::Consume => {
+                    menu.reopen();
+                    self.open_menu(g, true);
+                }
+            }
         } else if game.entry == Entry::Menu {
             if let Some(level) = game.level_selection.take() {
                 let action = menu.select_level(level, &g.options.assets);
@@ -97,6 +114,11 @@ impl PlayerApp {
             if game.simulation.hooks().phase() == Some(LevelPhase::Menu) {
                 menu.scene_ready();
             }
+        } else if g.error.is_some() && menu.load_failed() {
+            let error = g.error.clone();
+            menu.reopen();
+            self.open_menu(g, true);
+            g.error = error;
         } else if let Some(error) = &game.error {
             let error = error.to_owned();
             menu.reopen();
@@ -264,8 +286,21 @@ mod tests {
         runtime: GameplayRuntime,
         menu: Option<Box<dyn PlayerMenu>>,
     ) -> (App, Rc<RefCell<PlayerApp>>) {
+        desktop_app_with_preferences(options, runtime, menu, None)
+    }
+
+    fn desktop_app_with_preferences(
+        options: Options,
+        runtime: GameplayRuntime,
+        menu: Option<Box<dyn PlayerMenu>>,
+        preference_path: Option<std::path::PathBuf>,
+    ) -> (App, Rc<RefCell<PlayerApp>>) {
         let mut app = App::new();
-        let frontend = Rc::new(RefCell::new(PlayerApp::new(runtime, menu)));
+        let frontend = Rc::new(RefCell::new(PlayerApp::with_preference_path(
+            runtime,
+            menu,
+            preference_path,
+        )));
         let gui = Gui::empty(options);
         attach_frontend(&mut app, gui, TestFrontend(frontend.clone()));
         app.init_resource::<Time>()
@@ -353,6 +388,85 @@ mod tests {
             GameplayRuntime::Rules,
             Some(Box::new(crate::menu::Menu::new(&Options::default().assets))),
         );
+    }
+
+    #[cfg(feature = "ballance-runtime")]
+    #[test]
+    fn graphics_sync_persists_across_player_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let pref_path = dir.path().join("language");
+        for expected in [true, false] {
+            let (mut app, _) = desktop_app_with_preferences(
+                Options::default(),
+                GameplayRuntime::Rules,
+                Some(Box::new(crate::menu::Menu::new(&Options::default().assets))),
+                Some(pref_path.clone()),
+            );
+            until(&mut app, "main menu options", |g| {
+                pickable(g, b"M_Main_But_3").is_some()
+            });
+            click_window(&mut app, b"M_Main_But_3");
+            click_window(&mut app, b"M_Options_But_1");
+            for _ in 0..75 {
+                update(&mut app);
+            }
+            let target = if expected {
+                b"M_Opt_Gra_SynchYes".as_slice()
+            } else {
+                b"M_Opt_Gra_SynchNo".as_slice()
+            };
+            click_window(&mut app, target);
+            click_window(&mut app, b"M_Opt_Gra_Back");
+            for _ in 0..80 {
+                update(&mut app);
+            }
+            assert_eq!(app.world().non_send::<Gui>().sync_to_screen, expected);
+            assert!(dir.path().join("Database.tdb").is_file());
+            drop(app);
+
+            // Cold restart must start with the saved VSync choice and show it selected in Graphics.
+            let (mut restarted, _) = desktop_app_with_preferences(
+                Options::default(),
+                GameplayRuntime::Rules,
+                Some(Box::new(crate::menu::Menu::new(&Options::default().assets))),
+                Some(pref_path.clone()),
+            );
+            assert_eq!(restarted.world().non_send::<Gui>().sync_to_screen, expected);
+            until(&mut restarted, "restarted main menu options", |g| {
+                pickable(g, b"M_Main_But_3").is_some()
+            });
+            assert_eq!(restarted.world().non_send::<Gui>().sync_to_screen, expected);
+            click_window(&mut restarted, b"M_Main_But_3");
+            click_window(&mut restarted, b"M_Options_But_1");
+            for _ in 0..75 {
+                update(&mut restarted);
+            }
+            let gui = restarted.world().non_send::<Gui>();
+            let shared = gui.player.as_ref().unwrap().presentation_scene().unwrap();
+            let scene = shared.borrow();
+            let material = |button| {
+                let id = scene.find_global(button, 27).unwrap();
+                let value = &scene.object(id).unwrap().properties["material"];
+                scene
+                    .object(value.object_id().unwrap().unwrap())
+                    .unwrap()
+                    .name
+                    .clone()
+            };
+            let [selected, other] = if expected {
+                [
+                    b"M_Opt_Gra_SynchYes".as_slice(),
+                    b"M_Opt_Gra_SynchNo".as_slice(),
+                ]
+            } else {
+                [
+                    b"M_Opt_Gra_SynchNo".as_slice(),
+                    b"M_Opt_Gra_SynchYes".as_slice(),
+                ]
+            };
+            assert_eq!(material(selected), b"M_Button_Up");
+            assert_eq!(material(other), b"M_Button_Inactive");
+        }
     }
 
     fn check_graphics_sync(runtime: GameplayRuntime, menu: Option<Box<dyn PlayerMenu>>) {
@@ -629,5 +743,152 @@ mod tests {
         fs::write(root.join("runtime/shared.pack"), b"different catalog").unwrap();
         let error = ResourcePack::load_native_level(root, 1).err().unwrap();
         assert!(error.0.contains("hash does not match") && error.0.contains("shared.pack"));
+    }
+
+    #[cfg(feature = "ballance-runtime")]
+    #[test]
+    fn rules_desktop_next_level_from_end_menu_loads_level_two() {
+        let (mut app, frontend) = desktop_app(
+            Options::default(),
+            GameplayRuntime::Rules,
+            Some(Box::new(crate::menu::Menu::new(&Options::default().assets))),
+        );
+        until(&mut app, "Rules main menu", |g| {
+            pickable(g, b"M_Main_But_1").is_some()
+        });
+        click_window(&mut app, b"M_Main_But_1");
+        until(&mut app, "Rules level picker", |g| {
+            pickable(g, b"M_Start_But_01").is_some()
+        });
+        click_window(&mut app, b"M_Start_But_01");
+        until(&mut app, "Level 1 playing", |_| {
+            frontend.borrow().game.as_ref().is_some_and(|game| {
+                game.simulation.hooks().phase() == Some(LevelPhase::Playing)
+            })
+        });
+        // Enable god_mode in Level 1's live scene and re-init Gameplay_Init + Gameplay_Events
+        // so pressing Digit3 exercises the full Level_Finish -> Menu_Score -> Highscore -> Menu_End flow.
+        {
+            let mut state = frontend.borrow_mut();
+            let game = state.game.as_mut().unwrap();
+            let scene = game.simulation.runtime_state().scene();
+            let settings = scene.borrow().find_global(b"GameSettings", 52).unwrap();
+            let params = game.simulation.runtime_state().parameters();
+            scene
+                .borrow_mut()
+                .tables
+                .get_mut(&settings)
+                .unwrap()
+                .set_cell(
+                    0,
+                    6,
+                    &ballance_host::assets::parameter::Value::integer(1),
+                    &params,
+                )
+                .unwrap();
+            let init = scene.borrow().find_global(b"Gameplay_Init", 8).unwrap();
+            let events = scene.borrow().find_global(b"Gameplay_Events", 8).unwrap();
+            game.simulation.set_script_active(init, true, true).unwrap();
+            drop(state);
+            for _ in 0..3 {
+                update(&mut app);
+            }
+            let mut state = frontend.borrow_mut();
+            let game = state.game.as_mut().unwrap();
+            game.simulation.set_script_active(events, true, true).unwrap();
+        }
+        for _ in 0..3 {
+            update(&mut app);
+        }
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Digit3);
+        for _ in 0..5 {
+            update(&mut app);
+        }
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .clear();
+        // Wait for OnLevelFinish -> press Space to skip finish wait -> Menu_Score -> Highscore -> Menu_End
+        until(&mut app, "Level 1 finished", |_| {
+            frontend.borrow().game.as_ref().is_some_and(|game| {
+                game.simulation.hooks().phase() == Some(LevelPhase::Finished)
+            })
+        });
+        // Advance through finish wait -> Menu_Score -> Menu_HighscoreEntry -> Menu_Highscore -> Menu_End.
+        let mut reached_end = false;
+        let mut ticks = 0u32;
+        for _ in 0..1600 {
+            let (end_visible, high_entry_ok, high_next) = {
+                let gui = app.world().non_send::<Gui>();
+                if let Some(error) = gui
+                    .error
+                    .as_ref()
+                    .or_else(|| gui.player.as_ref().and_then(|p| p.error.as_ref()))
+                {
+                    panic!("unexpected error during end sequence: {error}");
+                }
+                if pickable(&gui, b"M_End_But_5").is_some() {
+                    reached_end = true;
+                    break;
+                }
+                let end_vis = gui
+                    .player
+                    .as_ref()
+                    .and_then(|p| p.presentation_scene())
+                    .is_some_and(|shared| {
+                        let scene = shared.borrow();
+                        scene
+                            .find_global(b"M_End_But_5", 27)
+                            .and_then(|id| scene.visible_2d(id).ok())
+                            .unwrap_or(false)
+                    });
+                (
+                    end_vis,
+                    pickable(&gui, b"M_HighEntry_But_1").is_some(),
+                    pickable(&gui, b"M_Highscore_But_Back").is_some(),
+                )
+            };
+            if high_entry_ok {
+                click_window(&mut app, b"M_HighEntry_But_1");
+            } else if high_next {
+                click_window(&mut app, b"M_Highscore_But_Back");
+            } else if !end_visible {
+                if ticks % 10 == 0 {
+                    app.world_mut()
+                        .resource_mut::<ButtonInput<KeyCode>>()
+                        .press(KeyCode::Space);
+                } else if ticks % 10 == 2 {
+                    app.world_mut()
+                        .resource_mut::<ButtonInput<KeyCode>>()
+                        .clear();
+                }
+            } else {
+                app.world_mut()
+                    .resource_mut::<ButtonInput<KeyCode>>()
+                    .clear();
+            }
+            update(&mut app);
+            ticks += 1;
+        }
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .clear();
+        assert!(reached_end, "did not reach Menu_End after Level_Finish");
+        click_window(&mut app, b"M_End_But_5");
+        until(&mut app, "Level 2 playing", |_| {
+            let state = frontend.borrow();
+            state.level == 2
+                && state.game.as_ref().is_some_and(|game| {
+                    game.simulation.hooks().phase() == Some(LevelPhase::Playing)
+                        && game
+                            .simulation
+                            .runtime_state()
+                            .scene()
+                            .borrow()
+                            .resources
+                            .contains_key("Level_02")
+                })
+        });
     }
 }

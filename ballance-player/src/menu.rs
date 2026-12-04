@@ -71,7 +71,7 @@ impl PlayerMenu for Menu {
     }
 
     fn select_level(&mut self, level: u8, assets: &Path) -> PlayerMenuClick {
-        if !matches!(self.screen, Screen::Main | Screen::Levels) {
+        if !matches!(self.screen, Screen::Main | Screen::Levels | Screen::Game) {
             return PlayerMenuClick::Consume;
         }
         if !(1..=self.layout.level_count).contains(&level)
@@ -166,6 +166,11 @@ mod tests {
         ));
         menu.level_started();
         assert_eq!(menu.screen, Screen::Game);
+        assert!(matches!(
+            menu.select_level(2, assets.path()),
+            PlayerMenuClick::LoadLevel(2)
+        ));
+        assert_eq!(menu.screen, Screen::Loading);
         menu.reopen();
         assert_eq!(menu.screen, Screen::Opening);
     }

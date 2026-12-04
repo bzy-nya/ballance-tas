@@ -1,6 +1,7 @@
 use crate::{desktop::Action, player_language::Language};
 use ballance_client::{
     gui::{
+        AspectRatio,
         bevy::prelude::{Assets, Image},
         egui,
     },
@@ -20,10 +21,17 @@ use std::path::Path;
 
 pub(super) const FRAME_LIMITS: [u32; 8] = [0, 30, 60, 90, 120, 144, 165, 240];
 const GRAPHICS_BACK: &[u8] = b"M_Opt_Gra_Back";
+const MENU_BACKDROP: &[u8] = b"M_BlackScreen";
 const OPTIONS_TITLE: &[u8] = b"M_Options_Title";
 const OPTIONS_BACK: &[u8] = b"M_Options_But_Back";
 const OPTIONS_BUTTONS: [&[u8]; 3] = [b"M_Options_But_1", b"M_Options_But_2", b"M_Options_But_3"];
 const RESOLUTION_FIELD: &[u8] = b"M_Opt_Gra_ResField";
+const RESOLUTION_ENTITIES: [&[u8]; 4] = [
+    RESOLUTION_FIELD,
+    b"M_Opt_Gra_ResText",
+    b"M_Opt_Gra_ResButLeft",
+    b"M_Opt_Gra_ResButRight",
+];
 const SYNC: [&[u8]; 3] = [
     b"M_Opt_Graph_SynchField",
     b"M_Opt_Gra_SynchYes",
@@ -35,6 +43,8 @@ const CLOUDS: [&[u8]; 3] = [
     b"M_Opt_Gra_CloudsNo",
 ];
 const GRAPHICS_ROWS: [&[&[u8]]; 3] = [&[RESOLUTION_FIELD], &SYNC, &CLOUDS];
+const GRAPHICS_TOTAL_ROWS: usize = 4;
+const COLUMN_GAP_RATIO: f32 = 0.14;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -43,6 +53,10 @@ pub(super) struct Preferences {
     pub show_fps: bool,
     pub show_timer: bool,
     pub frame_limit: u32,
+    pub aspect_ratio: AspectRatio,
+    pub fullscreen: bool,
+    pub anisotropic_filtering: bool,
+    pub per_pixel_raytrace: bool,
 }
 
 impl Preferences {
@@ -108,10 +122,18 @@ struct Terms {
     general: &'static str,
     fps: &'static str,
     timer: &'static str,
+    aspect_ratio: &'static str,
+    fill: &'static str,
+    fullscreen: &'static str,
+    windowed: &'static str,
+    fullscreen_on: &'static str,
     frame_limit: &'static str,
+    anisotropic: &'static str,
+    per_pixel_rt: &'static str,
     back: &'static str,
     yes: &'static str,
     no: &'static str,
+    on: &'static str,
     off: &'static str,
 }
 
@@ -120,60 +142,108 @@ const TERMS: [Terms; 6] = [
         general: "Allgemein",
         fps: "FPS anzeigen",
         timer: "Stoppuhr anzeigen",
+        aspect_ratio: "Bildformat",
+        fill: "Voll",
+        fullscreen: "Vollbild",
+        windowed: "Fenster",
+        fullscreen_on: "Vollbild",
         frame_limit: "FPS-Limit",
+        anisotropic: "Anisotrop",
+        per_pixel_rt: "Pixel-RT",
         back: "Zurück",
         yes: "Ja",
         no: "Nein",
+        on: "Ein",
         off: "Aus",
     },
     Terms {
         general: "General",
         fps: "Show FPS",
         timer: "Show timer",
+        aspect_ratio: "Aspect Ratio",
+        fill: "Fill",
+        fullscreen: "Fullscreen",
+        windowed: "Windowed",
+        fullscreen_on: "Fullscreen",
         frame_limit: "Frame rate limit",
+        anisotropic: "Anisotropic",
+        per_pixel_rt: "Per-Pixel RT",
         back: "Back",
         yes: "Yes",
         no: "No",
+        on: "On",
         off: "Off",
     },
     Terms {
         general: "General",
         fps: "Mostrar FPS",
         timer: "Mostrar cronómetro",
+        aspect_ratio: "Proporción",
+        fill: "Relleno",
+        fullscreen: "Pantalla",
+        windowed: "Ventana",
+        fullscreen_on: "Completa",
         frame_limit: "Límite de FPS",
+        anisotropic: "Anisotrópico",
+        per_pixel_rt: "Luz + RT",
         back: "Atrás",
         yes: "Sí",
         no: "No",
+        on: "Sí",
         off: "No",
     },
     Terms {
         general: "Generale",
         fps: "Mostra FPS",
         timer: "Mostra cronometro",
+        aspect_ratio: "Proporzioni",
+        fill: "Riempi",
+        fullscreen: "Schermo",
+        windowed: "Finestra",
+        fullscreen_on: "Intero",
         frame_limit: "Limite FPS",
+        anisotropic: "Anisotropico",
+        per_pixel_rt: "Luce + RT",
         back: "Indietro",
         yes: "Sì",
         no: "No",
+        on: "Sì",
         off: "No",
     },
     Terms {
         general: "Général",
         fps: "Afficher les FPS",
         timer: "Afficher le chrono",
+        aspect_ratio: "Format",
+        fill: "Plein",
+        fullscreen: "Affichage",
+        windowed: "Fenêtré",
+        fullscreen_on: "Plein écran",
         frame_limit: "Limite d'images/s",
+        anisotropic: "Anisotrope",
+        per_pixel_rt: "Éclairage RT",
         back: "Retour",
         yes: "Oui",
         no: "Non",
+        on: "Oui",
         off: "Non",
     },
     Terms {
         general: "常规",
         fps: "显示帧率",
         timer: "显示计时器",
+        aspect_ratio: "显示比例",
+        fill: "填充",
+        fullscreen: "全屏模式",
+        windowed: "窗口",
+        fullscreen_on: "全屏",
         frame_limit: "帧率上限",
+        anisotropic: "各向异性过滤",
+        per_pixel_rt: "逐像素光照光追",
         back: "返回",
         yes: "是",
         no: "否",
+        on: "开启",
         off: "关闭",
     },
 ];
@@ -185,7 +255,11 @@ pub(super) enum Control {
     Fps(bool),
     Timer(bool),
     Back,
+    AspectRatio,
+    Fullscreen,
     FrameLimit,
+    Anisotropic,
+    PerPixelRaytrace,
 }
 
 impl Control {
@@ -196,7 +270,11 @@ impl Control {
             Self::Fps(show) => Action::ShowFps(show),
             Self::Timer(show) => Action::ShowTimer(show),
             Self::Back => Action::General(false),
+            Self::AspectRatio => Action::NextAspectRatio,
+            Self::Fullscreen => Action::ToggleFullscreen,
             Self::FrameLimit => Action::NextFrameLimit,
+            Self::Anisotropic => Action::ToggleAnisotropic,
+            Self::PerPixelRaytrace => Action::TogglePerPixelRaytrace,
         }
     }
 }
@@ -252,6 +330,7 @@ pub(super) struct Menu {
     entries: Vec<Entry>,
     title: Option<(egui::Rect, &'static str)>,
     hidden: Vec<u32>,
+    blocked: Vec<egui::Rect>,
 }
 
 fn rect(scene: &SceneContext, id: u32) -> Option<egui::Rect> {
@@ -260,15 +339,18 @@ fn rect(scene: &SceneContext, id: u32) -> Option<egui::Rect> {
     (bounds.is_finite() && bounds.is_positive()).then_some(bounds)
 }
 
-fn row_spacing(first: egui::Rect, back: egui::Rect, authored_rows: usize) -> f32 {
-    (back.center().y - first.center().y) / (authored_rows + 1) as f32
+fn row_spacing(first: egui::Rect, back: egui::Rect, total_rows: usize) -> f32 {
+    (back.center().y - first.center().y) / total_rows as f32
 }
 
-fn added_row(first: egui::Rect, back: egui::Rect, authored_rows: usize) -> egui::Rect {
-    first.translate(egui::vec2(
-        0.,
-        row_spacing(first, back, authored_rows) * authored_rows as f32,
-    ))
+fn column_offset(first: egui::Rect) -> f32 {
+    first.width() * (0.5 + COLUMN_GAP_RATIO * 0.5)
+}
+
+fn graphics_slot(first: egui::Rect, back: egui::Rect, row: usize, column: i8) -> egui::Rect {
+    let dx = column as f32 * column_offset(first);
+    let dy = row_spacing(first, back, GRAPHICS_TOTAL_ROWS) * row as f32;
+    first.translate(egui::vec2(dx, dy))
 }
 
 fn option_row_centers(scene: &SceneContext) -> Option<[f32; 4]> {
@@ -309,48 +391,158 @@ pub(super) fn arrange_menu_options(scene: &mut SceneContext) {
             }
         }
     }
-    if options_open || graphics_open {
-        // General borrows Graphics' row and button geometry even while Graphics is hidden.
-        arrange_rows(scene, &GRAPHICS_ROWS, GRAPHICS_BACK);
+    if graphics_open {
+        arrange_graphics_grid(scene);
+        set_graphics_backdrop(scene, true);
+    } else {
+        set_graphics_backdrop(scene, false);
+        if options_open {
+            // General borrows Graphics' centered row and button geometry even while Graphics is hidden.
+            arrange_rows(
+                scene,
+                &GRAPHICS_ROWS,
+                GRAPHICS_BACK,
+                GRAPHICS_ROWS.len() + 1,
+            );
+        }
     }
 }
 
-fn arrange_rows(scene: &mut SceneContext, rows: &[&[&[u8]]], back: &[u8]) {
-    let named_rect = |name| scene.find_global(name, 27).and_then(|id| rect(scene, id));
-    let Some(first) = rows
-        .first()
-        .and_then(|row| row.first())
-        .and_then(|&name| named_rect(name))
+fn set_graphics_backdrop(scene: &mut SceneContext, wide: bool) {
+    let Some(id) = scene.find_global(MENU_BACKDROP, 27) else {
+        return;
+    };
+    let Some((entity_rect, entity_flags)) = scene.entities_2d.get(&id).map(|e| (e.rect, e.flags))
     else {
         return;
     };
-    let Some(back) = named_rect(back) else { return };
-    let spacing = row_spacing(first, back, rows.len());
+    if !wide {
+        if let Ok(object) = scene.object_mut(id)
+            && (object.properties.contains_key("position_2d")
+                || object.properties.contains_key("size_2d"))
+        {
+            object.properties.remove("position_2d");
+            object.properties.remove("size_2d");
+        }
+        return;
+    }
+    let Some(first) = scene
+        .find_global(RESOLUTION_FIELD, 27)
+        .and_then(|id| rect(scene, id))
+    else {
+        return;
+    };
+    let Some(back) = scene
+        .find_global(GRAPHICS_BACK, 27)
+        .and_then(|id| rect(scene, id))
+    else {
+        return;
+    };
+    let left_col = graphics_slot(first, back, 0, -1);
+    let right_col = graphics_slot(first, back, 0, 1);
+    // Preserve the authored side margin (~0.05 of screen width, 1/6 of a button width).
+    let pad = first.width() / 6.0;
+    let target_left = (left_col.left() - pad).max(0.);
+    let target_right = right_col.right() + pad;
+    let Ok(object) = scene.object(id) else {
+        return;
+    };
+    let homogeneous = object
+        .properties
+        .get("homogeneous_coordinates")
+        .and_then(|v| v.boolean().ok())
+        .unwrap_or(entity_flags & 0x200 != 0);
+    let (target_x, target_w) = if homogeneous {
+        let Some([w, _]) = scene.display_size().filter(|&[w, h]| w > 0. && h > 0.) else {
+            return;
+        };
+        let x = (target_left / w).clamp(0., 0.5);
+        let width = ((target_right - target_left) / w).min(1.0 - x);
+        (x, width)
+    } else {
+        (target_left, target_right - target_left)
+    };
+    let y = entity_rect[1];
+    let h = entity_rect[3] - entity_rect[1];
+    if let Ok(object) = scene.object_mut(id) {
+        object
+            .properties
+            .insert("position_2d".into(), Value::floats(VECTOR2, [target_x, y]));
+        object
+            .properties
+            .insert("size_2d".into(), Value::floats(VECTOR2, [target_w, h]));
+    }
+}
+
+fn arrange_graphics_grid(scene: &mut SceneContext) {
+    let named_rect =
+        |scene: &SceneContext, name| scene.find_global(name, 27).and_then(|id| rect(scene, id));
+    let Some(first) = named_rect(scene, RESOLUTION_FIELD) else {
+        return;
+    };
+    let Some(back) = named_rect(scene, GRAPHICS_BACK) else {
+        return;
+    };
+    let spacing = row_spacing(first, back, GRAPHICS_TOTAL_ROWS);
+    if spacing <= first.height() {
+        return;
+    }
+    let sync_target = graphics_slot(first, back, 1, -1).center();
+    let clouds_target = graphics_slot(first, back, 1, 1).center();
+    move_group_to(scene, &SYNC, sync_target);
+    move_group_to(scene, &CLOUDS, clouds_target);
+}
+
+fn arrange_rows(scene: &mut SceneContext, rows: &[&[&[u8]]], back: &[u8], total_rows: usize) {
+    let named_rect =
+        |scene: &SceneContext, name| scene.find_global(name, 27).and_then(|id| rect(scene, id));
+    let Some(first) = rows
+        .first()
+        .and_then(|row| row.first())
+        .and_then(|&name| named_rect(scene, name))
+    else {
+        return;
+    };
+    let Some(back) = named_rect(scene, back) else {
+        return;
+    };
+    let spacing = row_spacing(first, back, total_rows);
     if spacing <= first.height() {
         return;
     }
     for (index, row) in rows.iter().enumerate().skip(1) {
-        let Some(current) = scene.find_global(row[0], 27).and_then(|id| rect(scene, id)) else {
-            continue;
-        };
-        let offset = first.center().y + spacing * index as f32 - current.center().y;
-        if offset.abs() < 0.01 {
-            continue;
-        }
-        let positions: Vec<_> = row
-            .iter()
-            .filter_map(|&name| {
-                let id = scene.find_global(name, 27)?;
-                Some((id, rect(scene, id)?.center().y + offset))
-            })
-            .collect();
-        for (id, y) in positions {
-            move_to_y(scene, id, y);
-        }
+        let target = egui::pos2(first.center().x, first.center().y + spacing * index as f32);
+        move_group_to(scene, row, target);
+    }
+}
+
+fn move_group_to(scene: &mut SceneContext, row: &[&[u8]], target: egui::Pos2) {
+    let Some(current) = scene.find_global(row[0], 27).and_then(|id| rect(scene, id)) else {
+        return;
+    };
+    let offset = target - current.center();
+    if offset.x.abs() < 0.01 && offset.y.abs() < 0.01 {
+        return;
+    }
+    let positions: Vec<_> = row
+        .iter()
+        .filter_map(|&name| {
+            let id = scene.find_global(name, 27)?;
+            Some((id, rect(scene, id)?.center() + offset))
+        })
+        .collect();
+    for (id, center) in positions {
+        move_to(scene, id, center);
     }
 }
 
 fn move_to_y(scene: &mut SceneContext, id: u32, target: f32) {
+    if let Some(bounds) = rect(scene, id) {
+        move_to(scene, id, egui::pos2(bounds.center().x, target));
+    }
+}
+
+fn move_to(scene: &mut SceneContext, id: u32, target: egui::Pos2) {
     let Some(bounds) = rect(scene, id) else {
         return;
     };
@@ -358,8 +550,9 @@ fn move_to_y(scene: &mut SceneContext, id: u32, target: f32) {
         return;
     };
     let Ok(object) = scene.object(id) else { return };
-    let dy = target - bounds.center().y;
-    if dy.abs() < 0.01 {
+    let dx = target.x - bounds.center().x;
+    let dy = target.y - bounds.center().y;
+    if dx.abs() < 0.01 && dy.abs() < 0.01 {
         return;
     }
     let homogeneous = object
@@ -367,18 +560,18 @@ fn move_to_y(scene: &mut SceneContext, id: u32, target: f32) {
         .get("homogeneous_coordinates")
         .and_then(|v| v.boolean().ok())
         .unwrap_or(entity.flags & 0x200 != 0);
-    let scale = if homogeneous {
-        let height = if let Some(parent) = entity.parent {
-            rect(scene, parent).map(|parent| parent.height())
+    let [scale_x, scale_y] = if homogeneous {
+        let size = if let Some(parent) = entity.parent {
+            rect(scene, parent).map(|parent| [parent.width(), parent.height()])
         } else {
-            scene.display_size().map(|[_, height]| height)
+            scene.display_size()
         };
-        let Some(height) = height.filter(|&height| height > 0.) else {
+        let Some([w, h]) = size.filter(|&[w, h]| w > 0. && h > 0.) else {
             return;
         };
-        height
+        [w, h]
     } else {
-        1.
+        [1., 1.]
     };
     let [x, y] = object
         .properties
@@ -390,7 +583,7 @@ fn move_to_y(scene: &mut SceneContext, id: u32, target: f32) {
     if let Ok(object) = scene.object_mut(id) {
         object.properties.insert(
             "position_2d".into(),
-            Value::floats(VECTOR2, [x, y + dy / scale]),
+            Value::floats(VECTOR2, [x + dx / scale_x, y + dy / scale_y]),
         );
     }
 }
@@ -467,7 +660,79 @@ impl Menu {
             && let Some(field) = entity(RESOLUTION_FIELD).filter(|&id| visible(id))
             && let Some(first) = bounds(field)
         {
-            let value = if preferences.frame_limit == 0 {
+            // Hide the legacy resolution field, label, and arrow buttons.
+            for name in RESOLUTION_ENTITIES {
+                if let Some(id) = entity(name) {
+                    menu.hidden.push(id);
+                    if let Some(b) = bounds(id) {
+                        menu.blocked.push(b);
+                    }
+                }
+            }
+            // Spacious symmetric 2-column grid (full native button width) + centered Row 3:
+            //   Row 0: Aspect Ratio       | Fullscreen
+            //   Row 1: Synch (native)     | Clouds (native)
+            //   Row 2: Anisotropic        | Per-Pixel RT
+            //   Row 3:          Frame rate limit
+            let aspect_rect = graphics_slot(first, back, 0, -1);
+            let fullscreen_rect = graphics_slot(first, back, 0, 1);
+            let aspect_value = match preferences.aspect_ratio {
+                AspectRatio::Classic4x3 => "4:3",
+                AspectRatio::Wide16x9 => "16:9",
+                AspectRatio::Fill => terms.fill,
+            };
+            menu.entries.push(Entry {
+                control: Some(Control::AspectRatio),
+                entity: field,
+                bounds: aspect_rect,
+                label: terms.aspect_ratio,
+                appearance: Appearance::Value(aspect_value.into()),
+            });
+            let fullscreen_value = if preferences.fullscreen {
+                terms.fullscreen_on
+            } else {
+                terms.windowed
+            };
+            menu.entries.push(Entry {
+                control: Some(Control::Fullscreen),
+                entity: field,
+                bounds: fullscreen_rect,
+                label: terms.fullscreen,
+                appearance: Appearance::Value(fullscreen_value.into()),
+            });
+
+            let aniso_rect = graphics_slot(first, back, 2, -1);
+            let rt_rect = graphics_slot(first, back, 2, 1);
+            menu.entries.push(Entry {
+                control: Some(Control::Anisotropic),
+                entity: field,
+                bounds: aniso_rect,
+                label: terms.anisotropic,
+                appearance: Appearance::Value(
+                    if preferences.anisotropic_filtering {
+                        "16x"
+                    } else {
+                        terms.off
+                    }
+                    .into(),
+                ),
+            });
+            menu.entries.push(Entry {
+                control: Some(Control::PerPixelRaytrace),
+                entity: field,
+                bounds: rt_rect,
+                label: terms.per_pixel_rt,
+                appearance: Appearance::Value(
+                    if preferences.per_pixel_raytrace {
+                        terms.on
+                    } else {
+                        terms.off
+                    }
+                    .into(),
+                ),
+            });
+
+            let limit_value = if preferences.frame_limit == 0 {
                 terms.off.into()
             } else {
                 format!("{} FPS", preferences.frame_limit)
@@ -475,9 +740,9 @@ impl Menu {
             menu.entries.push(Entry {
                 control: Some(Control::FrameLimit),
                 entity: field,
-                bounds: added_row(first, back, GRAPHICS_ROWS.len()),
+                bounds: graphics_slot(first, back, 3, 0),
                 label: terms.frame_limit,
-                appearance: Appearance::Value(value),
+                appearance: Appearance::Value(limit_value),
             });
         }
         menu
@@ -535,6 +800,10 @@ impl Menu {
     pub(super) fn hit(&self, point: egui::Pos2) -> Option<Control> {
         self.controls()
             .find_map(|(control, bounds)| bounds.contains(point).then_some(control))
+    }
+
+    pub(super) fn blocks_pointer(&self, point: egui::Pos2) -> bool {
+        self.hit(point).is_some() || self.blocked.iter().any(|bounds| bounds.contains(point))
     }
 
     pub(super) fn overlays(
@@ -865,21 +1134,59 @@ mod tests {
         let scene = shared.borrow();
         let graphics = Menu::layout(&scene, Preferences::default(), false);
         let controls: Vec<_> = graphics.controls().collect();
-        assert_eq!(controls.len(), 1);
-        let (control, limit) = controls[0];
-        assert_eq!(control, Control::FrameLimit);
-        assert_field_label_position(&graphics.entries[0]);
-        assert_value_position(&scene, &graphics.entries[0]);
+        assert_eq!(
+            controls.iter().map(|&(c, _)| c).collect::<Vec<_>>(),
+            [
+                Control::AspectRatio,
+                Control::Fullscreen,
+                Control::Anisotropic,
+                Control::PerPixelRaytrace,
+                Control::FrameLimit,
+            ],
+        );
+        for entry in &graphics.entries {
+            assert_field_label_position(entry);
+            assert_value_position(&scene, entry);
+        }
+        let (_, aspect_rect) = controls[0];
+        let (_, fullscreen_rect) = controls[1];
+        let (_, aniso_rect) = controls[2];
+        let (_, rt_rect) = controls[3];
+        let (_, limit) = controls[4];
+        for name in RESOLUTION_ENTITIES {
+            assert!(!graphics.show_entity(scene.find_global(name, 27).unwrap()));
+        }
 
         let [resolution, synch, clouds, back] =
             [RESOLUTION_FIELD, SYNC[0], CLOUDS[0], GRAPHICS_BACK]
                 .map(|name| rect(&scene, scene.find_global(name, 27).unwrap()).unwrap());
-        let rows = [resolution, synch, clouds, limit, back];
-        let spacing = synch.center().y - resolution.center().y;
-        assert!((limit.size() - resolution.size()).length() < 0.01);
-        assert!(rows.windows(2).all(|pair| {
+        assert!(graphics.blocks_pointer(resolution.center()));
+        // Every Graphics button retains full authored width with clear horizontal separation.
+        for bounds in [
+            aspect_rect,
+            fullscreen_rect,
+            synch,
+            clouds,
+            aniso_rect,
+            rt_rect,
+            limit,
+        ] {
+            assert!((bounds.size() - resolution.size()).length() < 0.01);
+        }
+        assert!(aspect_rect.right() + 10. < fullscreen_rect.left());
+        assert!(synch.right() + 10. < clouds.left());
+        assert!(aniso_rect.right() + 10. < rt_rect.left());
+        // The translucent backdrop widens to enclose both Graphics columns with margin.
+        let backdrop = rect(&scene, scene.find_global(MENU_BACKDROP, 27).unwrap()).unwrap();
+        assert!(backdrop.left() + 10. < aspect_rect.left());
+        assert!(backdrop.right() > fullscreen_rect.right() + 10.);
+        // Vertical rows are evenly spaced with generous gaps (4 rows between Row 0 and Back).
+        let spacing = synch.center().y - aspect_rect.center().y;
+        assert!((clouds.center().y - synch.center().y).abs() < 0.01);
+        let left_col = [aspect_rect, synch, aniso_rect, limit, back];
+        assert!(left_col.windows(2).all(|pair| {
             (pair[1].center().y - pair[0].center().y - spacing).abs() < 0.01
-                && pair[0].bottom() < pair[1].top()
+                && pair[0].bottom() + 10. < pair[1].top()
         }));
         for (actual, original) in choice_offsets(&scene)
             .into_iter()
@@ -901,6 +1208,29 @@ mod tests {
     fn timer_uses_the_bml_hours_minutes_seconds_and_truncates_milliseconds() {
         assert_eq!(timer_label(0.), "  00:00:00.000");
         assert_eq!(timer_label(3_661_009.999), "  01:01:01.009");
+    }
+
+    #[test]
+    fn preferences_roundtrip_and_legacy_json_defaults() {
+        let legacy: Preferences =
+            serde_json::from_str(r#"{"show_fps":true,"frame_limit":120}"#).unwrap();
+        assert!(legacy.show_fps);
+        assert_eq!(legacy.frame_limit, 120);
+        assert_eq!(legacy.aspect_ratio, AspectRatio::Classic4x3);
+        assert!(!legacy.fullscreen);
+        assert!(!legacy.anisotropic_filtering);
+        assert!(!legacy.per_pixel_raytrace);
+
+        let custom = Preferences {
+            aspect_ratio: AspectRatio::Wide16x9,
+            fullscreen: true,
+            anisotropic_filtering: true,
+            per_pixel_raytrace: true,
+            ..legacy
+        };
+        let encoded = serde_json::to_string(&custom).unwrap();
+        let decoded: Preferences = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, custom);
     }
 
     #[cfg(feature = "ballance-runtime")]

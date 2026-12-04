@@ -152,6 +152,9 @@ impl SpriteView {
                     .and_then(|id| material_source.texture(id))
                     .is_some_and(|t| t.transparent_color.is_some()),
             );
+            if material.blend.is_some_and(|[_, dst]| dst == 2) {
+                material.surface.alpha_test.w = 1;
+            }
             retained.insert(object.id);
             if self
                 .instances

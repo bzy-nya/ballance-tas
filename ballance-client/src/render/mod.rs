@@ -3,6 +3,7 @@
 pub mod fixed;
 pub(crate) mod game_pass;
 mod movie;
+pub mod rt;
 pub mod scene;
 
 pub mod background;

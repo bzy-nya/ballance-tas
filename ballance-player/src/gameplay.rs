@@ -27,7 +27,9 @@ pub(crate) struct Gameplay {
     pub audio: AudioCapture,
     pub timings: UpdateTimings,
     pub level_selection: Option<u8>,
+    pub next_level: Option<u8>,
     pub return_to_menu: bool,
+    transitioning_level: bool,
     config: SimulationConfig,
     runtime: GameplayRuntime,
     level: u8,
@@ -64,7 +66,9 @@ impl Gameplay {
             audio: Default::default(),
             timings: Default::default(),
             level_selection: None,
+            next_level: None,
             return_to_menu: false,
+            transitioning_level: false,
             config,
             runtime,
             level,
@@ -91,6 +95,10 @@ impl Gameplay {
         Ok(())
     }
 
+    pub fn set_guest_file(&mut self, name: &[u8], bytes: std::sync::Arc<[u8]>) {
+        self.config.system.files.insert(name, bytes);
+    }
+
     pub fn timer_millis(&self) -> Option<f64> {
         self.hud_visible
             .then(|| self.simulation.hooks().timer_state().sr_accumulated_ms)
@@ -105,7 +113,10 @@ impl Gameplay {
     }
 
     pub fn needs_update(&self) -> bool {
-        self.error.is_none() && !self.exit_requested()
+        self.error.is_none()
+            && !self.exit_requested()
+            && !self.return_to_menu
+            && !self.transitioning_level
     }
 
     pub fn update(&mut self, host_delta: Duration, manual: &InputState, budget: Duration) {
@@ -147,6 +158,11 @@ impl Gameplay {
                             self.hud_visible = false;
                             self.return_to_menu |= self.entry == Entry::Level;
                         }
+                        "OnPreNextLevel" if self.entry == Entry::Level => {
+                            self.hud_visible = false;
+                            self.next_level = Some(self.level.saturating_add(1));
+                            self.transitioning_level = true;
+                        }
                         "OnDesktopSelectLevel"
                             if self.entry == Entry::Menu && self.level_selection.is_none() =>
                         {
@@ -180,7 +196,7 @@ impl Gameplay {
             self.pending.mouse.released_buttons = 0;
             self.pending.mouse.relative_motion = [0.; 2];
             self.pending.mouse.wheel = 0.;
-            if self.return_to_menu || self.exit_requested() {
+            if self.return_to_menu || self.transitioning_level || self.exit_requested() {
                 break;
             }
         }

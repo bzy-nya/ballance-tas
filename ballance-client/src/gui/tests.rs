@@ -502,13 +502,8 @@ fn window_switches_presentation_mode_when_screen_sync_changes() {
             .unwrap()
             .desired_maximum_frame_latency
     };
-    let expected_no_vsync_latency = if cfg!(target_os = "macos") {
-        NonZero::new(1)
-    } else {
-        NonZero::new(2)
-    };
     for (sync, expected_mode, expected_latency) in [
-        (false, PresentMode::AutoNoVsync, expected_no_vsync_latency),
+        (false, PresentMode::Mailbox, NonZero::new(2)),
         (true, PresentMode::Fifo, NonZero::new(2)),
     ] {
         app.world_mut()
@@ -526,20 +521,14 @@ fn metal_drawable_tracker_reapplies_after_surface_reconfigure() {
     // Steady state does nothing.
     assert_eq!(tracker.step(PresentMode::Fifo, 1440, 900, 3), None);
     // Disabling VSync triggers Bevy's configure_surface on this frame, so we
-    // defer applying double buffering until the next extract when render is idle.
-    assert_eq!(tracker.step(PresentMode::AutoNoVsync, 1440, 900, 2), None);
-    assert_eq!(
-        tracker.step(PresentMode::AutoNoVsync, 1440, 900, 2),
-        Some(2)
-    );
-    assert_eq!(tracker.step(PresentMode::AutoNoVsync, 1440, 900, 2), None);
+    // defer re-applying drawable count until the next extract when render is idle.
+    assert_eq!(tracker.step(PresentMode::Mailbox, 1440, 900, 2), None);
+    assert_eq!(tracker.step(PresentMode::Mailbox, 1440, 900, 2), Some(2));
+    assert_eq!(tracker.step(PresentMode::Mailbox, 1440, 900, 2), None);
     // Resizing while VSync is off also triggers configure_surface, so re-apply 2.
-    assert_eq!(tracker.step(PresentMode::AutoNoVsync, 1600, 1000, 2), None);
-    assert_eq!(
-        tracker.step(PresentMode::AutoNoVsync, 1600, 1000, 2),
-        Some(2)
-    );
-    assert_eq!(tracker.step(PresentMode::AutoNoVsync, 1600, 1000, 2), None);
+    assert_eq!(tracker.step(PresentMode::Mailbox, 1600, 1000, 2), None);
+    assert_eq!(tracker.step(PresentMode::Mailbox, 1600, 1000, 2), Some(2));
+    assert_eq!(tracker.step(PresentMode::Mailbox, 1600, 1000, 2), None);
     // Re-enabling VSync restores triple buffering on the next extract.
     assert_eq!(tracker.step(PresentMode::Fifo, 1600, 1000, 3), None);
     assert_eq!(tracker.step(PresentMode::Fifo, 1600, 1000, 3), Some(3));
@@ -1322,4 +1311,23 @@ fn incremental_live_presentation_sync_tracks_object_mutations_and_deletions() {
     src.sync_live_presentation_into(&mut dst);
     assert!(dst.object(hud).is_err());
     assert_eq!(dst.object(entity).unwrap().matrix, Some(moved));
+}
+
+#[test]
+fn fit_aspect_viewport_supports_4x3_16x9_and_fill() {
+    let v43 = fit_aspect_viewport(1920, 1080, [640., 480.], AspectRatio::Classic4x3);
+    assert_eq!(v43.physical_size, UVec2::new(1440, 1080));
+    assert_eq!(v43.physical_position, UVec2::new(240, 0));
+
+    let v169 = fit_aspect_viewport(1440, 900, [640., 480.], AspectRatio::Wide16x9);
+    assert_eq!(v169.physical_size, UVec2::new(1440, 810));
+    assert_eq!(v169.physical_position, UVec2::new(0, 45));
+
+    let vfill = fit_aspect_viewport(1440, 900, [640., 480.], AspectRatio::Fill);
+    assert_eq!(vfill.physical_size, UVec2::new(1440, 900));
+    assert_eq!(vfill.physical_position, UVec2::ZERO);
+
+    assert_eq!(AspectRatio::Classic4x3.next(), AspectRatio::Wide16x9);
+    assert_eq!(AspectRatio::Wide16x9.next(), AspectRatio::Fill);
+    assert_eq!(AspectRatio::Fill.next(), AspectRatio::Classic4x3);
 }

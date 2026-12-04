@@ -35,7 +35,7 @@ use bevy::{
         settings::{Backends, WgpuSettings},
         view::screenshot::{Screenshot, save_to_disk},
     },
-    window::{CursorOptions, PresentMode, PrimaryWindow},
+    window::{CursorOptions, MonitorSelection, PresentMode, PrimaryWindow, WindowMode},
     winit::{UpdateMode, WinitSettings},
 };
 pub use bevy::{
@@ -69,6 +69,26 @@ pub struct Options {
 pub enum Renderer {
     Vulkan,
     Metal,
+}
+
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum AspectRatio {
+    #[default]
+    Classic4x3,
+    Wide16x9,
+    Fill,
+}
+
+impl AspectRatio {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Classic4x3 => Self::Wide16x9,
+            Self::Wide16x9 => Self::Fill,
+            Self::Fill => Self::Classic4x3,
+        }
+    }
 }
 impl Default for Options {
     fn default() -> Self {
@@ -145,10 +165,19 @@ fn create_app<R: ReplaySource>(
     let renderer = options.renderer;
     let mut gui = Gui::<R>::empty(options);
     gui.fit_guest_viewport = window.fit_guest_viewport;
-    let initial_present_mode = target_present_mode(gui.sync_to_screen);
-    let initial_frame_latency = Some(target_frame_latency(gui.sync_to_screen));
     let mut app = App::new();
     attach_frontend(&mut app, gui, frontend);
+    let (initial_present_mode, initial_frame_latency, initial_window_mode) = {
+        let gui = app.world().non_send::<Gui<R>>();
+        (
+            target_present_mode(gui.sync_to_screen),
+            Some(target_frame_latency(
+                gui.sync_to_screen,
+                gui.fullscreen || gui.per_pixel_raytrace || gui.anisotropic_filtering,
+            )),
+            target_window_mode(gui.fullscreen),
+        )
+    };
     // Keep Bevy's default renderer configuration. The CPU mesh instance
     // builder misrenders CK meshes on Metal, and the default render executor
     // lets pipelining dispatch surface creation to the main thread.
@@ -161,6 +190,7 @@ fn create_app<R: ReplaySource>(
                     primary_window: Some(Window {
                         title: window.title.into(),
                         resolution: (1440, 900).into(),
+                        mode: initial_window_mode,
                         present_mode: initial_present_mode,
                         desired_maximum_frame_latency: initial_frame_latency,
                         ..default()
@@ -212,6 +242,7 @@ fn create_app<R: ReplaySource>(
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     icon::install(&mut app, window.icon_png);
     ui::install::<R>(&mut app);
+    crate::render::rt::install(&mut app);
     fixed::install(&mut app);
     app.add_plugins(GamePass);
     #[cfg(target_os = "macos")]
@@ -306,7 +337,25 @@ fn fit_viewport(physical_width: u32, physical_height: u32, [gw, gh]: [f32; 2]) -
         ..default()
     }
 }
-fn default_msaa() -> Msaa {
+fn fit_aspect_viewport(
+    physical_width: u32,
+    physical_height: u32,
+    guest_size: [f32; 2],
+    aspect_ratio: AspectRatio,
+) -> Viewport {
+    let pw = physical_width.max(1);
+    let ph = physical_height.max(1);
+    match aspect_ratio {
+        AspectRatio::Classic4x3 => fit_viewport(pw, ph, guest_size),
+        AspectRatio::Wide16x9 => fit_viewport(pw, ph, [16., 9.]),
+        AspectRatio::Fill => Viewport {
+            physical_position: UVec2::ZERO,
+            physical_size: UVec2::new(pw, ph),
+            ..default()
+        },
+    }
+}
+fn parse_msaa_env() -> Option<Msaa> {
     match std::env::var("BALLANCE_MSAA")
         .ok()
         .as_deref()
@@ -314,11 +363,15 @@ fn default_msaa() -> Msaa {
         .map(str::to_ascii_lowercase)
         .as_deref()
     {
-        Some("0" | "1" | "off" | "none" | "false") => Msaa::Off,
-        Some("2" | "2x") => Msaa::Sample2,
-        Some("4" | "4x") => Msaa::Sample4,
-        _ => Msaa::Sample4,
+        Some("0" | "1" | "off" | "none" | "false") => Some(Msaa::Off),
+        Some("2" | "2x") => Some(Msaa::Sample2),
+        Some("4" | "4x") => Some(Msaa::Sample4),
+        _ => None,
     }
+}
+#[cfg(test)]
+fn default_msaa() -> Msaa {
+    parse_msaa_env().unwrap_or(Msaa::Sample4)
 }
 fn setup<R: ReplaySource>(
     mut commands: Commands,
@@ -340,7 +393,14 @@ fn setup<R: ReplaySource>(
             .single()
             .ok()
             .filter(|w| w.physical_width() > 0 && w.physical_height() > 0)
-            .map(|w| fit_viewport(w.physical_width(), w.physical_height(), g.guest_size));
+            .map(|w| {
+                fit_aspect_viewport(
+                    w.physical_width(),
+                    w.physical_height(),
+                    g.guest_size,
+                    g.aspect_ratio,
+                )
+            });
         commands.spawn((
             Camera3d::default(),
             Camera {
@@ -353,7 +413,7 @@ fn setup<R: ReplaySource>(
                 viewport: initial_viewport,
                 ..default()
             },
-            g.msaa,
+            g.effective_msaa(),
             ViewCamera,
             bevy::core_pipeline::tonemapping::Tonemapping::None,
             Transform::from_xyz(60., 80., 110.).looking_at(Vec3::ZERO, Vec3::Y),
@@ -375,7 +435,7 @@ fn setup<R: ReplaySource>(
             clear_color: ClearColorConfig::Custom(Color::BLACK),
             ..default()
         },
-        g.msaa,
+        g.effective_msaa(),
         RenderTarget::Image(target.into()),
         ViewCamera,
         bevy::core_pipeline::tonemapping::Tonemapping::None,
@@ -447,7 +507,12 @@ pub struct Gui<R: ReplaySource = NoReplay> {
     fit_guest_viewport: bool,
     pub frame_limit: u32,
     pub sync_to_screen: bool,
+    pub aspect_ratio: AspectRatio,
+    pub fullscreen: bool,
+    pub anisotropic_filtering: bool,
+    pub per_pixel_raytrace: bool,
     pub msaa: Msaa,
+    msaa_override: bool,
     pub cursor_visible: bool,
     pub exit_requested: bool,
     loader: Option<mpsc::Receiver<Loaded>>,
@@ -468,6 +533,7 @@ pub struct Gui<R: ReplaySource = NoReplay> {
     pub movie_path: Option<PathBuf>,
     pub error: Option<String>,
     viewport: egui::Rect,
+    overlay_viewport: egui::Rect,
     ui_scale: f32,
     target: Option<Handle<Image>>,
     target_id: Option<egui::TextureId>,
@@ -502,12 +568,20 @@ pub enum PlaybackAction {
 
 impl<R: ReplaySource> Gui<R> {
     pub fn empty(options: Options) -> Self {
+        let env_msaa = parse_msaa_env();
         Self {
             options,
             fit_guest_viewport: false,
             frame_limit: 0,
             sync_to_screen: true,
-            msaa: default_msaa(),
+            aspect_ratio: AspectRatio::Classic4x3,
+            fullscreen: false,
+            anisotropic_filtering: false,
+            per_pixel_raytrace: std::env::var("BALLANCE_RT")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on")),
+            msaa: env_msaa.unwrap_or(Msaa::Sample4),
+            msaa_override: env_msaa.is_some(),
             cursor_visible: true,
             exit_requested: false,
             loader: None,
@@ -528,6 +602,7 @@ impl<R: ReplaySource> Gui<R> {
             movie_path: None,
             error: None,
             viewport: egui::Rect::NOTHING,
+            overlay_viewport: egui::Rect::NOTHING,
             ui_scale: 1.,
             target: None,
             target_id: None,
@@ -547,6 +622,15 @@ impl<R: ReplaySource> Gui<R> {
             stale_entities: Vec::new(),
             screenshot_ticks: 0,
             screenshot_done: false,
+        }
+    }
+    fn effective_msaa(&self) -> Msaa {
+        // Under hardware ray tracing, drop default 4x MSAA to 2x MSAA to halve
+        // TBDR tile memory and attachment bandwidth at high DPI/fullscreen.
+        if !self.msaa_override && self.per_pixel_raytrace && self.msaa == Msaa::Sample4 {
+            Msaa::Sample2
+        } else {
+            self.msaa
         }
     }
     /// Run asset preparation on a background thread. Keep the current scene
@@ -610,8 +694,28 @@ impl<R: ReplaySource> Gui<R> {
         self.viewport
     }
 
+    pub fn overlay_viewport(&self) -> egui::Rect {
+        if self.overlay_viewport.is_positive() {
+            self.overlay_viewport
+        } else {
+            self.viewport
+        }
+    }
+
     pub fn set_viewport(&mut self, viewport: egui::Rect, scale: f32) {
         self.viewport = viewport;
+        self.overlay_viewport = viewport;
+        self.ui_scale = scale;
+    }
+
+    pub(crate) fn set_viewports(
+        &mut self,
+        viewport: egui::Rect,
+        overlay_viewport: egui::Rect,
+        scale: f32,
+    ) {
+        self.viewport = viewport;
+        self.overlay_viewport = overlay_viewport;
         self.ui_scale = scale;
     }
 
@@ -710,7 +814,7 @@ impl<R: ReplaySource> Gui<R> {
         self.pitch = 0.72;
     }
     fn guest_position(&self, screen: egui::Pos2) -> Option<[f32; 2]> {
-        let rect = self.viewport;
+        let rect = self.overlay_viewport();
         if !rect.is_positive() || !rect.contains(screen) {
             return None;
         }
@@ -984,11 +1088,14 @@ fn target_present_mode(sync_to_screen: bool) -> PresentMode {
     if sync_to_screen {
         PresentMode::Fifo
     } else {
-        PresentMode::AutoNoVsync
+        // Prefer tear-free triple-buffered Mailbox (Fast Sync) when VSync is off
+        // so backends that support it (Vulkan/DX12) avoid mid-scanout tearing,
+        // falling back to Immediate -> Fifo only when Mailbox is unavailable.
+        PresentMode::Mailbox
     }
 }
 
-fn target_frame_latency(sync_to_screen: bool) -> NonZero<u32> {
+fn target_frame_latency(sync_to_screen: bool, _high_load_present: bool) -> NonZero<u32> {
     if sync_to_screen {
         // Triple buffering keeps VSync steady across occasional frame spikes.
         NonZero::new(2).unwrap()
@@ -998,12 +1105,11 @@ fn target_frame_latency(sync_to_screen: bool) -> NonZero<u32> {
             .as_deref()
             .map(str::trim)
         {
-            Some("3") => NonZero::new(2).unwrap(),
             Some("2") => NonZero::new(1).unwrap(),
-            // On Windows/Linux Vulkan (Immediate/Mailbox), 3 swapchain images
-            // (`latency = 2`) let CPU and GPU overlap cleanly without waiting
-            // on the previous frame; on macOS keep 2 drawables by default.
-            _ if cfg!(target_os = "macos") => NonZero::new(1).unwrap(),
+            // Keep 3 drawables (triple buffering) by default even when VSync is
+            // off: on macOS Metal, dropping CAMetalLayer.maximumDrawableCount to 2
+            // with displaySyncEnabled = NO causes front-buffer contention, severe
+            // tearing, and 25-35ms nextDrawable stalls.
             _ => NonZero::new(2).unwrap(),
         }
     }
@@ -1151,6 +1257,14 @@ unsafe fn apply_drawable_count_recursive(
     }
 }
 
+fn target_window_mode(fullscreen: bool) -> WindowMode {
+    if fullscreen {
+        WindowMode::BorderlessFullscreen(MonitorSelection::Current)
+    } else {
+        WindowMode::Windowed
+    }
+}
+
 fn update_window<R: ReplaySource>(
     g: NonSend<Gui<R>>,
     mut window: Query<(&mut Window, &mut CursorOptions), With<PrimaryWindow>>,
@@ -1163,11 +1277,18 @@ fn update_window<R: ReplaySource>(
         if options.visible != g.cursor_visible {
             options.visible = g.cursor_visible;
         }
+        let mode = target_window_mode(g.fullscreen);
+        if window.mode != mode {
+            window.mode = mode;
+        }
         let present_mode = target_present_mode(g.sync_to_screen);
         if window.present_mode != present_mode {
             window.present_mode = present_mode;
         }
-        let frame_latency = Some(target_frame_latency(g.sync_to_screen));
+        let frame_latency = Some(target_frame_latency(
+            g.sync_to_screen,
+            g.fullscreen || g.per_pixel_raytrace || g.anisotropic_filtering,
+        ));
         if window.desired_maximum_frame_latency != frame_latency {
             window.desired_maximum_frame_latency = frame_latency;
         }
@@ -1176,13 +1297,15 @@ fn update_window<R: ReplaySource>(
 
 fn active_level<R: ReplaySource>(player: &Player<R>) -> Option<u8> {
     let world = player.observation()?.world.as_ref()?;
-    world
-        .level
-        .as_ref()?
-        .name
-        .strip_prefix("Level_")?
-        .parse()
-        .ok()
+    let name = &world.level.as_ref()?.name;
+    let level = name.strip_prefix("Level_")?.parse().ok()?;
+    let shared = player.presentation_scene()?;
+    let scene = shared.borrow();
+    scene
+        .resources
+        .keys()
+        .any(|key| key.eq_ignore_ascii_case(name))
+        .then_some(level)
 }
 
 fn render_scene<R: ReplaySource>(
@@ -1195,6 +1318,8 @@ fn render_scene<R: ReplaySource>(
 ) {
     let _span = trace.as_deref().and_then(|t| t.span("scene"));
     let g = &mut *g;
+    g.view
+        .set_anisotropic_filtering(g.anisotropic_filtering, &mut images);
     for entity in g.stale_entities.drain(..) {
         commands.entity(entity).despawn();
     }
@@ -1326,16 +1451,17 @@ fn camera<R: ReplaySource>(
     else {
         return;
     };
+    let target_msaa = g.effective_msaa();
     if let Some(msaa) = view_msaa.as_deref_mut()
-        && *msaa != g.msaa
+        && *msaa != target_msaa
     {
-        *msaa = g.msaa;
+        *msaa = target_msaa;
     }
     if g.fit_guest_viewport && g.target.is_none() {
         let pw = window.physical_width();
         let ph = window.physical_height();
         if pw > 0 && ph > 0 {
-            let vp = fit_viewport(pw, ph, g.guest_size);
+            let vp = fit_aspect_viewport(pw, ph, g.guest_size, g.aspect_ratio);
             if let Some(cam) = view_cam.as_deref_mut()
                 && !cam.viewport.as_ref().is_some_and(|v| {
                     v.physical_position == vp.physical_position
@@ -1346,19 +1472,18 @@ fn camera<R: ReplaySource>(
             }
             if !g.viewport.is_positive() {
                 let sf = window.scale_factor().max(1e-3);
-                g.set_viewport(
-                    egui::Rect::from_min_size(
-                        egui::pos2(
-                            vp.physical_position.x as f32 / sf,
-                            vp.physical_position.y as f32 / sf,
-                        ),
-                        egui::vec2(
-                            vp.physical_size.x as f32 / sf,
-                            vp.physical_size.y as f32 / sf,
-                        ),
+                let rect = egui::Rect::from_min_size(
+                    egui::pos2(
+                        vp.physical_position.x as f32 / sf,
+                        vp.physical_position.y as f32 / sf,
                     ),
-                    sf,
+                    egui::vec2(
+                        vp.physical_size.x as f32 / sf,
+                        vp.physical_size.y as f32 / sf,
+                    ),
                 );
+                let overlay = ui::fit_rect(rect, g.guest_size, sf);
+                g.set_viewports(rect, overlay, sf);
             }
         }
     }
@@ -1492,7 +1617,15 @@ fn camera<R: ReplaySource>(
     let (view, lens) = if let Some((view, camera)) = authored_view(&g) {
         let lens = camera.map(|camera| {
             let aspect = (rect.width() / rect.height()).max(0.1);
-            let fov = 2. * ((camera.horizontal_fov * 0.5).tan() / aspect).atan();
+            // Keep Hor+ scaling on wider aspect ratios so widescreen expands
+            // the horizontal view instead of cropping vertically.
+            let fov_aspect = if g.fit_guest_viewport {
+                let base = (g.guest_size[0] / g.guest_size[1].max(1.)).max(0.1);
+                aspect.min(base)
+            } else {
+                aspect
+            };
+            let fov = 2. * ((camera.horizontal_fov * 0.5).tan() / fov_aspect).atan();
             let near = camera.near.max(0.01);
             (fov, near, camera.far.max(near + 1.))
         });

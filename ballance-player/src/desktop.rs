@@ -15,7 +15,9 @@ use ballance_core::{
 #[cfg(any(feature = "ballance-runtime", test))]
 use ballance_core::{SimulationConfig, resources::ResourcePack};
 use std::{
-    path::PathBuf,
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -33,6 +35,8 @@ pub(crate) struct PlayerApp {
     pub(super) menu: Option<Box<dyn PlayerMenu>>,
     pub(super) preferences: Preferences,
     preference_path: Option<PathBuf>,
+    saved_database: Option<Arc<[u8]>>,
+    seen_database: Option<Arc<[u8]>>,
     pub(super) general_open: bool,
     settings_pointer: bool,
     pub(super) settings_hover: Option<Control>,
@@ -52,22 +56,36 @@ pub(crate) enum Action {
     General(bool),
     ShowFps(bool),
     ShowTimer(bool),
+    NextAspectRatio,
+    ToggleFullscreen,
     NextFrameLimit,
+    ToggleAnisotropic,
+    TogglePerPixelRaytrace,
     Restart,
 }
 
 impl PlayerApp {
     pub(crate) fn new(runtime: GameplayRuntime, menu: Option<Box<dyn PlayerMenu>>) -> Self {
-        let preference_path = player_language::preference_path();
+        Self::with_preference_path(runtime, menu, player_language::preference_path())
+    }
+
+    pub(crate) fn with_preference_path(
+        runtime: GameplayRuntime,
+        menu: Option<Box<dyn PlayerMenu>>,
+        preference_path: Option<PathBuf>,
+    ) -> Self {
         let preferences = preference_path
             .as_deref()
             .map(Preferences::load)
             .unwrap_or_default();
+        let saved_database = preference_path.as_deref().and_then(load_saved_database);
         Self {
             game: None,
             menu,
             preferences,
             preference_path,
+            saved_database,
+            seen_database: None,
             general_open: false,
             settings_pointer: false,
             settings_hover: None,
@@ -115,6 +133,7 @@ impl PlayerApp {
         };
         if !keep_scene {
             self.game = None;
+            self.seen_database = None;
             self.hovered = None;
             self.was_playing = false;
         }
@@ -123,6 +142,7 @@ impl PlayerApp {
         let level = self.level;
         let runtime = self.runtime;
         let language = self.preferences.language;
+        let saved_database = self.saved_database.clone();
         g.load_assets_with(keep_scene, move || {
             let load = || {
                 #[cfg(feature = "ballance-runtime")]
@@ -152,6 +172,8 @@ impl PlayerApp {
                     }
                 }
                 config.system = guest;
+            } else if let Some(database) = saved_database {
+                config.system.files.insert(b"../Database.tdb", database);
             }
             player_language::prepare_locales(&mut pack)?;
             language.apply_at_startup(&mut config);
@@ -240,9 +262,29 @@ impl PlayerApp {
                 self.preferences.show_timer = show;
                 self.save_preferences()?;
             }
+            Action::NextAspectRatio => {
+                self.preferences.aspect_ratio = self.preferences.aspect_ratio.next();
+                g.aspect_ratio = self.preferences.aspect_ratio;
+                self.save_preferences()?;
+            }
+            Action::ToggleFullscreen => {
+                self.preferences.fullscreen = !self.preferences.fullscreen;
+                g.fullscreen = self.preferences.fullscreen;
+                self.save_preferences()?;
+            }
             Action::NextFrameLimit => {
                 g.frame_limit = self.preferences.next_frame_limit();
                 self.preferences.frame_limit = g.frame_limit;
+                self.save_preferences()?;
+            }
+            Action::ToggleAnisotropic => {
+                self.preferences.anisotropic_filtering = !self.preferences.anisotropic_filtering;
+                g.anisotropic_filtering = self.preferences.anisotropic_filtering;
+                self.save_preferences()?;
+            }
+            Action::TogglePerPixelRaytrace => {
+                self.preferences.per_pixel_raytrace = !self.preferences.per_pixel_raytrace;
+                g.per_pixel_raytrace = self.preferences.per_pixel_raytrace;
                 self.save_preferences()?;
             }
             Action::Restart => {
@@ -253,6 +295,7 @@ impl PlayerApp {
                         menu.reopen();
                     }
                     game.restart()?;
+                    self.seen_database = None;
                     self.hovered = None;
                     self.general_open = false;
                     self.unavailable_level = None;
@@ -283,6 +326,17 @@ impl PlayerApp {
 impl Frontend<NoReplay> for PlayerApp {
     fn start(&mut self, g: &mut Gui) {
         g.frame_limit = self.preferences.frame_limit;
+        g.aspect_ratio = self.preferences.aspect_ratio;
+        g.fullscreen = self.preferences.fullscreen;
+        g.anisotropic_filtering = self.preferences.anisotropic_filtering;
+        g.per_pixel_raytrace = self.preferences.per_pixel_raytrace;
+        if let Some(synced) = self
+            .saved_database
+            .as_deref()
+            .and_then(database_sync_to_screen)
+        {
+            g.sync_to_screen = synced;
+        }
         if let Some(menu) = &mut self.menu {
             menu.reopen();
             self.open_menu(g, false);
@@ -301,6 +355,7 @@ impl Frontend<NoReplay> for PlayerApp {
         )?;
         g.install_assets(assets, self.level);
         self.game = Some(game);
+        self.seen_database = None;
         self.hovered = None;
         self.publish(g, true);
         Ok(())
@@ -318,10 +373,12 @@ impl Frontend<NoReplay> for PlayerApp {
                 self.general_escape = true;
             }
             if let Some(point) = input.state.mouse.absolute_position {
-                self.settings_hover = self.settings_menu().hit(egui::pos2(point[0], point[1]));
+                let settings = self.settings_menu();
+                let pos = egui::pos2(point[0], point[1]);
+                self.settings_hover = settings.hit(pos);
                 if input.left_pressed {
                     if general_open
-                        || self.settings_hover.is_some()
+                        || settings.blocks_pointer(pos)
                         || self.desktop_menu_click(g, point)
                     {
                         self.settings_pointer = true;
@@ -365,13 +422,29 @@ impl Frontend<NoReplay> for PlayerApp {
         }
         self.update_player_menu(g);
         if let Some(game) = &mut self.game {
+            let mut updated_database: Option<(Vec<u8>, Arc<[u8]>)> = None;
             {
                 let scene = game.simulation.runtime_state().scene().borrow();
                 g.exit_requested = scene.exit_requested();
                 // Menu_Opt_Graphics commits the choice through Time Settings
-                // on OK. The host frame limit is a separate desktop control.
-                g.sync_to_screen = scene.timing.frame_rate
-                    == ballance_host::scene::timing::FrameRate::Synchronized;
+                // on OK. Wait until Database.tdb has loaded so startup doesn't
+                // flip the window present mode before saved options apply.
+                if !scene.database.registered.is_empty() {
+                    g.sync_to_screen = scene.timing.frame_rate
+                        == ballance_host::scene::timing::FrameRate::Synchronized;
+                }
+                if let Some(filename) = scene.database.filename.as_deref()
+                    && let Some(bytes) = scene.system.files.get(filename)
+                {
+                    match &self.seen_database {
+                        None => self.seen_database = Some(bytes),
+                        Some(seen) if !Arc::ptr_eq(seen, &bytes) => {
+                            self.seen_database = Some(bytes.clone());
+                            updated_database = Some((filename.to_vec(), bytes));
+                        }
+                        _ => {}
+                    }
+                }
                 let guest_cursor = scene
                     .environment
                     .get("cursor_visible")
@@ -384,11 +457,30 @@ impl Frontend<NoReplay> for PlayerApp {
                     || self.general_open
                     || game.error.is_some();
             }
+            if let Some((filename, bytes)) = updated_database {
+                game.set_guest_file(&filename, bytes.clone());
+                if self.saved_database.as_deref() != Some(bytes.as_ref()) {
+                    self.saved_database = Some(bytes.clone());
+                    if let Some(path) = self.preference_path.as_deref() {
+                        save_database_file(path, &bytes)?;
+                    }
+                }
+            }
+            let settings = if game.error.is_none() {
+                player_settings::Menu::layout(
+                    &game.simulation.runtime_state().scene().borrow(),
+                    self.preferences,
+                    self.general_open,
+                )
+            } else {
+                player_settings::Menu::default()
+            };
             update_hover(
                 &mut self.hovered,
                 game,
                 self.settings_hover,
                 self.general_open,
+                &settings,
             );
         }
         self.was_playing = self.game.as_ref().is_some_and(Gameplay::needs_update);
@@ -429,6 +521,7 @@ fn update_hover(
     game: &mut Gameplay,
     setting: Option<Control>,
     general_open: bool,
+    settings: &player_settings::Menu,
 ) {
     let hovered = if game.needs_update() {
         setting.map(Hover::Setting).or_else(|| {
@@ -436,7 +529,7 @@ fn update_hover(
                 return None;
             }
             let shared = game.simulation.runtime_state().scene();
-            hovered_button(&shared.borrow()).map(Hover::Guest)
+            hovered_button(&shared.borrow(), settings).map(Hover::Guest)
         })
     } else {
         None
@@ -447,8 +540,14 @@ fn update_hover(
     *previous = hovered;
 }
 
-fn hovered_button(scene: &ballance_host::scene::SceneContext) -> Option<u32> {
+fn hovered_button(
+    scene: &ballance_host::scene::SceneContext,
+    settings: &player_settings::Menu,
+) -> Option<u32> {
     let button = scene.pick_2d(scene.mouse_position).ok()??;
+    if !settings.show_entity(button) {
+        return None;
+    }
     let object = scene.object(button).ok()?;
     let material = object.properties.get("material")?.object_id().ok()??;
     let highlighted = scene
@@ -458,6 +557,38 @@ fn hovered_button(scene: &ballance_host::scene::SceneContext) -> Option<u32> {
         .eq_ignore_ascii_case(b"M_Button_Over");
     (highlighted || player_settings::graphics_choice_hover_material(scene, button).is_some())
         .then_some(button)
+}
+
+fn database_sync_to_screen(bytes: &[u8]) -> Option<bool> {
+    let table = ballance_host::scene::database::decode_array(bytes, true, b"DB_Options")
+        .ok()
+        .flatten()?;
+    match table.rows.first()?.get(1)? {
+        ballance_host::assets::table::Cell::Integer(value) => Some(*value != 0),
+        _ => None,
+    }
+}
+
+fn load_saved_database(legacy: &Path) -> Option<Arc<[u8]>> {
+    let bytes = fs::read(legacy.with_file_name("Database.tdb")).ok()?;
+    database_sync_to_screen(&bytes)?;
+    Some(Arc::from(bytes))
+}
+
+fn save_database_file(legacy: &Path, bytes: &[u8]) -> Result<()> {
+    let path = legacy.with_file_name("Database.tdb");
+    let temporary = legacy.with_file_name(format!("Database-{}.tmp", std::process::id()));
+    let write = || -> std::result::Result<(), Box<dyn std::error::Error>> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&temporary, bytes)?;
+        fs::rename(&temporary, &path)?;
+        Ok(())
+    };
+    write().map_err(|error| {
+        ballance_core::Error(format!("Could not save {}: {error}", path.display()))
+    })
 }
 
 pub(crate) fn run(options: Options, runtime: GameplayRuntime, menu: Option<Box<dyn PlayerMenu>>) {
@@ -517,7 +648,13 @@ mod tests {
                 .scene()
                 .borrow_mut()
                 .mouse_position = position;
-            update_hover(&mut hovered, &mut game, None, false);
+            update_hover(
+                &mut hovered,
+                &mut game,
+                None,
+                false,
+                &player_settings::Menu::default(),
+            );
             let voices = game.audio.take_instances();
             assert_eq!(voices.len(), expected);
             assert!(voices.iter().all(|sound| sound.file == b"Menu_click.wav"));

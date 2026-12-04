@@ -82,6 +82,7 @@ impl Plugin for GamePass {
                 unpack_bins,
                 early_gpu_preprocess,
                 main_build_indirect_parameters,
+                super::rt::build_acceleration_structures,
                 draw,
                 bevy_egui::render::prepare_egui_pass
                     .run_if(resource_exists::<bevy_egui::render::systems::EguiRenderData>),

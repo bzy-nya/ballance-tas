@@ -1,7 +1,6 @@
 //! Game menus, HUD, and settings overlays.
 use crate::{
     desktop::{Action, Gui, PlayerApp},
-    gameplay::Entry,
     player_settings::{self, Control},
 };
 use ballance_client::{
@@ -22,35 +21,22 @@ impl PlayerApp {
             root.ctx().request_repaint();
             self.fonts_installed = true;
         }
-        let error = g
+        let Some(error) = g
             .error
             .as_deref()
-            .or_else(|| self.game.as_ref().and_then(|game| game.error.as_deref()));
-        if error.is_none()
-            && (!g.is_loading()
-                || self
-                    .game
-                    .as_ref()
-                    .is_some_and(|game| game.entry == Entry::Menu))
-        {
+            .or_else(|| self.game.as_ref().and_then(|game| game.error.as_deref()))
+        else {
             return;
-        }
+        };
         let mut action = None;
         egui::Panel::top("player-status").show(root, |ui| {
-            if let Some(error) = error {
-                ui.colored_label(egui::Color32::LIGHT_RED, error);
-                if self.game.is_none() {
-                    if ui.button("Locate assets…").clicked() {
-                        action = Some(Action::Assets);
-                    }
-                } else if ui.button("Restart game").clicked() {
-                    action = Some(Action::Restart);
+            ui.colored_label(egui::Color32::LIGHT_RED, error);
+            if self.game.is_none() {
+                if ui.button("Locate assets…").clicked() {
+                    action = Some(Action::Assets);
                 }
-            } else {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Loading assets…");
-                });
+            } else if ui.button("Restart game").clicked() {
+                action = Some(Action::Restart);
             }
         });
         if let Some(action) = action {
@@ -88,10 +74,14 @@ impl PlayerApp {
 
     pub(super) fn draw_controls(&mut self, root: &mut egui::Ui, g: &mut Gui) {
         let viewport = g.viewport();
+        let overlay_viewport = g.overlay_viewport();
         let painter = root.painter().with_clip_rect(viewport);
         let [width, height] = g.guest_size();
-        let scale = egui::vec2(viewport.width() / width, viewport.height() / height);
-        let screen_point = |x, y| viewport.min + egui::vec2(x * scale.x, y * scale.y);
+        let scale = egui::vec2(
+            overlay_viewport.width() / width,
+            overlay_viewport.height() / height,
+        );
+        let screen_point = |x, y| overlay_viewport.min + egui::vec2(x * scale.x, y * scale.y);
         let settings_menu = self.settings_menu();
         let mut actions = Vec::new();
         for (control, bounds) in settings_menu.controls() {
@@ -99,7 +89,7 @@ impl PlayerApp {
                 screen_point(bounds.left(), bounds.top()),
                 screen_point(bounds.right(), bounds.bottom()),
             )
-            .intersect(viewport);
+            .intersect(overlay_viewport);
             if control_clicked(root, control, rect) {
                 actions.push(control.action(self.preferences));
             }
@@ -109,11 +99,11 @@ impl PlayerApp {
                 message,
                 egui::FontId::proportional(17.),
                 egui::Color32::WHITE,
-                viewport.width() * 0.8,
+                overlay_viewport.width() * 0.8,
             );
             let origin = egui::pos2(
-                viewport.center().x - notice.size().x * 0.5,
-                viewport.bottom() - notice.size().y - 14.,
+                overlay_viewport.center().x - notice.size().x * 0.5,
+                overlay_viewport.bottom() - notice.size().y - 14.,
             );
             painter.rect_filled(
                 egui::Rect::from_min_size(origin, notice.size()).expand(6.),

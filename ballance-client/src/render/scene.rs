@@ -5,7 +5,7 @@ use ballance_host::assets::scene::SceneResource;
 use ballance_host::scene::SceneContext;
 use bevy::{
     asset::RenderAssetUsages,
-    image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor},
+    image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor},
     mesh::{Indices, VertexAttributeValues},
     prelude::*,
     render::render_resource::{Extent3d, PrimitiveTopology, TextureDimension, TextureFormat},
@@ -28,6 +28,81 @@ pub fn position(p: [f32; 3]) -> Vec3 {
     Vec3::new(p[0], p[1], -p[2])
 }
 
+fn srgb_to_linear_u8(v: u8) -> f32 {
+    let c = v as f32 / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb_u8(c: f32) -> u8 {
+    let c = c.clamp(0.0, 1.0);
+    let s = if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round() as u8
+}
+
+fn build_mipmaps([width, height]: [u32; 2], mut data: Vec<u8>) -> (u32, Vec<u8>) {
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if width == 0 || height == 0 || (width == 1 && height == 1) || data.len() != expected {
+        return (1, data);
+    }
+    let lut: [f32; 256] = std::array::from_fn(|i| srgb_to_linear_u8(i as u8));
+    let mut levels = 1u32;
+    let mut mw = width as usize;
+    let mut mh = height as usize;
+    let mut prev_start = 0usize;
+    data.reserve(expected / 3 + 16);
+    let mut next = Vec::with_capacity(((mw / 2).max(1) * (mh / 2).max(1)) * 4);
+    while mw > 1 || mh > 1 {
+        let nw = (mw / 2).max(1);
+        let nh = (mh / 2).max(1);
+        next.clear();
+        let prev = &data[prev_start..];
+        for y in 0..nh {
+            let sy0 = y * 2;
+            let sy1 = (sy0 + 1).min(mh - 1);
+            for x in 0..nw {
+                let sx0 = x * 2;
+                let sx1 = (sx0 + 1).min(mw - 1);
+                let idx = [
+                    (sy0 * mw + sx0) * 4,
+                    (sy0 * mw + sx1) * 4,
+                    (sy1 * mw + sx0) * 4,
+                    (sy1 * mw + sx1) * 4,
+                ];
+                let mut r = 0.0f32;
+                let mut g = 0.0f32;
+                let mut b = 0.0f32;
+                let mut a = 0.0f32;
+                for i in idx {
+                    r += lut[prev[i] as usize];
+                    g += lut[prev[i + 1] as usize];
+                    b += lut[prev[i + 2] as usize];
+                    a += prev[i + 3] as f32;
+                }
+                next.push(linear_to_srgb_u8(r * 0.25));
+                next.push(linear_to_srgb_u8(g * 0.25));
+                next.push(linear_to_srgb_u8(b * 0.25));
+                next.push((a * 0.25).round().clamp(0.0, 255.0) as u8);
+            }
+        }
+        prev_start = data.len();
+        data.extend_from_slice(&next);
+        mw = nw;
+        mh = nh;
+        levels += 1;
+    }
+    (levels, data)
+}
+
 fn rgba_image([width, height]: [u32; 2], rgba: Vec<u8>, address: ImageAddressMode) -> Image {
     let mut image = Image::new(
         Extent3d {
@@ -46,6 +121,120 @@ fn rgba_image([width, height]: [u32; 2], rgba: Vec<u8>, address: ImageAddressMod
         ..ImageSamplerDescriptor::linear()
     });
     image
+}
+
+fn rgba_image_mipmapped(
+    [width, height]: [u32; 2],
+    rgba: Vec<u8>,
+    address: ImageAddressMode,
+    anisotropic: bool,
+) -> Image {
+    let mut image = rgba_image([width, height], rgba, address);
+    if let Some(base) = image.data.take() {
+        let (mip_level_count, data) = build_mipmaps([width, height], base);
+        image.texture_descriptor.mip_level_count = mip_level_count;
+        image.data = Some(data);
+    }
+    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: address,
+        address_mode_v: address,
+        mipmap_filter: ImageFilterMode::Linear,
+        anisotropy_clamp: if anisotropic { 16 } else { 1 },
+        ..ImageSamplerDescriptor::linear()
+    });
+    image
+}
+
+fn uses_world_anisotropy(address: ImageAddressMode, premultiplied: bool) -> bool {
+    // Only tiled/mirrored 3D world surfaces benefit from mipmaps & anisotropic
+    // filtering; billboard clouds/particles and skybox faces use ClampToEdge
+    // with heavy overdraw where 16x anisotropy wastes huge GPU bandwidth.
+    !premultiplied
+        && matches!(
+            address,
+            ImageAddressMode::Repeat | ImageAddressMode::MirrorRepeat
+        )
+}
+
+/// Bit 8 of `Surface.alpha_test.z`: modulate metalness per-pixel using texture
+/// chroma so composite wood+steel textures (e.g. `E_Holzbeschlag.bmp` boxes and
+/// `Wood_Metal*.bmp` bridges) stay matte on wood and metallic only on steel strips.
+const METAL_MASK_ACHROMATIC: u32 = 0x100;
+/// Bit 9 of `Surface.alpha_test.z`: render lantern glass (`Laterne_Glas`) as
+/// physical refractive/reflective glowing yellow glass when ray tracing is enabled.
+pub(crate) const MATERIAL_LANTERN_GLASS: u32 = 0x200;
+
+fn material_metalness(
+    material_name: &[u8],
+    texture_name: Option<&[u8]>,
+    material: &ballance_host::assets::appearance::Material,
+) -> u32 {
+    let mat = String::from_utf8_lossy(material_name).to_ascii_lowercase();
+    let tex = texture_name
+        .map(|n| String::from_utf8_lossy(n).to_ascii_lowercase())
+        .unwrap_or_default();
+    let has = |needle: &str| tex.contains(needle) || mat.contains(needle);
+
+    if has("laterne_glas") {
+        // Keep dark painted iron mullions metallic while turning the yellow pane
+        // into refractive, reflective lantern glass in the RT shaders.
+        return 62 | MATERIAL_LANTERN_GLASS;
+    }
+
+    // Keep road/floor surfaces, rough stone/wood/paper balls, and plain wood matte.
+    if has("ball_stone")
+        || has("ball_wood")
+        || has("ball_paper")
+        || has("floor_top_flat")
+        || has("floor_top_borderless")
+        || has("floor_top_profilflat")
+        || has("modul03_floor")
+        || has("modul03_wall")
+        || has("modul11_wood")
+        || has("modul11_13_wood")
+        || has("wood_plain")
+        || has("wood_old")
+        || has("wood_panel")
+        || has("wood_raft")
+        || has("wood_nailed")
+        || has("wood_misc")
+        || has("sandsack")
+        || has("brick")
+        || has("column_")
+    {
+        return 0;
+    }
+    if has("floor_top_profil") || has("floor_top_border") || has("floor_side") || has("checkpoint")
+    {
+        return 12;
+    }
+
+    // Composite wood + riveted grey steel trim (boxes & wooden bridges):
+    // mask per-pixel in shader so only the grey steel border/straps are metallic.
+    if has("holzbeschlag") || has("wood_metal") {
+        return 72 | METAL_MASK_ACHROMATIC;
+    }
+
+    if has("rail_environment")
+        || has("trafo_environment")
+        || has("domeenvironment")
+        || has("ufo_env")
+        || has("misc_ufo")
+        || has("extraball")
+        || has("chrome")
+    {
+        return 92;
+    }
+    if has("metal") || has("rail") || has("trafo") || has("gitter") || has("steel") || has("iron") {
+        return 68;
+    }
+    let spec_max = material.specular[0]
+        .max(material.specular[1])
+        .max(material.specular[2]);
+    if material.power >= 8.0 && spec_max >= 0.25 {
+        return ((spec_max * 45.0).round() as u32).clamp(20, 55);
+    }
+    0
 }
 
 const STATIC_BATCH_MIN_PARTS: usize = 2;
@@ -161,6 +350,8 @@ struct GhostDraw {
 
 #[derive(Component)]
 pub struct GameMesh;
+#[derive(Component)]
+pub struct StaticGameMesh;
 #[derive(Default)]
 pub struct SceneView {
     mesh_cache: HashMap<(String, u32), Vec<(Handle<Mesh>, Handle<FixedMaterial>)>>,
@@ -188,6 +379,7 @@ pub struct SceneView {
     live_materials: HashMap<AssetId<FixedMaterial>, LiveMaterial>,
     live_materials_by_source: HashMap<u32, Vec<AssetId<FixedMaterial>>>,
     ghost: Option<GhostDraw>,
+    anisotropic_filtering: bool,
     frame: u64,
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -286,6 +478,28 @@ impl SceneView {
         }
         for (key, geom) in previous.geometry_cache.drain() {
             self.geometry_cache.entry(key).or_insert(geom);
+        }
+        self.anisotropic_filtering = previous.anisotropic_filtering;
+    }
+
+    pub fn set_anisotropic_filtering(&mut self, enabled: bool, images: &mut Assets<Image>) {
+        if self.anisotropic_filtering == enabled {
+            return;
+        }
+        self.anisotropic_filtering = enabled;
+        let clamp = if enabled { 16 } else { 1 };
+        let repeat = ImageAddressMode::Repeat as u8;
+        let mirror = ImageAddressMode::MirrorRepeat as u8;
+        for (&(_, _, address, premultiplied), handle) in &self.images {
+            if premultiplied || (address != repeat && address != mirror) {
+                continue;
+            }
+            if let Some(mut image) = images.get_mut(handle)
+                && let ImageSampler::Descriptor(desc) = &mut image.sampler
+            {
+                desc.mipmap_filter = ImageFilterMode::Linear;
+                desc.anisotropy_clamp = clamp;
+            }
         }
     }
 
@@ -524,7 +738,12 @@ impl SceneView {
             return Some(h.clone());
         }
         if let Some((size, raw)) = self.predecoded.remove(&key) {
-            let h = images.add(rgba_image(size, raw, address));
+            let image = if uses_world_anisotropy(address, premultiplied) {
+                rgba_image_mipmapped(size, raw, address, self.anisotropic_filtering)
+            } else {
+                rgba_image(size, raw, address)
+            };
+            let h = images.add(image);
             self.images.insert(key, h.clone());
             return Some(h);
         }
@@ -563,7 +782,12 @@ impl SceneView {
             }
         }
         let size = [pixels.width(), pixels.height()];
-        let h = images.add(rgba_image(size, pixels.into_raw(), address));
+        let image = if uses_world_anisotropy(address, premultiplied) {
+            rgba_image_mipmapped(size, pixels.into_raw(), address, self.anisotropic_filtering)
+        } else {
+            rgba_image(size, pixels.into_raw(), address)
+        };
+        let h = images.add(image);
         self.images.insert(key, h.clone());
         Some(h)
     }
@@ -699,14 +923,21 @@ impl SceneView {
                         3 | 4 => ImageAddressMode::ClampToEdge,
                         _ => ImageAddressMode::Repeat,
                     };
+                    let texture_info = m.texture.and_then(|tid| material_source.texture(tid));
+                    let material_name = material_source
+                        .objects
+                        .get(id as usize)
+                        .map(|o| o.name.as_slice())
+                        .unwrap_or_default();
+                    material.surface.alpha_test.z = material_metalness(
+                        material_name,
+                        texture_info.and_then(|t| t.files.first().map(Vec::as_slice)),
+                        m,
+                    );
                     material.texture = m
                         .texture
                         .and_then(|id| self.image(material_source, id, images, address));
-                    material.color_key(
-                        m.texture
-                            .and_then(|id| material_source.texture(id))
-                            .is_some_and(|t| t.transparent_color.is_some()),
-                    );
+                    material.color_key(texture_info.is_some_and(|t| t.transparent_color.is_some()));
                 }
                 let handle = materials.add(material.clone());
                 self.shared_materials.insert(shared_key, handle.clone());
@@ -1647,6 +1878,7 @@ impl SceneView {
             let entity = commands
                 .spawn((
                     GameMesh,
+                    StaticGameMesh,
                     Mesh3d(mesh.clone()),
                     MeshMaterial3d(material.clone()),
                     Transform::IDENTITY,
@@ -1970,5 +2202,129 @@ mod tests {
         assert!((p - Vec3::new(10., 20., -32.)).length() < 1e-5);
         // CK cameras look down +Z; Bevy cameras look down -Z.
         assert!((t.forward().as_vec3() - position([m[2][0], m[2][1], m[2][2]])).length() < 1e-5);
+    }
+
+    #[test]
+    fn mipmap_chain_and_anisotropy_toggle_update_only_3d_samplers() {
+        let (levels_pot, data_pot) = build_mipmaps([8, 8], vec![255u8; 8 * 8 * 4]);
+        assert_eq!(levels_pot, 4);
+        assert_eq!(data_pot.len(), (64 + 16 + 4 + 1) * 4);
+
+        let (levels_npot, data_npot) = build_mipmaps([5, 3], vec![128u8; 5 * 3 * 4]);
+        assert_eq!(levels_npot, 3);
+        assert_eq!(data_npot.len(), (15 + 2 + 1) * 4);
+
+        let mut images = Assets::<Image>::default();
+        let tex_3d = images.add(rgba_image_mipmapped(
+            [4, 4],
+            vec![200u8; 4 * 4 * 4],
+            ImageAddressMode::Repeat,
+            false,
+        ));
+        let tex_ui = images.add(rgba_image(
+            [4, 4],
+            vec![200u8; 4 * 4 * 4],
+            ImageAddressMode::ClampToEdge,
+        ));
+        let tex_particle = images.add(rgba_image(
+            [4, 4],
+            vec![200u8; 4 * 4 * 4],
+            ImageAddressMode::ClampToEdge,
+        ));
+        let mut view = SceneView::default();
+        view.images.insert(
+            (
+                PathBuf::from("floor.bmp"),
+                None,
+                ImageAddressMode::Repeat as u8,
+                false,
+            ),
+            tex_3d.clone(),
+        );
+        view.images.insert(
+            (
+                PathBuf::from("particle_smoke.bmp"),
+                None,
+                ImageAddressMode::ClampToEdge as u8,
+                false,
+            ),
+            tex_particle.clone(),
+        );
+        view.images.insert(
+            (
+                PathBuf::from("font.bmp"),
+                None,
+                ImageAddressMode::ClampToEdge as u8,
+                true,
+            ),
+            tex_ui.clone(),
+        );
+
+        view.set_anisotropic_filtering(true, &mut images);
+        let ImageSampler::Descriptor(desc_3d) = &images.get(&tex_3d).unwrap().sampler else {
+            panic!("expected descriptor sampler");
+        };
+        assert_eq!(desc_3d.anisotropy_clamp, 16);
+        let ImageSampler::Descriptor(desc_particle) = &images.get(&tex_particle).unwrap().sampler
+        else {
+            panic!("expected descriptor sampler");
+        };
+        assert_eq!(desc_particle.anisotropy_clamp, 1);
+        let ImageSampler::Descriptor(desc_ui) = &images.get(&tex_ui).unwrap().sampler else {
+            panic!("expected descriptor sampler");
+        };
+        assert_eq!(desc_ui.anisotropy_clamp, 1);
+
+        view.set_anisotropic_filtering(false, &mut images);
+        let ImageSampler::Descriptor(desc_3d) = &images.get(&tex_3d).unwrap().sampler else {
+            panic!("expected descriptor sampler");
+        };
+        assert_eq!(desc_3d.anisotropy_clamp, 1);
+
+        let neutral = ballance_host::assets::appearance::Material {
+            diffuse: [1.; 4],
+            ambient: [0.; 4],
+            specular: [0.; 4],
+            emissive: [0.; 4],
+            power: 0.,
+            flags: 0,
+            modes: 0,
+            texture: None,
+        };
+        assert!(material_metalness(b"Rail", Some(b"Rail_Environment.bmp"), &neutral) >= 85);
+        assert!(material_metalness(b"Metal", Some(b"Metal_stained.bmp"), &neutral) >= 60);
+        assert_eq!(
+            material_metalness(b"Metal", Some(b"Metal_stained.bmp"), &neutral)
+                & METAL_MASK_ACHROMATIC,
+            0
+        );
+        let box_metal = material_metalness(b"Holzbeschlag", Some(b"E_Holzbeschlag.bmp"), &neutral);
+        assert!((box_metal & 0xFF) >= 65);
+        assert_ne!(box_metal & METAL_MASK_ACHROMATIC, 0);
+        let bridge_metal = material_metalness(b"Wood", Some(b"Wood_Metal.bmp"), &neutral);
+        assert!((bridge_metal & 0xFF) >= 65);
+        assert_ne!(bridge_metal & METAL_MASK_ACHROMATIC, 0);
+        assert_eq!(
+            material_metalness(b"Ball_Stone", Some(b"Ball_Stone.bmp"), &neutral),
+            0
+        );
+        assert!(material_metalness(b"Road", Some(b"Floor_Top_Profil.bmp"), &neutral) <= 15);
+        assert_eq!(
+            material_metalness(b"Road", Some(b"Floor_Top_Flat.bmp"), &neutral),
+            0
+        );
+        assert_eq!(
+            material_metalness(b"Wood", Some(b"Wood_Plain.bmp"), &neutral),
+            0
+        );
+        let lantern_glass =
+            material_metalness(b"Laterne_Glas", Some(b"Laterne_Glas.bmp"), &neutral);
+        assert_ne!(lantern_glass & MATERIAL_LANTERN_GLASS, 0);
+        let menu_lantern_glass =
+            material_metalness(b"I_Laterne_Glas", Some(b"Laterne_Glas.bmp"), &neutral);
+        assert_ne!(menu_lantern_glass & MATERIAL_LANTERN_GLASS, 0);
+        let lantern_metal = material_metalness(b"Laterne_Metal", None, &neutral);
+        assert_eq!(lantern_metal & MATERIAL_LANTERN_GLASS, 0);
+        assert!((lantern_metal & 0xFF) >= 60);
     }
 }
