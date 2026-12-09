@@ -181,6 +181,92 @@ pub(super) fn angular_damping_scale(factors: [f32; 3], delta: f64) -> [f32; 3] {
     })
 }
 
+/// Exact error-free product residual `a * b - p` where `p = a * b`.
+/// Uses 1-instruction hardware FMA when available (`aarch64` or `+fma`), and
+/// pure SSE2 Veltkamp-Dekker splitting on baseline `x86_64` to avoid ~50-cycle
+/// `libm::fma` calls.
+#[inline(always)]
+pub(crate) fn two_prod_err(a: f64, b: f64, p: f64) -> f64 {
+    #[cfg(any(target_arch = "aarch64", target_feature = "fma"))]
+    {
+        a.mul_add(b, -p)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_feature = "fma")))]
+    {
+        two_prod_err_dekker(a, b, p)
+    }
+}
+
+#[cfg(any(test, not(any(target_arch = "aarch64", target_feature = "fma"))))]
+#[inline(always)]
+fn two_prod_err_dekker(a: f64, b: f64, p: f64) -> f64 {
+    const SPLIT: f64 = 134_217_729.0; // 2^27 + 1
+    let ca = SPLIT * a;
+    let ah = ca - (ca - a);
+    let al = a - ah;
+    let cb = SPLIT * b;
+    let bh = cb - (cb - b);
+    let bl = b - bh;
+    let err = ((ah * bh - p) + ah * bl + al * bh) + al * bl;
+    if err.is_finite() && (p.abs() >= 1e-290 || (p == 0.0 && (a == 0.0 || b == 0.0))) {
+        err
+    } else {
+        #[cold]
+        #[inline(never)]
+        fn fma_fallback(a: f64, b: f64, p: f64) -> f64 {
+            a.mul_add(b, -p)
+        }
+        fma_fallback(a, b, p)
+    }
+}
+
+/// Exact remainder `a - q * b` where `q ≈ a / b` (or `q = sqrt(a), b = q`).
+/// Uses hardware FMA when available, and Sterbenz + Veltkamp-Dekker on baseline `x86_64`.
+#[inline(always)]
+pub(crate) fn div_rem_exact(a: f64, q: f64, b: f64) -> f64 {
+    #[cfg(any(target_arch = "aarch64", target_feature = "fma"))]
+    {
+        (-q).mul_add(b, a)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_feature = "fma")))]
+    {
+        div_rem_exact_dekker(a, q, b)
+    }
+}
+
+#[cfg(any(test, not(any(target_arch = "aarch64", target_feature = "fma"))))]
+#[inline(always)]
+fn div_rem_exact_dekker(a: f64, q: f64, b: f64) -> f64 {
+    let qb = q * b;
+    if qb.abs() >= 1e-290 || (qb == 0.0 && (q == 0.0 || b == 0.0)) {
+        let diff = a - qb;
+        if diff.is_finite() && (a - diff) == qb {
+            let err = two_prod_err_dekker(q, b, qb);
+            return diff - err;
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn fma_fallback(a: f64, q: f64, b: f64) -> f64 {
+        (-q).mul_add(b, a)
+    }
+    fma_fallback(a, q, b)
+}
+
+/// Fused multiply-add when hardware FMA is available, otherwise plain `a * b + c`
+/// (for certified polynomial / slack-margin evaluations where 0.5 ULP is absorbed).
+#[inline(always)]
+pub(crate) fn fma_or_mul_add(a: f64, b: f64, c: f64) -> f64 {
+    #[cfg(any(target_arch = "aarch64", target_feature = "fma"))]
+    {
+        a.mul_add(b, c)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_feature = "fma")))]
+    {
+        a * b + c
+    }
+}
+
 /// A binary64 result with an even low bit cannot change under an extra
 /// PC64 rounding. For an odd result, its exact FMA residual locates the
 /// product relative to the halfway interval that can double-round.
@@ -190,11 +276,15 @@ pub(super) fn multiply_to_double(a: f64, b: f64) -> f64 {
     let magnitude = product.abs().to_bits();
     let exponent = magnitude & 0x7ff0_0000_0000_0000;
     if (64 << 52..0x7ff0_0000_0000_0000).contains(&exponent) {
+        #[cfg(not(any(target_arch = "aarch64", target_feature = "fma")))]
+        if (magnitude & 1) == 0 {
+            return product;
+        }
         // Half a binary64 ulp less half a PC64 ulp, expressed in the
-        // preceding binade. Compute FMA unconditionally to avoid a 50/50
-        // unpredictable branch on `magnitude & 1 == 0`.
+        // preceding binade. On FMA targets compute unconditionally to avoid a
+        // 50/50 branch on `magnitude & 1 == 0`.
         let threshold = exponent - (53 << 52) - (1 << 42);
-        let residual = a.mul_add(b, -product).abs().to_bits();
+        let residual = two_prod_err(a, b, product).abs().to_bits();
         if ((magnitude & 1) == 0) | (residual < threshold) {
             return product;
         }
@@ -221,10 +311,14 @@ pub(super) fn div_to_double(a: f64, b: f64) -> f64 {
     let q_abs_bits = q.abs().to_bits();
     let q_exp = q_abs_bits & 0x7ff0_0000_0000_0000;
     if (64 << 52..0x7ff0_0000_0000_0000).contains(&q_exp) {
+        #[cfg(not(any(target_arch = "aarch64", target_feature = "fma")))]
+        if (q_abs_bits & 1) == 0 {
+            return q;
+        }
         let a_exp = a.abs().to_bits() & 0x7ff0_0000_0000_0000;
         let threshold_factor = f64::from_bits(q_exp - (53 << 52) - (1 << 43));
         let bound = b.abs() * threshold_factor;
-        let rem_ok = (a_exp >= (120 << 52)) & ((-q).mul_add(b, a).abs() < bound);
+        let rem_ok = (a_exp >= (120 << 52)) & (div_rem_exact(a, q, b).abs() < bound);
         if ((q_abs_bits & 1) == 0) | rem_ok {
             return q;
         }
@@ -314,7 +408,7 @@ impl SplitExtended {
             if self.fast {
                 let p = a * self.hi;
                 if (self.safe_hi & safe_f64_for_mul(a)) || exact_mul_ok(a, self.hi, p) {
-                    let e = a.mul_add(self.hi, -p);
+                    let e = two_prod_err(a, self.hi, p);
                     let tail = e + a * self.lo;
                     let uncertainty = p.abs() * 2.0_f64.powi(-62);
                     if let Some(rounded) = certify_double_sum(p, tail, uncertainty) {
@@ -392,7 +486,7 @@ impl CertifiedDot {
             self.ok = false;
             return;
         }
-        let e = a.mul_add(b, -p);
+        let e = two_prod_err(a, b, p);
         let (s, s_err) = two_sum(self.sum, p);
         self.err += s_err + e;
         self.sum = s;
@@ -492,7 +586,7 @@ impl CertifiedDot {
         if !(64 << 52..0x7ff0_0000_0000_0000).contains(&q_exp) {
             return None;
         }
-        let rem = (-q).mul_add(divisor, s);
+        let rem = div_rem_exact(s, q, divisor);
         let uncertainty = self.abs_acc * 2.0_f64.powi(-61);
         let num_err = (rem + t).abs()
             + (rem.abs() + t.abs()) * 2.0_f64.powi(-51)
@@ -732,8 +826,8 @@ pub(super) fn cross2_to_double(a0: f64, b0: f64, a1: f64, b1: f64) -> Option<f64
         if !fast_ok && (!exact_mul_ok(a0, b0, p1) || !exact_mul_ok(a1, b1_neg, p2)) {
             return None;
         }
-        let e1 = a0.mul_add(b0, -p1);
-        let e2 = a1.mul_add(b1_neg, -p2);
+        let e1 = two_prod_err(a0, b0, p1);
+        let e2 = two_prod_err(a1, b1_neg, p2);
         let (sum, s_err) = two_sum(p1, p2);
         let tail = s_err + (e1 + e2);
         let uncertainty = (p1.abs() + p2.abs() + sum.abs()) * 2.0_f64.powi(-61);
@@ -767,9 +861,9 @@ pub(super) fn dot3_to_double(a: [f64; 3], b: [f64; 3]) -> Option<f64> {
         {
             return None;
         }
-        let e0 = a[0].mul_add(b[0], -p0);
-        let e1 = a[1].mul_add(b[1], -p1);
-        let e2 = a[2].mul_add(b[2], -p2);
+        let e0 = two_prod_err(a[0], b[0], p0);
+        let e1 = two_prod_err(a[1], b[1], p1);
+        let e2 = two_prod_err(a[2], b[2], p2);
         let (s01, t01) = two_sum(p0, p1);
         if !fast_ok && !s01.is_finite() {
             return None;
@@ -846,7 +940,7 @@ pub(super) fn add_mul_to_double(base: f64, a: f64, b: f64) -> f64 {
         let product = a * b;
         let fast_ok = safe_f64_for_mul(a) & safe_f64_for_mul(b) & base.is_finite();
         if fast_ok || (exact_mul_ok(a, b, product) && base.is_finite()) {
-            let e = a.mul_add(b, -product);
+            let e = two_prod_err(a, b, product);
             let (sum, s_err) = two_sum(base, product);
             let tail = s_err + e;
             let uncertainty = (product.abs() + sum.abs()) * 2.0_f64.powi(-61);
@@ -885,7 +979,7 @@ pub(super) fn add_mul_add_to_double(base: f64, a: f64, b: f64, c: f64) -> Option
         if !fast_ok && (!exact_mul_ok(a, b, p) || !base.is_finite() || !c.is_finite()) {
             return None;
         }
-        let e = a.mul_add(b, -p);
+        let e = two_prod_err(a, b, p);
         let (s1, t1) = two_sum(base, p);
         if !fast_ok && !s1.is_finite() {
             return None;
@@ -925,9 +1019,9 @@ pub(super) fn dot3_add_to_double(a: [f64; 3], b: [f64; 3], c: f64) -> Option<f64
         {
             return None;
         }
-        let e0 = a[0].mul_add(b[0], -p0);
-        let e1 = a[1].mul_add(b[1], -p1);
-        let e2 = a[2].mul_add(b[2], -p2);
+        let e0 = two_prod_err(a[0], b[0], p0);
+        let e1 = two_prod_err(a[1], b[1], p1);
+        let e2 = two_prod_err(a[2], b[2], p2);
         let (s01, t01) = two_sum(p0, p1);
         if !fast_ok && !s01.is_finite() {
             return None;
@@ -989,9 +1083,9 @@ pub(super) fn transform_diff_to_double(
             {
                 return None;
             }
-            let e2 = d[2].mul_add(r2, -p2) + ed[2] * r2;
-            let e1 = d[1].mul_add(r1, -p1) + ed[1] * r1;
-            let e0 = d[0].mul_add(r0, -p0) + ed[0] * r0;
+            let e2 = two_prod_err(d[2], r2, p2) + ed[2] * r2;
+            let e1 = two_prod_err(d[1], r1, p1) + ed[1] * r1;
+            let e0 = two_prod_err(d[0], r0, p0) + ed[0] * r0;
             let (s21, t21) = two_sum(p2, p1);
             if !fast_ok && !s21.is_finite() {
                 return None;
@@ -1027,9 +1121,9 @@ pub(super) fn length_to_double(v: [f64; 3]) -> Option<f64> {
         let p0 = v[0] * v[0];
         let p1 = v[1] * v[1];
         let p2 = v[2] * v[2];
-        let e0 = v[0].mul_add(v[0], -p0);
-        let e1 = v[1].mul_add(v[1], -p1);
-        let e2 = v[2].mul_add(v[2], -p2);
+        let e0 = two_prod_err(v[0], v[0], p0);
+        let e1 = two_prod_err(v[1], v[1], p1);
+        let e2 = two_prod_err(v[2], v[2], p2);
         let (s01, t01) = two_sum(p0, p1);
         let (sq_hi, t2) = two_sum(s01, p2);
         if sq_hi == 0.0 {
@@ -1037,8 +1131,8 @@ pub(super) fn length_to_double(v: [f64; 3]) -> Option<f64> {
         }
         let sq_lo = (t01 + t2) + ((e0 + e1) + e2);
         let r = sq_hi.sqrt();
-        // (-r)*r + sq_hi is exact in FMA; |sq_pc64 - r^2| <= |rem| + sq_hi * 2^-60.
-        let rem = (-r).mul_add(r, sq_hi) + sq_lo;
+        // (-r)*r + sq_hi is exact in FMA (or Sterbenz + Dekker); |sq_pc64 - r^2| <= |rem| + sq_hi * 2^-60.
+        let rem = div_rem_exact(sq_hi, r, r) + sq_lo;
         let unc = sq_hi * 2.0_f64.powi(-60);
         let total = rem.abs() + unc;
         // For any normal r (including powers of 2), nearest midpoint h >= r * 2^-54,
@@ -1075,7 +1169,7 @@ pub(super) fn add_scaled_double_f64(value: f64, speed: f32, delta: f64) -> f64 {
             & ((value.to_bits() & 0x7ff0_0000_0000_0000) < 0x7ff0_0000_0000_0000)
             & safe_f64_for_mul(delta);
         if fast_ok {
-            let e = s.mul_add(delta, -product);
+            let e = two_prod_err(s, delta, product);
             let (sum, s_err) = two_sum(value, product);
             let tail = s_err + e;
             let uncertainty = (product.abs() + sum.abs()) * 2.0_f64.powi(-61);
@@ -1856,5 +1950,58 @@ mod tests {
         assert!(length_hits > 29_000, "length_hits={length_hits}");
         #[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
         assert_eq!(length_hits, 0);
+    }
+
+    #[test]
+    fn dekker_helpers_match_hardware_fma() {
+        let mut s = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s
+        };
+        for i in 0..50_000 {
+            let make = |b: u64| match i % 16 {
+                0 => 0.0,
+                1 => -0.0,
+                2 => f64::from_bits(1 + (b & 0xffff)), // subnormal
+                3 => f64::from_bits(((1023 + 990) << 52) | (b & 0x000f_ffff_ffff_ffff)), // near split overflow
+                _ => {
+                    let exp = (1023 + ((b >> 55) as i32 % 400) - 200) as u64;
+                    f64::from_bits((b & 0x800f_ffff_ffff_ffff) | (exp << 52))
+                }
+            };
+            let a = make(next());
+            let b = make(next());
+            let p = a * b;
+            let got = two_prod_err_dekker(a, b, p);
+            let want = a.mul_add(b, -p);
+            if want.is_nan() {
+                assert!(got.is_nan());
+            } else {
+                assert_eq!(got.to_bits(), want.to_bits(), "a={a:?} b={b:?} p={p:?}");
+            }
+            if b != 0.0 && b.is_finite() && a.is_finite() {
+                let q = a / b;
+                if q.is_finite() {
+                    let r_got = div_rem_exact_dekker(a, q, b);
+                    let r_want = (-q).mul_add(b, a);
+                    if r_want.is_nan() {
+                        assert!(r_got.is_nan());
+                    } else if r_want == 0.0 {
+                        assert_eq!(
+                            r_got.to_bits(),
+                            r_want.to_bits(),
+                            "div_rem zero a={a:?} q={q:?} b={b:?}"
+                        );
+                    } else {
+                        assert!(
+                            r_got.to_bits().abs_diff(r_want.to_bits()) <= 1
+                                && r_got.is_sign_positive() == r_want.is_sign_positive(),
+                            "div_rem a={a:?} q={q:?} b={b:?} got={r_got:?} want={r_want:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

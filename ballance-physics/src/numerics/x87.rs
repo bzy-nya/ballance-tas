@@ -1,8 +1,8 @@
 //! Native hardware x87 PC64 backend for `x86_64` targets.
 //!
-//! Enabled by default on `x86_64` via the `x87-native` feature (no-op on
-//! non-`x86_64` targets; disable with `--no-default-features` to force the
-//! portable software PC64 path). Uses IEEE-754 correctly rounded 80-bit x87
+//! Opt-in on `x86_64` via the `x87-native` feature (no-op on non-`x86_64`
+//! targets; default builds use the faster portable software PC64 + certified
+//! `f64`/AVX2 path). Uses IEEE-754 correctly rounded 80-bit x87
 //! instructions (`FLD`/`FSTP`/`FADD`/`FSUB`/`FMUL`/`FDIV`/`FSQRT`) with the
 //! FPU control word set to PC64 nearest-even (`0x037f`). Transcendentals
 //! (`sine`, `cosine`, `exp`) remain on the portable integer polynomial paths

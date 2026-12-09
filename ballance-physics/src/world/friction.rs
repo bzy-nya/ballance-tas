@@ -759,9 +759,9 @@ fn dot3_comp_zyx(a: V, b: V) -> Option<(f64, f64, f64)> {
     {
         return None;
     }
-    let e2 = a[2].mul_add(b[2], -p2);
-    let e1 = a[1].mul_add(b[1], -p1);
-    let e0 = a[0].mul_add(b[0], -p0);
+    let e2 = crate::numerics::two_prod_err(a[2], b[2], p2);
+    let e1 = crate::numerics::two_prod_err(a[1], b[1], p1);
+    let e0 = crate::numerics::two_prod_err(a[0], b[0], p0);
     let (s21, t21) = two_sum(p2, p1);
     if !s21.is_finite() {
         return None;
@@ -805,9 +805,9 @@ fn point_face_local_point(matrix: M, point: V, origin: V) -> V {
                 ok = false;
                 break;
             }
-            let e2 = m2.mul_add(d[2], -p2) + m2 * de[2];
-            let e1 = m1.mul_add(d[1], -p1) + m1 * de[1];
-            let e0 = m0.mul_add(d[0], -p0) + m0 * de[0];
+            let e2 = crate::numerics::two_prod_err(m2, d[2], p2) + m2 * de[2];
+            let e1 = crate::numerics::two_prod_err(m1, d[1], p1) + m1 * de[1];
+            let e0 = crate::numerics::two_prod_err(m0, d[0], p0) + m0 * de[0];
             let (s21, t21) = two_sum(p2, p1);
             let (sum, t0) = two_sum(s21, p0);
             let tail = (t21 + t0) + ((e2 + e1) + e0);
@@ -903,7 +903,7 @@ fn edge_fraction_fast(area: V, edge: [V; 2], point: V) -> Option<f64> {
     if !(64 << 52..0x7ff0_0000_0000_0000).contains(&q_exp) {
         return None;
     }
-    let rem = (-q).mul_add(den_s, num_s) + (num_e - q * den_e);
+    let rem = crate::numerics::div_rem_exact(num_s, q, den_s) + (num_e - q * den_e);
     let num_unc = (st_m + pt_m + num_s.abs()) * 2.0_f64.powi(-60);
     let den_unc = (st_m + en_m + den_s.abs()) * 2.0_f64.powi(-60);
     let pc64_rcp_unc = (num_s.abs() + q.abs() * den_s.abs()) * 2.0_f64.powi(-61);
@@ -940,8 +940,8 @@ fn edge_interpolate_fast(edge: [V; 2], s: f64) -> Option<V> {
         if !exact_mul_ok(comp_s, e0, a_s) || !exact_mul_ok(s, e1, b_s) {
             return None;
         }
-        let a_e = comp_s.mul_add(e0, -a_s) + comp_e * e0;
-        let b_e = s.mul_add(e1, -b_s);
+        let a_e = crate::numerics::two_prod_err(comp_s, e0, a_s) + comp_e * e0;
+        let b_e = crate::numerics::two_prod_err(s, e1, b_s);
         let a_unc = (a_s.abs() + comp_e.abs() * e0.abs() * 2.0_f64.powi(10)) * 2.0_f64.powi(-61);
         if i == 2 {
             let a_f64 = if a_s == 0. && a_e == 0. && comp_e == 0. {
@@ -1816,9 +1816,9 @@ fn certified_cross_projected<const NEED_PROJ2: bool>(
     if !exact_mul_ok(r2, m22, t2) || !exact_mul_ok(r1, m12, t1) || !exact_mul_ok(r0, m02, t0) {
         return None;
     }
-    let e2 = r2.mul_add(m22, -t2);
-    let e1 = r1.mul_add(m12, -t1) + r1_e * m12;
-    let e0 = r0.mul_add(m02, -t0) + r0_e * m02;
+    let e2 = crate::numerics::two_prod_err(r2, m22, t2);
+    let e1 = crate::numerics::two_prod_err(r1, m12, t1) + r1_e * m12;
+    let e0 = crate::numerics::two_prod_err(r0, m02, t0) + r0_e * m02;
     let (s21, et21) = two_sum(t2, t1);
     let (proj2_s, et0) = two_sum(s21, t0);
     let proj2_e = (et21 + et0) + ((e2 + e1) + e0);
@@ -2018,6 +2018,192 @@ unsafe fn accumulate_normal_pair_neon<const SPILL_ROT: bool, const FIRST_SIDE: b
                 vdupq_n_f64(2.0_f64.powi(-59)),
             );
             certify_double_sum_neon(sum, tail, unc)
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn two_sum_avx2(
+    a: std::arch::x86_64::__m256d,
+    b: std::arch::x86_64::__m256d,
+) -> (
+    std::arch::x86_64::__m256d,
+    std::arch::x86_64::__m256d,
+) {
+    use std::arch::x86_64::*;
+    let s = _mm256_add_pd(a, b);
+    let v = _mm256_sub_pd(s, a);
+    let e = _mm256_add_pd(_mm256_sub_pd(a, _mm256_sub_pd(s, v)), _mm256_sub_pd(b, v));
+    (s, e)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn certify_double_sum_avx2(
+    sum: std::arch::x86_64::__m256d,
+    tail: std::arch::x86_64::__m256d,
+    unc: std::arch::x86_64::__m256d,
+) -> (
+    std::arch::x86_64::__m256d,
+    std::arch::x86_64::__m256i,
+) {
+    use std::arch::x86_64::*;
+    let sign_bit = _mm256_set1_pd(-0.0);
+    let rounded = _mm256_add_pd(sum, tail);
+    let abs_sum_f = _mm256_andnot_pd(sign_bit, sum);
+    let abs_tail_f = _mm256_andnot_pd(sign_bit, tail);
+    let ge = _mm256_cmp_pd::<_CMP_GE_OQ>(abs_sum_f, abs_tail_f);
+    let big = _mm256_blendv_pd(tail, sum, ge);
+    let sml = _mm256_blendv_pd(sum, tail, ge);
+    let residual = _mm256_andnot_pd(
+        sign_bit,
+        _mm256_add_pd(_mm256_sub_pd(big, rounded), sml),
+    );
+
+    let zero_i = _mm256_setzero_si256();
+    let exp_mask = _mm256_set1_epi64x(0x7ff0_0000_0000_0000_u64 as i64);
+    let abs_sum = _mm256_castpd_si256(abs_sum_f);
+    let abs_rnd = _mm256_castpd_si256(_mm256_andnot_pd(sign_bit, rounded));
+    let sum_exp = _mm256_and_si256(abs_sum, exp_mask);
+    let binade = _mm256_and_si256(abs_rnd, exp_mask);
+    let sum_norm = _mm256_and_si256(
+        _mm256_cmpgt_epi64(sum_exp, zero_i),
+        _mm256_cmpgt_epi64(exp_mask, sum_exp),
+    );
+
+    let is_pow2 = _mm256_cmpeq_epi64(abs_rnd, binade);
+    let shift53 = _mm256_set1_epi64x((53_u64 << 52) as i64);
+    let shift54 = _mm256_set1_epi64x((54_u64 << 52) as i64);
+    let shift = _mm256_castpd_si256(_mm256_blendv_pd(
+        _mm256_castsi256_pd(shift53),
+        _mm256_castsi256_pd(shift54),
+        _mm256_castsi256_pd(is_pow2),
+    ));
+    let half_ulp_bits = _mm256_sub_epi64(binade, shift);
+    let binade_norm = _mm256_and_si256(
+        _mm256_cmpgt_epi64(binade, shift),
+        _mm256_cmpgt_epi64(exp_mask, binade),
+    );
+    let half_ulp = _mm256_castsi256_pd(half_ulp_bits);
+    let cert = _mm256_castpd_si256(_mm256_cmp_pd::<_CMP_LT_OQ>(
+        _mm256_add_pd(residual, unc),
+        half_ulp,
+    ));
+    let ok = _mm256_and_si256(_mm256_and_si256(sum_norm, binade_norm), cert);
+    (rounded, ok)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn accumulate_normal_quad_avx2<const SPILL_ROT: bool, const FIRST_SIDE: bool>(
+    cur: std::arch::x86_64::__m256d,
+    t0_v: std::arch::x86_64::__m256d,
+    t1_v: std::arch::x86_64::__m256d,
+    t2_v: std::arch::x86_64::__m256d,
+    r0_v: std::arch::x86_64::__m256d,
+    r1_v: std::arch::x86_64::__m256d,
+    r2_v: std::arch::x86_64::__m256d,
+    rn0: std::arch::x86_64::__m256d,
+    rn1: std::arch::x86_64::__m256d,
+    rn2: std::arch::x86_64::__m256d,
+    rc0: std::arch::x86_64::__m256d,
+    rc1: std::arch::x86_64::__m256d,
+    rc2: std::arch::x86_64::__m256d,
+    neg_sign: std::arch::x86_64::__m256d,
+) -> (
+    std::arch::x86_64::__m256d,
+    std::arch::x86_64::__m256i,
+) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let sign_bit = _mm256_set1_pd(-0.0);
+        let t0 = _mm256_mul_pd(t0_v, rn0);
+        let t1 = _mm256_mul_pd(t1_v, rn1);
+        let t2 = _mm256_mul_pd(t2_v, rn2);
+        let r0 = _mm256_mul_pd(r0_v, rc0);
+        let r1 = _mm256_mul_pd(r1_v, rc1);
+        let r2 = _mm256_mul_pd(r2_v, rc2);
+
+        let (t21, et1) = two_sum_avx2(t2, t1);
+        let (t_s, et2) = two_sum_avx2(t21, t0);
+        let t_err = _mm256_add_pd(et1, et2);
+        let t_mag = _mm256_add_pd(
+            _mm256_andnot_pd(sign_bit, t21),
+            _mm256_andnot_pd(sign_bit, t_s),
+        );
+
+        let (r21, er1) = two_sum_avx2(r2, r1);
+        let (r_s, er2) = two_sum_avx2(r21, r0);
+        let r_err = _mm256_add_pd(er1, er2);
+        let r_mag = _mm256_add_pd(
+            _mm256_andnot_pd(sign_bit, r21),
+            _mm256_andnot_pd(sign_bit, r_s),
+        );
+
+        if SPILL_ROT {
+            let zero = _mm256_setzero_pd();
+            let exp_mask = _mm256_set1_epi64x(0x7ff0_0000_0000_0000_u64 as i64);
+            let r_finite = _mm256_cmpgt_epi64(exp_mask, _mm256_castpd_si256(r_mag));
+            let r_zero = _mm256_and_si256(
+                _mm256_and_si256(
+                    _mm256_castpd_si256(_mm256_cmp_pd::<_CMP_EQ_OQ>(r_s, zero)),
+                    _mm256_castpd_si256(_mm256_cmp_pd::<_CMP_EQ_OQ>(er1, zero)),
+                ),
+                _mm256_and_si256(
+                    _mm256_castpd_si256(_mm256_cmp_pd::<_CMP_EQ_OQ>(er2, zero)),
+                    r_finite,
+                ),
+            );
+            let r_unc = _mm256_mul_pd(r_mag, _mm256_set1_pd(2.0_f64.powi(-61)));
+            let (r_cert, r_ok) = certify_double_sum_avx2(r_s, r_err, r_unc);
+            let r_spilled = _mm256_blendv_pd(r_cert, zero, _mm256_castsi256_pd(r_zero));
+            let r_all_ok = _mm256_or_si256(r_ok, r_zero);
+
+            let (mut term_s, e_tr) = two_sum_avx2(t_s, r_spilled);
+            let mut term_err = _mm256_add_pd(e_tr, t_err);
+            term_s = _mm256_xor_pd(term_s, neg_sign);
+            term_err = _mm256_xor_pd(term_err, neg_sign);
+
+            if FIRST_SIDE {
+                let term_unc = _mm256_mul_pd(
+                    _mm256_add_pd(t_mag, _mm256_andnot_pd(sign_bit, term_s)),
+                    _mm256_set1_pd(2.0_f64.powi(-60)),
+                );
+                let (out, out_ok) = certify_double_sum_avx2(term_s, term_err, term_unc);
+                (out, _mm256_and_si256(r_all_ok, out_ok))
+            } else {
+                let (sum, e_c) = two_sum_avx2(cur, term_s);
+                let tail = _mm256_add_pd(e_c, term_err);
+                let unc = _mm256_mul_pd(
+                    _mm256_add_pd(
+                        _mm256_add_pd(t_mag, _mm256_andnot_pd(sign_bit, term_s)),
+                        _mm256_andnot_pd(sign_bit, sum),
+                    ),
+                    _mm256_set1_pd(2.0_f64.powi(-59)),
+                );
+                let (out, out_ok) = certify_double_sum_avx2(sum, tail, unc);
+                (out, _mm256_and_si256(r_all_ok, out_ok))
+            }
+        } else {
+            let (mut term_s, e_tr) = two_sum_avx2(t_s, r_s);
+            let mut term_err = _mm256_add_pd(e_tr, _mm256_add_pd(t_err, r_err));
+            term_s = _mm256_xor_pd(term_s, neg_sign);
+            term_err = _mm256_xor_pd(term_err, neg_sign);
+            let (sum, e_c) = two_sum_avx2(cur, term_s);
+            let tail = _mm256_add_pd(e_c, term_err);
+            let unc = _mm256_mul_pd(
+                _mm256_add_pd(
+                    _mm256_add_pd(t_mag, r_mag),
+                    _mm256_add_pd(
+                        _mm256_andnot_pd(sign_bit, term_s),
+                        _mm256_andnot_pd(sign_bit, sum),
+                    ),
+                ),
+                _mm256_set1_pd(2.0_f64.powi(-59)),
+            );
+            certify_double_sum_avx2(sum, tail, unc)
         }
     }
 }
@@ -2579,7 +2765,9 @@ impl Reaction {
                             }
                             0.
                         } else {
-                            let iz_tail = proj2_s.mul_add(inv_iz, -iz_p) + proj2_e * inv_iz;
+                            let iz_tail =
+                                crate::numerics::two_prod_err(proj2_s, inv_iz, iz_p)
+                                    + proj2_e * inv_iz;
                             let iz_unc =
                                 (proj2_abs * inv_iz.abs() + iz_p.abs()) * 2.0_f64.powi(-60);
                             certify_double_sum(iz_p, iz_tail, iz_unc)?
@@ -2592,7 +2780,7 @@ impl Reaction {
                         if !exact_mul_ok(t1_a, c01, t1) {
                             return None;
                         }
-                        let e_t1 = t1_a.mul_add(c01, -t1);
+                        let e_t1 = crate::numerics::two_prod_err(t1_a, c01, t1);
                         let im = f64::from(core.inverse_mass);
                         let (s1, e1) = two_sum(t1, im);
                         let c02 = f64::from(crosses[0][2]);
@@ -2600,7 +2788,7 @@ impl Reaction {
                         if !exact_mul_ok(iz_f64, c02, t2) {
                             return None;
                         }
-                        let e_t2 = iz_f64.mul_add(c02, -t2);
+                        let e_t2 = crate::numerics::two_prod_err(iz_f64, c02, t2);
                         let (s2, e2) = two_sum(s1, t2);
                         let t0 = f64::from(crosses[0][0]) * f64::from(out.angular[index][0][0]);
                         let (s3, e3) = two_sum(s2, t0);
@@ -2960,7 +3148,8 @@ pub(super) fn prepare(
         let prod = p * diff;
         if diff_err == 0.
             && prod.is_finite()
-            && ((p == 0. || diff == 0.) || (exact_mul_ok(p, diff, prod) && p.mul_add(diff, -prod) == 0.))
+            && ((p == 0. || diff == 0.)
+                || (exact_mul_ok(p, diff, prod) && crate::numerics::two_prod_err(p, diff, prod) == 0.))
         {
             load(prod)
         } else {
@@ -4086,7 +4275,8 @@ pub(super) fn solve_normal(
             if !exact_mul_ok(os, f64::from(20.0_f32), p) {
                 return None;
             }
-            let ep = os.mul_add(f64::from(20.0_f32), -p) + oe * f64::from(20.0_f32);
+            let ep = crate::numerics::two_prod_err(os, f64::from(20.0_f32), p)
+                + oe * f64::from(20.0_f32);
             (p, ep, p.abs())
         } else if off_val > 1e-12 {
             let (os, oe) = two_sum(f64::from(0.02_f32), -f64::from(gap));
@@ -4105,7 +4295,7 @@ pub(super) fn solve_normal(
         if imp_s == 0. && spd_e == 0. && spd_m == 0. {
             return (imp_s.to_bits() == 0).then_some(0.0);
         }
-        let imp_e = spd_s.mul_add(m64, -imp_s) + spd_e * m64;
+        let imp_e = crate::numerics::two_prod_err(spd_s, m64, imp_s) + spd_e * m64;
         let imp_unc = (spd_m * m64.abs() + imp_s.abs()) * 2.0_f64.powi(-59);
         certify_double_sum_allow_zero(imp_s, imp_e, imp_unc)
     })()
@@ -5296,6 +5486,156 @@ fn assemble_normal_matrix(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn assemble_normal_column_avx2<const SPILL_ROT: bool, const FIRST_SIDE: bool>(
+    entries: &[CoreRowVec],
+    column: usize,
+    column_side: u32,
+    translation: F,
+    t_f64: V,
+    rotation: F,
+    r_f64: V,
+    infos: &[PressureRow],
+    matrix: &mut super::lcp::FlatMatrix,
+) -> usize {
+    use std::arch::x86_64::*;
+    let len = entries.len();
+    let mut i = 0;
+    unsafe {
+        let t0_v = _mm256_set1_pd(t_f64[0]);
+        let t1_v = _mm256_set1_pd(t_f64[1]);
+        let t2_v = _mm256_set1_pd(t_f64[2]);
+        let r0_v = _mm256_set1_pd(r_f64[0]);
+        let r1_v = _mm256_set1_pd(r_f64[1]);
+        let r2_v = _mm256_set1_pd(r_f64[2]);
+        while i + 4 <= len {
+            let e = [&entries[i], &entries[i + 1], &entries[i + 2], &entries[i + 3]];
+            let rows = [
+                e[0].row as usize,
+                e[1].row as usize,
+                e[2].row as usize,
+                e[3].row as usize,
+            ];
+            let negs = [
+                e[0].side != column_side,
+                e[1].side != column_side,
+                e[2].side != column_side,
+                e[3].side != column_side,
+            ];
+            let cur_arr = if FIRST_SIDE {
+                [0.0; 4]
+            } else {
+                [
+                    matrix[rows[0]][column],
+                    matrix[rows[1]][column],
+                    matrix[rows[2]][column],
+                    matrix[rows[3]][column],
+                ]
+            };
+            let cur = _mm256_loadu_pd(cur_arr.as_ptr());
+            let rn0 = _mm256_loadu_pd(
+                [
+                    e[0].normal_f64[0],
+                    e[1].normal_f64[0],
+                    e[2].normal_f64[0],
+                    e[3].normal_f64[0],
+                ]
+                .as_ptr(),
+            );
+            let rn1 = _mm256_loadu_pd(
+                [
+                    e[0].normal_f64[1],
+                    e[1].normal_f64[1],
+                    e[2].normal_f64[1],
+                    e[3].normal_f64[1],
+                ]
+                .as_ptr(),
+            );
+            let rn2 = _mm256_loadu_pd(
+                [
+                    e[0].normal_f64[2],
+                    e[1].normal_f64[2],
+                    e[2].normal_f64[2],
+                    e[3].normal_f64[2],
+                ]
+                .as_ptr(),
+            );
+            let rc0 = _mm256_loadu_pd(
+                [
+                    e[0].normal_cross_f64[0],
+                    e[1].normal_cross_f64[0],
+                    e[2].normal_cross_f64[0],
+                    e[3].normal_cross_f64[0],
+                ]
+                .as_ptr(),
+            );
+            let rc1 = _mm256_loadu_pd(
+                [
+                    e[0].normal_cross_f64[1],
+                    e[1].normal_cross_f64[1],
+                    e[2].normal_cross_f64[1],
+                    e[3].normal_cross_f64[1],
+                ]
+                .as_ptr(),
+            );
+            let rc2 = _mm256_loadu_pd(
+                [
+                    e[0].normal_cross_f64[2],
+                    e[1].normal_cross_f64[2],
+                    e[2].normal_cross_f64[2],
+                    e[3].normal_cross_f64[2],
+                ]
+                .as_ptr(),
+            );
+            let neg_arr = [
+                if negs[0] { -0.0_f64 } else { 0.0_f64 },
+                if negs[1] { -0.0_f64 } else { 0.0_f64 },
+                if negs[2] { -0.0_f64 } else { 0.0_f64 },
+                if negs[3] { -0.0_f64 } else { 0.0_f64 },
+            ];
+            let neg_sign = _mm256_loadu_pd(neg_arr.as_ptr());
+            let (out, ok) = accumulate_normal_quad_avx2::<SPILL_ROT, FIRST_SIDE>(
+                cur, t0_v, t1_v, t2_v, r0_v, r1_v, r2_v, rn0, rn1, rn2, rc0, rc1, rc2, neg_sign,
+            );
+            let mut out_arr = [0.0_f64; 4];
+            _mm256_storeu_pd(out_arr.as_mut_ptr(), out);
+            let mask = _mm256_movemask_pd(_mm256_castsi256_pd(ok));
+            if mask == 0b1111 {
+                matrix[rows[0]][column] = out_arr[0];
+                matrix[rows[1]][column] = out_arr[1];
+                matrix[rows[2]][column] = out_arr[2];
+                matrix[rows[3]][column] = out_arr[3];
+            } else {
+                for lane in 0..4 {
+                    if (mask & (1 << lane)) != 0 {
+                        matrix[rows[lane]][column] = out_arr[lane];
+                    } else {
+                        let row = rows[lane];
+                        let (row_normal, row_cores, _, _) = &infos[row];
+                        matrix[row][column] =
+                            accumulate_normal_matrix_entry_tight::<SPILL_ROT, FIRST_SIDE>(
+                                cur_arr[lane],
+                                translation,
+                                t_f64,
+                                *row_normal,
+                                e[lane].normal_f64,
+                                rotation,
+                                r_f64,
+                                row_cores[e[lane].side as usize].normal_cross,
+                                e[lane].normal_cross_f64,
+                                negs[lane],
+                            );
+                    }
+                }
+            }
+            i += 4;
+        }
+    }
+    i
+}
+
 #[inline(always)]
 fn assemble_normal_column<const SPILL_ROT: bool, const FIRST_SIDE: bool>(
     entries: &[CoreRowVec],
@@ -5393,7 +5733,29 @@ fn assemble_normal_column<const SPILL_ROT: bool, const FIRST_SIDE: bool>(
         }
         i
     };
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    let start = if entries.len() >= 4
+        && std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma")
+    {
+        // SAFETY: Runtime check confirmed AVX2 + FMA availability.
+        unsafe {
+            assemble_normal_column_avx2::<SPILL_ROT, FIRST_SIDE>(
+                entries,
+                column,
+                column_side,
+                translation,
+                t_f64,
+                rotation,
+                r_f64,
+                infos,
+                matrix,
+            )
+        }
+    } else {
+        0
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let start = 0;
     for entry in &entries[start..] {
         let row = entry.row as usize;
@@ -5594,7 +5956,8 @@ pub(super) fn solve_normal_system(
                 if !exact_mul_ok(off_s, f64::from(20.0_f32), p) {
                     return None;
                 }
-                let ep = off_s.mul_add(f64::from(20.0_f32), -p) + off_e * f64::from(20.0_f32);
+                let ep = crate::numerics::two_prod_err(off_s, f64::from(20.0_f32), p)
+                    + off_e * f64::from(20.0_f32);
                 (p, ep, p.abs())
             } else if off_val > 1e-12 {
                 (off_s, off_e, off_s.abs())

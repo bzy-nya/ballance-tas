@@ -174,9 +174,9 @@ fn transform_position(matrix: M, origin: V, anchor: [f32; 3]) -> V {
         {
             return None;
         }
-        let e0 = r2[0].mul_add(a[0], -p0);
-        let e1 = r2[1].mul_add(a[1], -p1);
-        let e2 = r2[2].mul_add(a[2], -p2);
+        let e0 = crate::numerics::two_prod_err(r2[0], a[0], p0);
+        let e1 = crate::numerics::two_prod_err(r2[1], a[1], p1);
+        let e2 = crate::numerics::two_prod_err(r2[2], a[2], p2);
         let (s01, t01) = two_sum(p0, p1);
         let (s012, t2) = two_sum(s01, p2);
         let (sum, t3) = two_sum(s012, origin[2]);

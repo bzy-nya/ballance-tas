@@ -804,6 +804,140 @@ unsafe fn scaled_pair_neon<const HANDLE_ZERO: bool>(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn scaled_quad_avx2<const HANDLE_ZERO: bool>(
+    t: std::arch::x86_64::__m256d,
+    s: std::arch::x86_64::__m256d,
+    f: std::arch::x86_64::__m256d,
+) -> (
+    std::arch::x86_64::__m256d,
+    std::arch::x86_64::__m256i,
+) {
+    use std::arch::x86_64::*;
+    let sign_bit = _mm256_set1_pd(-0.0);
+    let prod = _mm256_mul_pd(s, f);
+    let sum = _mm256_add_pd(t, prod);
+    let p_err = _mm256_fmsub_pd(s, f, prod);
+    let abs_prod_f = _mm256_andnot_pd(sign_bit, prod);
+    let abs_t_f = _mm256_andnot_pd(sign_bit, t);
+    let gt = _mm256_cmp_pd::<_CMP_GT_OQ>(abs_prod_f, abs_t_f);
+    let big = _mm256_blendv_pd(t, prod, gt);
+    let sml = _mm256_blendv_pd(prod, t, gt);
+    let s_err = _mm256_add_pd(_mm256_sub_pd(big, sum), sml);
+    let tail = _mm256_add_pd(p_err, s_err);
+    let rounded = _mm256_add_pd(sum, tail);
+    let residual = _mm256_andnot_pd(
+        sign_bit,
+        _mm256_add_pd(_mm256_sub_pd(sum, rounded), tail),
+    );
+    let abs_sum_f = _mm256_andnot_pd(sign_bit, sum);
+    let uncertainty = _mm256_mul_pd(
+        _mm256_add_pd(abs_prod_f, abs_sum_f),
+        _mm256_set1_pd(2.0_f64.powi(-62)),
+    );
+
+    let zero_i = _mm256_setzero_si256();
+    let exp_mask = _mm256_set1_epi64x(0x7ff0_0000_0000_0000_u64 as i64);
+    let abs_prod = _mm256_castpd_si256(abs_prod_f);
+    let abs_sum = _mm256_castpd_si256(abs_sum_f);
+    let abs_rnd = _mm256_castpd_si256(_mm256_andnot_pd(sign_bit, rounded));
+    let prod_exp = _mm256_and_si256(abs_prod, exp_mask);
+    let sum_exp = _mm256_and_si256(abs_sum, exp_mask);
+    let binade = _mm256_and_si256(abs_rnd, exp_mask);
+
+    // All abs/exp bit patterns have sign bit 0, so signed i64 comparisons are exact.
+    let prod_norm = _mm256_and_si256(
+        _mm256_cmpgt_epi64(prod_exp, zero_i),
+        _mm256_cmpgt_epi64(exp_mask, prod_exp),
+    );
+    let sum_norm = _mm256_and_si256(
+        _mm256_cmpgt_epi64(sum_exp, zero_i),
+        _mm256_cmpgt_epi64(exp_mask, sum_exp),
+    );
+
+    let is_pow2 = _mm256_cmpeq_epi64(abs_rnd, binade);
+    let shift53 = _mm256_set1_epi64x((53_u64 << 52) as i64);
+    let shift54 = _mm256_set1_epi64x((54_u64 << 52) as i64);
+    let shift = _mm256_castpd_si256(_mm256_blendv_pd(
+        _mm256_castsi256_pd(shift53),
+        _mm256_castsi256_pd(shift54),
+        _mm256_castsi256_pd(is_pow2),
+    ));
+    let half_ulp_bits = _mm256_sub_epi64(binade, shift);
+    let binade_norm = _mm256_and_si256(
+        _mm256_cmpgt_epi64(binade, shift),
+        _mm256_cmpgt_epi64(exp_mask, binade),
+    );
+    let half_ulp = _mm256_castsi256_pd(half_ulp_bits);
+    let certified = _mm256_castpd_si256(_mm256_cmp_pd::<_CMP_LT_OQ>(
+        _mm256_add_pd(residual, uncertainty),
+        half_ulp,
+    ));
+    let normal_ok = _mm256_and_si256(
+        _mm256_and_si256(prod_norm, sum_norm),
+        _mm256_and_si256(binade_norm, certified),
+    );
+
+    if HANDLE_ZERO {
+        let src_zero = _mm256_castpd_si256(_mm256_cmp_pd::<_CMP_EQ_OQ>(s, _mm256_setzero_pd()));
+        let t_bits = _mm256_castpd_si256(t);
+        let t_abs_bits = _mm256_castpd_si256(abs_t_f);
+        let t_finite = _mm256_cmpgt_epi64(exp_mask, t_abs_bits);
+        let t_is_neg_zero = _mm256_cmpeq_epi64(t_bits, _mm256_set1_epi64x(NEG_ZERO_BITS as i64));
+        let skip_ok = _mm256_and_si256(src_zero, _mm256_andnot_si256(t_is_neg_zero, t_finite));
+        let out = _mm256_blendv_pd(rounded, t, _mm256_castsi256_pd(skip_ok));
+        let ok = _mm256_or_si256(normal_ok, skip_ok);
+        (out, ok)
+    } else {
+        (rounded, normal_ok)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn scaled_row_update_avx2<const SUBTRACT: bool, const HANDLE_ZERO: bool>(
+    target: &mut [f64],
+    source: &[f64],
+    factor: f64,
+) -> (bool, bool) {
+    use std::arch::x86_64::*;
+    let len = target.len();
+    let signed_factor = if SUBTRACT { -factor } else { factor };
+    let mut all_clean = true;
+    let mut all_finite = true;
+    let mut i = 0;
+    // SAFETY: Caller guarantees AVX2 + FMA and bounds `i + 4 <= len` are checked.
+    unsafe {
+        let vf = _mm256_set1_pd(signed_factor);
+        let t_ptr = target.as_mut_ptr();
+        let s_ptr = source.as_ptr();
+        while i + 4 <= len {
+            let t0 = _mm256_loadu_pd(t_ptr.add(i));
+            let s0 = _mm256_loadu_pd(s_ptr.add(i));
+            let (r0, ok0) = scaled_quad_avx2::<HANDLE_ZERO>(t0, s0, vf);
+            if _mm256_movemask_pd(_mm256_castsi256_pd(ok0)) == 0b1111 {
+                _mm256_storeu_pd(t_ptr.add(i), r0);
+            } else {
+                let (c, f) = scaled_row_fallback_slice::<SUBTRACT>(
+                    &mut target[i..i + 4],
+                    &source[i..i + 4],
+                    factor,
+                );
+                all_clean &= c;
+                all_finite &= f;
+            }
+            i += 4;
+        }
+    }
+    if i < len {
+        let (c, f) = scaled_row_fallback_slice::<SUBTRACT>(&mut target[i..], &source[i..], factor);
+        all_clean &= c;
+        all_finite &= f;
+    }
+    (all_clean, all_finite)
+}
+
 #[cold]
 #[inline(never)]
 fn scaled_row_fallback_slice<const SUBTRACT: bool>(
@@ -910,7 +1044,20 @@ pub(super) fn scaled_row_update_ex<const SUBTRACT: bool, const HANDLE_ZERO: bool
             }
             return (all_clean, all_finite);
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(target_arch = "x86_64")]
+        {
+            if target.len() >= 4
+                && std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: Runtime check confirmed AVX2 + FMA availability.
+                return unsafe {
+                    scaled_row_update_avx2::<SUBTRACT, HANDLE_ZERO>(target, source, factor)
+                };
+            }
+            return scaled_row_fallback_slice::<SUBTRACT>(target, source, factor);
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
             return scaled_row_fallback_slice::<SUBTRACT>(target, source, factor);
         }
@@ -957,7 +1104,7 @@ fn scaled_entry_nonzero<const SUBTRACT: bool>(target: f64, source: f64, factor: 
         } else {
             (target - sum) + product
         };
-        let tail = signed.mul_add(factor, -product) + error;
+        let tail = crate::numerics::two_prod_err(signed, factor, product) + error;
         let rounded = sum + tail;
         let residual = ((sum - rounded) + tail).abs();
         let uncertainty = (product.abs() + sum.abs()) * 2.0_f64.powi(-62);

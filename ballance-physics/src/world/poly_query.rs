@@ -1164,9 +1164,9 @@ fn transform_vec_between_certified(ra: M, rb: M, d: V) -> Option<V> {
         {
             return None;
         }
-        let e2 = row[2].mul_add(d[2], -p2);
-        let e1 = row[1].mul_add(d[1], -p1);
-        let e0 = row[0].mul_add(d[0], -p0);
+        let e2 = crate::numerics::two_prod_err(row[2], d[2], p2);
+        let e1 = crate::numerics::two_prod_err(row[1], d[1], p1);
+        let e0 = crate::numerics::two_prod_err(row[0], d[0], p0);
         let (s21, t21) = two_sum(p2, p1);
         if !fast_ok && !s21.is_finite() {
             return None;
@@ -1197,9 +1197,9 @@ fn transform_vec_between_certified(ra: M, rb: M, d: V) -> Option<V> {
         {
             return None;
         }
-        let qe2 = m2.mul_add(w_hi[2], -q2) + m2 * w_lo[2];
-        let qe1 = m1.mul_add(w_hi[1], -q1) + m1 * w_lo[1];
-        let qe0 = m0.mul_add(w_hi[0], -q0) + m0 * w_lo[0];
+        let qe2 = crate::numerics::two_prod_err(m2, w_hi[2], q2) + m2 * w_lo[2];
+        let qe1 = crate::numerics::two_prod_err(m1, w_hi[1], q1) + m1 * w_lo[1];
+        let qe0 = crate::numerics::two_prod_err(m0, w_hi[0], q0) + m0 * w_lo[0];
         let (u21, ut21) = two_sum(q2, q1);
         if !fast_ok && !u21.is_finite() {
             return None;

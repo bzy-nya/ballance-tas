@@ -708,7 +708,7 @@ fn dot_sparse_reversed(row: &[f64], values_nz: &[(usize, f64)]) -> f64 {
                 ok = false;
                 break;
             }
-            let e = a.mul_add(v, -p);
+            let e = crate::numerics::two_prod_err(a, v, p);
             let s = sum + p;
             let w = s - sum;
             let s_err = (sum - (s - w)) + (p - w);

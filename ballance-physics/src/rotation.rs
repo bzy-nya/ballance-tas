@@ -1,11 +1,10 @@
 //! IVP quaternion integration and angular dynamics. Operation order and f32/f64
 //! stores follow the pinned IVP reference, including its approximate integrator.
 
-#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
-use super::numerics::certify_double_sum;
 use super::numerics::{
-    CertifiedDot, Extended, add, add_single, finite, load, load_single, mul, mul_single, sine,
-    square_root, store_double, store_single, sub, two_sum,
+    CertifiedDot, Extended, add, add_single, certify_double_sum, div_rem_exact, finite,
+    fma_or_mul_add, load, load_single, mul, mul_single, sine, square_root, store_double,
+    store_single, sub, two_prod_err, two_sum,
 };
 use crate::{Error, Result};
 
@@ -585,27 +584,22 @@ pub(super) fn accumulate_offset_impulse(
     }
 }
 
-#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 const CERT_SCALE: f64 = 1.0 + (1.0 / 512.0);
 // 2^-450: any nonzero product of values with magnitude >= 2^-450 has magnitude >= 2^-900,
 // strictly above subnormal range (2^-1022) and safe for pure-FP midpoint certification.
-#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 const MATRIX_MIN_NONZERO: f64 = f64::from_bits((1023_u64 - 450) << 52);
 
-#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 #[inline(always)]
 fn cert_exact_fp(val: f64, err_abs: f64) -> bool {
     let ap = val.abs();
-    (-err_abs).mul_add(CERT_SCALE, ap) == ap
+    fma_or_mul_add(-err_abs, CERT_SCALE, ap) == ap
 }
 
-#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 #[inline(always)]
 fn cert_signed_fp(val: f64, err: f64) -> bool {
-    err.mul_add(CERT_SCALE, val) == val
+    fma_or_mul_add(err, CERT_SCALE, val) == val
 }
 
-#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 #[inline(always)]
 fn add_unit_fp(a: f64, b: f64) -> (f64, bool) {
     let s = a + b;
@@ -621,7 +615,6 @@ fn add_unit_fp(a: f64, b: f64) -> (f64, bool) {
     (s, cert_signed_fp(s, err))
 }
 
-#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 #[inline(always)]
 fn one_minus_sum_fp(a: f64, b: f64) -> (f64, bool) {
     let (ab_s, ab_e) = two_sum(a, b);
@@ -649,7 +642,6 @@ fn one_minus_sum_fp(a: f64, b: f64) -> (f64, bool) {
     (if tail == 0.0 { s } else { sum }, ok)
 }
 
-#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 #[inline(always)]
 fn add_prod_fp(base: f64, p: f64, pe: f64) -> (f64, bool) {
     let (s, se) = two_sum(base, p);
@@ -661,7 +653,6 @@ fn add_prod_fp(base: f64, p: f64, pe: f64) -> (f64, bool) {
     (if tail == 0.0 { s } else { sum }, ok)
 }
 
-#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 #[inline(always)]
 fn fast_add_unit_fallback(a: f64, b: f64) -> f64 {
     let (s, ok) = add_unit_fp(a, b);
@@ -672,7 +663,6 @@ fn fast_add_unit_fallback(a: f64, b: f64) -> f64 {
     }
 }
 
-#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 #[inline(always)]
 fn fast_one_minus_sum_fallback(a: f64, b: f64) -> f64 {
     let (sum, ok) = one_minus_sum_fp(a, b);
@@ -682,7 +672,6 @@ fn fast_one_minus_sum_fallback(a: f64, b: f64) -> f64 {
     super::numerics::one_minus_sum_to_double(a, b)
 }
 
-#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 #[inline(always)]
 fn fast_add_prod_fallback<const SUB: bool>(base: f64, p: f64, pe: f64, a: f64, b: f64) -> f64 {
     let (sum, ok) = add_prod_fp(base, p, pe);
@@ -697,7 +686,6 @@ fn fast_add_prod_fallback<const SUB: bool>(base: f64, p: f64, pe: f64, a: f64, b
 }
 
 #[inline(always)]
-#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 fn matrix_fast_try(q: Quaternion) -> Option<[[f64; 3]; 3]> {
     let [x, y, z, w] = q;
     let ax = x.abs();
@@ -730,7 +718,7 @@ fn matrix_fast_try(q: Quaternion) -> Option<[[f64; 3]; 3]> {
     let wz_e = if z2 == 0.0 || w == 0.0 {
         0.0
     } else {
-        z2.mul_add(w, -wz_p)
+        two_prod_err(z2, w, wz_p)
     };
     let (m00, ok00) = one_minus_sum_fp(zz, yy);
     let (m01, ok01) = add_prod_fp(xy, -wz_p, -wz_e);
@@ -741,14 +729,14 @@ fn matrix_fast_try(q: Quaternion) -> Option<[[f64; 3]; 3]> {
     let (m20, ok20) = add_unit_fp(xz, -wy);
     let (m21, ok21) = add_unit_fp(wx, yz);
     let (m22, ok22) = one_minus_sum_fp(yy, xx);
-    let all_ok = cert_signed_fp(xx, x2.mul_add(x, -xx))
-        & cert_signed_fp(xy, y2.mul_add(x, -xy))
-        & cert_signed_fp(xz, z2.mul_add(x, -xz))
-        & cert_signed_fp(yy, y2.mul_add(y, -yy))
-        & cert_signed_fp(yz, z2.mul_add(y, -yz))
-        & cert_signed_fp(zz, z2.mul_add(z, -zz))
-        & cert_signed_fp(wx, x2.mul_add(w, -wx))
-        & cert_signed_fp(wy, y2.mul_add(w, -wy))
+    let all_ok = cert_signed_fp(xx, two_prod_err(x2, x, xx))
+        & cert_signed_fp(xy, two_prod_err(y2, x, xy))
+        & cert_signed_fp(xz, two_prod_err(z2, x, xz))
+        & cert_signed_fp(yy, two_prod_err(y2, y, yy))
+        & cert_signed_fp(yz, two_prod_err(z2, y, yz))
+        & cert_signed_fp(zz, two_prod_err(z2, z, zz))
+        & cert_signed_fp(wx, two_prod_err(x2, w, wx))
+        & cert_signed_fp(wy, two_prod_err(y2, w, wy))
         & ok00
         & ok01
         & ok02
@@ -762,34 +750,30 @@ fn matrix_fast_try(q: Quaternion) -> Option<[[f64; 3]; 3]> {
 }
 
 pub(super) fn matrix(q: Quaternion) -> [[f64; 3]; 3] {
-    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+    if let Some(m) = matrix_fast_try(q) {
+        return m;
+    }
+    let [x, y, z, w] = q;
+    let ax = x.abs();
+    let ay = y.abs();
+    let az = z.abs();
+    let aw = w.abs();
+    if (ax < 2.0)
+        & (ay < 2.0)
+        & (az < 2.0)
+        & (aw < 2.0)
+        & ((ax == 0.0) | (ax >= MATRIX_MIN_NONZERO))
+        & ((ay == 0.0) | (ay >= MATRIX_MIN_NONZERO))
+        & ((az == 0.0) | (az >= MATRIX_MIN_NONZERO))
+        & ((aw == 0.0) | (aw >= MATRIX_MIN_NONZERO))
     {
-        if let Some(m) = matrix_fast_try(q) {
-            return m;
-        }
-        let [x, y, z, w] = q;
-        let ax = x.abs();
-        let ay = y.abs();
-        let az = z.abs();
-        let aw = w.abs();
-        if (ax < 2.0)
-            & (ay < 2.0)
-            & (az < 2.0)
-            & (aw < 2.0)
-            & ((ax == 0.0) | (ax >= MATRIX_MIN_NONZERO))
-            & ((ay == 0.0) | (ay >= MATRIX_MIN_NONZERO))
-            & ((az == 0.0) | (az >= MATRIX_MIN_NONZERO))
-            & ((aw == 0.0) | (aw >= MATRIX_MIN_NONZERO))
-        {
-            return matrix_fallback(q);
-        }
+        return matrix_fallback(q);
     }
     matrix_slow(q)
 }
 
 #[cold]
 #[inline(never)]
-#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 fn matrix_fallback(q: Quaternion) -> [[f64; 3]; 3] {
     let [x, y, z, w] = q;
     let x2 = x + x;
@@ -797,7 +781,7 @@ fn matrix_fallback(q: Quaternion) -> [[f64; 3]; 3] {
     let z2 = z + z;
     let mul = |a: f64, b: f64| {
         let p = a * b;
-        if cert_signed_fp(p, a.mul_add(b, -p)) {
+        if cert_signed_fp(p, two_prod_err(a, b, p)) {
             p
         } else {
             super::numerics::multiply_to_double(a, b)
@@ -815,7 +799,7 @@ fn matrix_fallback(q: Quaternion) -> [[f64; 3]; 3] {
     let wz_e = if z2 == 0.0 || w == 0.0 {
         0.0
     } else {
-        z2.mul_add(w, -wz_p)
+        two_prod_err(z2, w, wz_p)
     };
     [
         [
@@ -995,17 +979,15 @@ fn gyroscopic_substeps(angular: [f32; 3], delta: f64) -> (usize, f64) {
     }
 }
 
-#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 #[inline(always)]
 fn dd_mul(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
     let ph = ah * bh;
-    let pl = ah.mul_add(bh, -ph) + (ah * bl + al * bh);
+    let pl = two_prod_err(ah, bh, ph) + (ah * bl + al * bh);
     (ph, pl)
 }
 
 /// 70+ bit double-double evaluation of `sin(xh + xl)` for `|xh| <= 0.85`
 /// (covering the full `AngularSpeedLimit` half-angle range up to `pi / 4`).
-#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 #[inline]
 fn fast_sin_dd(xh: f64, xl: f64) -> Option<(f64, f64)> {
     let ax = xh.abs();
@@ -1036,25 +1018,32 @@ fn fast_sin_dd(xh: f64, xl: f64) -> Option<(f64, f64)> {
     const C19: f64 = -1.0 / 121_645_100_408_832_000.0;
     const C21: f64 = 1.0 / 51_090_942_171_709_440_000.0;
     let x2h = xh * xh;
-    let x2l = xh.mul_add(xh, -x2h) + (2.0 * xh) * xl;
+    let x2l = two_prod_err(xh, xh, x2h) + (2.0 * xh) * xl;
     let x3h = xh * x2h;
-    let x3l = xh.mul_add(x2h, -x3h) + (xh * x2l + xl * x2h);
+    let x3l = two_prod_err(xh, x2h, x3h) + (xh * x2l + xl * x2h);
     let t3h = x3h * C3_HI;
-    let t3l = x3h.mul_add(C3_HI, -t3h) + (x3h * C3_LO + x3l * C3_HI);
+    let t3l = two_prod_err(x3h, C3_HI, t3h) + (x3h * C3_LO + x3l * C3_HI);
     let (x5h, x5l) = dd_mul(x3h, x3l, x2h, x2l);
     let (t5h, t5l) = dd_mul(x5h, x5l, C5_HI, C5_LO);
     // Split Horner into even/odd powers of `x^2` (Estrin) to halve FMA latency.
     let x4 = x2h * x2h;
-    let p_even = x4.mul_add(x4.mul_add(x4.mul_add(C19, C15), C11), C7);
-    let p_odd = x4.mul_add(x4.mul_add(x4.mul_add(C21, C17), C13), C9);
-    let poly = x2h * x2h.mul_add(p_odd, p_even);
+    let p_even = fma_or_mul_add(
+        x4,
+        fma_or_mul_add(x4, fma_or_mul_add(x4, C19, C15), C11),
+        C7,
+    );
+    let p_odd = fma_or_mul_add(
+        x4,
+        fma_or_mul_add(x4, fma_or_mul_add(x4, C21, C17), C13),
+        C9,
+    );
+    let poly = x2h * fma_or_mul_add(x2h, p_odd, p_even);
     let rem = x5h * poly;
     let (s1h, s1e) = two_sum(xh, t3h);
     let (s2h, s2e) = two_sum(s1h, t5h);
     Some(two_sum(s2h, (s1e + s2e) + (xl + t3l + t5l + rem)))
 }
 
-#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 #[inline]
 fn delta_quaternion_fast(angular: [f32; 3], delta: f64, polynomial: bool) -> Option<Quaternion> {
     if !delta.is_finite() || delta.abs() < 2.0_f64.powi(-100) || delta.abs() > 1.0 {
@@ -1083,18 +1072,18 @@ fn delta_quaternion_fast(angular: [f32; 3], delta: f64, polynomial: bool) -> Opt
         if ax > 0.85 || ax < 2.0_f64.powi(-450) {
             return None;
         }
-        let al = w.mul_add(half, -ah);
+        let al = two_prod_err(w, half, ah);
         let (sh, sl) = if polynomial {
             if ax < 2.0_f64.powi(-33) {
                 (ah, al)
             } else {
                 let c3 = f64::from(1.0_f32 / 6.0);
                 let x2h = ah * ah;
-                let x2l = ah.mul_add(ah, -x2h) + (2.0 * ah) * al;
+                let x2l = two_prod_err(ah, ah, x2h) + (2.0 * ah) * al;
                 let x3h = ah * x2h;
-                let x3l = ah.mul_add(x2h, -x3h) + (ah * x2l + al * x2h);
+                let x3l = two_prod_err(ah, x2h, x3h) + (ah * x2l + al * x2h);
                 let t3h = x3h * c3;
-                let t3l = x3h.mul_add(c3, -t3h) + x3l * c3;
+                let t3l = two_prod_err(x3h, c3, t3h) + x3l * c3;
                 let (rh, se) = two_sum(ah, -t3h);
                 two_sum(rh, se + (al - t3l))
             }
@@ -1116,19 +1105,19 @@ fn delta_quaternion_fast(angular: [f32; 3], delta: f64, polynomial: bool) -> Opt
     let sq0l = if q[0] == 0.0 {
         0.0
     } else {
-        q[0].mul_add(q[0], -sq0h)
+        two_prod_err(q[0], q[0], sq0h)
     };
     let sq1h = q[1] * q[1];
     let sq1l = if q[1] == 0.0 {
         0.0
     } else {
-        q[1].mul_add(q[1], -sq1h)
+        two_prod_err(q[1], q[1], sq1h)
     };
     let sqzh = zh * zh;
     let sqzl = if zh == 0.0 {
         0.0
     } else {
-        zh.mul_add(zh, -sqzh) + (2.0 * zh) * zl
+        two_prod_err(zh, zh, sqzh) + (2.0 * zh) * zl
     };
     let (s01h, s01e) = two_sum(sq0h, sq1h);
     let (sh, se) = two_sum(s01h, sqzh);
@@ -1143,7 +1132,7 @@ fn delta_quaternion_fast(angular: [f32; 3], delta: f64, polynomial: bool) -> Opt
     let (dh, de) = two_sum(1.0, -sh);
     let dl = de - sl;
     let r = dh.sqrt();
-    let rl = ((-r).mul_add(r, dh) + dl) / (2.0 * r);
+    let rl = (div_rem_exact(dh, r, r) + dl) / (2.0 * r);
     let r_unc = r.abs() * 2.0_f64.powi(-61);
     q[3] = if cert_exact_fp(r, rl.abs() + r_unc) {
         r
@@ -1154,7 +1143,6 @@ fn delta_quaternion_fast(angular: [f32; 3], delta: f64, polynomial: bool) -> Opt
 }
 
 fn delta_quaternion(angular: [f32; 3], delta: f64, polynomial: bool) -> Quaternion {
-    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
     if let Some(q) = delta_quaternion_fast(angular, delta, polynomial) {
         return q;
     }
@@ -1320,12 +1308,9 @@ fn multiply_slow(a: Quaternion, b: Quaternion) -> Quaternion {
 }
 
 fn fast_normalize(q: Quaternion) -> Result<Quaternion> {
-    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
-    {
-        let s_approx = ((q[0] * q[0] + q[1] * q[1]) + q[2] * q[2]) + q[3] * q[3];
-        if (1.0 - s_approx).abs() < 0.9e-12 {
-            return Ok(q);
-        }
+    let s_approx = ((q[0] * q[0] + q[1] * q[1]) + q[2] * q[2]) + q[3] * q[3];
+    if (1.0 - s_approx).abs() < 0.9e-12 {
+        return Ok(q);
     }
     fast_normalize_slow(q)
 }
@@ -1453,7 +1438,6 @@ impl Interpolation {
         }
     }
 
-    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
     #[inline]
     fn sample_linear_fast(
         from: Quaternion,
@@ -1472,7 +1456,7 @@ impl Interpolation {
                 return None;
             }
             let ph = diff_hi[i] * time;
-            let pl = diff_hi[i].mul_add(time, -ph) + diff_lo[i] * time;
+            let pl = two_prod_err(diff_hi[i], time, ph) + diff_lo[i] * time;
             let (wh, w_se) = two_sum(ph, from[i]);
             let wl = w_se + pl;
             if i == 3 {
@@ -1497,13 +1481,13 @@ impl Interpolation {
             }
         }
         let sq0h = q[0] * q[0];
-        let sq0l = q[0].mul_add(q[0], -sq0h);
+        let sq0l = two_prod_err(q[0], q[0], sq0h);
         let sq1h = q[1] * q[1];
-        let sq1l = q[1].mul_add(q[1], -sq1h);
+        let sq1l = two_prod_err(q[1], q[1], sq1h);
         let sq2h = q[2] * q[2];
-        let sq2l = q[2].mul_add(q[2], -sq2h);
+        let sq2l = two_prod_err(q[2], q[2], sq2h);
         let sq3h = w3h * w3h;
-        let sq3l = w3h.mul_add(w3h, -sq3h) + (2.0 * w3h) * w3l;
+        let sq3l = two_prod_err(w3h, w3h, sq3h) + (2.0 * w3h) * w3l;
         let (s01h, s01e) = two_sum(sq0h, sq1h);
         let (s012h, s012e) = two_sum(s01h, sq2h);
         let (uh, ue) = two_sum(s012h, sq3h);
@@ -1516,9 +1500,9 @@ impl Interpolation {
         let mut fl = se - sl;
         for _ in 0..2 {
             let f2h = fh * fh;
-            let f2l = fh.mul_add(fh, -f2h) + (2.0 * fh) * fl;
+            let f2l = two_prod_err(fh, fh, f2h) + (2.0 * fh) * fl;
             let ph = f2h * sh;
-            let pl = f2h.mul_add(sh, -ph) + (f2h * sl + f2l * sh);
+            let pl = two_prod_err(f2h, sh, ph) + (f2h * sl + f2l * sh);
             let (ch, ce) = two_sum(0.5, -ph);
             let cl = ce - pl;
             let (nfh, nfe) = two_sum(fh, ch);
@@ -1534,7 +1518,7 @@ impl Interpolation {
                 out[i] = q[i];
             } else {
                 let oh = q[i] * fh;
-                let ol = q[i].mul_add(fh, -oh) + q[i] * fl;
+                let ol = two_prod_err(q[i], fh, oh) + q[i] * fl;
                 let unc = oh.abs() * 2.0_f64.powi(-59);
                 out[i] = if oh.abs() >= MATRIX_MIN_NONZERO && cert_exact_fp(oh, ol.abs() + unc) {
                     oh
@@ -1569,7 +1553,6 @@ impl Interpolation {
         q.map(|v| store_double(mul(factor, load(v))))
     }
 
-    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
     #[inline]
     fn sample_spherical_fast(
         from: Quaternion,
@@ -1589,7 +1572,7 @@ impl Interpolation {
             return None;
         }
         let omt_h = omega * time;
-        let omt_l = omega.mul_add(time, -omt_h);
+        let omt_l = two_prod_err(omega, time, omt_h);
         let (ot_h, ot_l) = two_sum(1.0, -time);
         let (a0h, a0l) = dd_mul(ot_h, ot_l, omega, 0.0);
         let (sn0h, sn0l) = fast_sin_dd(a0h, a0l)?;
@@ -1665,13 +1648,11 @@ impl Interpolation {
                 inv_lo,
                 sign,
             } => {
-                #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
                 if let Some(q) =
                     Self::sample_spherical_fast(from, to, omega, inv_hi, inv_lo, sign, time)
                 {
                     return q;
                 }
-                let _ = (inv_hi, inv_lo);
                 Self::sample_spherical_slow(from, to, omega, inverse, sign, time)
             }
             Self::Linear {
@@ -1679,11 +1660,9 @@ impl Interpolation {
                 diff_lo,
                 sign,
             } => {
-                #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
                 if let Some(q) = Self::sample_linear_fast(from, diff_hi, diff_lo, time) {
                     return q;
                 }
-                let _ = (diff_hi, diff_lo);
                 Self::sample_linear_slow(from, to, sign, time)
             }
         }
@@ -2042,7 +2021,6 @@ mod tests {
         }
         // delta_quaternion (sine & polynomial) + fast_normalize bit-exactness
         let dt = 1.0 / 66.0;
-        #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
         let mut dq_hits = 0usize;
         let dq_samples = 4000usize;
         for _ in 0..dq_samples {
@@ -2052,7 +2030,6 @@ mod tests {
                 ((next_u64(&mut seed) as f64 / u64::MAX as f64) * 60.0 - 30.0) as f32,
             ];
             for poly in [false, true] {
-                #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
                 if delta_quaternion_fast(w, dt, poly).is_some() {
                     dq_hits += 1;
                 }
@@ -2068,7 +2045,6 @@ mod tests {
                 fast_normalize_slow(q).unwrap().map(f64::to_bits),
             );
         }
-        #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
         assert!(
             dq_hits * 100 >= dq_samples * 2 * 97,
             "delta_quaternion fast path hit rate too low: {dq_hits}/{}",
@@ -2090,16 +2066,13 @@ mod tests {
             }
         }
         // Tiny damped angular velocity components down to f32 subnormals stay on fast path.
-        #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
         assert!(delta_quaternion_fast([f32::MIN_POSITIVE, -f32::from_bits(1), 0.0], dt, false).is_some());
         // Verify matrix() fast path hit rate (> 96%) and bit-exactness across
         // arbitrary, 90°/180° axis-aligned, and signed-zero quaternions.
-        #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
         let mut fast_hits = 0usize;
         let samples = 20_000usize;
         for _ in 0..samples {
             let q = next_unit_quat(&mut seed);
-            #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
             if matrix_fast_try(q).is_some() {
                 fast_hits += 1;
             }
@@ -2108,7 +2081,6 @@ mod tests {
                 matrix_slow(q).map(|r| r.map(f64::to_bits)),
             );
         }
-        #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
         assert!(
             fast_hits * 100 >= samples * 95,
             "matrix fast path hit rate too low: {fast_hits}/{samples}"

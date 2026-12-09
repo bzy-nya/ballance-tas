@@ -525,9 +525,9 @@ fn plane_sample_certified(position: V, plane: V, normal: V) -> f64 {
             let p2 = d2 * normal[2];
             let p1 = d1 * normal[1];
             let p0 = d0 * normal[0];
-            let e2 = d2.mul_add(normal[2], -p2) + ed2 * normal[2];
-            let e1 = d1.mul_add(normal[1], -p1);
-            let e0 = d0.mul_add(normal[0], -p0);
+            let e2 = crate::numerics::two_prod_err(d2, normal[2], p2) + ed2 * normal[2];
+            let e1 = crate::numerics::two_prod_err(d1, normal[1], p1);
+            let e0 = crate::numerics::two_prod_err(d0, normal[0], p0);
             let (s21, t21) = two_sum(p2, p1);
             let (sum, t0) = two_sum(s21, p0);
             let tail = (t21 + t0) + ((e2 + e1) + e0);
@@ -1712,10 +1712,9 @@ fn squared(v: V) -> E {
         mul(load(v[2]), load(v[2])),
     )
 }
-#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 #[inline]
 fn normalized_4_fast(v: V) -> Option<V> {
-    use crate::numerics::{certify_double_sum, safe_f64_for_mul, two_sum};
+    use crate::numerics::{certify_double_sum, safe_f64_for_mul, two_prod_err, two_sum};
 
     if !(safe_f64_for_mul(v[0]) & safe_f64_for_mul(v[1]) & safe_f64_for_mul(v[2])) {
         return None;
@@ -1723,9 +1722,9 @@ fn normalized_4_fast(v: V) -> Option<V> {
     let p0 = v[0] * v[0];
     let p1 = v[1] * v[1];
     let p2 = v[2] * v[2];
-    let e0 = v[0].mul_add(v[0], -p0);
-    let e1 = v[1].mul_add(v[1], -p1);
-    let e2 = v[2].mul_add(v[2], -p2);
+    let e0 = two_prod_err(v[0], v[0], p0);
+    let e1 = two_prod_err(v[1], v[1], p1);
+    let e2 = two_prod_err(v[2], v[2], p2);
     let (s01, t01) = two_sum(p0, p1);
     let (sq_hi, t2) = two_sum(s01, p2);
     let sq_lo = (t01 + t2) + ((e0 + e1) + e2);
@@ -1736,9 +1735,9 @@ fn normalized_4_fast(v: V) -> Option<V> {
     // so inverse_sqrt(squared(v), 4) matches exact 1/sqrt(v·v) to within ~4 PC64 ULPs.
     let inv_hi = 1.0 / sq_hi.sqrt();
     let r2_hi = inv_hi * inv_hi;
-    let r2_lo = inv_hi.mul_add(inv_hi, -r2_hi);
+    let r2_lo = two_prod_err(inv_hi, inv_hi, r2_hi);
     let prod_hi = sq_hi * r2_hi;
-    let prod_lo = sq_hi.mul_add(r2_hi, -prod_hi) + sq_hi * r2_lo + sq_lo * r2_hi;
+    let prod_lo = two_prod_err(sq_hi, r2_hi, prod_hi) + sq_hi * r2_lo + sq_lo * r2_hi;
     let rem = (1.0 - prod_hi) - prod_lo;
     let inv_lo = 0.5 * inv_hi * rem;
 
@@ -1750,7 +1749,7 @@ fn normalized_4_fast(v: V) -> Option<V> {
             continue;
         }
         let p = a * inv_hi;
-        let tail = a.mul_add(inv_hi, -p) + a * inv_lo;
+        let tail = two_prod_err(a, inv_hi, p) + a * inv_lo;
         let uncertainty = p.abs() * 2.0_f64.powi(-59);
         out[i] = certify_double_sum(p, tail, uncertainty)?;
     }
@@ -1758,7 +1757,6 @@ fn normalized_4_fast(v: V) -> Option<V> {
 }
 
 fn normalized(v: V, refinements: usize) -> V {
-    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
     if refinements == 4
         && let Some(certified) = normalized_4_fast(v)
     {
