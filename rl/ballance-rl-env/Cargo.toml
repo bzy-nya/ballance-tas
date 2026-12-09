@@ -1,0 +1,42 @@
+[workspace]
+
+[package]
+name = "ballance-rl-env"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "ballance_rl"
+crate-type = ["cdylib"]
+
+[dependencies]
+ballance-core = { path = "../../ballance-core", default-features = false, features = ["ballance-runtime", "x87-native"] }
+ballance-host = { path = "../../ballance-core/host" }
+ballance-physics = { path = "../../ballance-physics", features = ["x87-native"] }
+flate2 = "1.1"
+numpy = "=0.24.0"
+pyo3 = { version = "=0.24.2", features = ["extension-module"] }
+rayon = "1.12.0"
+sha2 = "0.10"
+
+[profile.release]
+lto = "thin"
+
+[profile.release.package.ballance-physics]
+codegen-units = 1
+
+[profile.release.package.ballance-core]
+codegen-units = 1
+
+[profile.release.package.ballance-host]
+codegen-units = 1
+
+[profile.release.package.ballance-runtime]
+codegen-units = 1
+
+[profile.perf]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+panic = "abort"

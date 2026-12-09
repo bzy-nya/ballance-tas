@@ -1,0 +1,15 @@
+# Compiled PyO3 extension & Rust build artifacts
+*.so
+*.pyd
+*.dylib
+ballance-rl-env/target/
+
+# Training runs, checkpoints, logs, and temporary data
+checkpoints/
+__pycache__/
+*.py[cod]
+*.pt
+*.npy
+*.npz
+*.log
+*.jsonl
