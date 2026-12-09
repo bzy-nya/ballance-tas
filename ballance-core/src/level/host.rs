@@ -721,6 +721,11 @@ impl ballance_host::host::Services for LevelHost {
         Ok(())
     }
 
+    #[inline]
+    fn has_commands(&self) -> bool {
+        !self.commands.is_empty()
+    }
+
     fn commands(&mut self) -> Vec<ballance_host::host::Command> {
         std::mem::take(&mut self.commands)
     }

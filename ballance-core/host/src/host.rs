@@ -306,6 +306,11 @@ pub trait Services {
             _ => Err(Error("ball navigation requires a physics host".into())),
         }
     }
+    /// Cheap check allowing `Runtime::tick` to skip draining empty command queues.
+    #[inline]
+    fn has_commands(&self) -> bool {
+        true
+    }
     /// Manager callbacks enqueue graph signals at their actual callback phase.
     fn commands(&mut self) -> Vec<Command> {
         Vec::new()

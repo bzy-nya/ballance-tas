@@ -1755,6 +1755,11 @@ impl SceneContext {
     }
 
     pub(crate) fn sample_keyboard(&mut self, held: [u64; 4]) {
+        if self.held_keys == held {
+            self.pressed_keys = [0; 4];
+            self.first_buffered_key_press = None;
+            return;
+        }
         let previous = std::mem::replace(&mut self.held_keys, held);
         self.pressed_keys = std::array::from_fn(|word| held[word] & !previous[word]);
         // The input frames carry bitsets. Use scan-code order when several
@@ -2587,12 +2592,14 @@ impl SceneContext {
                 }
             }
         }
-        for instance in &mut self.sound_instances {
-            instance.age_ms += delta;
-            instance.sound.advance(delta);
+        if !self.sound_instances.is_empty() {
+            for instance in &mut self.sound_instances {
+                instance.age_ms += delta;
+                instance.sound.advance(delta);
+            }
+            self.sound_instances
+                .retain(|instance| instance.sound.playing);
         }
-        self.sound_instances
-            .retain(|instance| instance.sound.playing);
     }
 
     /// Directly bind a loaded resource's parameters into a `ParameterGraph` without

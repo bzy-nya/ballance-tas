@@ -161,7 +161,7 @@ impl SceneInstance {
         if !Arc::ptr_eq(&self.resource, &src.resource) {
             self.resource = Arc::clone(&src.resource);
         }
-        self.parameters.clone_from(&src.parameters);
+        self.parameters.restore_from(&src.parameters);
         restore_opt_box(&mut self.mechanism, &src.mechanism);
         restore_opt_box(&mut self.ball, &src.ball);
         restore_opt_box(&mut self.level, &src.level);

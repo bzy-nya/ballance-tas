@@ -425,9 +425,29 @@ impl TableMap {
         }
     }
 
-    /// Replace live tables in place from `source`, skipping untouched `Arc` maps via `Arc::ptr_eq`.
+    /// Replace live tables in place from `source`, skipping untouched `Arc` maps via `Arc::ptr_eq`
+    /// and reusing uniquely-owned tables via `Arc::get_mut` to avoid cross-thread refcount bouncing.
     pub fn restore_from(&mut self, source: &Self) {
-        if !std::sync::Arc::ptr_eq(&self.0, &source.0) {
+        if std::sync::Arc::ptr_eq(&self.0, &source.0) {
+            return;
+        }
+        if let Some(dst_map) = std::sync::Arc::get_mut(&mut self.0) {
+            dst_map.retain(|k, _| source.0.contains_key(k));
+            for (&k, src_arc) in source.0.iter() {
+                if let Some(dst_arc) = dst_map.get_mut(&k) {
+                    if std::sync::Arc::ptr_eq(dst_arc, src_arc) {
+                        continue;
+                    }
+                    if let Some(dst_table) = std::sync::Arc::get_mut(dst_arc) {
+                        dst_table.clone_from(src_arc);
+                    } else {
+                        *dst_arc = std::sync::Arc::clone(src_arc);
+                    }
+                } else {
+                    dst_map.insert(k, std::sync::Arc::clone(src_arc));
+                }
+            }
+        } else {
             self.0 = std::sync::Arc::clone(&source.0);
         }
     }

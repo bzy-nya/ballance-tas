@@ -15,6 +15,11 @@ pub struct PendingActivations {
 }
 
 impl PendingActivations {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.live == 0
+    }
+
     pub fn change(&mut self, ck_id: u32, handle: u32, delta: i32) {
         // CK2.dll 0x2400c362 constructs the 8-slot table. Allocate on first use.
         if self.slots.is_empty() {

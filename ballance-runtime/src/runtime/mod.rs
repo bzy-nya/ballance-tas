@@ -68,7 +68,7 @@ struct Activation {
 #[derive(Clone, Debug, Default)]
 struct Schedule {
     scripts: BTreeMap<u32, Activation>,
-    active: BTreeSet<u32>,
+    active: Arc<BTreeSet<u32>>,
     suppressed: Arc<BTreeSet<u32>>,
     skipped_bodies: Arc<BTreeSet<u32>>,
     objects: PendingActivations,
@@ -84,8 +84,12 @@ impl Schedule {
         if !self.scripts.is_empty() || !source.scripts.is_empty() {
             self.scripts.clone_from(&source.scripts);
         }
-        if self.active != source.active {
-            self.active.clone_from(&source.active);
+        if !Arc::ptr_eq(&self.active, &source.active) {
+            if let Some(dst) = Arc::get_mut(&mut self.active) {
+                dst.clone_from(&source.active);
+            } else {
+                self.active = Arc::clone(&source.active);
+            }
         }
         if !Arc::ptr_eq(&self.suppressed, &source.suppressed) {
             self.suppressed = source.suppressed.clone();
@@ -305,7 +309,7 @@ pub struct Runtime {
     progress: crate::game::LevelProgress,
     settings: crate::game::GameSettings,
     stats: GameplayRuntimeStats,
-    scheduled_objects: Vec<u32>,
+    scheduled_objects: Arc<Vec<u32>>,
     schedule_revision: u64,
     frame: u64,
     valid: bool,
@@ -325,7 +329,7 @@ impl Default for Runtime {
             progress: crate::game::LevelProgress::default(),
             settings: crate::game::GameSettings::default(),
             stats: GameplayRuntimeStats::default(),
-            scheduled_objects: Vec::new(),
+            scheduled_objects: Arc::new(Vec::new()),
             gameplay_frame: Default::default(),
             schedule_revision: 0,
             frame: 0,
@@ -793,12 +797,13 @@ impl Runtime {
         let mut added = false;
         for (id, change) in self.schedule.objects.drain() {
             if change < 0 {
-                let len = self.scheduled_objects.len();
-                self.scheduled_objects.retain(|o| *o != id);
-                changed |= len != self.scheduled_objects.len();
+                if self.scheduled_objects.contains(&id) {
+                    Arc::make_mut(&mut self.scheduled_objects).retain(|o| *o != id);
+                    changed = true;
+                }
             // The retail branch at 0x2400c84d also adds a net-zero entry.
             } else if !self.scheduled_objects.contains(&id) {
-                self.scheduled_objects.push(id);
+                Arc::make_mut(&mut self.scheduled_objects).push(id);
                 added = true;
             }
         }
@@ -826,23 +831,30 @@ impl Runtime {
             )?;
             self.resources.executors.slots[slot] = Some(executor);
             if request.active {
-                changed |= self.schedule.active.insert(id);
-            } else {
-                changed |= self.schedule.active.remove(&id);
+                if !self.schedule.active.contains(&id) {
+                    Arc::make_mut(&mut self.schedule.active).insert(id);
+                    changed = true;
+                }
+            } else if self.schedule.active.contains(&id) {
+                Arc::make_mut(&mut self.schedule.active).remove(&id);
+                changed = true;
             }
         }
         // The same CK sort is used for equal-priority owners and graph children.
         if added {
-            ballance_host::scene::sort_objects(&mut self.scheduled_objects, |a, b| {
-                self.world
-                    .scene
-                    .borrow()
-                    .object(*b)
-                    .unwrap()
-                    .priority
-                    .wrapping_sub(self.world.scene.borrow().object(*a).unwrap().priority)
-                    .cmp(&0)
-            });
+            ballance_host::scene::sort_objects(
+                Arc::make_mut(&mut self.scheduled_objects).as_mut_slice(),
+                |a, b| {
+                    self.world
+                        .scene
+                        .borrow()
+                        .object(*b)
+                        .unwrap()
+                        .priority
+                        .wrapping_sub(self.world.scene.borrow().object(*a).unwrap().priority)
+                        .cmp(&0)
+                },
+            );
         }
         if changed || added {
             self.schedule_revision = self.schedule_revision.wrapping_add(1);
@@ -859,9 +871,21 @@ impl Runtime {
         input: &dyn FrameInput,
         host: &mut impl Host,
     ) -> Result<StepOutcome> {
-        let key = self.resources.executors.keys[index].clone();
+        let mut key_stack = [0u8; 64];
+        let mut key_heap = String::new();
+        let key: &str = {
+            let src = self.resources.executors.keys[index].as_bytes();
+            if src.len() <= key_stack.len() {
+                key_stack[..src.len()].copy_from_slice(src);
+                // SAFETY: `src` came from a valid UTF-8 `&str` (`Arc<str>`).
+                unsafe { std::str::from_utf8_unchecked(&key_stack[..src.len()]) }
+            } else {
+                key_heap.push_str(&self.resources.executors.keys[index]);
+                key_heap.as_str()
+            }
+        };
         #[cfg(feature = "runtime-profile")]
-        let _span = crate::profiling::script(&key, local, || {
+        let _span = crate::profiling::script(key, local, || {
             self.world.scene.borrow().object(id).map_or_else(
                 |_| String::new(),
                 |object| String::from_utf8_lossy(&object.name).into_owned(),
@@ -870,13 +894,13 @@ impl Runtime {
         let mut executor = self.resources.executors.slots[index]
             .take()
             .ok_or_else(|| Error("script resource is not loaded".into()))?;
-        let mut runner = self.action_host(&key, host);
+        let mut runner = self.action_host(key, host);
         let result =
             Arc::make_mut(&mut executor).advance_dispatched(dispatch, local, input, &mut runner);
         self.resources.executors.slots[index] = Some(executor);
         let outcome = result?;
-        if outcome == StepOutcome::Deactivate {
-            self.schedule.active.remove(&id);
+        if outcome == StepOutcome::Deactivate && self.schedule.active.contains(&id) {
+            Arc::make_mut(&mut self.schedule.active).remove(&id);
         }
         Ok(outcome)
     }
@@ -903,7 +927,8 @@ impl Runtime {
                             .get_mut(&obj.resource)
                             .ok_or_else(|| Error("main menu resource is not loaded".into()))?;
                         instance.close_main_menu(obj.local)?;
-                        if self.schedule.active.insert(menu) {
+                        if !self.schedule.active.contains(&menu) {
+                            Arc::make_mut(&mut self.schedule.active).insert(menu);
                             self.schedule_revision = self.schedule_revision.wrapping_add(1);
                         }
                         let owner = scene
@@ -987,7 +1012,9 @@ impl Runtime {
             self.progress.sync_bindings(&scene_ref, &self.world.values);
             self.settings.sync_bindings(&scene_ref, &self.world.values);
             drop(scene_ref);
-            self.schedule.active.retain(|id| !destroyed.contains(id));
+            if self.schedule.active.iter().any(|id| destroyed.contains(id)) {
+                Arc::make_mut(&mut self.schedule.active).retain(|id| !destroyed.contains(id));
+            }
             if self
                 .schedule
                 .skipped_bodies
@@ -1009,13 +1036,17 @@ impl Runtime {
                 .scripts
                 .retain(|id, _| !destroyed.contains(id));
             self.schedule.objects.remove_deleted(&destroyed);
-            self.scheduled_objects.retain(|id| !destroyed.contains(id));
+            if self.scheduled_objects.iter().any(|id| destroyed.contains(id)) {
+                Arc::make_mut(&mut self.scheduled_objects).retain(|id| !destroyed.contains(id));
+            }
         }
         Ok(())
     }
     fn post_messages(&mut self, frame: &mut tick::Frame) -> Result<()> {
         let mut activated = false;
-        self.schedule.received.clear();
+        if !self.schedule.received.is_empty() {
+            self.schedule.received.clear();
+        }
         if self.schedule.outgoing.is_empty() {
             return Ok(());
         }
@@ -1042,8 +1073,11 @@ impl Runtime {
                     && let Some(controller) = executor.receive_signal(recipient.local, signal.kind)
                 {
                     let live = scene.resources[&recipient.resource].mapping[controller as usize];
-                    if !self.schedule.suppressed.contains(&live) {
-                        activated |= self.schedule.active.insert(live);
+                    if !self.schedule.suppressed.contains(&live)
+                        && !self.schedule.active.contains(&live)
+                    {
+                        Arc::make_mut(&mut self.schedule.active).insert(live);
+                        activated = true;
                     }
                 }
                 self.schedule

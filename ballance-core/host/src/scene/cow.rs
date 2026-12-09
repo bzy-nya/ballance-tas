@@ -61,16 +61,20 @@ impl<K, V> CowMap<K, V> {
     pub fn new() -> Self {
         Self::default()
     }
-
-    #[inline]
-    pub fn restore_from(&mut self, src: &Self) {
-        if !Arc::ptr_eq(&self.0, &src.0) {
-            self.0 = Arc::clone(&src.0);
-        }
-    }
 }
 
 impl<K: Ord + Clone, V: Clone> CowMap<K, V> {
+    #[inline]
+    pub fn restore_from(&mut self, src: &Self) {
+        if Arc::ptr_eq(&self.0, &src.0) {
+            return;
+        }
+        if let Some(dst) = Arc::get_mut(&mut self.0) {
+            dst.clone_from(&src.0);
+        } else {
+            self.0 = Arc::clone(&src.0);
+        }
+    }
     #[inline]
     pub fn make_mut(&mut self) -> &mut BTreeMap<K, V> {
         Arc::make_mut(&mut self.0)
@@ -193,16 +197,20 @@ impl<T> CowVec<T> {
     pub fn new() -> Self {
         Self::default()
     }
-
-    #[inline]
-    pub fn restore_from(&mut self, src: &Self) {
-        if !Arc::ptr_eq(&self.0, &src.0) {
-            self.0 = Arc::clone(&src.0);
-        }
-    }
 }
 
 impl<T: Clone> CowVec<T> {
+    #[inline]
+    pub fn restore_from(&mut self, src: &Self) {
+        if Arc::ptr_eq(&self.0, &src.0) {
+            return;
+        }
+        if let Some(dst) = Arc::get_mut(&mut self.0) {
+            dst.clone_from(&src.0);
+        } else {
+            self.0 = Arc::clone(&src.0);
+        }
+    }
     #[inline]
     pub fn make_mut(&mut self) -> &mut Vec<T> {
         Arc::make_mut(&mut self.0)

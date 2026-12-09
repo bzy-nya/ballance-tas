@@ -7,18 +7,43 @@ use crate::world::{NativeWorld, WorldSnapshot};
 #[cfg(feature = "runtime-profile")]
 use ballance_host::frame::Phase;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 #[derive(Clone, Default)]
 pub(super) struct Frame {
     valid: bool,
     layout_revision: u64,
     schedule_revision: u64,
-    invocations: Vec<Invocation>,
+    invocations: Arc<Vec<Invocation>>,
 }
 
 impl Frame {
+    pub(super) fn restore_from(&mut self, src: &Self) {
+        self.valid = src.valid;
+        self.layout_revision = src.layout_revision;
+        self.schedule_revision = src.schedule_revision;
+        if !Arc::ptr_eq(&self.invocations, &src.invocations) {
+            if let Some(dst) = Arc::get_mut(&mut self.invocations) {
+                dst.clone_from(&src.invocations);
+            } else {
+                self.invocations = Arc::clone(&src.invocations);
+            }
+        }
+    }
+
     pub(super) fn wake_signal_sleepers(&mut self) {
-        for inv in &mut self.invocations {
+        if !self.invocations.iter().any(|inv| {
+            matches!(
+                inv,
+                Invocation::Advance {
+                    wake_frame: u64::MAX,
+                    ..
+                }
+            )
+        }) {
+            return;
+        }
+        for inv in Arc::make_mut(&mut self.invocations) {
             if let Invocation::Advance {
                 wake_frame,
                 sleep_start,
@@ -68,7 +93,7 @@ pub struct RuntimeSnapshot {
     progress: crate::game::LevelProgress,
     settings: crate::game::GameSettings,
     stats: GameplayRuntimeStats,
-    scheduled_objects: Vec<u32>,
+    scheduled_objects: Arc<Vec<u32>>,
     schedule_revision: u64,
     frame: u64,
 }
@@ -132,9 +157,14 @@ impl Runtime {
         self.progress.clone_from(&snapshot.progress);
         self.settings.clone_from(&snapshot.settings);
         self.stats.clone_from(&snapshot.stats);
-        self.scheduled_objects
-            .clone_from(&snapshot.scheduled_objects);
-        self.gameplay_frame.clone_from(&snapshot.gameplay_frame);
+        if !Arc::ptr_eq(&self.scheduled_objects, &snapshot.scheduled_objects) {
+            if let Some(dst) = Arc::get_mut(&mut self.scheduled_objects) {
+                dst.clone_from(&snapshot.scheduled_objects);
+            } else {
+                self.scheduled_objects = Arc::clone(&snapshot.scheduled_objects);
+            }
+        }
+        self.gameplay_frame.restore_from(&snapshot.gameplay_frame);
         self.schedule_revision = snapshot.schedule_revision;
         self.frame = snapshot.frame;
         self.valid = true;
@@ -159,26 +189,39 @@ impl Runtime {
         }
         self.valid = false;
         let mut frame = std::mem::take(&mut self.gameplay_frame);
-        profile_phase!(Phase::InitializeResources, self.initialize(host))?;
+        if !self.resources.initialize.is_empty() {
+            profile_phase!(Phase::InitializeResources, self.initialize(host))?;
+        }
         profile_phase!(
             Phase::SampleDevicesAndMedia,
             self.sample_devices(input, host)
         )?;
-        profile_phase!(
-            Phase::ApplyTransitions,
-            self.apply_activation_requests(&mut frame, host)
-        )?;
+        if !self.schedule.objects.is_empty() || !self.schedule.scripts.is_empty() {
+            profile_phase!(
+                Phase::ApplyTransitions,
+                self.apply_activation_requests(&mut frame, host)
+            )?;
+        }
         profile_phase!(
             Phase::RunGameplay,
             self.run_gameplay(&mut frame, input, host)
         )?;
-        profile_phase!(Phase::DeliverMessages, self.post_messages(&mut frame))?;
+        if !self.schedule.received.is_empty() || !self.schedule.outgoing.is_empty() {
+            profile_phase!(Phase::DeliverMessages, self.post_messages(&mut frame))?;
+        }
         profile_phase!(
             Phase::AdvancePhysics,
             host.postprocess(input, &self.world.scene, &self.world.values)
         )?;
-        profile_phase!(Phase::ApplyHostCommands, self.apply_commands(host))?;
-        profile_phase!(Phase::RemoveDestroyed, self.remove_destroyed(host))?;
+        if host.has_commands() {
+            profile_phase!(Phase::ApplyHostCommands, self.apply_commands(host))?;
+        }
+        if !self.schedule.destroy.is_empty()
+            || !self.schedule.destroy_reusable.is_empty()
+            || !self.schedule.destroy_dynamic.is_empty()
+        {
+            profile_phase!(Phase::RemoveDestroyed, self.remove_destroyed(host))?;
+        }
         self.gameplay_frame = frame;
         self.frame += 1;
         self.valid = true;
@@ -188,7 +231,14 @@ impl Runtime {
 
 impl Runtime {
     pub(super) fn flush_sleeping_frames(&mut self, frame: &mut Frame) {
-        for inv in &mut frame.invocations {
+        if !frame
+            .invocations
+            .iter()
+            .any(|inv| matches!(inv, Invocation::Advance { wake_frame, .. } if *wake_frame != 0))
+        {
+            return;
+        }
+        for inv in Arc::make_mut(&mut frame.invocations) {
             if let Invocation::Advance {
                 executor,
                 dispatch,
@@ -223,18 +273,19 @@ impl Runtime {
         }
         self.flush_sleeping_frames(frame);
         let scene = self.world.scene.borrow();
-        frame.invocations.clear();
+        let invocations = Arc::make_mut(&mut frame.invocations);
+        invocations.clear();
         let mut seen = BTreeSet::new();
         let mut repeated = BTreeSet::new();
-        for &owner in &self.scheduled_objects {
+        for &owner in self.scheduled_objects.iter() {
             for &actor in &scene.object(owner)?.scripts {
                 if self.schedule.active.contains(&actor) && !seen.insert(actor) {
                     repeated.insert(actor);
                 }
             }
         }
-        for &owner in &self.scheduled_objects {
-            let start = frame.invocations.len();
+        for &owner in self.scheduled_objects.iter() {
+            let start = invocations.len();
             let mut has_unconditional_advance = false;
             let mut has_skipped = false;
             for &actor in &scene.object(owner)?.scripts {
@@ -259,16 +310,16 @@ impl Runtime {
                     .ok_or_else(|| Error("script resource is not loaded".into()))?
                     .classify(effect.local)?;
                 if repeated.contains(&actor) {
-                    frame.invocations.push(Invocation::Test {
+                    invocations.push(Invocation::Test {
                         executor,
                         dispatch,
                         slot: effect.local,
                         actor,
-                        starts_owner: frame.invocations.len() == start,
+                        starts_owner: invocations.len() == start,
                     });
                 } else {
                     has_unconditional_advance = true;
-                    frame.invocations.push(Invocation::Advance {
+                    invocations.push(Invocation::Advance {
                         executor,
                         dispatch,
                         slot: effect.local,
@@ -278,11 +329,11 @@ impl Runtime {
                     });
                 }
             }
-            if start == frame.invocations.len() && !has_skipped {
-                frame.invocations.push(Invocation::Retire(owner));
+            if start == invocations.len() && !has_skipped {
+                invocations.push(Invocation::Retire(owner));
             } else if !has_unconditional_advance {
                 // Only owners with all conditional invocations can be quiet.
-                frame.invocations.push(Invocation::RetireIfQuiet(owner));
+                invocations.push(Invocation::RetireIfQuiet(owner));
             }
         }
         frame.layout_revision = layout_revision;
@@ -300,8 +351,8 @@ impl Runtime {
         self.prepare_gameplay_frame(frame)?;
         let mut ran = false;
         let current_frame = self.frame;
-        for invocation in &mut frame.invocations {
-            match invocation {
+        for idx in 0..frame.invocations.len() {
+            match frame.invocations[idx] {
                 Invocation::Advance {
                     executor,
                     dispatch,
@@ -310,32 +361,53 @@ impl Runtime {
                     sleep_start,
                     wake_frame,
                 } => {
-                    if *wake_frame != 0 {
-                        if current_frame < *wake_frame {
+                    if wake_frame != 0 {
+                        if current_frame < wake_frame {
                             continue;
                         }
-                        if *wake_frame != u64::MAX {
-                            let skipped = current_frame.saturating_sub(*sleep_start + 1) as u32;
+                        if wake_frame != u64::MAX {
+                            let skipped = current_frame.saturating_sub(sleep_start + 1) as u32;
                             if skipped > 0
                                 && let Some(exec) =
-                                    self.resources.executors.slots[*executor].as_mut()
+                                    self.resources.executors.slots[executor].as_mut()
                             {
                                 std::sync::Arc::make_mut(exec)
-                                    .fast_forward_sleep(*dispatch, skipped);
+                                    .fast_forward_sleep(dispatch, skipped);
                             }
                         }
-                        *wake_frame = 0;
-                        *sleep_start = 0;
+                        if let Invocation::Advance {
+                            sleep_start: s,
+                            wake_frame: w,
+                            ..
+                        } = &mut Arc::make_mut(&mut frame.invocations)[idx]
+                        {
+                            *w = 0;
+                            *s = 0;
+                        }
                     }
-                    match self.advance_bound(*actor, *executor, *dispatch, *slot, input, host)? {
+                    match self.advance_bound(actor, executor, dispatch, slot, input, host)? {
                         StepOutcome::Active => {}
                         StepOutcome::SleepFrames(skip) => {
-                            *sleep_start = current_frame;
-                            *wake_frame = current_frame + 1 + u64::from(skip);
+                            if let Invocation::Advance {
+                                sleep_start: s,
+                                wake_frame: w,
+                                ..
+                            } = &mut Arc::make_mut(&mut frame.invocations)[idx]
+                            {
+                                *s = current_frame;
+                                *w = current_frame + 1 + u64::from(skip);
+                            }
                         }
                         StepOutcome::SleepUntilSignal => {
-                            *sleep_start = current_frame;
-                            *wake_frame = u64::MAX;
+                            if let Invocation::Advance {
+                                sleep_start: s,
+                                wake_frame: w,
+                                ..
+                            } = &mut Arc::make_mut(&mut frame.invocations)[idx]
+                            {
+                                *s = current_frame;
+                                *w = u64::MAX;
+                            }
                         }
                         StepOutcome::Deactivate => {
                             frame.valid = false;
@@ -349,12 +421,12 @@ impl Runtime {
                     actor,
                     starts_owner,
                 } => {
-                    if *starts_owner {
+                    if starts_owner {
                         ran = false;
                     }
-                    if self.schedule.active.contains(actor) {
+                    if self.schedule.active.contains(&actor) {
                         ran = true;
-                        if self.advance_bound(*actor, *executor, *dispatch, *slot, input, host)?
+                        if self.advance_bound(actor, executor, dispatch, slot, input, host)?
                             == StepOutcome::Deactivate
                         {
                             frame.valid = false;
@@ -363,12 +435,12 @@ impl Runtime {
                 }
                 Invocation::Retire(owner) => {
                     self.schedule
-                        .change_owner(&self.world.scene.borrow(), *owner, -1)?;
+                        .change_owner(&self.world.scene.borrow(), owner, -1)?;
                 }
                 Invocation::RetireIfQuiet(owner) => {
                     if !ran {
                         self.schedule
-                            .change_owner(&self.world.scene.borrow(), *owner, -1)?;
+                            .change_owner(&self.world.scene.borrow(), owner, -1)?;
                     }
                 }
             }

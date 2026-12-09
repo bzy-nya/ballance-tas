@@ -86,6 +86,13 @@ impl NativeParameters {
         })
     }
 
+    #[inline]
+    pub fn restore_from(&mut self, src: &Self) {
+        if !Arc::ptr_eq(&self.mapping, &src.mapping) {
+            self.mapping = Arc::clone(&src.mapping);
+        }
+    }
+
     pub fn view<'a>(&'a self, graph: &'a ParameterGraph) -> ParameterView<'a> {
         ParameterView {
             mapping: &self.mapping,
