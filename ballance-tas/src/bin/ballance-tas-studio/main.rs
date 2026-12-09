@@ -708,13 +708,9 @@ impl Workspace {
     }
 }
 
-#[cfg(all(test, feature = "virtools"))]
+#[cfg(test)]
 fn test_gui() -> Gui {
-    let pack = ballance_core::resources::ResourcePack::decode([(
-        "test.nmo".into(),
-        include_bytes!("../../../../fixtures/assets/two-nodes.nmo").to_vec(),
-    )])
-    .unwrap();
+    let pack = ResourcePack::empty_native(["test", "Level_01"]);
     let mut g = Gui::empty(DesktopOptions::default());
     let config = ballance_core::SimulationConfig {
         entry_resource: "test".into(),
@@ -722,7 +718,7 @@ fn test_gui() -> Gui {
     };
     g.player = Some(DesktopPlayer::new(pack.clone(), config.clone()));
     g.start_replay_worker(Box::new(move |channel| {
-        let mut player = Player::new(pack, config);
+        let mut player = Player::new(pack, config).with_gameplay_runtime(GameplayRuntime::Rules);
         // The small editor fixture has no authored level startup or anchor.
         player.skip_test_startup = true;
         replay::run(player, channel);
@@ -731,7 +727,7 @@ fn test_gui() -> Gui {
     g
 }
 
-#[cfg(all(test, feature = "virtools"))]
+#[cfg(test)]
 fn wait_for_replay(g: &mut Gui) {
     use std::time::{Duration, Instant};
 
@@ -748,7 +744,7 @@ fn wait_for_replay(g: &mut Gui) {
     }
 }
 
-#[cfg(all(test, feature = "virtools"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]

@@ -218,16 +218,12 @@ mod tests {
     use super::*;
 
     fn fixture() -> Gameplay {
-        let pack = ResourcePack::decode([(
-            "test.nmo".into(),
-            include_bytes!("../../fixtures/assets/two-nodes.nmo").to_vec(),
-        )])
-        .unwrap();
+        let pack = ResourcePack::empty_native(["test", "Level_01"]);
         let config = SimulationConfig {
             entry_resource: "test".into(),
             ..Default::default()
         };
-        Gameplay::new(pack, config, GameplayRuntime::Virtools, Entry::Original, 1).unwrap()
+        Gameplay::new(pack, config, GameplayRuntime::Rules, Entry::Original, 1).unwrap()
     }
 
     #[test]

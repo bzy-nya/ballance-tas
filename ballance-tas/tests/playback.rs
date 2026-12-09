@@ -13,11 +13,7 @@ use ballance_tas::{
 use std::{ops::ControlFlow, path::Path};
 use virtools_runtime::query::Query;
 fn resources() -> ResourcePack {
-    ResourcePack::decode([(
-        "test.nmo".into(),
-        include_bytes!("../../fixtures/assets/two-nodes.nmo").to_vec(),
-    )])
-    .unwrap()
+    ResourcePack::empty_native(["test", "Level_04"])
 }
 fn config() -> SimulationConfig {
     SimulationConfig {
@@ -76,7 +72,7 @@ fn compatibility_construction_consumes_no_frames_and_startup_is_explicit_and_bou
 }
 #[test]
 fn startup_without_explicit_opt_in_rejects_before_consuming_input() {
-    let plugin = BmlCompatibility::new(SrTimerVersion::BmlPlusA6300084);
+    let plugin = BmlCompatibility::desktop_menu(SrTimerVersion::BmlPlusA6300084);
     let mut simulation = Simulation::with_hooks(resources(), config(), plugin).unwrap();
     assert!(
         advance_to_tas_start(&mut simulation, [input(4.0)], |_| panic!(

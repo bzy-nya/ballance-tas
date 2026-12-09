@@ -4,11 +4,7 @@ type Gui = super::Gui<Recording>;
 type Player = crate::player::Player<Recording>;
 
 fn idle_player() -> Player {
-    let pack = ResourcePack::decode([(
-        "test.nmo".into(),
-        include_bytes!("../../../fixtures/assets/two-nodes.nmo").to_vec(),
-    )])
-    .unwrap();
+    let pack = ResourcePack::empty_native(["test", "Level_01"]);
     Player::new(
         pack,
         SimulationConfig {
@@ -590,11 +586,7 @@ fn animated_lighting_updates_one_shared_buffer_without_material_uploads() {
     use bevy::{asset::AssetApp, render::storage::ShaderBuffer};
     let mut g = Gui::empty(Options::default());
     let mut player = idle_player();
-    player.pack = ResourcePack::decode([(
-        "base.nmo".into(),
-        include_bytes!("../../../fixtures/assets/two-nodes.nmo").to_vec(),
-    )])
-    .unwrap();
+    player.pack = ResourcePack::empty_native(["base"]);
     g.player = Some(player);
     let mut app = App::new();
     app.add_plugins((MinimalPlugins, AssetPlugin::default()))
@@ -766,11 +758,7 @@ fn idle_ui_stops_requesting_repaints_without_input() {
 
 #[test]
 fn authored_camera_does_not_require_an_observation_or_a_ball() {
-    let pack = ResourcePack::decode([(
-        "test.nmo".into(),
-        include_bytes!("../../../fixtures/assets/two-nodes.nmo").to_vec(),
-    )])
-    .unwrap();
+    let pack = ResourcePack::empty_native(["test", "Level_01"]);
     let mut player = Player::new(
         pack,
         SimulationConfig {

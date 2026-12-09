@@ -301,11 +301,7 @@ mod tests {
             include_bytes!("../../../assets/Sounds/Hit_Wood_Stone.wav")
                 .as_slice()
                 .into();
-        let pack = ResourcePack::decode([(
-            "test.nmo".into(),
-            include_bytes!("../../../fixtures/assets/two-nodes.nmo").to_vec(),
-        )])
-        .unwrap();
+        let pack = ResourcePack::empty_native(["test", "Level_01"]);
         let mut config = SimulationConfig {
             entry_resource: "test".into(),
             ..default()
@@ -401,11 +397,7 @@ mod tests {
     #[test]
     fn finished_overlapping_hits_reach_the_audio_device_queue_and_obey_transport() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
-        let pack = ResourcePack::decode([(
-            "test.nmo".into(),
-            include_bytes!("../../../fixtures/assets/two-nodes.nmo").to_vec(),
-        )])
-        .unwrap();
+        let pack = ResourcePack::empty_native(["test", "Level_01"]);
         let mut config = SimulationConfig {
             entry_resource: "test".into(),
             ..Default::default()

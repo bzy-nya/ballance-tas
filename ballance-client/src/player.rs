@@ -94,6 +94,8 @@ impl<R: ReplaySource> Player<R> {
         pack: ResourcePack,
         #[cfg_attr(not(test), allow(unused_variables))] config: SimulationConfig,
     ) -> Self {
+        #[cfg(test)]
+        let native = pack.native_sha256().is_some();
         Self {
             pack,
             movie: None,
@@ -113,7 +115,7 @@ impl<R: ReplaySource> Player<R> {
             #[cfg(feature = "gui")]
             timings: Default::default(),
             #[cfg(test)]
-            fixture: fixture::LocalFixture::new(config),
+            fixture: fixture::LocalFixture::new(config, native),
         }
     }
 

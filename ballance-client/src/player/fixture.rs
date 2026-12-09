@@ -55,12 +55,16 @@ pub(crate) struct LocalFixture {
 }
 
 impl LocalFixture {
-    pub(crate) fn new(config: SimulationConfig) -> Self {
+    pub(crate) fn new(config: SimulationConfig, native: bool) -> Self {
         Self {
             replay_pack: None,
             startup_deltas: Vec::new(),
             config,
-            gameplay_runtime: GameplayRuntime::Virtools,
+            gameplay_runtime: if native {
+                GameplayRuntime::Rules
+            } else {
+                GameplayRuntime::Virtools
+            },
             simulation: None,
             mode: Mode::Replay,
             startup_frames: 0,
@@ -460,11 +464,7 @@ mod tests {
     use crate::test_recording::TestRecording as Recording;
     type Player = super::Player<Recording>;
     fn fixture() -> Player {
-        let pack = ResourcePack::decode([(
-            "test.nmo".into(),
-            include_bytes!("../../../fixtures/assets/two-nodes.nmo").to_vec(),
-        )])
-        .unwrap();
+        let pack = ResourcePack::empty_native(["test", "Level_01"]);
         let mut p = Player::new(
             pack,
             SimulationConfig {

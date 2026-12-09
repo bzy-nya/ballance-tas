@@ -52,11 +52,7 @@ mod tests {
     use crate::render::particles::GameParticle;
     #[test]
     fn disabled_callbacks_remove_draws_while_frozen_and_stopping_emitters_remain_visible() {
-        let pack = ResourcePack::decode([(
-            "test.nmo".into(),
-            include_bytes!("../../../fixtures/assets/two-nodes.nmo").to_vec(),
-        )])
-        .unwrap();
+        let pack = ResourcePack::empty_native(["test", "Level_01"]);
         let mut player = Player::new(
             pack,
             SimulationConfig {

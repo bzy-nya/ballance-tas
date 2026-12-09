@@ -138,7 +138,7 @@ flowchart LR
 - 使用与客户端：[Ballance Player](ballance-player/README.md) · [TAS Studio 与 CLI](ballance-tas/README.md) · [共享桌面客户端](ballance-client/README.md)
 - 架构与开发接入：[Core API 接入指南](docs/core-api.md) · [ballance-runtime 架构](docs/ballance-runtime.md) · [物理模拟](docs/physics.md) · [virtools-runtime](virtools-runtime/README.md)
 - 验证、性能与成果：[与原版的一致性](docs/consistency.md) · [性能基准与检查点内存](docs/benchmark.md) · [HS01 4741 路线报告（25276）](results/Level01-HS4741/README.md) · [HS01 4741 提速报告（25184）](results/level01-HS4741-25184/README.md)
-- 资产、语料与逆向归档：[游戏资产](assets/README.md) · [原生关卡包](assets/runtime/README.md) · [公开 TAS 集](fixtures/tas/README.md) · [原版参考包](fixtures/reference/README.md) · [NMO 合成样本](fixtures/assets/README.md) · [Physics_RT 汇编分析](docs/physics-rt-analysis.md)
+- 资产、语料与逆向归档：[游戏资产](assets/README.md) · [原生关卡包](assets/runtime/README.md) · [公开 TAS 集](fixtures/tas/README.md) · [原版参考包](fixtures/reference/README.md) · [Physics_RT 汇编分析](docs/physics-rt-analysis.md)
 
 ---
 

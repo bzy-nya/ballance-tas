@@ -240,7 +240,7 @@ fn paint_viewport_pill(
     painter.galley(rect.min + egui::vec2(7., 4.), galley, fg);
 }
 
-#[cfg(all(test, feature = "virtools"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use ballance_tas::tas::Button;

@@ -474,11 +474,7 @@ mod tests {
 
     #[test]
     fn monitor_records_playback_context_and_a_stall_across_frame_boundaries() {
-        let pack = ResourcePack::decode([(
-            "test.nmo".into(),
-            include_bytes!("../../../fixtures/assets/two-nodes.nmo").to_vec(),
-        )])
-        .unwrap();
+        let pack = ResourcePack::empty_native(["test", "Level_01"]);
         let mut player = Player::new(
             pack,
             SimulationConfig {

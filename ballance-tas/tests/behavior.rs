@@ -74,15 +74,7 @@ fn frame(dt: f32, held: bool) -> InputFrame {
 struct Builder(SceneResource);
 impl Builder {
     fn new() -> Self {
-        let mut resource = virtools_runtime::assets::scene::decode(include_bytes!(
-            "../../fixtures/assets/two-nodes.nmo"
-        ))
-        .unwrap();
-        resource.objects.clear();
-        resource.graph.behaviors.clear();
-        resource.graph.ports.clear();
-        resource.graph.links.clear();
-        Self(resource)
+        Self(SceneResource::default())
     }
     fn object(&mut self, class_id: u32) -> u32 {
         let id = self.0.objects.len() as u32;

@@ -1,6 +1,6 @@
 use virtools_runtime::assets::nmo::Document;
 
-const EXAMPLE: &[u8] = include_bytes!("../../fixtures/assets/two-nodes.nmo");
+const EXAMPLE: &[u8] = include_bytes!("support/two-nodes.nmo");
 
 #[test]
 fn independent_container_decodes_file_indices_flags_and_graph_order() {

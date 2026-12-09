@@ -474,7 +474,7 @@ fn blank_frame() -> TasFrame {
     }
 }
 
-#[cfg(all(test, feature = "virtools"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

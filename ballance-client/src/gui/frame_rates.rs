@@ -538,11 +538,7 @@ mod tests {
 
     #[test]
     fn a_delayed_render_clock_cannot_count_paused_time_as_playback() {
-        let pack = ResourcePack::decode([(
-            "test.nmo".into(),
-            include_bytes!("../../../fixtures/assets/two-nodes.nmo").to_vec(),
-        )])
-        .unwrap();
+        let pack = ResourcePack::empty_native(["test"]);
         let mut player = Player::new(pack, SimulationConfig::default());
         player.playing = true;
         let mut gui = Gui::empty(Options::default());

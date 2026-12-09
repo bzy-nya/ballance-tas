@@ -2046,11 +2046,7 @@ mod tests {
     fn fading_state_keeps_draw_entities_and_material_handles_and_reuses_geometry_after_reset() {
         use ballance_host::assets::parameter::{StoredValue, Value};
         use bevy::ecs::world::CommandQueue;
-        let pack = ballance_core::resources::ResourcePack::decode([(
-            "test.nmo".into(),
-            include_bytes!("../../../fixtures/assets/two-nodes.nmo").to_vec(),
-        )])
-        .unwrap();
+        let pack = ballance_core::resources::ResourcePack::empty_native(["test"]);
         let mut source = (*pack.resource("test").unwrap()).clone();
         source.meshes.insert(
             0,

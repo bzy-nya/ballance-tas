@@ -590,24 +590,20 @@ pub(crate) fn run(options: Options, runtime: GameplayRuntime, menu: Option<Box<d
     ballance_client::gui::run_app(options, WINDOW, frontend);
 }
 
-#[cfg(all(test, feature = "virtools"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use ballance_host::assets::parameter::Value;
 
     #[test]
     fn player_menu_hover_queues_audio_once_per_entry() {
-        let pack = ResourcePack::decode([(
-            "test.nmo".into(),
-            include_bytes!("../../fixtures/assets/two-nodes.nmo").to_vec(),
-        )])
-        .unwrap();
+        let pack = ResourcePack::empty_native(["test", "Level_01"]);
         let config = SimulationConfig {
             entry_resource: "test".into(),
             ..Default::default()
         };
         let mut game =
-            Gameplay::new(pack, config, GameplayRuntime::Virtools, Entry::Original, 1).unwrap();
+            Gameplay::new(pack, config, GameplayRuntime::Rules, Entry::Original, 1).unwrap();
         let shared = game.simulation.runtime_state().scene();
         {
             let mut scene = shared.borrow_mut();
