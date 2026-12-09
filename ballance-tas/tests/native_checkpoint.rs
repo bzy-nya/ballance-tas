@@ -30,7 +30,7 @@ fn native_checkpoint_restores_the_same_hs01_frames_and_settlement() {
     advance_to_tas_start(&mut simulation, startup, |_| {}).unwrap();
 
     let movie = Recording::decode(include_bytes!(
-        "../../results/tas-search/level01/HS01-4741.tas"
+        "../../results/Level01-HS4741/HS01-4741.tas"
     ))
     .unwrap();
     let mut inputs = movie.inputs(KeyBindings::default(), KeyboardSemantics::LegacyHeldOnly);
@@ -95,7 +95,7 @@ fn search_tracker_and_rayon_parallel_checkpoints_match_bml_bit_for_bit() {
     // Hand off immediately at the recording anchor before frame 0 (clock reset still pending).
     let mut search_sim = bootstrap.into_search().unwrap();
     let movie = Recording::decode(include_bytes!(
-        "../../results/tas-search/level01/HS01-4741.tas"
+        "../../results/Level01-HS4741/HS01-4741.tas"
     ))
     .unwrap();
     let mut inputs = movie.inputs(KeyBindings::default(), KeyboardSemantics::LegacyHeldOnly);
@@ -164,7 +164,7 @@ fn search_tracker_and_rayon_parallel_checkpoints_match_bml_bit_for_bit() {
 fn native_and_virtools_match_every_hs01_input_through_settlement() {
     let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
     let movie = Recording::decode(include_bytes!(
-        "../../results/tas-search/level01/HS01-4741.tas"
+        "../../results/Level01-HS4741/HS01-4741.tas"
     ))
     .unwrap();
     let (finish, settlement) = compare_recording(&assets, 1, &movie, 0);

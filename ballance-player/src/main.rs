@@ -33,7 +33,7 @@ fn main() {
         if cfg!(feature = "virtools") {
             assets.join("base.cmo").is_file()
         } else {
-            assets.join("player/Menu.scene.json.gz").is_file()
+            assets.join("runtime/menu.pack").is_file()
                 && assets.join("runtime/resource.pack").is_file()
         }
     };

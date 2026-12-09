@@ -4,21 +4,17 @@ use super::{Error, Preparation, Resource, ResourceBackend, ResourcePack, Result}
 mod geometry;
 pub(crate) mod surfaces;
 pub use crate::physics::world::InertiaImage;
-use crate::{error::physics_error, physics::world::InertiaCache};
+use crate::physics::world::InertiaCache;
 use ballance_runtime::scene::Scene;
-use flate2::bufread::GzDecoder;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs,
-    io::{BufReader, Read},
     path::{Component, Path},
     sync::Arc,
 };
 mod pack;
 use ballance_runtime::scene::Gameplay;
-pub use pack::write_bundle;
+pub use pack::{MenuLayout, write_bundle, write_menu_pack};
 
 pub const VERSION: u32 = 6;
 const MAX_SCENE_JSON: u64 = 256 * 1024 * 1024;
@@ -88,30 +84,12 @@ impl ResourcePack {
 
     /// Standalone desktop menu resources, without a game level.
     pub fn load_menu_assets(root: &Path) -> Result<Self> {
-        let path = root.join("player/Menu.scene.json.gz");
-        let bytes =
-            fs::read(&path).map_err(|error| Error(format!("{}: {error}", path.display())))?;
-        let mut decoded = GzDecoder::new(bytes.as_slice()).take(MAX_SCENE_JSON + 1);
-        let archive: Archive = serde_json::from_reader(BufReader::new(&mut decoded))
-            .map_err(|error| Error(format!("{}: {error}", path.display())))?;
-        if decoded.limit() == 0 {
-            return Err(Error(
-                "native scene archive exceeds its decoded size limit".into(),
-            ));
-        }
-        if archive.version != VERSION || archive.level != 0 || archive.scenes.is_empty() {
-            return Err(Error(format!("invalid scene archive {}", path.display())));
-        }
-        Ok(Self {
-            resources: bind_entries(archive.scenes)?,
-            native_sha256: Some(format!("{:x}", Sha256::digest(&bytes))),
-            native_preparations: 0,
-            inertia_cache: Arc::new(
-                InertiaCache::from_image(archive.inertia).map_err(physics_error)?,
-            ),
-            surface_cache: SurfaceCache::load(archive.surfaces)?,
-            _shared_catalog: None,
-        })
+        pack::load_menu(&root.join("runtime"))
+    }
+
+    /// Authored menu layout metadata stored inside `runtime/menu.pack`.
+    pub fn load_menu_layout(root: &Path) -> Result<MenuLayout> {
+        pack::load_menu_layout(&root.join("runtime"))
     }
 
     pub(crate) fn use_native_preparation(

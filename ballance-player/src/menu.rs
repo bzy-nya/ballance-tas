@@ -1,20 +1,6 @@
 use crate::player_menu::{PlayerMenu, PlayerMenuClick};
-use ballance_core::resources::ResourcePack;
-use serde::Deserialize;
-use std::{fs, path::Path};
-
-const BUNDLED_LAYOUT: &str = include_str!("../../assets/player/menu.json");
-
-/// Authored object names in the original menu's JSON scene. Input picking and
-/// rendering use that scene's own positions, materials, fonts and animations.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Layout {
-    main_start: String,
-    level_back: String,
-    level_button_prefix: String,
-    level_count: u8,
-}
+use ballance_core::resources::{ResourcePack, native::MenuLayout};
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Screen {
@@ -26,16 +12,13 @@ enum Screen {
 }
 
 pub struct Menu {
-    layout: Layout,
+    layout: MenuLayout,
     screen: Screen,
 }
 
 impl Menu {
     pub fn new(assets: &Path) -> Self {
-        let layout = fs::read_to_string(assets.join("player/menu.json"))
-            .ok()
-            .and_then(|data| serde_json::from_str(&data).ok())
-            .unwrap_or_else(|| serde_json::from_str(BUNDLED_LAYOUT).expect("bundled menu layout"));
+        let layout = ResourcePack::load_menu_layout(assets).unwrap_or_default();
         Self {
             layout,
             screen: Screen::Opening,
@@ -107,6 +90,7 @@ impl PlayerMenu for Menu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn the_menu_can_open_and_show_levels_without_level_assets() {

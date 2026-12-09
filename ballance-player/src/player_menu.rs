@@ -479,18 +479,14 @@ mod tests {
         let workspace = Options::default().assets;
         let installation = tempfile::tempdir().unwrap();
         let root = installation.path();
-        fs::create_dir(root.join("player")).unwrap();
         fs::create_dir(root.join("runtime")).unwrap();
-        fs::copy(
-            workspace.join("player/Menu.scene.json.gz"),
-            root.join("player/Menu.scene.json.gz"),
-        )
-        .unwrap();
-        fs::copy(
-            workspace.join("runtime/resource.pack"),
-            root.join("runtime/resource.pack"),
-        )
-        .unwrap();
+        for file in ["menu.pack", "resource.pack"] {
+            fs::copy(
+                workspace.join("runtime").join(file),
+                root.join("runtime").join(file),
+            )
+            .unwrap();
+        }
 
         let prefs_dir = tempfile::tempdir().unwrap();
         let pref_path = prefs_dir.path().join("language");
@@ -730,14 +726,8 @@ mod tests {
         let workspace = Options::default().assets;
         let installation = tempfile::tempdir().unwrap();
         let root = installation.path();
-        fs::create_dir(root.join("player")).unwrap();
         fs::create_dir(root.join("runtime")).unwrap();
-        fs::copy(
-            workspace.join("player/Menu.scene.json.gz"),
-            root.join("player/Menu.scene.json.gz"),
-        )
-        .unwrap();
-        for file in ["resource.pack", "shared.pack", "Level_01.pack"] {
+        for file in ["menu.pack", "resource.pack", "shared.pack", "Level_01.pack"] {
             fs::copy(
                 workspace.join("runtime").join(file),
                 root.join("runtime").join(file),
@@ -808,18 +798,14 @@ mod tests {
         let workspace = Options::default().assets;
         let installation = tempfile::tempdir().unwrap();
         let root = installation.path();
-        fs::create_dir(root.join("player")).unwrap();
         fs::create_dir(root.join("runtime")).unwrap();
-        fs::copy(
-            workspace.join("player/Menu.scene.json.gz"),
-            root.join("player/Menu.scene.json.gz"),
-        )
-        .unwrap();
-        fs::copy(
-            workspace.join("runtime/resource.pack"),
-            root.join("runtime/resource.pack"),
-        )
-        .unwrap();
+        for file in ["menu.pack", "resource.pack"] {
+            fs::copy(
+                workspace.join("runtime").join(file),
+                root.join("runtime").join(file),
+            )
+            .unwrap();
+        }
         let status = Rc::new(Cell::new("opening"));
         let (mut app, frontend) = desktop_app(
             Options {

@@ -8,7 +8,8 @@ use ballance_core::{
     resources::{
         Preparation, ResourcePack,
         native::{
-            Archive, InertiaImage, Prepared, SceneEntry, SurfaceImage, VERSION, write_bundle,
+            Archive, InertiaImage, MenuLayout, Prepared, SceneEntry, SurfaceImage, VERSION,
+            write_bundle, write_menu_pack,
         },
         player_hotfix,
     },
@@ -18,8 +19,7 @@ use ballance_core::{
 };
 use ballance_host::assets::scene::ObjectSlot;
 use ballance_runtime::scene::{Gameplay, Scene};
-use flate2::{Compression, write::GzEncoder};
-use std::{collections::BTreeMap, io, path::Path};
+use std::{collections::BTreeMap, path::Path};
 use virtools_runtime::assets::scene::SceneResource;
 
 fn main() -> Result<()> {
@@ -30,33 +30,28 @@ fn main() -> Result<()> {
         return media::pack_resources(Path::new(root), Path::new(directory));
     }
     let (root, level, destination) = match args.as_slice() {
-        [root, menu] if menu == "--menu" => (Path::new(root), 0, None),
+        [root, flag, directory] if flag == "--menu" => (Path::new(root), 0, Path::new(directory)),
         [root, number, flag, directory] if flag == "--pack" => {
             let level = number.parse::<u8>().ok().filter(|&n| n > 0)
                 .ok_or_else(|| Error(format!("invalid level: {number}")))?;
-            (Path::new(root), level, Some(Path::new(directory)))
+            (Path::new(root), level, Path::new(directory))
         }
-        _ => return Err(Error("usage: transfer SOURCE_ASSETS LEVEL --pack OUTPUT_DIR | SOURCE_ASSETS --menu > Menu.scene.json.gz | SOURCE_ASSETS --resources OUTPUT_DIR".into())),
+        _ => return Err(Error("usage: transfer SOURCE_ASSETS LEVEL --pack OUTPUT_DIR | SOURCE_ASSETS --menu OUTPUT_DIR | SOURCE_ASSETS --resources OUTPUT_DIR".into())),
     };
     let source = ResourcePack::load(root)?;
     let mut archive = transfer(&source, level)?;
-    if let Some(directory) = destination {
-        let (inertia, surfaces) = capture_startup(&source, root, level)?;
-        archive.inertia = inertia;
-        archive.surfaces = surfaces;
-        eprintln!(
-            "transfer: Level_{level:02} precomputed {} inertia entries and {} collision surfaces",
-            archive.inertia.len(),
-            archive.surfaces.len()
-        );
-        return write_bundle(directory, archive);
+    if level == 0 {
+        return write_menu_pack(destination, archive, MenuLayout::default());
     }
-    let mut output = GzEncoder::new(io::stdout().lock(), Compression::default());
-    serde_json::to_writer(&mut output, &archive).map_err(|error| Error(error.to_string()))?;
-    output
-        .finish()
-        .map(|_| ())
-        .map_err(|error| Error(error.to_string()))
+    let (inertia, surfaces) = capture_startup(&source, root, level)?;
+    archive.inertia = inertia;
+    archive.surfaces = surfaces;
+    eprintln!(
+        "transfer: Level_{level:02} precomputed {} inertia entries and {} collision surfaces",
+        archive.inertia.len(),
+        archive.surfaces.len()
+    );
+    write_bundle(destination, archive)
 }
 
 fn included_in_level(name: &str, level: &str) -> bool {

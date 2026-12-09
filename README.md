@@ -3,7 +3,7 @@
 # Ballance TAS
 
 <p align="center">
-  <img src="docs/assets/tas-studio.png" width="92%" alt="Ballance TAS Studio — Level 01 实机回放、三维运动观测与时间轴界面" />
+  <img src="docs/assets/tas-studio.jpg" width="92%" alt="Ballance TAS Studio — Level 01 实机回放、三维运动观测与时间轴界面" />
 </p>
 
 纯 Rust 打造的 Ballance 确定性物理与模拟内核、现代桌面端，以及高吞吐并行 TAS 搜索平台
@@ -14,7 +14,7 @@
 ![Graphics](https://img.shields.io/badge/Graphics-Metal%20%7C%20Vulkan-8B5CF6?style=flat-square)
 ![Parity](https://img.shields.io/badge/Env__A%20Parity-31%2F31%20Bit--Exact-10B981?style=flat-square)
 
-[快速开始](#快速开始) · [Core API](docs/core-api.md) · [性能基准](docs/benchmark.md) · [一致性说明](docs/consistency.md) · [HS01 4741 路线](results/tas-search/level01/README.md)
+[快速开始](#快速开始) · [Core API](docs/core-api.md) · [性能基准](docs/benchmark.md) · [一致性说明](docs/consistency.md) · [HS01 4741 路线](results/Level01-HS4741/README.md)
 
 </div>
 
@@ -22,7 +22,7 @@
 
 | 原版对齐 | 物理阶段 | 原生运行时 | 检查点与搜索 | 原生渲染 |
 | :---: | :---: | :---: | :---: | :---: |
-| 31 / 31 Env_A<br><sub>97 万+ 帧逐位一致</sub> | 极致优化 <br><sub>155k 帧/秒</sub> | 27× 提速<br><sub>不再使用 Virtools</sub> | 583k 帧/秒（8 线程）<br><sub>6.1 μs 恢复 · 54.5 KiB</sub> | 1,100+ FPS<br><sub>Win/Linux/MacOS 三端支持</sub> |
+| 31 / 31 Env_A<br><sub>97 万+ 帧逐位一致</sub> | 极致优化 <br><sub>155k 帧/秒</sub> | Virtools 不使用<br><sub>27× 提速</sub> | 583k 帧/s 8线程搜索<br><sub>中间状态仅 54.5 KiB</sub> | Win/Linux/MacOS 三端支持<br><sub>1,100+ FPS</sub> |
 
 ## 核心特性
 
@@ -35,7 +35,7 @@
 - 兼容原版 Virtools 的高性能原生运行时与关卡包 · [ballance-runtime](docs/ballance-runtime.md) · [原生关卡包](assets/runtime/README.md)<br>
   提供覆盖全 13 关的纯 Rust 原生运行时与预编译关卡包，同时支持通过可选 `virtools` feature 直接解释执行原版 Virtools `.nmo`/`.cmo` 行为图。脚本与机关执行阶段相比 Virtools 实现约 27× 提速，默认构建不依赖 `virtools-runtime`，以极简依赖树嵌入外部工具与训练环境。
 
-- 高吞吐并行搜索与写时复制检查点 · [Core API 接入指南](docs/core-api.md) · [HS01 4741 路线](results/tas-search/level01/README.md)<br>
+- 高吞吐并行搜索与写时复制检查点 · [Core API 接入指南](docs/core-api.md) · [HS01 4741 路线](results/Level01-HS4741/README.md)<br>
   面向 RL、MCTS 与 Beam Search 提供零表现开销的无头模式与 `Send + Sync` 写时复制（CoW）内存检查点——HS01 单次保存仅 8.5 μs、就地恢复 6.1 μs、保留型快照低至 54.5 KiB/份，8 线程并行推演达 58 万+ 帧/秒；基于该引擎已探索并验证产出 HS01 4741 路线（较原 4740 纪录提前 95 帧）。
 
 - 高性能现代图形管线原生客户端 · [客户端文档](ballance-client/README.md)<br>
@@ -136,7 +136,7 @@ flowchart LR
 
 - 使用与客户端：[Ballance Player](ballance-player/README.md) · [TAS Studio 与 CLI](ballance-tas/README.md) · [共享桌面客户端](ballance-client/README.md)
 - 架构与开发接入：[Core API 接入指南](docs/core-api.md) · [ballance-runtime 架构](docs/ballance-runtime.md) · [物理模拟](docs/physics.md) · [virtools-runtime](virtools-runtime/README.md)
-- 验证、性能与成果：[与原版的一致性](docs/consistency.md) · [性能基准与检查点内存](docs/benchmark.md) · [HS01 4741 路线报告](results/tas-search/level01/README.md)
+- 验证、性能与成果：[与原版的一致性](docs/consistency.md) · [性能基准与检查点内存](docs/benchmark.md) · [HS01 4741 路线报告](results/Level01-HS4741/README.md)
 - 资产、语料与逆向归档：[游戏资产](assets/README.md) · [原生关卡包](assets/runtime/README.md) · [公开 TAS 集](fixtures/tas/README.md) · [原版参考包](fixtures/reference/README.md) · [NMO 合成样本](fixtures/assets/README.md) · [Physics_RT 汇编分析](docs/physics-rt-analysis.md)
 
 ---

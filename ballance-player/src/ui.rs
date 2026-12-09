@@ -169,11 +169,11 @@ fn level_timer_overlays(
 }
 
 const BUNDLED_CJK_FONT: &[u8] =
-    include_bytes!("../../assets/player/player_locales/player-cjk.otf");
+    include_bytes!("../../assets/desktop/locales/player-cjk.otf");
 
 fn install_player_fonts(ctx: &egui::Context, assets: &std::path::Path) {
     let mut fonts = egui::FontDefinitions::default();
-    let font_data = std::fs::read(assets.join("player/player_locales/player-cjk.otf"))
+    let font_data = std::fs::read(assets.join("desktop/locales/player-cjk.otf"))
         .map(egui::FontData::from_owned)
         .unwrap_or_else(|_| egui::FontData::from_static(BUNDLED_CJK_FONT));
     fonts

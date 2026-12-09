@@ -29,18 +29,17 @@ if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage }
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
 
 New-Item -ItemType Directory -Force -Path (Join-Path $Stage "assets\runtime") | Out-Null
-New-Item -ItemType Directory -Force -Path (Join-Path $Stage "assets\player") | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $Stage "assets\desktop") | Out-Null
 
 Copy-Item "target\dist\ballance-player.exe" $Stage
 Copy-Item "target\dist\ballance-tas-gui.exe" $Stage
 Copy-Item "README.md" $Stage
 
 Copy-Item "assets\runtime\shared.pack" (Join-Path $Stage "assets\runtime")
+Copy-Item "assets\runtime\menu.pack" (Join-Path $Stage "assets\runtime")
 Copy-Item "assets\runtime\resource.pack" (Join-Path $Stage "assets\runtime")
 Copy-Item "assets\runtime\Level_*.pack" (Join-Path $Stage "assets\runtime")
-Copy-Item "assets\player\Menu.scene.json.gz" (Join-Path $Stage "assets\player")
-Copy-Item "assets\player\menu.json" (Join-Path $Stage "assets\player")
-Copy-Item -Recurse "assets\player\player_locales" (Join-Path $Stage "assets\player\player_locales")
+Copy-Item -Recurse "assets\desktop\locales" (Join-Path $Stage "assets\desktop\locales")
 
 Compress-Archive -Path $Stage -DestinationPath $ZipPath -CompressionLevel Optimal
 Remove-Item -Recurse -Force $Stage

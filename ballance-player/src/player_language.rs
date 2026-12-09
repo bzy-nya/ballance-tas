@@ -12,9 +12,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const BUNDLED_ZH_MENU: &str = include_str!("../../assets/player/player_locales/zh-menu.tsv");
+const BUNDLED_ZH_MENU: &str = include_str!("../../assets/desktop/locales/zh-menu.tsv");
 const BUNDLED_ZH_TUTORIAL: &[u8] =
-    include_bytes!("../../assets/player/player_locales/zh-tutorial.txt");
+    include_bytes!("../../assets/desktop/locales/zh-tutorial.txt");
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Language {
@@ -66,7 +66,7 @@ impl Language {
     pub(crate) fn apply_at_startup(self, config: &mut SimulationConfig, assets: Option<&Path>) {
         self.set_registry(&mut config.system);
         let tutorial = assets
-            .and_then(|root| fs::read(root.join("player/player_locales/zh-tutorial.txt")).ok())
+            .and_then(|root| fs::read(root.join("desktop/locales/zh-tutorial.txt")).ok())
             .unwrap_or_else(|| BUNDLED_ZH_TUTORIAL.to_vec());
         config.system.files.insert(b"../Text/Tutorial6.txt", tutorial);
     }
@@ -203,7 +203,7 @@ impl Language {
 
 pub(crate) fn prepare_locales(pack: &mut ResourcePack, assets: Option<&Path>) -> Result<()> {
     let menu_tsv = assets
-        .and_then(|root| fs::read_to_string(root.join("player/player_locales/zh-menu.tsv")).ok());
+        .and_then(|root| fs::read_to_string(root.join("desktop/locales/zh-menu.tsv")).ok());
     let menu_source = menu_tsv.as_deref().unwrap_or(BUNDLED_ZH_MENU);
     let labels: std::collections::BTreeMap<_, _> = menu_source
         .lines()

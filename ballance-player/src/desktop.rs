@@ -27,7 +27,7 @@ pub(crate) type Gui = ballance_client::gui::Gui<NoReplay>;
 
 pub(crate) const WINDOW: WindowOptions = WindowOptions {
     title: "Ballance Player",
-    icon_png: include_bytes!("../../assets/icons/ballance-player.png"),
+    icon_png: include_bytes!("../../assets/desktop/icons/ballance-player.png"),
     fit_guest_viewport: true,
     confirm_close: false,
 };

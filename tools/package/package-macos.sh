@@ -37,21 +37,20 @@ fi
 
 echo "==> Assembling $APP_DIR ..."
 rm -rf "$APP_DIR"
-mkdir -p "$MACOS_DIR" "$ASSETS_DST/runtime" "$ASSETS_DST/player"
+mkdir -p "$MACOS_DIR" "$ASSETS_DST/runtime" "$ASSETS_DST/desktop"
 
 cp "target/dist/ballance-player" "$MACOS_DIR/ballance-player"
 chmod +x "$MACOS_DIR/ballance-player"
 
-# Copy native runtime packs (~34 MiB) and player menu/locale assets (~876 KiB).
+# Copy native runtime packs and desktop locale assets.
 cp assets/runtime/shared.pack "$ASSETS_DST/runtime/"
+cp assets/runtime/menu.pack "$ASSETS_DST/runtime/"
 cp assets/runtime/resource.pack "$ASSETS_DST/runtime/"
 cp assets/runtime/Level_*.pack "$ASSETS_DST/runtime/"
-cp assets/player/Menu.scene.json.gz "$ASSETS_DST/player/"
-cp assets/player/menu.json "$ASSETS_DST/player/"
-cp -R assets/player/player_locales "$ASSETS_DST/player/player_locales"
+cp -R assets/desktop/locales "$ASSETS_DST/desktop/locales"
 
-# Generate Ballance.icns from assets/icons/ballance-player.png using sips + ICNS PNG chunks.
-ICON_SRC="$ROOT/assets/icons/ballance-player.png"
+# Generate Ballance.icns from assets/desktop/icons/ballance-player.png using sips + ICNS PNG chunks.
+ICON_SRC="$ROOT/assets/desktop/icons/ballance-player.png"
 if [[ -f "$ICON_SRC" ]] && command -v sips >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
   python3 - "$ICON_SRC" "$RES_DIR/Ballance.icns" <<'PY'
 import os, struct, subprocess, sys, tempfile
@@ -129,12 +128,12 @@ fi
 if [[ -f "target/dist/ballance-tas-gui" ]]; then
   TAS_STAGE="$DIST_DIR/Ballance-TAS-macOS-${ARCH}"
   rm -rf "$TAS_STAGE"
-  mkdir -p "$TAS_STAGE/assets/runtime" "$TAS_STAGE/assets/player"
+  mkdir -p "$TAS_STAGE/assets/runtime" "$TAS_STAGE/assets/desktop"
   cp "target/dist/ballance-player" "$TAS_STAGE/"
   cp "target/dist/ballance-tas-gui" "$TAS_STAGE/"
   cp README.md "$TAS_STAGE/"
   cp -R "$ASSETS_DST/runtime/." "$TAS_STAGE/assets/runtime/"
-  cp -R "$ASSETS_DST/player/." "$TAS_STAGE/assets/player/"
+  cp -R "$ASSETS_DST/desktop/." "$TAS_STAGE/assets/desktop/"
   TAS_DMG="$DIST_DIR/Ballance-Studio-macOS-${ARCH}.dmg"
   if [[ "$SKIP_DMG" -eq 0 ]] && command -v hdiutil >/dev/null 2>&1; then
     rm -f "$TAS_DMG"

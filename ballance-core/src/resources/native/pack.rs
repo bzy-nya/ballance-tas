@@ -19,7 +19,30 @@ use std::{
 type Catalog = BTreeMap<String, Resource>;
 static CATALOGS: OnceLock<Mutex<BTreeMap<[u8; 32], Weak<Catalog>>>> = OnceLock::new();
 pub(super) const SHARED_FILENAME: &str = "shared.pack";
+pub(super) const MENU_FILENAME: &str = "menu.pack";
 const MAGIC: &[u8; 8] = b"BLNCPK7\0";
+
+/// Authored object names in the native menu pack used to bind desktop menu
+/// navigation buttons to the original menu scene.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MenuLayout {
+    pub main_start: String,
+    pub level_back: String,
+    pub level_button_prefix: String,
+    pub level_count: u8,
+}
+
+impl Default for MenuLayout {
+    fn default() -> Self {
+        Self {
+            main_start: "M_Main_But_1".into(),
+            level_back: "M_Start_But_Back".into(),
+            level_button_prefix: "M_Start_But_".into(),
+            level_count: 13,
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,6 +51,8 @@ struct Directory {
     shared: Option<[u8; 32]>,
     scenes: Vec<SceneEntry>,
     inertia: InertiaImage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    menu: Option<MenuLayout>,
 }
 
 pub(super) fn filename(level: u8) -> String {
@@ -79,6 +104,7 @@ pub fn write_bundle(destination: &Path, archive: Archive) -> Result<()> {
         shared: None,
         scenes: shared,
         inertia: InertiaImage::default(),
+        menu: None,
     };
     let common = encode(common, &SurfaceImage::default())?;
     let digest: [u8; 32] = Sha256::digest(&common).into();
@@ -87,6 +113,7 @@ pub fn write_bundle(destination: &Path, archive: Archive) -> Result<()> {
         shared: Some(digest),
         scenes: layout,
         inertia: archive.inertia,
+        menu: None,
     };
     let map = encode(level_file, &archive.surfaces)?;
     let common_path = destination.join(SHARED_FILENAME);
@@ -94,6 +121,24 @@ pub fn write_bundle(destination: &Path, archive: Archive) -> Result<()> {
         publish(&common_path, &common)?;
     }
     publish(&destination.join(filename(level)), &map)
+}
+
+/// Emit the standalone binary menu pack (`menu.pack`) with embedded menu layout
+/// metadata.
+pub fn write_menu_pack(destination: &Path, archive: Archive, layout: MenuLayout) -> Result<()> {
+    if archive.level != 0 || archive.scenes.is_empty() {
+        return Err(Error("menu pack requires level 0 menu scenes".into()));
+    }
+    fs::create_dir_all(destination).map_err(io_error)?;
+    let directory = Directory {
+        level: 0,
+        shared: None,
+        scenes: archive.scenes,
+        inertia: archive.inertia,
+        menu: Some(layout),
+    };
+    let bytes = encode(directory, &archive.surfaces)?;
+    publish(&destination.join(MENU_FILENAME), &bytes)
 }
 
 fn io_error(error: std::io::Error) -> Error {
@@ -302,6 +347,42 @@ fn common(directory: &Path, key: [u8; 32]) -> Result<Arc<Catalog>> {
     }
     catalogs.insert(key, Arc::downgrade(&loaded));
     Ok(loaded)
+}
+
+pub(super) fn load_menu(runtime: &Path) -> Result<ResourcePack> {
+    let path = runtime.join(MENU_FILENAME);
+    let bytes = fs::read(&path).map_err(|error| Error(format!("{}: {error}", path.display())))?;
+    let (directory, surfaces) =
+        decode(&bytes).map_err(|error| Error(format!("{}: {error}", path.display())))?;
+    if directory.level != 0 || directory.shared.is_some() || directory.scenes.is_empty() {
+        return Err(Error(format!("invalid native menu pack {}", path.display())));
+    }
+    Ok(ResourcePack {
+        resources: bind_entries(directory.scenes)?,
+        native_sha256: Some(format!("{:x}", Sha256::digest(&bytes))),
+        native_preparations: 0,
+        inertia_cache: Arc::new(
+            InertiaCache::from_image(directory.inertia).map_err(physics_error)?,
+        ),
+        surface_cache: SurfaceCache::load(surfaces)?,
+        _shared_catalog: None,
+    })
+}
+
+pub(super) fn load_menu_layout(runtime: &Path) -> Result<MenuLayout> {
+    let path = runtime.join(MENU_FILENAME);
+    let bytes = fs::read(&path).map_err(|error| Error(format!("{}: {error}", path.display())))?;
+    let mut pack = geometry::Reader(&bytes);
+    if pack.take(MAGIC.len())? != MAGIC {
+        return Err(Error("invalid native pack header".into()));
+    }
+    let directory = read_section(&mut pack)?;
+    let directory: Directory =
+        serde_json::from_slice(&directory).map_err(|error| Error(error.to_string()))?;
+    if directory.level != 0 || directory.shared.is_some() || directory.scenes.is_empty() {
+        return Err(Error(format!("invalid native menu pack {}", path.display())));
+    }
+    Ok(directory.menu.unwrap_or_default())
 }
 
 pub(super) fn load(runtime: &Path, level: u8) -> Result<ResourcePack> {

@@ -32,20 +32,19 @@ fi
 
 echo "==> Staging $STAGE ..."
 rm -rf "$STAGE" "$ARCHIVE"
-mkdir -p "$STAGE/assets/runtime" "$STAGE/assets/player"
+mkdir -p "$STAGE/assets/runtime" "$STAGE/assets/desktop"
 
 cp target/dist/ballance-player "$STAGE/"
 cp target/dist/ballance-tas-gui "$STAGE/"
 chmod +x "$STAGE/ballance-player" "$STAGE/ballance-tas-gui"
 cp README.md "$STAGE/"
-cp assets/icons/ballance-player.png "$STAGE/ballance.png"
+cp assets/desktop/icons/ballance-player.png "$STAGE/ballance.png"
 
 cp assets/runtime/shared.pack "$STAGE/assets/runtime/"
+cp assets/runtime/menu.pack "$STAGE/assets/runtime/"
 cp assets/runtime/resource.pack "$STAGE/assets/runtime/"
 cp assets/runtime/Level_*.pack "$STAGE/assets/runtime/"
-cp assets/player/Menu.scene.json.gz "$STAGE/assets/player/"
-cp assets/player/menu.json "$STAGE/assets/player/"
-cp -R assets/player/player_locales "$STAGE/assets/player/player_locales"
+cp -R assets/desktop/locales "$STAGE/assets/desktop/locales"
 
 cat > "$STAGE/ballance.desktop" <<'EOF'
 [Desktop Entry]

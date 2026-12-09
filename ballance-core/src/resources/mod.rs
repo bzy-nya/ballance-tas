@@ -363,10 +363,9 @@ impl ResourcePack {
                 let kind = entry.file_type().map_err(|e| Error(e.to_string()))?;
                 let file = entry.path();
                 if kind.is_dir() {
-                    // `assets/player/` holds desktop player assets (menu archive,
-                    // layout manifest, and locale resources) rather than original
-                    // guest files; keep it out of the guest virtual filesystem.
-                    if directory == root && entry.file_name() == "player" {
+                    // `assets/desktop/` holds desktop UI icons and locale resources
+                    // rather than original guest files; keep it out of the guest VFS.
+                    if directory == root && entry.file_name() == "desktop" {
                         continue;
                     }
                     collect(root, &file, guest, system)?;
