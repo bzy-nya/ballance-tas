@@ -1,0 +1,95 @@
+{
+  "movie": "results/tas-search/level01/HS01-4741-25184.tas",
+  "movie_sha256": "5ccdf57008fbf710075462ca3ab2d2aaa5d0d5be63032b886d977432e38ddd7c",
+  "fps": 264,
+  "total_frames": 28746,
+  "pause_windows": [
+    {
+      "checkpoint": 1,
+      "pause_frame": 8889,
+      "unpause_frame": 9149,
+      "duration_frames": 260
+    },
+    {
+      "checkpoint": 2,
+      "pause_frame": 14697,
+      "unpause_frame": 14867,
+      "duration_frames": 170
+    },
+    {
+      "checkpoint": 3,
+      "pause_frame": 18353,
+      "unpause_frame": 18519,
+      "duration_frames": 166
+    }
+  ],
+  "verified_on_commit": "67371633aa0eaf5ee586287a19ea0b756fe4ea3e",
+  "rules_runtime": {
+    "checkpoints": [
+      9229,
+      14917,
+      18534
+    ],
+    "finish": 25184,
+    "counter_stop": 25187,
+    "energy": 3241,
+    "lives": 7,
+    "score": 4741,
+    "sector": 4,
+    "sr_ms": 89621.1328125,
+    "ball": {
+      "position": [
+        765.4251708984375,
+        -12.264174461364746,
+        -874.1791381835938
+      ],
+      "velocity": [
+        1.6970239877700806,
+        0.18407019972801208,
+        0.002764906035736203
+      ],
+      "angular_velocity": [
+        -0.00022433593403548002,
+        -2.8577605917234905e-05,
+        0.00032297513098455966
+      ]
+    }
+  },
+  "virtools_runtime": {
+    "checkpoints": [
+      9229,
+      14917,
+      18534
+    ],
+    "finish": 25184,
+    "counter_stop": 25187,
+    "energy": 3241,
+    "lives": 7,
+    "score": 4741,
+    "sector": 4,
+    "sr_ms": 89621.1328125,
+    "ball": {
+      "position": [
+        765.4251708984375,
+        -12.264174461364746,
+        -874.1791381835938
+      ],
+      "velocity": [
+        1.6970239877700806,
+        0.18407019972801208,
+        0.002764906035736203
+      ],
+      "angular_velocity": [
+        -0.00022433593403548002,
+        -2.8577605917234905e-05,
+        0.00032297513098455966
+      ]
+    }
+  },
+  "rules_virtools_bit_exact": true,
+  "comparison_vs_hs01_25276": {
+    "finish_delta_frames": -92,
+    "active_delta_frames": -96,
+    "sr_ms_delta": -363.75
+  }
+}
