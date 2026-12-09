@@ -1,5 +1,5 @@
 //! Background simulation and time-synced ghost sampling for a Reference TAS recording.
-use crate::{
+use ballance_tas::{
     player::{Player, Step},
     replay::startup_inputs,
     tas::Recording,

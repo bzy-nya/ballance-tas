@@ -40,8 +40,8 @@ mkdir -p "$PGO_DIR"
 
 echo "[pgo] step 1/3: building instrumented perf binaries..."
 RUSTFLAGS="-C target-cpu=native -C profile-generate=$PGO_DIR" \
-    cargo build --offline --profile perf -p ballance-tas \
-    --example branch_probe --example search_replay \
+    cargo build --offline --profile perf -p ballance-search \
+    --bin branch_probe --bin search_replay \
     ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 
 echo "[pgo] step 2/3: collecting HS01 training profiles..."
@@ -50,7 +50,7 @@ import json, subprocess, sys
 root = sys.argv[1]
 # 1. Persistent search_replay rules (exercises cold level load + full 23,250-frame run)
 p = subprocess.Popen(
-    [f"{root}/target/perf/examples/search_replay", "rules"],
+    [f"{root}/target/perf/search_replay", "rules"],
     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1,
 )
 for _ in range(2):
@@ -62,7 +62,7 @@ p.wait(timeout=120)
 
 # 2. branch_probe (exercises checkpoint capture, restore_checkpoint, SearchTracker, Rayon)
 p = subprocess.Popen(
-    [f"{root}/target/perf/examples/branch_probe", "fixtures/tas/HS01_6f53e941c213.tas", "4390", "--threads", "4"],
+    [f"{root}/target/perf/branch_probe", "fixtures/tas/HS01_6f53e941c213.tas", "4390", "--threads", "4"],
     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1,
 )
 assert p.stdout.readline().strip() == "READY"
@@ -79,10 +79,10 @@ PY
 
 echo "[pgo] step 3/3: rebuilding PGO-optimized perf binaries..."
 RUSTFLAGS="-C target-cpu=native -C profile-use=$PROFDATA" \
-    cargo build --offline --profile perf -p ballance-tas \
-    --example branch_probe --example search_replay \
+    cargo build --offline --profile perf -p ballance-search \
+    --bin branch_probe --bin search_replay \
     ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 
 echo "[pgo] done! Binaries at:"
-echo "  $ROOT/target/perf/examples/branch_probe"
-echo "  $ROOT/target/perf/examples/search_replay"
+echo "  $ROOT/target/perf/branch_probe"
+echo "  $ROOT/target/perf/search_replay"

@@ -1,7 +1,7 @@
-//! Persistent Level_01 local-search worker using in-process Rayon parallelism
+//! Persistent local-search worker using in-process Rayon parallelism
 //! over `Send + Sync` `SimulationCheckpoint<SearchTracker>` snapshots.
 //!
-//! Usage: branch_probe SEED PREFIX [--instant-extra-rewards] [--threads N].
+//! Usage: branch_probe SEED PREFIX [--level N|Level_XX] [--instant-extra-rewards] [--threads N].
 //! PREFIX counts inputs already played. After READY, send one JSON command per
 //! stdin line:
 //! - A JSON array of candidates: evaluated in parallel via Rayon and emitted in
@@ -9,23 +9,19 @@
 //! - `{"advance": N, "ranges": [...]}`: advances the cached prefix checkpoint.
 //! - `{"prefix": N, "ranges": [...], "siblings": [...]}`: advances once to `N`,
 //!   captures a child checkpoint, and evaluates every sibling in parallel.
-#[path = "support/level01_finish.rs"]
-mod level01_finish;
-
 use ballance_core::{
     Simulation,
     input::InputFrame,
     observation::ObservationMode,
     runtime::GameplayRuntime,
     simulation::{ExtraRewardMode, SimulationCheckpoint},
-    tas_support::{FrameEventFlags, SearchTracker},
+    tas_support::{FrameEventFlags, PlayMinionMode, SearchTracker},
 };
 use ballance_tas::{
-    compat::{BmlCompatibility, player_hotfix, sr_timer::SrTimerVersion},
-    environment, replay,
+    environment::parse_level_number,
+    replay::{self, LevelFinish},
     tas::{Buttons, KeyBindings, KeyboardSemantics, Recording},
 };
-use level01_finish::Level01Finish;
 use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -85,6 +81,7 @@ enum Command {
 }
 
 struct SharedPrefix {
+    level: u8,
     rewards: ExtraRewardMode,
     recording: Recording,
     controls: Vec<InputFrame>,
@@ -156,7 +153,7 @@ impl SharedPrefix {
             previous = b;
         }
         let mut omitted = candidate.omit.into_iter().peekable();
-        let mut result_state = Level01Finish::default();
+        let mut result_state = LevelFinish::for_level(self.level);
         let mut steps = 0;
         let mut checkpoint = None;
         let mut checkpoint_resources = None;
@@ -422,10 +419,15 @@ fn main() -> Result<()> {
     if start >= recording.frames().len() {
         return Err("prefix must leave an editable suffix".into());
     }
+    let mut level_number: u8 = 1;
     let mut instant_rewards = false;
     let mut threads: Option<usize> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--level" => {
+                let raw = args.next().ok_or("missing value for --level")?;
+                level_number = parse_level_number(&raw)?;
+            }
             "--instant-extra-rewards" => instant_rewards = true,
             "--threads" => {
                 let count = args
@@ -446,27 +448,19 @@ fn main() -> Result<()> {
             .build_global()?;
     }
 
-    let runtime = GameplayRuntime::Rules;
-    let (mut assets, mut config) =
-        environment::load_for_headless_runtime(Path::new("assets"), b"..", 1, runtime)?;
-    if instant_rewards {
-        config.extra_rewards = ExtraRewardMode::Instant;
-    }
-
-    player_hotfix::skip_opening(&mut assets)?;
-    let hooks = BmlCompatibility::with_tas_startup(SrTimerVersion::BmlPlus034, 1)?
-        .with_gameplay_runtime(runtime)?;
-    let rewards = config.extra_rewards;
-    let mut bootstrap = Simulation::with_hooks(assets, config, hooks)?;
-    for input in replay::startup_inputs().take(20_000) {
-        if bootstrap.hooks().ready() {
-            break;
-        }
-        bootstrap.step_headless(&input)?;
-    }
-    if !bootstrap.hooks().ready() {
-        return Err("startup timed out".into());
-    }
+    let rewards = if instant_rewards {
+        ExtraRewardMode::Instant
+    } else {
+        ExtraRewardMode::Simulate
+    };
+    let (bootstrap, _) = replay::bootstrap_headless(
+        Path::new("assets"),
+        level_number,
+        GameplayRuntime::Rules,
+        rewards,
+        PlayMinionMode::Original,
+        true,
+    )?;
     let mut sim = bootstrap.into_search()?;
 
     let bindings = KeyBindings::default();
@@ -481,6 +475,7 @@ fn main() -> Result<()> {
             .collect(),
     )?;
     let shared = SharedPrefix {
+        level: level_number,
         rewards,
         recording,
         controls: palette.inputs(bindings, semantics).collect(),

@@ -1,32 +1,12 @@
 //! Synthetic interface tests. Never use these fixtures as game parity evidence.
 
 use ballance_core::input::*;
-use ballance_core::observation::*;
 use ballance_core::physics::DeltaTime;
-use ballance_core::runtime::*;
-use ballance_core::{Error, Result};
 use ballance_tas::compat::sr_timer::*;
-use ballance_tas::replay::*;
 use ballance_tas::tas::*;
-use std::collections::BTreeMap;
-use std::ops::ControlFlow;
 
 fn dt(value: f32) -> DeltaTime {
     DeltaTime::from_millis(value).unwrap()
-}
-
-fn identity() -> RuntimeIdentity {
-    RuntimeIdentity {
-        profile: "synthetic-test-only".into(),
-        components: vec![ComponentIdentity {
-            name: "synthetic".into(),
-            revision: "test".into(),
-            sha256: "0".repeat(64),
-        }],
-        assets: BTreeMap::from([("synthetic-scene".into(), "0".repeat(64))]),
-        settings: BTreeMap::new(),
-        floating_point_environment: "synthetic-rust".into(),
-    }
 }
 
 #[test]
@@ -154,109 +134,4 @@ fn sr_callbacks_preserve_historical_reset_and_last_event_wins() {
     assert_eq!(old.api_millis().to_bits(), 0x3f80_0001);
     assert_eq!(new.api_millis().to_bits(), 0x3f80_0000);
     assert_eq!(new.accumulated_millis(), 1.000_000_014_901_161_2);
-}
-
-/// A spy for scheduler tests, not a physics implementation.
-struct InputSpy {
-    identity: RuntimeIdentity,
-    inputs: Vec<(u64, InputFrame)>,
-    fail: bool,
-}
-impl Backend for InputSpy {
-    fn identity(&self) -> &RuntimeIdentity {
-        &self.identity
-    }
-    fn reset(&mut self, _: &ResetRequest) -> Result<()> {
-        self.inputs.clear();
-        self.fail = false;
-        Ok(())
-    }
-    fn step(&mut self, request: StepRequest<'_>) -> Result<StepOutput> {
-        self.inputs.push((request.frame, request.input.clone()));
-        if self.fail {
-            return Err(Error("synthetic failure".into()));
-        }
-        Ok(StepOutput {
-            status: RunStatus::Running,
-            observation: None,
-            events: vec![],
-        })
-    }
-}
-
-fn session() -> Session<InputSpy> {
-    let mut session = Session::new(InputSpy {
-        identity: identity(),
-        inputs: vec![],
-        fail: false,
-    });
-    session
-        .reset(&ResetRequest {
-            level: "synthetic".into(),
-            mode: ResetMode::FreshRuntime,
-        })
-        .unwrap();
-    session
-}
-
-#[test]
-fn realtime_and_unlimited_deliver_identical_variable_duration_input_sequences() {
-    let mut inputs = vec![];
-    for (index, delta) in [1.0, 2.0, 0.5].into_iter().enumerate() {
-        let mut state = InputState::default();
-        state.keyboard.set(index as u8, true, false);
-        inputs.push(InputFrame {
-            delta: dt(delta),
-            state,
-        });
-    }
-    let mut a = session();
-    let mut b = session();
-    let slow = a
-        .replay(inputs.clone(), Pacing::RealTime, None, |_| {
-            ControlFlow::Continue(())
-        })
-        .unwrap();
-    let fast = b
-        .replay(inputs, Pacing::Unlimited, None, |_| {
-            ControlFlow::Continue(())
-        })
-        .unwrap();
-    assert_eq!(a.backend().inputs, b.backend().inputs);
-    assert_eq!(slow.simulation_ms, 3.5);
-    assert_eq!(fast.simulation_ms, 3.5);
-    assert_eq!(slow.processed_frames, 3);
-    assert_eq!(fast.processed_frames, 3);
-}
-
-#[test]
-fn cancellation_continues_at_next_frame_and_capture_failures_require_reset() {
-    let input = InputFrame {
-        delta: dt(1.0),
-        state: InputState::default(),
-    };
-    let mut session = session();
-    let report = session
-        .replay(vec![input.clone(); 10], Pacing::Unlimited, None, |_| {
-            ControlFlow::Break(())
-        })
-        .unwrap();
-    assert!(report.interrupted);
-    assert_eq!(session.next_frame(), 1);
-    session.step(&input, None, None).unwrap();
-    assert_eq!(session.next_frame(), 2);
-    let capture = Capture {
-        phase: SamplePhase::PostInput,
-        detail: ObservationDetail::BallKinematics,
-    };
-    assert!(session.step(&input, Some(capture), None).is_err());
-    assert!(session.step(&input, None, None).is_err());
-    session
-        .reset(&ResetRequest {
-            level: "synthetic".into(),
-            mode: ResetMode::FreshRuntime,
-        })
-        .unwrap();
-    assert_eq!(session.next_frame(), 0);
-    session.step(&input, None, None).unwrap();
 }

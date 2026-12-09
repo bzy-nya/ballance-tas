@@ -93,7 +93,7 @@ impl Recording {
     }
 
     #[cfg(feature = "gui")]
-    pub(crate) fn replace_frames(
+    pub fn replace_frames(
         &mut self,
         range: std::ops::Range<usize>,
         frame: Option<TasFrame>,
@@ -214,5 +214,12 @@ impl Recording {
             delta: frame.delta,
             state,
         }
+    }
+}
+
+#[cfg(feature = "gui")]
+impl ballance_client::player::ReplaySource for Recording {
+    fn frame_count(&self) -> usize {
+        self.frames().len()
     }
 }

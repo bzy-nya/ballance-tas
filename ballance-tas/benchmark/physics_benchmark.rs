@@ -130,7 +130,10 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     if cfg!(debug_assertions) {
         return Err("use --release".into());
     }
-    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let args = std::env::args()
+        .skip(1)
+        .filter(|arg| arg != "--bench")
+        .collect::<Vec<_>>();
     if !(5..=6).contains(&args.len()) {
         return Err("expected LEVEL TAS START COUNT RUNS [held|lookahead|env-a]".into());
     }

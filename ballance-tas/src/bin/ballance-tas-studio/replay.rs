@@ -1,5 +1,5 @@
 //! Own the desktop replay simulation and clock on the worker thread.
-use crate::{
+use ballance_tas::{
     player::{Player, Step},
     replay::startup_inputs,
     tas::Recording,

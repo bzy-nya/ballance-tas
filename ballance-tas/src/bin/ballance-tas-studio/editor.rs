@@ -1,6 +1,6 @@
 //! Editing the recorded inputs, with replay rebuilt if an executed frame changes.
 use super::*;
-use crate::tas::{Button, Buttons, MAX_RECORD_BYTES, TasFrame};
+use ballance_tas::tas::{Button, Buttons, MAX_RECORD_BYTES, TasFrame};
 use ballance_core::physics::DeltaTime;
 use std::io::Write;
 

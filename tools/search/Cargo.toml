@@ -1,0 +1,29 @@
+[package]
+name = "ballance-search"
+version.workspace = true
+edition.workspace = true
+description = "Headless TAS search workers (persistent replay evaluator and Rayon branch prober)"
+publish.workspace = true
+
+[features]
+default = []
+virtools = ["ballance-tas/virtools", "ballance-core/virtools"]
+physics-profile = ["ballance-core/physics-profile"]
+physics-trace = ["ballance-core/physics-trace"]
+runtime-profile = ["ballance-core/runtime-profile"]
+x87-native = ["ballance-core/x87-native"]
+
+[[bin]]
+name = "search_replay"
+path = "src/bin/search_replay.rs"
+
+[[bin]]
+name = "branch_probe"
+path = "src/bin/branch_probe.rs"
+
+[dependencies]
+ballance-core = { workspace = true, features = ["ballance-runtime"] }
+ballance-tas = { path = "../../ballance-tas" }
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true

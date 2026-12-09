@@ -1,5 +1,5 @@
 use super::{egui, widgets};
-use crate::{
+use ballance_tas::{
     player::{Player, Step},
     replay::startup_inputs,
     tas::{Buttons, Recording, TasFrame},

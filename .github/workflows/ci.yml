@@ -41,4 +41,4 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           cargo check --locked -p ballance-player --bin ballance-player
-          cargo check --locked -p ballance-tas --features gui --bin ballance-tas-gui
+          cargo check --locked -p ballance-tas --features gui --bin ballance-tas-studio

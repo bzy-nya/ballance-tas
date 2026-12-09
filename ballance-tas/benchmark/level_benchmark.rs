@@ -11,7 +11,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if cfg!(debug_assertions) {
         return Err("use --release for this benchmark".into());
     }
-    let args: Vec<_> = std::env::args().skip(1).collect();
+    let args: Vec<_> = std::env::args()
+        .skip(1)
+        .filter(|arg| arg != "--bench")
+        .collect();
     if args.len() != 4 {
         return Err("expected LEVEL TAS FRAMES RUNS, for example Level_02 fixtures/tas/SR02_a0c50cf0d1b4.tas 1000 3".into());
     }

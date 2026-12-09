@@ -533,6 +533,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ballance-search"
+version = "0.1.0"
+dependencies = [
+ "ballance-core",
+ "ballance-tas",
+ "rayon",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ballance-tas"
 version = "0.1.0"
 dependencies = [

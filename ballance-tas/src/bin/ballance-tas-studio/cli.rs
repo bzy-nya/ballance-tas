@@ -1,9 +1,10 @@
+use crate::Options;
 use ballance_core::runtime::GameplayRuntime;
-use ballance_tas::gui::{Options, Renderer, run};
+use ballance_tas::environment::parse_level_number;
 
-const USAGE: &str = "ballance-tas-gui [--assets DIR] [--tas FILE] [--ref FILE] [--level 1..13] [--ballance-runtime] [--play] [--renderer vulkan|metal] [--screenshot FILE.png] [--screenshot-frame FRAME] [--exit-after-screenshot] [--profile OUTPUT.jsonl]";
+pub(crate) const USAGE: &str = "ballance-tas-studio [--assets DIR] [--tas FILE] [--ref FILE] [--level 1..13|Level_XX] [--ballance-runtime] [--play] [--screenshot FILE.png] [--screenshot-frame FRAME] [--exit-after-screenshot] [--profile OUTPUT.jsonl]";
 
-fn options() -> Result<Option<Options>, String> {
+pub(crate) fn options() -> Result<Option<Options>, String> {
     let mut options = Options::default();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -12,13 +13,7 @@ fn options() -> Result<Option<Options>, String> {
             "--assets" => options.desktop.assets = value()?.into(),
             "--tas" => options.tas = Some(value()?.into()),
             "--ref" => options.reference = Some(value()?.into()),
-            "--level" => {
-                let level = value()?.parse().map_err(|_| "--level needs 1..13")?;
-                if !(1..=13).contains(&level) {
-                    return Err("--level needs 1..13".into());
-                }
-                options.level = Some(level);
-            }
+            "--level" => options.level = Some(parse_level_number(&value()?)?),
             "--ballance-runtime" => options.gameplay_runtime = GameplayRuntime::Rules,
             "--play" => options.autoplay = true,
             "--profile" => options.desktop.profile = Some(value()?.into()),
@@ -31,14 +26,6 @@ fn options() -> Result<Option<Options>, String> {
                 )
             }
             "--exit-after-screenshot" => options.desktop.exit_after_screenshot = true,
-            "--renderer" => {
-                options.desktop.renderer = match value()?.as_str() {
-                    "vulkan" => Renderer::Vulkan,
-                    "metal" if cfg!(target_os = "macos") => Renderer::Metal,
-                    "metal" => return Err("Metal is available on macOS".into()),
-                    _ => return Err("--renderer needs vulkan or metal".into()),
-                }
-            }
             "--help" | "-h" => {
                 println!("{USAGE}");
                 return Ok(None);
@@ -55,14 +42,4 @@ fn options() -> Result<Option<Options>, String> {
         return Err("--screenshot-frame requires --screenshot FILE.png and --tas FILE".into());
     }
     Ok(Some(options))
-}
-fn main() {
-    match options() {
-        Ok(Some(options)) => run(options),
-        Ok(None) => (),
-        Err(error) => {
-            eprintln!("{error}\n{USAGE}");
-            std::process::exit(2);
-        }
-    }
 }

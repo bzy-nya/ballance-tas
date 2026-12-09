@@ -6,57 +6,52 @@ use ballance_core::{
 use std::io::Write;
 use std::path::{Component, Path};
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn replay(
     root: &Path,
     tas: &Path,
-    level: &str,
+    selected: u8,
     trace: Option<&Path>,
+    skip_opening: bool,
+    until_finish: bool,
     play_minion: PlayMinionMode,
     gameplay: GameplayRuntime,
     extra_rewards: ExtraRewardMode,
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    use ballance_core::{
-        Simulation,
-        observation::{LevelPhase, ObservationMode},
-    };
+    use ballance_core::observation::{LevelPhase, ObservationMode};
     use ballance_tas::{
-        compat::{BmlCompatibility, advance_to_tas_start, sr_timer::SrTimerVersion},
+        compat::player_hotfix,
+        replay,
         tas::{KeyBindings, KeyboardSemantics, Recording},
     };
-    let selected = level
-        .strip_prefix("Level_")
-        .ok_or("expected Level_XX")?
-        .parse::<u8>()?;
+    let level = format!("Level_{selected:02}");
     let loading = std::time::Instant::now();
     // The original player runs in Bin; installed database paths are relative
     // to its parent. The mount is explicit caller-side environment preparation.
-    let (assets, mut config) =
+    let (mut assets, mut config) =
         ballance_tas::environment::load_for_headless_runtime(root, b"..", selected, gameplay)?;
     config.extra_rewards = extra_rewards;
+    if skip_opening {
+        player_hotfix::skip_opening(&mut assets)?;
+    }
     let load_ms = loading.elapsed().as_secs_f64() * 1000.0;
     let resetting = std::time::Instant::now();
-    let mut simulation = Simulation::with_hooks(
-        assets,
-        config,
-        BmlCompatibility::with_tas_startup(SrTimerVersion::BmlPlus034, selected)?
-            .with_play_minion_mode(play_minion)
-            .with_gameplay_runtime(gameplay)?,
-    )?;
+    let (mut simulation, startup_frames) =
+        replay::bootstrap_headless_loaded(assets, config, selected, gameplay, play_minion)
+            .map_err(|e| format!("startup: {e}"))?;
     let reset_ms = resetting.elapsed().as_secs_f64() * 1000.0;
     let movie = Recording::decode(&std::fs::read(tas)?)?;
-    let startup_frames = advance_to_tas_start(
-        &mut simulation,
-        ballance_tas::replay::startup_inputs().take(100_000),
-        |_| {},
-    )
-    .map_err(|e| format!("startup frame {}: {e}", simulation.next_frame()))?;
     let mut writer: Option<std::io::BufWriter<std::fs::File>> = None;
     let start = std::time::Instant::now();
     let mut elapsed = 0.0;
     let mut frames = 0;
-    let mut success = false;
+    let mut checkpoint = false;
+    let mut finished = false;
+    let mut game_over = false;
     let mut last = None;
     let mut status = simulation.hooks().phase();
+    #[cfg(feature = "runtime-profile")]
+    ballance_host::profiling::start();
     for (frame, input) in movie
         .inputs(KeyBindings::default(), KeyboardSemantics::LegacyHeldOnly)
         .enumerate()
@@ -107,21 +102,57 @@ pub(super) fn replay(
         if ball.is_some() {
             last = ball;
         }
-        success = status == Some(LevelPhase::Finished)
-            || events.iter().any(|e| e.name == "OnPostCheckpointReached");
-        if success || status == Some(LevelPhase::Dead) {
+        checkpoint |= events.iter().any(|e| e.name == "OnPostCheckpointReached");
+        finished |= status == Some(LevelPhase::Finished)
+            || events.iter().any(|e| e.name == "OnLevelFinish");
+        game_over |= status == Some(LevelPhase::Dead)
+            || events.iter().any(|e| e.name == "OnGameOver");
+        if (!until_finish && checkpoint) || finished || game_over {
             break;
         }
     }
     if let Some(w) = &mut writer {
         w.flush()?;
     }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(
-            &serde_json::json!({"success":success,"startup_frames":startup_frames,"sr_timer":simulation.hooks().timer_state(),"level":level,"tas":tas,"frames":frames,"input_ms":elapsed,"physics_s":simulation.physics_world().progress().time_seconds,"status":format!("{status:?}"),"ball":last,"load_ms":load_ms,"reset_ms":reset_ms,"host_ms":start.elapsed().as_secs_f64()*1000.0,"gameplay_runtime":gameplay,"gameplay_runtime_stats":simulation.gameplay_runtime_stats(),"play_minion_mode":play_minion,"rewritten_play_minion_nodes":simulation.hooks().rewritten_play_minion_nodes(),"suppress_sound_instances":play_minion == PlayMinionMode::Intercept,"suppressed_sound_calls":simulation.hooks().suppressed_sound_calls(),"implementation":"functional contact world; original trajectory parity not validated"})
-        )?
-    );
+    let host_ms = start.elapsed().as_secs_f64() * 1000.0;
+    #[cfg(feature = "runtime-profile")]
+    let runtime_profile = ballance_host::profiling::finish();
+    let success = finished || (!until_finish && checkpoint);
+    let report = serde_json::json!({
+        "success": success,
+        "until_finish": until_finish,
+        "skip_opening": skip_opening,
+        "checkpoint": checkpoint,
+        "finished": finished,
+        "game_over": game_over,
+        "startup_frames": startup_frames,
+        "sr_timer": simulation.hooks().timer_state(),
+        "level": level,
+        "tas": tas,
+        "frames": frames,
+        "input_ms": elapsed,
+        "physics_s": simulation.physics_world().progress().time_seconds,
+        "status": format!("{status:?}"),
+        "ball": last,
+        "load_ms": load_ms,
+        "reset_ms": reset_ms,
+        "host_ms": host_ms,
+        "loop_fps": frames as f64 * 1000.0 / host_ms,
+        "gameplay_runtime": gameplay,
+        "gameplay_runtime_stats": simulation.gameplay_runtime_stats(),
+        "play_minion_mode": play_minion,
+        "rewritten_play_minion_nodes": simulation.hooks().rewritten_play_minion_nodes(),
+        "suppress_sound_instances": play_minion == PlayMinionMode::Intercept,
+        "suppressed_sound_calls": simulation.hooks().suppressed_sound_calls(),
+        "implementation": "functional contact world; original trajectory parity not validated"
+    });
+    #[cfg(feature = "runtime-profile")]
+    let report = {
+        let mut report = report;
+        report["runtime_profile"] = serde_json::to_value(runtime_profile)?;
+        report
+    };
+    println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(success)
 }
 

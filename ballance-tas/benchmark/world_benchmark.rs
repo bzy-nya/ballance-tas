@@ -91,7 +91,10 @@ fn main() {
         eprintln!("use --release");
         std::process::exit(1);
     }
-    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let args = std::env::args()
+        .skip(1)
+        .filter(|arg| arg != "--bench")
+        .collect::<Vec<_>>();
     let count = args
         .first()
         .map(|s| s.parse::<usize>().unwrap())

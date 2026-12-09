@@ -53,9 +53,10 @@ pub struct Player {
     pub seek_target: Option<usize>,
     config: SimulationConfig,
     #[cfg(feature = "gui")]
-    pub(crate) generation: u64,
-    #[cfg(all(feature = "gui", test))]
-    pub(crate) skip_test_startup: bool,
+    pub generation: u64,
+    #[cfg(feature = "gui")]
+    #[doc(hidden)]
+    pub skip_test_startup: bool,
     gameplay_runtime: GameplayRuntime,
     replay_pack: Option<ResourcePack>,
     startup_deltas: Vec<DeltaTime>,
@@ -64,7 +65,7 @@ pub struct Player {
 }
 
 #[cfg(feature = "gui")]
-pub(crate) struct Step<'a> {
+pub struct Step<'a> {
     pub completed_input: Option<usize>,
     pub simulation: &'a Simulation<BmlCompatibility>,
     pub delta_ms: f32,
@@ -79,7 +80,7 @@ impl Player {
             config,
             #[cfg(feature = "gui")]
             generation: 0,
-            #[cfg(all(feature = "gui", test))]
+            #[cfg(feature = "gui")]
             skip_test_startup: false,
             #[cfg(feature = "virtools")]
             gameplay_runtime: GameplayRuntime::Virtools,
@@ -113,7 +114,7 @@ impl Player {
         Ok(self)
     }
 
-    pub(crate) fn prepare_replay_pack(mut pack: ResourcePack) -> Result<ResourcePack> {
+    pub fn prepare_replay_pack(mut pack: ResourcePack) -> Result<ResourcePack> {
         player_hotfix::skip_opening(&mut pack)?;
         Ok(pack)
     }
@@ -136,7 +137,7 @@ impl Player {
         self.cursor = 0;
         self.startup_frames = 0;
         self.starting = true;
-        #[cfg(all(feature = "gui", test))]
+        #[cfg(feature = "gui")]
         if self.skip_test_startup {
             self.starting = false;
         }
@@ -176,7 +177,7 @@ impl Player {
     }
 
     #[cfg(feature = "gui")]
-    pub(crate) fn queue_step(&mut self) -> Result<()> {
+    pub fn queue_step(&mut self) -> Result<()> {
         let waiting = self.pending_steps;
         self.step_once()?;
         self.pending_steps = waiting.saturating_add(1);
@@ -184,7 +185,7 @@ impl Player {
     }
 
     #[cfg(feature = "gui")]
-    pub(crate) fn stepping(&self) -> bool {
+    pub fn stepping(&self) -> bool {
         self.pending_steps != 0
     }
 
@@ -226,7 +227,7 @@ impl Player {
     }
 
     #[cfg(feature = "gui")]
-    pub(crate) fn replay_wait(&self) -> Option<Duration> {
+    pub fn replay_wait(&self) -> Option<Duration> {
         if !self.needs_update() {
             return None;
         }
@@ -240,7 +241,7 @@ impl Player {
     }
 
     #[cfg(feature = "gui")]
-    pub(crate) fn pending_ms(&self) -> f64 {
+    pub fn pending_ms(&self) -> f64 {
         self.clock.credit_ms
     }
 
@@ -258,7 +259,7 @@ impl Player {
         );
     }
 
-    pub(crate) fn advance(
+    pub fn advance(
         &mut self,
         host_ms: f64,
         budget: Duration,

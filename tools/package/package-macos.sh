@@ -25,9 +25,9 @@ for arg in "$@"; do
 done
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
-  echo "==> Building dist binaries (ballance-player, ballance-tas-gui)..."
+  echo "==> Building dist binaries (ballance-player, ballance-tas-studio)..."
   cargo build --profile dist -p ballance-player --bin ballance-player
-  cargo build --profile dist -p ballance-tas --features gui --bin ballance-tas-gui
+  cargo build --profile dist -p ballance-tas --features gui --bin ballance-tas-studio
 fi
 
 if [[ ! -f "assets/runtime/resource.pack" ]]; then
@@ -125,12 +125,12 @@ if [[ "$SKIP_DMG" -eq 0 ]] && command -v hdiutil >/dev/null 2>&1; then
 fi
 
 # Also emit a portable macOS archive containing TAS Studio if compiled.
-if [[ -f "target/dist/ballance-tas-gui" ]]; then
+if [[ -f "target/dist/ballance-tas-studio" ]]; then
   TAS_STAGE="$DIST_DIR/Ballance-TAS-macOS-${ARCH}"
   rm -rf "$TAS_STAGE"
   mkdir -p "$TAS_STAGE/assets/runtime" "$TAS_STAGE/assets/desktop"
   cp "target/dist/ballance-player" "$TAS_STAGE/"
-  cp "target/dist/ballance-tas-gui" "$TAS_STAGE/"
+  cp "target/dist/ballance-tas-studio" "$TAS_STAGE/"
   cp README.md "$TAS_STAGE/"
   cp -R "$ASSETS_DST/runtime/." "$TAS_STAGE/assets/runtime/"
   cp -R "$ASSETS_DST/desktop/." "$TAS_STAGE/assets/desktop/"

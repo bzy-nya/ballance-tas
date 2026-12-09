@@ -95,7 +95,11 @@ impl Default for Options {
         Self {
             assets: Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets"),
             screenshot: None,
-            renderer: Renderer::Vulkan,
+            renderer: if cfg!(target_os = "macos") {
+                Renderer::Metal
+            } else {
+                Renderer::Vulkan
+            },
             exit_after_screenshot: false,
             profile: None,
         }

@@ -1,4 +1,5 @@
 //! TAS Studio panels and recording document lifecycle.
+mod cli;
 mod editor;
 mod reference;
 mod replay;
@@ -6,11 +7,11 @@ mod timeline;
 mod ui;
 mod widgets;
 
-use crate::{player::Player, tas::Recording};
+use ballance_tas::{player::Player, tas::Recording};
 use ballance_client::gui::{
     self as desktop, DeviceInput, Frontend, LoadedAssets, PlaybackAction, WindowOptions, egui,
 };
-pub use ballance_client::gui::{Options as DesktopOptions, Renderer};
+pub use ballance_client::gui::Options as DesktopOptions;
 use ballance_core::{
     Error, Result, SimulationConfig, resources::ResourcePack, runtime::GameplayRuntime,
 };
@@ -23,12 +24,6 @@ use std::{
 type Gui = desktop::Gui<Recording>;
 type DesktopPlayer = ballance_client::player::Player<Recording>;
 
-impl ballance_client::player::ReplaySource for Recording {
-    fn frame_count(&self) -> usize {
-        self.frames().len()
-    }
-}
-
 #[derive(Default)]
 pub struct Options {
     pub desktop: DesktopOptions,
@@ -39,6 +34,17 @@ pub struct Options {
     pub reference: Option<PathBuf>,
     /// Rebuild and pause at this input frame before taking the screenshot.
     pub screenshot_frame: Option<usize>,
+}
+
+fn main() {
+    match cli::options() {
+        Ok(Some(options)) => run(options),
+        Ok(None) => (),
+        Err(error) => {
+            eprintln!("{error}\n{}", cli::USAGE);
+            std::process::exit(2);
+        }
+    }
 }
 
 pub fn run(options: Options) {
@@ -58,7 +64,7 @@ pub fn run(options: Options) {
         options.desktop,
         WindowOptions {
             title: "Ballance TAS",
-            icon_png: include_bytes!("../../../assets/desktop/icons/ballance-tas-gui.png"),
+            icon_png: include_bytes!("../../../../assets/desktop/icons/ballance-tas-gui.png"),
             fit_guest_viewport: false,
             confirm_close: true,
         },
@@ -258,7 +264,7 @@ impl Workspace {
         let root = g.options.assets.clone();
         let runtime = self.gameplay_runtime;
         g.load_assets_with(false, move || {
-            crate::environment::load_for_runtime(&root, b"..", level, runtime)
+            ballance_tas::environment::load_for_runtime(&root, b"..", level, runtime)
         });
     }
 
@@ -283,7 +289,7 @@ impl Workspace {
         let path = entry.path;
         g.load_assets_with(false, move || {
             let (pack, config, _slot) =
-                crate::environment::load_custom_level_for_runtime(&root, b"..", &path, runtime)?;
+                ballance_tas::environment::load_custom_level_for_runtime(&root, b"..", &path, runtime)?;
             Ok((pack, config))
         });
     }
@@ -306,7 +312,7 @@ impl Workspace {
 
     fn open_reference(&mut self, g: &mut Gui, path: PathBuf) -> Result<()> {
         use std::io::Read;
-        let limit = crate::tas::MAX_RECORD_BYTES + 65_536;
+        let limit = ballance_tas::tas::MAX_RECORD_BYTES + 65_536;
         let file = std::fs::File::open(&path).map_err(|e| Error(e.to_string()))?;
         let mut bytes = Vec::new();
         file.take(limit as u64 + 1)
@@ -324,7 +330,7 @@ impl Workspace {
         Ok(())
     }
 
-    pub(super) fn current_ref_sample(&self, g: &Gui) -> Option<reference::RefSample> {
+    pub(crate) fn current_ref_sample(&self, g: &Gui) -> Option<reference::RefSample> {
         if !self.reference.is_active() {
             return None;
         }
@@ -341,7 +347,7 @@ impl Workspace {
             .map(|sample| sample.to_ghost_ball(self.reference.alpha));
     }
 
-    pub(super) fn start_marker_scan(&mut self, g: &Gui) {
+    pub(crate) fn start_marker_scan(&mut self, g: &Gui) {
         let (Some(pack), Some(config), Some(player)) =
             (&self.scan_pack, &self.scan_config, &g.player)
         else {
@@ -384,7 +390,7 @@ impl Workspace {
     fn catalog_level_for_path(&self, path: &Path) -> Option<u8> {
         use sha2::{Digest, Sha256};
         use std::io::Read;
-        let limit = crate::tas::MAX_RECORD_BYTES + 65_536;
+        let limit = ballance_tas::tas::MAX_RECORD_BYTES + 65_536;
         let file = std::fs::File::open(path).ok()?;
         let mut bytes = Vec::new();
         file.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
@@ -653,7 +659,7 @@ impl Workspace {
         if !self.confirm_movie_change(g)? {
             return Ok(());
         }
-        let limit = crate::tas::MAX_RECORD_BYTES + 65_536;
+        let limit = ballance_tas::tas::MAX_RECORD_BYTES + 65_536;
         let file = std::fs::File::open(&path).map_err(|e| Error(e.to_string()))?;
         let mut bytes = Vec::new();
         file.take(limit as u64 + 1)
@@ -706,7 +712,7 @@ impl Workspace {
 fn test_gui() -> Gui {
     let pack = ballance_core::resources::ResourcePack::decode([(
         "test.nmo".into(),
-        include_bytes!("../../../fixtures/assets/two-nodes.nmo").to_vec(),
+        include_bytes!("../../../../fixtures/assets/two-nodes.nmo").to_vec(),
     )])
     .unwrap();
     let mut g = Gui::empty(DesktopOptions::default());
@@ -762,7 +768,7 @@ mod tests {
         let path = directory.join("renamed.tas");
         std::fs::write(
             &path,
-            include_bytes!("../../../fixtures/tas/SR04_315944aed766.tas"),
+            include_bytes!("../../../../fixtures/tas/SR04_315944aed766.tas"),
         )
         .unwrap();
         workspace.open_movie(&mut g, path.clone()).unwrap();
@@ -770,7 +776,7 @@ mod tests {
 
         // Unknown recordings keep the chosen level; their filenames carry no
         // trusted metadata and must not be treated as a level declaration.
-        let movie = Recording::new(vec![crate::tas::TasFrame {
+        let movie = Recording::new(vec![ballance_tas::tas::TasFrame {
             delta: ballance_core::physics::DeltaTime::from_hz(120.).unwrap(),
             keys: Default::default(),
         }])

@@ -80,3 +80,23 @@ pub fn apply_reference_environment(
     }];
     Ok(())
 }
+
+/// Parse a stock level selector such as `1`, `12`, `Level_01`, or `Level_12.NMO`.
+pub fn parse_level_number(raw: &str) -> std::result::Result<u8, String> {
+    let trimmed = raw.trim();
+    let without_ext = trimmed
+        .strip_suffix(".NMO")
+        .or_else(|| trimmed.strip_suffix(".nmo"))
+        .unwrap_or(trimmed);
+    let digits = without_ext
+        .strip_prefix("Level_")
+        .or_else(|| without_ext.strip_prefix("level_"))
+        .unwrap_or(without_ext);
+    let level: u8 = digits
+        .parse()
+        .map_err(|_| format!("invalid level '{raw}', expected 1..=13 or Level_01..=Level_13"))?;
+    if !(1..=13).contains(&level) {
+        return Err(format!("level {level} out of range 1..=13"));
+    }
+    Ok(level)
+}

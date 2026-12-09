@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build and package a portable Linux zip containing ballance-player,
-# ballance-tas-gui, desktop entry, icon, and self-contained native assets (~26 MiB).
+# ballance-tas-studio, desktop entry, icon, and self-contained native assets (~26 MiB).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -20,9 +20,9 @@ for arg in "$@"; do
 done
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
-  echo "==> Building dist binaries (ballance-player, ballance-tas-gui)..."
+  echo "==> Building dist binaries (ballance-player, ballance-tas-studio)..."
   cargo build --profile dist -p ballance-player --bin ballance-player
-  cargo build --profile dist -p ballance-tas --features gui --bin ballance-tas-gui
+  cargo build --profile dist -p ballance-tas --features gui --bin ballance-tas-studio
 fi
 
 if [[ ! -f "assets/runtime/resource.pack" ]]; then
@@ -35,8 +35,8 @@ rm -rf "$STAGE" "$ARCHIVE"
 mkdir -p "$STAGE/assets/runtime" "$STAGE/assets/desktop"
 
 cp target/dist/ballance-player "$STAGE/"
-cp target/dist/ballance-tas-gui "$STAGE/"
-chmod +x "$STAGE/ballance-player" "$STAGE/ballance-tas-gui"
+cp target/dist/ballance-tas-studio "$STAGE/"
+chmod +x "$STAGE/ballance-player" "$STAGE/ballance-tas-studio"
 cp README.md "$STAGE/"
 cp assets/desktop/icons/ballance-player.png "$STAGE/ballance.png"
 

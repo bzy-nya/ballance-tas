@@ -16,28 +16,34 @@ runtime-profile = ["ballance-core/runtime-profile"]
 x87-native = ["ballance-core/x87-native"]
 
 [[bin]]
-name = "ballance-tas-gui"
-path = "src/bin/ballance-tas-gui.rs"
+name = "ballance-tas-studio"
+path = "src/bin/ballance-tas-studio/main.rs"
 required-features = ["gui"]
 
-[[example]]
+[[bench]]
+name = "checkpoint_benchmark"
+path = "benchmark/checkpoint_benchmark.rs"
+harness = false
+
+[[bench]]
 name = "level_benchmark"
+path = "benchmark/level_benchmark.rs"
+harness = false
 required-features = ["virtools"]
 
-[[example]]
+[[bench]]
 name = "physics_benchmark"
+path = "benchmark/physics_benchmark.rs"
+harness = false
 required-features = ["virtools"]
 
-[[example]]
-name = "reference_replay"
-required-features = ["virtools"]
+[[bench]]
+name = "world_benchmark"
+path = "benchmark/world_benchmark.rs"
+harness = false
 
 [[test]]
 name = "behavior"
-required-features = ["virtools"]
-
-[[test]]
-name = "native_checkpoint"
 required-features = ["virtools"]
 
 [[test]]
@@ -58,7 +64,6 @@ ballance-core = { workspace = true, features = ["ballance-runtime"] }
 ballance-host.workspace = true
 virtools-runtime = { workspace = true, optional = true }
 flate2.workspace = true
-rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -66,4 +71,5 @@ rfd = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
+rayon.workspace = true
 tempfile.workspace = true

@@ -1,5 +1,5 @@
 # Build and package a portable Windows x64 zip containing ballance-player.exe,
-# ballance-tas-gui.exe, README.md, and self-contained native assets (~35 MiB).
+# ballance-tas-studio.exe, README.md, and self-contained native assets (~35 MiB).
 param(
     [switch]$SkipBuild,
     [string]$Arch = "x64"
@@ -10,10 +10,10 @@ $Root = Resolve-Path (Join-Path $PSScriptRoot "..\..")
 Set-Location $Root
 
 if (-not $SkipBuild) {
-    Write-Host "==> Building dist binaries (ballance-player, ballance-tas-gui)..."
+    Write-Host "==> Building dist binaries (ballance-player, ballance-tas-studio)..."
     cargo build --profile dist -p ballance-player --bin ballance-player
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    cargo build --profile dist -p ballance-tas --features gui --bin ballance-tas-gui
+    cargo build --profile dist -p ballance-tas --features gui --bin ballance-tas-studio
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
@@ -32,7 +32,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $Stage "assets\runtime") | 
 New-Item -ItemType Directory -Force -Path (Join-Path $Stage "assets\desktop") | Out-Null
 
 Copy-Item "target\dist\ballance-player.exe" $Stage
-Copy-Item "target\dist\ballance-tas-gui.exe" $Stage
+Copy-Item "target\dist\ballance-tas-studio.exe" $Stage
 Copy-Item "README.md" $Stage
 
 Copy-Item "assets\runtime\shared.pack" (Join-Path $Stage "assets\runtime")

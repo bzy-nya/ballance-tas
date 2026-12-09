@@ -1,19 +1,22 @@
-//! Evaluate Level_01 recordings in a persistent worker. Read one JSON object
-//! per stdin line with a movie path and an optional input count limit. Set
-//! `pose` to include the final ball state and sector when comparing subsegments.
-//! A `contact_window` of [first, last] also records the player, resources,
-//! persistent contacts and collision events at those input indices. Contact
-//! normals and event velocities use the physics world's original body order.
-#[path = "support/level01_finish.rs"]
-mod level01_finish;
-use level01_finish::Level01Finish;
-
+//! Evaluate Ballance level recordings in a persistent worker.
+//!
+//! Usage: search_replay [rules|virtools] [--level N|Level_XX] [--instant-extra-rewards]
+//! Read one JSON object per stdin line with a movie path and an optional input
+//! count limit. Set `pose` to include the final ball state and sector when
+//! comparing subsegments. A `contact_window` of [first, last] also records the
+//! player, resources, persistent contacts and collision events at those input
+//! indices. Contact normals and event velocities use the physics world's
+//! original body order.
 use ballance_core::{
-    Simulation, observation::ObservationMode, runtime::GameplayRuntime, simulation::ExtraRewardMode,
+    observation::ObservationMode,
+    runtime::GameplayRuntime,
+    simulation::ExtraRewardMode,
+    tas_support::PlayMinionMode,
 };
 use ballance_tas::{
-    compat::{BmlCompatibility, player_hotfix, sr_timer::SrTimerVersion},
-    environment, replay,
+    compat::player_hotfix,
+    environment::{self, parse_level_number},
+    replay::{self, LevelFinish},
     tas::{KeyBindings, KeyboardSemantics, Recording},
 };
 use serde::Deserialize;
@@ -36,16 +39,26 @@ struct Request {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut runtime = GameplayRuntime::Rules;
     let mut rewards = ExtraRewardMode::default();
-    for arg in std::env::args().skip(1) {
+    let mut level_number: u8 = 1;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "rules" => runtime = GameplayRuntime::Rules,
             "virtools" => runtime = GameplayRuntime::Virtools,
             "--instant-extra-rewards" => rewards = ExtraRewardMode::Instant,
+            "--level" => {
+                let raw = args.next().ok_or("missing value for --level")?;
+                level_number = parse_level_number(&raw)?;
+            }
             _ => return Err(format!("unknown search_replay argument {arg}").into()),
         }
     }
-    let (mut assets, mut config) =
-        environment::load_for_headless_runtime(Path::new("assets"), b"..", 1, runtime)?;
+    let (mut assets, mut config) = environment::load_for_headless_runtime(
+        Path::new("assets"),
+        b"..",
+        level_number,
+        runtime,
+    )?;
     if runtime == GameplayRuntime::Virtools {
         environment::apply_reference_environment(&mut assets, &mut config, Some("A"))?;
     }
@@ -53,19 +66,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     player_hotfix::skip_opening(&mut assets)?;
     let evaluate = |request: Request| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
         let movie = Recording::decode(&std::fs::read(request.movie)?)?;
-        let hooks = BmlCompatibility::with_tas_startup(SrTimerVersion::BmlPlus034, 1)?
-            .with_gameplay_runtime(runtime)?;
-        let mut sim = Simulation::with_hooks(assets.clone(), config.clone(), hooks)?;
-        for input in replay::startup_inputs().take(20_000) {
-            if sim.hooks().ready() {
-                break;
-            }
-            sim.step_with_observation(&input, ObservationMode::Gameplay)?;
-        }
-        if !sim.hooks().ready() {
-            return Err("Level_01 startup timed out".into());
-        }
-        let mut result_state = Level01Finish::default();
+        let (mut sim, _) = replay::bootstrap_headless_loaded(
+            assets.clone(),
+            config.clone(),
+            level_number,
+            runtime,
+            PlayMinionMode::Original,
+        )?;
+        let mut result_state = LevelFinish::for_level(level_number);
         let mut checkpoints = Vec::new();
         let mut contact_trace = Vec::new();
         for (index, input) in movie
@@ -141,7 +149,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let obs = sim.observation().ok_or("missing observation")?;
         let level = obs.world.as_ref().and_then(|world| world.level.as_ref());
-        // Level_01 AllLevel.LevelBonus is 100, Energy.LifeBonus is 200.
+        // Stock AllLevel.LevelBonus is level * 100, Energy.LifeBonus is 200.
         let score = level.and_then(|l| result_state.score(l.score, l.lives));
         let mut result = json!({
             "finish": result_state.finish, "counter_stop": result_state.counter_stop, "score": score, "energy": level.map(|l| l.score),

@@ -8,12 +8,12 @@ use ballance_core::{
     Simulation,
     input::InputFrame,
     runtime::GameplayRuntime,
-    simulation::SimulationCheckpoint,
-    tas_support::{BmlCompatibility, SearchTracker, sr_timer::SrTimerVersion},
+    simulation::{ExtraRewardMode, SimulationCheckpoint},
+    tas_support::{PlayMinionMode, SearchTracker},
 };
 use ballance_tas::{
-    compat::player_hotfix,
-    environment, replay,
+    environment::parse_level_number,
+    replay,
     tas::{KeyBindings, KeyboardSemantics, Recording},
 };
 use serde_json::json;
@@ -196,17 +196,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if cfg!(debug_assertions) {
         return Err("use --release for this benchmark".into());
     }
-    let args: Vec<_> = std::env::args().skip(1).collect();
+    let args: Vec<_> = std::env::args()
+        .skip(1)
+        .filter(|arg| arg != "--bench")
+        .collect();
     if !(3..=5).contains(&args.len()) {
         return Err(
             "expected LEVEL TAS PREFIX [ITERATIONS] [DIRTY_STEPS], e.g. Level_01 fixtures/tas/HS01_6f53e941c213.tas 4390 500 200"
                 .into(),
         );
     }
-    let level: u8 = args[0]
-        .strip_prefix("Level_")
-        .ok_or("expected Level_XX")?
-        .parse()?;
+    let level: u8 = parse_level_number(&args[0])?;
     let tas_path = &args[1];
     let prefix: usize = args[2].parse()?;
     let iterations: usize = args.get(3).map(|s| s.parse()).transpose()?.unwrap_or(500);
@@ -215,13 +215,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("ITERATIONS and DIRTY_STEPS must be positive".into());
     }
 
-    let (mut assets, config) = environment::load_for_headless_runtime(
-        Path::new("assets"),
-        b"..",
-        level,
-        GameplayRuntime::Rules,
-    )?;
-    player_hotfix::skip_opening(&mut assets)?;
     let movie = Recording::decode(&std::fs::read(tas_path)?)?;
     let inputs: Vec<InputFrame> = movie
         .inputs(KeyBindings::default(), KeyboardSemantics::LegacyHeldOnly)
@@ -230,18 +223,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("PREFIX + DIRTY_STEPS exceeds recording length".into());
     }
 
-    let hooks = BmlCompatibility::with_tas_startup(SrTimerVersion::BmlPlus034, level)?
-        .with_gameplay_runtime(GameplayRuntime::Rules)?;
-    let mut bootstrap = Simulation::with_hooks(assets, config, hooks)?;
-    for input in replay::startup_inputs().take(20_000) {
-        if bootstrap.hooks().ready() {
-            break;
-        }
-        bootstrap.step_headless(&input)?;
-    }
-    if !bootstrap.hooks().ready() {
-        return Err("startup timed out".into());
-    }
+    let (bootstrap, _) = replay::bootstrap_headless(
+        Path::new("assets"),
+        level,
+        GameplayRuntime::Rules,
+        ExtraRewardMode::Simulate,
+        PlayMinionMode::Original,
+        true,
+    )?;
     let mut sim = bootstrap.into_search()?;
     for input in &inputs[..prefix] {
         sim.step_headless(input)?;

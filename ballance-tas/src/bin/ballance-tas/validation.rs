@@ -9,7 +9,13 @@ use ballance_core::observation::{BallState, GameEvent, Observation, SamplePhase}
 use ballance_core::physics::DeltaTime;
 use ballance_core::runtime::RuntimeIdentity;
 use ballance_core::{Error, Result};
-use ballance_tas::{compat::TimerState, replay::ObservationDetail, tas::KeyBindings};
+use ballance_tas::{compat::TimerState, tas::KeyBindings};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ObservationDetail {
+    BallKinematics,
+    ObservableWorld,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputCoverage {
