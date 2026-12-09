@@ -84,6 +84,7 @@ pub(super) struct StaticSurface<'a> {
     speeds: OnceCell<[CollisionSpeeds; 2]>,
     world_base: Cell<Option<(u64, V)>>,
     local_base: Cell<Option<(u64, V)>>,
+    swept_aabb: Cell<Option<(u64, V, V)>>,
 }
 
 struct LocalMotion {
@@ -103,7 +104,32 @@ impl<'a> StaticSurface<'a> {
             speeds: OnceCell::new(),
             world_base: Cell::new(None),
             local_base: Cell::new(None),
+            swept_aabb: Cell::new(None),
         }
+    }
+
+    #[inline]
+    fn swept_aabb(&self, duration: f64, radius: f64) -> (V, V) {
+        let key = duration.to_bits();
+        if let Some((cached, s_min, s_max)) = self.swept_aabb.get()
+            && cached == key
+        {
+            return (s_min, s_max);
+        }
+        let &LocalMotion {
+            position: p,
+            velocity: local_velocity,
+        } = self.local_motion();
+        let p_end = super::math::add(p, scale(local_velocity, duration));
+        let mut s_min = [0.0; 3];
+        let mut s_max = [0.0; 3];
+        for k in 0..3 {
+            let expand = radius + (p[k].abs() + p_end[k].abs()) * 1e-9 + 1e-6;
+            s_min[k] = p[k].min(p_end[k]) - expand;
+            s_max[k] = p[k].max(p_end[k]) + expand;
+        }
+        self.swept_aabb.set(Some((key, s_min, s_max)));
+        (s_min, s_max)
     }
 
     fn basis(&self) -> M {
@@ -332,13 +358,15 @@ pub(super) fn vertex_transition(
     // calc_next_event_BP predicts the sector crossing during the query
     // update (0x1002c61e). The dispatcher tests that prediction against
     // its current time without changing the solve interval.
-    let selected = if cache_root && let Some(tracked) = tracked.as_mut() {
-        if let Some(cached) = tracked.static_root {
+    let selected = if cache_root {
+        if let Some(cached) = tracked.as_ref().static_root {
             cached
-        } else {
+        } else if let Some(tracked) = tracked.as_mut() {
             let value = vertex_sector_root(clock, surface, triangle, tracked);
             tracked.static_root = Some(value);
             value
+        } else {
+            vertex_sector_root(clock, surface, triangle, tracked.as_ref())
         }
     } else {
         vertex_sector_root(clock, surface, triangle, tracked.as_ref())
@@ -369,23 +397,90 @@ fn vertex_sector_root(
     let point = add_world(surface.origin, transform(matrix, triangle.vertices[vertex]));
     let speed = f64::from(surface.speeds()[0].0);
     let offset = super::math::sub(point, surface.position_at_base(start));
-    let length = square_root(squared(offset));
-    if length <= load(0.) {
-        return None;
+    let radius = sphere.radius();
+    let dt = end - start;
+    let velocity = anchor.velocity.map(f64::from);
+
+    // Fast certified hardware f64 reachability & f32 distance check, avoiding
+    // software square_root + 3x Extended::div for unreachable or certified vertices.
+    let mut certified_distance: Option<f32> = None;
+    let sq_f64 = (offset[0] * offset[0] + offset[1] * offset[1]) + offset[2] * offset[2];
+    if sq_f64 > 1e-200 && sq_f64 < 1e200 && dt.is_finite() {
+        let len_f64 = sq_f64.sqrt();
+        let max_closing =
+            (velocity[0].abs() + velocity[1].abs() + velocity[2].abs()) * 1.0001;
+        let quick_margin =
+            (len_f64 + radius.abs() + max_closing * dt.abs()) * 1e-6 + 1e-6;
+        if len_f64 - radius
+            > super::COLLISION_DISTANCE + max_closing * dt.max(0.0) + quick_margin
+        {
+            return None;
+        }
+        let gap_err = (len_f64 + radius.abs()) * (32. * f64::EPSILON) + 1e-100;
+        if let Some(dist_f32) = crate::numerics::certify_single(len_f64 - radius, gap_err) {
+            let inv_len = 1.0 / len_f64;
+            let mut norm = [0.0; 3];
+            let mut norm_ok = true;
+            for i in 0..3 {
+                if offset[i] == 0.0 {
+                    norm[i] = offset[i];
+                } else {
+                    let c = offset[i] * inv_len;
+                    let err = c.abs() * (32. * f64::EPSILON) + 1e-100;
+                    if let Some(v) = crate::numerics::certify_single(c, err) {
+                        norm[i] = f64::from(v);
+                    } else {
+                        norm_ok = false;
+                        break;
+                    }
+                }
+            }
+            if norm_ok {
+                let p2 = velocity[2] * norm[2];
+                let p1 = velocity[1] * norm[1];
+                let p0 = velocity[0] * norm[0];
+                let closing_f64 = (p2 + p1) + p0;
+                let closing_mag = p2.abs() + p1.abs() + p0.abs();
+                let reach_f64 = super::COLLISION_DISTANCE + closing_f64 * dt;
+                let reach_err = (super::COLLISION_DISTANCE + closing_mag * dt.abs())
+                    * (32. * f64::EPSILON)
+                    + 1e-100;
+                if reach_f64.is_finite() && reach_err.is_finite() {
+                    let dist_f64 = f64::from(dist_f32);
+                    if dist_f64 > reach_f64 + reach_err {
+                        return None;
+                    }
+                    if dist_f64 <= reach_f64 - reach_err {
+                        certified_distance = Some(dist_f32);
+                    }
+                }
+            }
+        }
     }
-    let distance = store_single(sub(length, load(sphere.radius())));
-    let normal = offset.map(|v| f64::from(store_single(div(load(v), length))));
-    let closing = dot(anchor.velocity.map(f64::from), normal);
-    // The event manager first checks whether the current separation can
-    // reach collision distance during this PSI. This also gates sector events.
-    let reachable = add(
-        load(super::COLLISION_DISTANCE),
-        mul(closing, load(end - start)),
-    );
-    if load_single(distance) > reachable {
-        return None;
-    }
-    let max_distance = f64::from(distance) + speed * (end - start);
+
+    let distance = match certified_distance {
+        Some(d) => d,
+        None => {
+            let length = square_root(squared(offset));
+            if length <= load(0.) {
+                return None;
+            }
+            let distance = store_single(sub(length, load(radius)));
+            let normal = offset.map(|v| f64::from(store_single(div(load(v), length))));
+            let closing = dot(velocity, normal);
+            // The event manager first checks whether the current separation can
+            // reach collision distance during this PSI. This also gates sector events.
+            let reachable = add(
+                load(super::COLLISION_DISTANCE),
+                mul(closing, load(dt)),
+            );
+            if load_single(distance) > reachable {
+                return None;
+            }
+            distance
+        }
+    };
+    let max_distance = f64::from(distance) + speed * dt;
     let inverse_diameter = f64::from(0.5_f32 / mesh.radius() as f32);
     let margin =
         -(max_distance * max_distance).min(super::COLLISION_DISTANCE.powi(2)) * inverse_diameter;
@@ -396,12 +491,59 @@ fn vertex_sector_root(
         let inverse = inverse_sqrt(load_single(store_single(square)), 3);
         let direction = transform(matrix, edge.map(|v| store_double(mul(load(v), inverse))));
         let threshold = store_double(mul(mul(load(margin), square), inverse));
-        let sample = |time| store_double(dot(super::math::sub(point, position(time)), direction));
+        let sample = |time| {
+            let d = super::math::sub(point, position(time));
+            crate::numerics::dot3_to_double(
+                [d[2], d[1], d[0]],
+                [direction[2], direction[1], direction[0]],
+            )
+            .unwrap_or_else(|| store_double(dot(d, direction)))
+        };
         if let Some(time) = raster_event(start, selected, threshold, speed, sample(start), sample) {
             selected = time;
         }
     }
     (selected < end).then_some(selected)
+}
+
+#[inline]
+fn plane_sample_certified(position: V, plane: V, normal: V) -> f64 {
+    use crate::numerics::{certify_double_sum, safe_f64_for_mul, sub_to_double, two_sum};
+
+    let d0 = sub_to_double(position[0], plane[0]);
+    let d1 = sub_to_double(position[1], plane[1]);
+    if position[2].is_finite()
+        && plane[2].is_finite()
+        && safe_f64_for_mul(d0)
+        && safe_f64_for_mul(d1)
+        && safe_f64_for_mul(normal[0])
+        && safe_f64_for_mul(normal[1])
+        && safe_f64_for_mul(normal[2])
+    {
+        let (d2, ed2) = two_sum(position[2], -plane[2]);
+        if safe_f64_for_mul(d2) {
+            let p2 = d2 * normal[2];
+            let p1 = d1 * normal[1];
+            let p0 = d0 * normal[0];
+            let e2 = d2.mul_add(normal[2], -p2) + ed2 * normal[2];
+            let e1 = d1.mul_add(normal[1], -p1);
+            let e0 = d0.mul_add(normal[0], -p0);
+            let (s21, t21) = two_sum(p2, p1);
+            let (sum, t0) = two_sum(s21, p0);
+            let tail = (t21 + t0) + ((e2 + e1) + e0);
+            let uncertainty = (p2.abs() + p1.abs() + p0.abs() + s21.abs() + sum.abs())
+                * 2.0_f64.powi(-60)
+                + ed2.abs() * normal[2].abs() * 2.0_f64.powi(-51);
+            if let Some(certified) = certify_double_sum(sum, tail, uncertainty) {
+                return certified;
+            }
+        }
+    }
+    let delta2 = sub(load(position[2]), load(plane[2]));
+    store_double(add(
+        add(mul(delta2, load(normal[2])), mul(load(d1), load(normal[1]))),
+        mul(load(d0), load(normal[0])),
+    ))
 }
 
 // A closest edge changes to a face only after crossing its offset sector
@@ -421,31 +563,25 @@ pub(super) fn face_transition(
     // solver (0x1002d416–0x1002d49b). Reuse the fixed plane and speed for
     // this prediction, while sampling from the current dispatch time.
     let temporary;
-    let sector = if cache_sector && let Some(tracked) = tracked.as_mut() {
-        if tracked.face_sector.is_none() {
+    let sector = if cache_sector {
+        if tracked.as_ref().face_sector.is_some() {
+            tracked.as_ref().face_sector.as_ref().unwrap()
+        } else if let Some(tracked) = tracked.as_mut() {
             let value = prepare_face_sector(clock, surface, triangle, tracked, code, true);
             tracked.face_sector = Some(value);
+            tracked.face_sector.as_ref().unwrap()
+        } else {
+            temporary =
+                prepare_face_sector_readonly(clock, surface, triangle, tracked.as_ref(), code);
+            &temporary
         }
-        tracked.face_sector.as_ref().unwrap()
     } else {
         temporary = prepare_face_sector_readonly(clock, surface, triangle, tracked.as_ref(), code);
         &temporary
     };
     let sector = sector.as_ref()?;
     let anchor = &surface.anchor;
-    let sample = |time: f64| {
-        let position = anchor.position_at(time);
-        let delta =
-            std::array::from_fn::<_, 3, _>(|i| sub(load(position[i]), load(sector.plane[i])));
-        let normal = sector.normal;
-        store_double(add(
-            add(
-                mul(delta[2], load(normal[2])),
-                mul(load(store_double(delta[1])), load(normal[1])),
-            ),
-            mul(load(store_double(delta[0])), load(normal[0])),
-        ))
-    };
+    let sample = |time: f64| plane_sample_certified(anchor.position_at(time), sector.plane, sector.normal);
     let start = clock.time_seconds;
     let end = clock.last_psi_seconds + clock.psi;
     let value = -f64::from(0.01_f32 * 0.1_f32);
@@ -477,6 +613,29 @@ pub(super) struct FaceSector {
     speed: f64,
 }
 
+enum GeometrySlot<'a> {
+    Read(Option<&'a StaticTriangleGeometry>),
+    Mut(&'a mut Option<Arc<StaticTriangleGeometry>>),
+}
+
+impl<'a> GeometrySlot<'a> {
+    #[inline]
+    fn existing(&self) -> Option<&StaticTriangleGeometry> {
+        match self {
+            Self::Read(g) => *g,
+            Self::Mut(g) => g.as_deref(),
+        }
+    }
+
+    #[inline]
+    fn get_or_alloc(&mut self) -> Option<&StaticTriangleGeometry> {
+        match self {
+            Self::Read(g) => *g,
+            Self::Mut(g) => Some(g.get_or_insert_with(Arc::default)),
+        }
+    }
+}
+
 fn prepare_face_sector(
     clock: SweepClock,
     surface: &StaticSurface<'_>,
@@ -487,7 +646,11 @@ fn prepare_face_sector(
 ) -> Option<FaceSector> {
     let feature = tracked.feature;
     let event_base = tracked.event_base;
-    let geometry = cache.then(|| local_geometry(tracked));
+    let geometry = if cache {
+        GeometrySlot::Mut(&mut tracked.geometry)
+    } else {
+        GeometrySlot::Read(tracked.geometry.as_deref())
+    };
     prepare_face_sector_impl(
         clock, surface, triangle, feature, event_base, code, geometry,
     )
@@ -507,7 +670,7 @@ fn prepare_face_sector_readonly(
         tracked.feature,
         tracked.event_base,
         code,
-        tracked.geometry.as_deref(),
+        GeometrySlot::Read(tracked.geometry.as_deref()),
     )
 }
 
@@ -518,7 +681,7 @@ fn prepare_face_sector_impl(
     feature: super::proximity::Feature,
     event_base: f64,
     code: usize,
-    geometry: Option<&StaticTriangleGeometry>,
+    geometry: GeometrySlot<'_>,
 ) -> Option<FaceSector> {
     let mesh = surface.body;
     let sphere = surface.sphere;
@@ -530,25 +693,108 @@ fn prepare_face_sector_impl(
     let (first, last) = feature.edge_vertices();
     let first = triangle.vertices[first];
     let edge = super::math::sub(triangle.vertices[last], first);
+    let offset = super::math::sub(local, first);
+    let [sphere_speed, mesh_speed] = surface.speeds();
+    let dt = end - query_start;
+    // Fast unreachable / moving-away reject before computing edge_projection and projected_speed.
+    if dt.is_finite() {
+        let e_sq = super::math::dot(edge, edge);
+        let p = super::math::cross(edge, offset);
+        let p_sq = super::math::dot(p, p);
+        if e_sq > 1e-200 && p_sq.is_finite() {
+            let dist_line = (p_sq / e_sq).sqrt();
+            let dist_approx = dist_line - sphere.radius();
+            let va = sphere.velocity.map(f64::from);
+            let vb = mesh.velocity.map(f64::from);
+            let v_mag = (va[0] - vb[0]).abs() + (va[1] - vb[1]).abs() + (va[2] - vb[2]).abs();
+            // When body b is stationary and neither body has rotational surface speed,
+            // closure = -dot(local_vel, offset_perp) / dist_line.
+            let static_sphere = mesh.velocity == [0.; 3]
+                && sphere_speed.2 == 0.0
+                && mesh_speed.2 == 0.0
+                && sphere.velocity == anchor.velocity
+                && (sphere_speed.3[0] * sphere_speed.3[0]
+                    + sphere_speed.3[1] * sphere_speed.3[1]
+                    + sphere_speed.3[2] * sphere_speed.3[2])
+                    <= 1.0001;
+            if static_sphere {
+                let o_sq = super::math::dot(offset, offset);
+                if e_sq > 1e-100 && p_sq > 1e-100 && e_sq * o_sq <= p_sq * 1e6 {
+                    let local_vel = surface.local_motion().velocity;
+                    let closure_approx = -(super::math::dot(local_vel, offset)
+                        - super::math::dot(local_vel, edge)
+                            * (super::math::dot(offset, edge) / e_sq))
+                        / dist_line;
+                    if closure_approx < -v_mag * 1e-4 - 1e-6 {
+                        return None;
+                    }
+                    let bound = super::COLLISION_DISTANCE
+                        + closure_approx.max(0.0) * dt.max(0.0)
+                        + (dist_approx.abs() + sphere.radius().abs() + v_mag * dt.abs()) * 1e-4
+                        + 1e-5;
+                    if dist_approx > bound {
+                        return None;
+                    }
+                }
+            }
+            let max_closure = v_mag * 1.001
+                + (f64::from(sphere_speed.2).abs() + f64::from(mesh_speed.2).abs()) * 1.002
+                + 1e-5;
+            let bound = super::COLLISION_DISTANCE
+                + max_closure * dt.max(0.0)
+                + (dist_approx.abs() + sphere.radius().abs()) * 1e-5
+                + 1e-5;
+            if dist_approx > bound {
+                return None;
+            }
+        }
+    }
     let (distance, query_normal) = edge_projection(
         edge,
-        super::math::sub(local, first),
+        offset,
         matrix,
         sphere.radius(),
-        geometry.map(|g| &g.inverse_squares[code]),
+        geometry.existing().map(|g| &g.inverse_squares[code]),
     );
-    let [sphere_speed, mesh_speed] = surface.speeds();
     let closure =
         super::polyhedron::projected_speed(sphere, mesh, query_normal, sphere_speed, mesh_speed);
     // update_exact_mindist_events checks reachability before dispatching
     // BK, including its sector events (0x10017a87–0x10017aa4).
-    let reachable = add(
-        load(super::COLLISION_DISTANCE),
-        mul(load(closure), load(end - query_start)),
-    );
-    if closure < 1e-19 || load_single(distance) >= reachable {
+    if closure < 1e-19 {
         return None;
     }
+    let reach_f64 = super::COLLISION_DISTANCE + closure * dt;
+    let reach_err =
+        (super::COLLISION_DISTANCE + closure.abs() * dt.abs()) * (32. * f64::EPSILON) + 1e-100;
+    let dist_f64 = f64::from(distance);
+    if reach_f64.is_finite() && reach_err.is_finite() {
+        if dist_f64 >= reach_f64 + reach_err {
+            return None;
+        }
+        if dist_f64 >= reach_f64 - reach_err {
+            let reachable = add(load(super::COLLISION_DISTANCE), mul(load(closure), load(dt)));
+            if load_single(distance) >= reachable {
+                return None;
+            }
+        }
+    } else {
+        let reachable = add(load(super::COLLISION_DISTANCE), mul(load(closure), load(dt)));
+        if load_single(distance) >= reachable {
+            return None;
+        }
+    }
+    finalize_face_sector(surface, triangle, matrix, code, geometry)
+}
+
+#[inline(never)]
+fn finalize_face_sector(
+    surface: &StaticSurface<'_>,
+    triangle: &Triangle,
+    matrix: M,
+    code: usize,
+    mut geometry: GeometrySlot<'_>,
+) -> Option<FaceSector> {
+    let anchor = &surface.anchor;
     let edge = if code < 3 { code } else { (code + 2) % 3 };
     let [a, b, c] = [
         triangle.vertices[edge],
@@ -562,21 +808,123 @@ fn prepare_face_sector_impl(
     };
     let normal = transform(
         matrix,
-        geometry.map_or_else(local_normal, |g| {
+        geometry.get_or_alloc().map_or_else(local_normal, |g| {
             *g.sector_normals[edge].get_or_init(local_normal)
         }),
     );
     let velocity = anchor.velocity.map(f64::from);
-    if store_double(dot(velocity, normal)) >= 0. {
+    let v_dot = crate::numerics::dot3_to_double(
+        [velocity[2], velocity[1], velocity[0]],
+        [normal[2], normal[1], normal[0]],
+    )
+    .unwrap_or_else(|| store_double(dot(velocity, normal)));
+    if v_dot >= 0. {
         return None;
     }
     let plane = add_world(surface.origin, transform(matrix, a));
-    let speed = f64::from(store_single(square_root(squared(velocity))));
+    let v_sq = (velocity[0] * velocity[0] + velocity[1] * velocity[1]) + velocity[2] * velocity[2];
+    let speed = if v_sq > 1e-200 && v_sq < 1e200 {
+        let v_len = v_sq.sqrt();
+        crate::numerics::certify_single(v_len, v_len * (32. * f64::EPSILON))
+            .unwrap_or_else(|| store_single(square_root(squared(velocity))))
+    } else {
+        store_single(square_root(squared(velocity)))
+    };
     Some(FaceSector {
         normal,
         plane,
-        speed,
+        speed: f64::from(speed),
     })
+}
+
+#[inline]
+fn edge_projection_fast(
+    edge: V,
+    offset: V,
+    matrix: M,
+    radius: f64,
+    inverse_length_squared: f64,
+) -> Option<(f32, V)> {
+    if !inverse_length_squared.is_normal() || !radius.is_finite() {
+        return None;
+    }
+    let e_sq = (edge[0] * edge[0] + edge[1] * edge[1]) + edge[2] * edge[2];
+    let o_sq = (offset[0] * offset[0] + offset[1] * offset[1]) + offset[2] * offset[2];
+    if !(e_sq > 1e-100 && e_sq < 1e100 && o_sq > 1e-100 && o_sq < 1e100) {
+        return None;
+    }
+    let p = super::math::cross(edge, offset);
+    let p_err: [f64; 3] = std::array::from_fn(|i| {
+        let j = (i + 1) % 3;
+        let k = (i + 2) % 3;
+        if (edge[j] == 0.0 || offset[k] == 0.0) && (edge[k] == 0.0 || offset[j] == 0.0) {
+            0.0
+        } else {
+            ((edge[j] * offset[k]).abs() + (edge[k] * offset[j]).abs()) * (4. * f64::EPSILON)
+                + f64::MIN_POSITIVE
+        }
+    });
+    let p_sq = (p[0] * p[0] + p[1] * p[1]) + p[2] * p[2];
+    // Require sin(angle(edge, offset)) >= 1e-3 so f64 cross loses at most 10 bits,
+    // leaving 43+ bits of precision (>19 bits above f32 publication).
+    if !(p_sq > 1e-200 && p_sq < 1e200 && e_sq * o_sq <= p_sq * 1e6) {
+        return None;
+    }
+    let dist_sq = p_sq * inverse_length_squared;
+    if !(1e-200..1e200).contains(&dist_sq) {
+        return None;
+    }
+    let distance = dist_sq.sqrt();
+    let p_sq_err =
+        2.0 * (p[0].abs() * p_err[0] + p[1].abs() * p_err[1] + p[2].abs() * p_err[2])
+            + p_sq * (8.0 * f64::EPSILON);
+    let dist_sq_err = p_sq_err * inverse_length_squared + dist_sq * (4.0 * f64::EPSILON);
+    let dist_err = dist_sq_err / (2.0 * distance) + distance * (16.0 * f64::EPSILON);
+    let gap = crate::numerics::certify_single(
+        distance - radius,
+        dist_err + (distance + radius.abs()) * (4.0 * f64::EPSILON) + f64::MIN_POSITIVE,
+    )?;
+    let factor = -inverse_length_squared / distance;
+    if !factor.is_normal() {
+        return None;
+    }
+    let factor_rel_err = dist_err / distance + 16.0 * f64::EPSILON;
+    let l = super::math::cross(edge, p);
+    let l_err: [f64; 3] = std::array::from_fn(|i| {
+        let j = (i + 1) % 3;
+        let k = (i + 2) % 3;
+        if (edge[j] == 0.0 || (p[k] == 0.0 && p_err[k] == 0.0))
+            && (edge[k] == 0.0 || (p[j] == 0.0 && p_err[j] == 0.0))
+        {
+            0.0
+        } else {
+            ((edge[j] * p[k]).abs() + (edge[k] * p[j]).abs()) * (4. * f64::EPSILON)
+                + edge[j].abs() * p_err[k]
+                + edge[k].abs() * p_err[j]
+                + f64::MIN_POSITIVE
+        }
+    });
+    let lot = transform(matrix, l);
+    let mut normal = [0.; 3];
+    for i in 0..3 {
+        let row = matrix[i];
+        let value = lot[i] * factor;
+        let lot_zero = (row[0] == 0.0 || (l[0] == 0.0 && l_err[0] == 0.0))
+            && (row[1] == 0.0 || (l[1] == 0.0 && l_err[1] == 0.0))
+            && (row[2] == 0.0 || (l[2] == 0.0 && l_err[2] == 0.0));
+        if lot_zero {
+            normal[i] = value;
+        } else {
+            let lot_mag = (row[0] * l[0]).abs() + (row[1] * l[1]).abs() + (row[2] * l[2]).abs();
+            let prop_err =
+                row[0].abs() * l_err[0] + row[1].abs() * l_err[1] + row[2].abs() * l_err[2];
+            let lot_err = prop_err + lot_mag * (8. * f64::EPSILON);
+            let err = lot_err * factor.abs() + value.abs() * factor_rel_err + f64::MIN_POSITIVE;
+            let rounded = crate::numerics::certify_single(value, err)?;
+            normal[i] = f64::from(rounded);
+        }
+    }
+    Some((gap, normal))
 }
 
 // p_minimize_Leave_BK uses the infinite edge for the gap and the plane
@@ -588,9 +936,18 @@ fn edge_projection(
     radius: f64,
     cache: Option<&OnceLock<f64>>,
 ) -> (f32, V) {
-    let perpendicular = cross_double(edge, offset);
-    let inverse = || store_double(div(load(1.), load(store_double(squared(edge)))));
+    let inverse = || {
+        let sq = crate::numerics::dot3_to_double(edge, edge)
+            .unwrap_or_else(|| store_double(squared(edge)));
+        crate::numerics::div_to_double(1., sq)
+    };
     let inverse_length_squared = cache.map_or_else(inverse, |slot| *slot.get_or_init(inverse));
+    if let Some(result) =
+        edge_projection_fast(edge, offset, matrix, radius, inverse_length_squared)
+    {
+        return result;
+    }
+    let perpendicular = cross_double(edge, offset);
     let distance_squared = store_double(mul(squared(perpendicular), load(inverse_length_squared)));
     let lot = transform(matrix, cross_double(edge, perpendicular));
     if let Some(result) =
@@ -614,6 +971,7 @@ fn edge_projection(
 // by less than 1e-14 relative in this normal range (see normalized_single).
 // Check the binary32 publication of each component, including the gap
 // after cancellation against the radius.
+#[inline]
 pub(super) fn rounded_edge_projection(
     square: f64,
     inverse_edge: f64,
@@ -707,27 +1065,30 @@ pub(super) fn face_event(
     }
     // The face solver has the same query anchor throughout the PSI.
     let selected = if cache_root
+        && let Some(cached) = tracked.as_deref().and_then(|t| t.as_ref().static_root)
+    {
+        cached
+    } else if cache_root
         && let Some(tracked) = tracked.as_deref_mut().and_then(TrackedAccess::as_mut)
     {
-        if let Some(cached) = tracked.static_root {
-            cached
-        } else {
-            let feature = tracked.feature;
-            let event_base = tracked.event_base;
-            let geometry = local_geometry(tracked);
-            let value = face_collision_root(
-                clock,
-                surface,
-                triangle,
-                Some((feature, event_base)),
-                Some(geometry),
-            );
-            tracked.static_root = Some(value);
-            value
-        }
+        let feature = tracked.feature;
+        let event_base = tracked.event_base;
+        let geometry = local_geometry(tracked);
+        let value = face_collision_root(
+            clock,
+            surface,
+            triangle,
+            Some((feature, event_base)),
+            Some(geometry),
+        );
+        tracked.static_root = Some(value);
+        value
     } else {
-        let info = tracked.map(|t| (t.as_ref().feature, t.as_ref().event_base));
-        face_collision_root(clock, surface, triangle, info, None)
+        let (info, geometry) = tracked.map_or((None, None), |t| {
+            let r = t.as_ref();
+            (Some((r.feature, r.event_base)), r.geometry.as_deref())
+        });
+        face_collision_root(clock, surface, triangle, info, geometry)
     }?;
     let elapsed = selected - clock.time_seconds;
     // Preserve the original absolute prediction across input boundaries.
@@ -775,7 +1136,11 @@ fn face_collision_root(
         sample_normal = sample_normal.map(|v| -v);
     }
     let velocity = anchor.velocity.map(f64::from);
-    let speed = store_double(dot(velocity, normal));
+    let speed = crate::numerics::dot3_to_double(
+        [velocity[2], velocity[1], velocity[0]],
+        [normal[2], normal[1], normal[0]],
+    )
+    .unwrap_or_else(|| store_double(dot(velocity, normal)));
     if speed >= 0. {
         return None;
     }
@@ -783,7 +1148,12 @@ fn face_collision_root(
         load_single(store_single(sub(load(initial.abs()), load(radius)))),
         load(radius),
     ));
-    let max_speed = -store_double(dot(velocity, normal.map(|v| f64::from(v as f32))));
+    let normal_f32 = normal.map(|v| f64::from(v as f32));
+    let max_speed = -crate::numerics::dot3_to_double(
+        [velocity[2], velocity[1], velocity[0]],
+        [normal_f32[2], normal_f32[1], normal_f32[0]],
+    )
+    .unwrap_or_else(|| store_double(dot(velocity, normal_f32)));
     if max_speed <= 0. {
         return None;
     }
@@ -792,24 +1162,7 @@ fn face_collision_root(
     if duration <= 0. {
         return None;
     }
-    let sample = |time: f64| {
-        let position: V = anchor.position_at(time);
-        let delta = std::array::from_fn::<_, 3, _>(|i| {
-            let difference = sub(load(position[i]), load(point[i]));
-            if i == 2 {
-                difference
-            } else {
-                load(store_double(difference))
-            }
-        });
-        store_double(add(
-            add(
-                mul(delta[2], load(sample_normal[2])),
-                mul(delta[1], load(sample_normal[1])),
-            ),
-            mul(delta[0], load(sample_normal[0])),
-        ))
-    };
+    let sample = |time: f64| plane_sample_certified(anchor.position_at(time), point, sample_normal);
     let selected = if v0 <= value {
         // A neighboring impact can leave a tracked face inside the collision
         // margin while the sphere still moves toward it. Queue the retry from
@@ -839,14 +1192,17 @@ fn add_world(a: V, b: V) -> V {
 /// A moving face's distance function samples both interpolation trajectories.
 /// Freezing the mesh at query time and solving a linear plane crossing loses
 /// its rotation, even when that rotation is small.
-pub(super) fn moving_face_event(
+pub(super) fn moving_face_event_cached(
     world: &PhysicsWorld,
     sphere: &Body,
     mesh: &Body,
+    mesh_ptr: usize,
     triangle: &Triangle,
     face_base: Option<f64>,
     exact_hull: bool,
+    extra: u64,
     limit: f64,
+    cache: &mut super::events::MovingSweepCache,
 ) -> Option<f64> {
     let anchor = sphere.linear_anchor();
     let start = world
@@ -859,6 +1215,69 @@ pub(super) fn moving_face_event(
     if start >= end {
         return None;
     }
+    let selected = if exact_hull && tracked_face {
+        moving_face_root(
+            world,
+            sphere,
+            mesh,
+            &anchor,
+            triangle,
+            start,
+            end,
+            tracked_face,
+            exact_hull,
+        )
+    } else {
+        let key = super::events::MovingRootKey {
+            sphere: sphere.id,
+            body: mesh.id,
+            mesh_ptr,
+            feature: triangle.feature,
+            kind: 0,
+        };
+        let revs = [
+            sphere.query_revision,
+            sphere.clock_revision,
+            mesh.query_revision,
+            mesh.clock_revision,
+        ];
+        if let Some(cached) = cache.get_face(&key, revs, start.to_bits(), extra) {
+            cached
+        } else {
+            let computed = moving_face_root(
+                world,
+                sphere,
+                mesh,
+                &anchor,
+                triangle,
+                start,
+                end,
+                tracked_face,
+                exact_hull,
+            );
+            cache.insert_face(key, revs, start.to_bits(), extra, computed);
+            computed
+        }
+    }?;
+    let elapsed = selected - world.clock.time_seconds;
+    if elapsed > limit || (elapsed <= 0. && !tracked_face) {
+        return None;
+    }
+    Some(elapsed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn moving_face_root(
+    world: &PhysicsWorld,
+    sphere: &Body,
+    mesh: &Body,
+    anchor: &LinearAnchor,
+    triangle: &Triangle,
+    start: f64,
+    end: f64,
+    tracked_face: bool,
+    exact_hull: bool,
+) -> Option<f64> {
     let solve = || {
         let [plane, sample_plane] = physics_planes(triangle);
         let sample = |time: f64, cached: bool| {
@@ -909,20 +1328,13 @@ pub(super) fn moving_face_event(
     } else {
         solve()
     }?;
-    let elapsed = selected - world.clock.time_seconds;
-    if elapsed > limit || (elapsed <= 0. && !tracked_face) {
-        return None;
-    }
-    // A persistent face query uses its plane until the event recalculates
-    // the finite feature. Leave past roots to the queue's retry calculation:
-    // another event can run after the root but before its scheduled retry.
     if tracked_face {
-        return Some(elapsed);
+        return Some(selected);
     }
     let (origin, matrix) = mesh.pose_at(selected);
     let position = anchor.position_at(selected);
     let local = inverse(matrix, super::math::sub(position, origin));
-    triangle.contains_projection(local).then_some(elapsed)
+    triangle.contains_projection(local).then_some(selected)
 }
 
 /// The virtual plane catches crossings that enter and leave the edge's
@@ -939,8 +1351,13 @@ impl EdgeDistance {
         let direction = normalized(super::math::sub(b, a), 3);
         let offset = super::math::sub(add_world(origin, transform(matrix, a)), point);
         let h = cross_double(offset, transform(matrix, direction));
+        Self::from_parts(a, direction, matrix, h, threshold)
+    }
+
+    #[inline]
+    fn from_parts(endpoint: V, direction: V, matrix: M, h: V, threshold: f64) -> Self {
         Self {
-            endpoint: a,
+            endpoint,
             direction,
             plane: normalized(inverse(matrix, h), 4),
             plane_offset: 0.5 * threshold,
@@ -953,11 +1370,15 @@ impl EdgeDistance {
             super::math::sub(endpoint, point),
             transform(matrix, self.direction),
         );
-        let distance = store_double(square_root(squared(h)));
-        let projected = store_double(add(
-            dot(h, transform(matrix, self.plane)),
-            load(self.plane_offset),
-        ));
+        let distance = crate::numerics::length_to_double(h)
+            .unwrap_or_else(|| store_double(square_root(squared(h))));
+        let world_plane = transform(matrix, self.plane);
+        let projected = crate::numerics::dot3_add_to_double(
+            [h[2], h[1], h[0]],
+            [world_plane[2], world_plane[1], world_plane[0]],
+            self.plane_offset,
+        )
+        .unwrap_or_else(|| store_double(add(dot(h, world_plane), load(self.plane_offset))));
         distance.min(projected)
     }
 }
@@ -1134,12 +1555,14 @@ pub(super) fn moving_hull_point_event(
     (elapsed >= 0. && elapsed <= limit).then_some((elapsed, collision))
 }
 
-pub(super) fn moving_feature_event(
+pub(super) fn moving_feature_event_cached(
     world: &PhysicsWorld,
     sphere: &Body,
     mesh: &Body,
+    mesh_ptr: usize,
     triangle: &Triangle,
     limit: f64,
+    cache: &mut super::events::MovingSweepCache,
 ) -> Option<f64> {
     let start = world
         .tracked_proximity(sphere.id, mesh.id, triangle.feature)
@@ -1151,7 +1574,39 @@ pub(super) fn moving_feature_event(
     if start >= end {
         return None;
     }
+    let now = world.clock.time_seconds;
+    let key = super::events::MovingRootKey {
+        sphere: sphere.id,
+        body: mesh.id,
+        mesh_ptr,
+        feature: triangle.feature,
+        kind: 1,
+    };
+    let revs = [
+        sphere.query_revision,
+        sphere.clock_revision,
+        mesh.query_revision,
+        mesh.clock_revision,
+    ];
+    let best = if let Some(cached) = cache.get_feature(&key, revs, start.to_bits(), now) {
+        cached
+    } else {
+        let computed = moving_feature_root(world, sphere, mesh, triangle, start, end);
+        cache.insert_feature(key, revs, start.to_bits(), now, computed);
+        computed
+    }?;
+    let elapsed = best - now;
+    (elapsed <= limit).then_some(elapsed)
+}
 
+fn moving_feature_root(
+    world: &PhysicsWorld,
+    sphere: &Body,
+    mesh: &Body,
+    triangle: &Triangle,
+    start: f64,
+    end: f64,
+) -> Option<f64> {
     let center = sphere.object_pose(start).0;
     let (origin, matrix) = mesh.object_pose(start);
     let sphere_speed = sphere.collision_speeds();
@@ -1161,51 +1616,94 @@ pub(super) fn moving_feature_event(
         let normal = normal.map(|v| f64::from(v as f32));
         super::polyhedron::projected_speed(sphere, mesh, normal, sphere_speed, mesh_speed)
     };
+    let va = sphere.velocity.map(f64::from);
+    let vb = mesh.velocity.map(f64::from);
+    let v_bound = ((va[0] - vb[0]).abs() + (va[1] - vb[1]).abs() + (va[2] - vb[2]).abs()) * 1.001
+        + (f64::from(sphere_speed.2).abs() + f64::from(mesh_speed.2).abs()) * 1.002
+        + 1e-6;
     let mut best = end;
     for edge in 0..3 {
         let a = triangle.vertices[edge];
         let b = triangle.vertices[(edge + 1) % 3];
         let delta = super::math::sub(b, a);
-        let direction = normalized(delta, 3);
         let point = add_world(origin, transform(matrix, a));
         let offset = super::math::sub(point, center);
-        let h = cross_double(offset, transform(matrix, direction));
-        let start_distance = store_double(square_root(squared(h)));
-        let lot = normalized(cross_double(h, transform(matrix, direction)), 4);
-        let distance = EdgeDistance::new(center, [a, b], (origin, matrix), radius);
-        let sample = |time| distance.sample(sphere.pose_at(time).0, mesh.pose_at(time));
-        if start_distance > radius
-            && let Some(time) =
-                raster_event(start, best, radius, speed(lot), start_distance, sample)
-            && time > world.clock.time_seconds
-        {
-            let (origin, matrix) = mesh.pose_at(time);
-            let center = inverse(matrix, super::math::sub(sphere.pose_at(time).0, origin));
-            let along = store_double(div(dot(super::math::sub(center, a), delta), squared(delta)));
-            if (0.0..=1.0).contains(&along) {
-                best = time;
+        let dt_max = (best - start).max(0.0);
+        let max_reach = radius + v_bound * dt_max + 1e-5;
+
+        // Fast edge rejection: skip expensive normalizations & EdgeDistance::new
+        // when the edge line is clearly inside radius or unreachable before `best`.
+        let delta_sq = super::math::dot(delta, delta);
+        let world_delta = transform(matrix, delta);
+        let h_approx = super::math::cross(offset, world_delta);
+        let edge_dist_approx = (super::math::dot(h_approx, h_approx) / delta_sq).sqrt();
+        let edge_possible = !edge_dist_approx.is_finite()
+            || (edge_dist_approx >= radius - 1e-5 && edge_dist_approx <= max_reach);
+        if edge_possible {
+            let direction = normalized(delta, 3);
+            let world_dir = transform(matrix, direction);
+            let h = cross_double(offset, world_dir);
+            let start_distance = crate::numerics::length_to_double(h)
+                .unwrap_or_else(|| store_double(square_root(squared(h))));
+            if start_distance > radius {
+                let lot = normalized(cross_double(h, world_dir), 4);
+                let spd = speed(lot);
+                if spd > 0. && (start_distance - radius) <= spd * dt_max * (1.0 + 1e-12) + 1e-12 {
+                    let distance = EdgeDistance::from_parts(a, direction, matrix, h, radius);
+                    let sample = |time| distance.sample(sphere.pose_at(time).0, mesh.pose_at(time));
+                    if let Some(time) =
+                        raster_event(start, best, radius, spd, start_distance, sample)
+                        && time > world.clock.time_seconds
+                    {
+                        let (origin, matrix) = mesh.pose_at(time);
+                        let center =
+                            inverse(matrix, super::math::sub(sphere.pose_at(time).0, origin));
+                        let along = store_double(div(
+                            dot(super::math::sub(center, a), delta),
+                            squared(delta),
+                        ));
+                        if (0.0..=1.0).contains(&along) {
+                            best = time;
+                        }
+                    }
+                }
             }
         }
 
-        let normal = normalized(super::math::sub(center, point), 4);
-        let sample = |time| {
-            let (origin, matrix) = mesh.pose_at(time);
-            let point = add_world(origin, transform(matrix, a));
-            let offset = super::math::sub(sphere.pose_at(time).0, point);
-            let distance = store_double(square_root(squared(offset)));
-            let projected = store_double(mul(dot(offset, normal), load_single(1.2_f32)));
-            distance.min(projected)
-        };
-        let distance = store_double(square_root(squared(offset)));
-        if distance > radius
-            && let Some(time) = raster_event(start, best, radius, speed(normal), distance, sample)
-            && time > world.clock.time_seconds
-        {
-            best = time;
+        // Fast vertex rejection: skip normalization & square_root when clearly
+        // inside radius or unreachable before `best`.
+        let vert_dist_approx = length(offset);
+        let dt_max = (best - start).max(0.0);
+        let vert_possible = !vert_dist_approx.is_finite()
+            || (vert_dist_approx >= radius - 1e-5
+                && vert_dist_approx <= radius + v_bound * dt_max + 1e-5);
+        if vert_possible {
+            let distance = crate::numerics::length_to_double(offset)
+                .unwrap_or_else(|| store_double(square_root(squared(offset))));
+            if distance > radius {
+                let normal = normalized(super::math::sub(center, point), 4);
+                let spd = speed(normal);
+                if spd > 0. && (distance - radius) <= spd * dt_max * (1.0 + 1e-12) + 1e-12 {
+                    let sample = |time| {
+                        let (origin, matrix) = mesh.pose_at(time);
+                        let point = add_world(origin, transform(matrix, a));
+                        let offset = super::math::sub(sphere.pose_at(time).0, point);
+                        let distance = crate::numerics::length_to_double(offset)
+                            .unwrap_or_else(|| store_double(square_root(squared(offset))));
+                        let projected =
+                            store_double(mul(dot(offset, normal), load_single(1.2_f32)));
+                        distance.min(projected)
+                    };
+                    if let Some(time) = raster_event(start, best, radius, spd, distance, sample)
+                        && time > world.clock.time_seconds
+                    {
+                        best = time;
+                    }
+                }
+            }
         }
     }
-    let elapsed = best - world.clock.time_seconds;
-    (best < end && elapsed <= limit).then_some(elapsed)
+    (best < end).then_some(best)
 }
 
 fn squared(v: V) -> E {
@@ -1214,7 +1712,57 @@ fn squared(v: V) -> E {
         mul(load(v[2]), load(v[2])),
     )
 }
+#[inline]
+fn normalized_4_fast(v: V) -> Option<V> {
+    use crate::numerics::{certify_double_sum, safe_f64_for_mul, two_sum};
+
+    if !(safe_f64_for_mul(v[0]) & safe_f64_for_mul(v[1]) & safe_f64_for_mul(v[2])) {
+        return None;
+    }
+    let p0 = v[0] * v[0];
+    let p1 = v[1] * v[1];
+    let p2 = v[2] * v[2];
+    let e0 = v[0].mul_add(v[0], -p0);
+    let e1 = v[1].mul_add(v[1], -p1);
+    let e2 = v[2].mul_add(v[2], -p2);
+    let (s01, t01) = two_sum(p0, p1);
+    let (sq_hi, t2) = two_sum(s01, p2);
+    let sq_lo = (t01 + t2) + ((e0 + e1) + e2);
+    if !(1e-200..1e200).contains(&sq_hi) {
+        return None;
+    }
+    // 5 Newton steps after the high-word seed converge to < 2^-93 relative error,
+    // so inverse_sqrt(squared(v), 4) matches exact 1/sqrt(v·v) to within ~4 PC64 ULPs.
+    let inv_hi = 1.0 / sq_hi.sqrt();
+    let r2_hi = inv_hi * inv_hi;
+    let r2_lo = inv_hi.mul_add(inv_hi, -r2_hi);
+    let prod_hi = sq_hi * r2_hi;
+    let prod_lo = sq_hi.mul_add(r2_hi, -prod_hi) + sq_hi * r2_lo + sq_lo * r2_hi;
+    let rem = (1.0 - prod_hi) - prod_lo;
+    let inv_lo = 0.5 * inv_hi * rem;
+
+    let mut out = [0.0; 3];
+    for i in 0..3 {
+        let a = v[i];
+        if a == 0.0 {
+            out[i] = a;
+            continue;
+        }
+        let p = a * inv_hi;
+        let tail = a.mul_add(inv_hi, -p) + a * inv_lo;
+        let uncertainty = p.abs() * 2.0_f64.powi(-59);
+        out[i] = certify_double_sum(p, tail, uncertainty)?;
+    }
+    Some(out)
+}
+
 fn normalized(v: V, refinements: usize) -> V {
+    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+    if refinements == 4
+        && let Some(certified) = normalized_4_fast(v)
+    {
+        return certified;
+    }
     let x = inverse_sqrt(squared(v), refinements);
     v.map(|v| store_double(mul(load(v), x)))
 }
@@ -1240,6 +1788,9 @@ pub(super) fn normalized_single(v: V, square: E, refinements: usize) -> [f32; 3]
 }
 
 pub(super) fn inverse_sqrt(square: E, refinements: usize) -> E {
+    if let Some(fast) = crate::numerics::inverse_sqrt_fast(square, refinements) {
+        return fast;
+    }
     if let Some(exact) = crate::numerics::reciprocal_sqrt_power_of_four(square) {
         return exact;
     }
@@ -1317,54 +1868,64 @@ pub(super) fn feature_event(
     // the mindist changes. The time manager can advance across several input
     // frames before delivering them (0x1002ef70).
     let roots = if cache_roots
+        && let Some(cached) = tracked.as_deref().and_then(|t| t.as_ref().collision_roots)
+    {
+        cached
+    } else if cache_roots
         && let Some(tracked) = tracked.as_deref_mut().and_then(TrackedAccess::as_mut)
     {
-        if let Some(cached) = tracked.collision_roots {
-            cached
-        } else {
-            let info = (tracked.feature, tracked.event_base);
-            let geometry = local_geometry(tracked);
-            let computed = feature_roots(clock, surface, triangle, Some(info), Some(geometry));
-            tracked.collision_roots = Some(computed);
-            computed
-        }
+        let info = (tracked.feature, tracked.event_base);
+        let computed = feature_roots(
+            clock,
+            surface,
+            triangle,
+            Some(info),
+            GeometrySlot::Mut(&mut tracked.geometry),
+        );
+        tracked.collision_roots = Some(computed);
+        computed
     } else {
-        let info = tracked.map(|t| {
+        let (info, geometry) = tracked.map_or((None, None), |t| {
             let r = t.as_ref();
-            (r.feature, r.event_base)
+            (Some((r.feature, r.event_base)), r.geometry.as_deref())
         });
-        feature_roots(clock, surface, triangle, info, None)
+        feature_roots(clock, surface, triangle, info, GeometrySlot::Read(geometry))
     };
-    roots
-        .as_slice()
-        .iter()
-        .filter_map(|root| {
-            let elapsed = root.time - clock.time_seconds;
-            ((elapsed > 0. || root.retry) && elapsed <= limit).then_some(elapsed)
-        })
-        .reduce(f64::min)
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct CollisionRoot {
-    time: f64,
-    retry: bool,
+    if roots.is_empty() {
+        return None;
+    }
+    let mut best: Option<f64> = None;
+    for i in 0..roots.len as usize {
+        let elapsed = roots.times[i] - clock.time_seconds;
+        let retry = (roots.retry_mask & (1 << i)) != 0;
+        if (elapsed > 0. || retry) && elapsed <= limit {
+            best = Some(best.map_or(elapsed, |b| b.min(elapsed)));
+        }
+    }
+    best
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct CollisionRoots {
-    roots: [CollisionRoot; 6],
+    times: [f64; 6],
     len: u8,
+    retry_mask: u8,
 }
 
 impl CollisionRoots {
-    fn push(&mut self, root: CollisionRoot) {
-        self.roots[self.len as usize] = root;
+    #[inline]
+    fn push(&mut self, time: f64, retry: bool) {
+        let idx = self.len as usize;
+        self.times[idx] = time;
+        if retry {
+            self.retry_mask |= 1 << idx;
+        }
         self.len += 1;
     }
 
-    pub(super) fn as_slice(&self) -> &[CollisionRoot] {
-        &self.roots[..self.len as usize]
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.len == 0
     }
 }
 
@@ -1373,7 +1934,7 @@ fn feature_roots(
     surface: &StaticSurface<'_>,
     triangle: &Triangle,
     tracked: Option<(super::proximity::Feature, f64)>,
-    geometry: Option<&StaticTriangleGeometry>,
+    mut geometry: GeometrySlot<'_>,
 ) -> CollisionRoots {
     let sphere = surface.sphere;
     let anchor = &surface.anchor;
@@ -1388,191 +1949,308 @@ fn feature_roots(
         position: p,
         velocity: local_velocity,
     } = surface.local_motion();
-    let matrix = surface.basis();
-    let position = |time| anchor.position_at(time);
-    let velocity = anchor.velocity.map(f64::from);
     let radius = sphere.radius() + super::COLLISION_DISTANCE;
+    let (s_min, s_max) = surface.swept_aabb(duration, radius);
+    // Fast triangle AABB reject: when disjoint, no vertex and no non-active edge
+    // can intersect the swept sphere; if tracking an active edge, test only that edge.
+    let active_edge_idx = match tracked {
+        Some((super::proximity::Feature::Edge(code), _)) => {
+            Some(if code < 3 { code } else { (code + 2) % 3 })
+        }
+        _ => None,
+    };
+    let mut only_active_edge: Option<usize> = None;
+    {
+        let [v0, v1, v2] = triangle.vertices;
+        let mut disjoint = false;
+        for k in 0..3 {
+            let t_min = v0[k].min(v1[k]).min(v2[k]);
+            let t_max = v0[k].max(v1[k]).max(v2[k]);
+            if s_max[k] < t_min || s_min[k] > t_max {
+                disjoint = true;
+                break;
+            }
+        }
+        if disjoint {
+            if let Some(ae) = active_edge_idx {
+                only_active_edge = Some(ae);
+            } else {
+                return CollisionRoots::default();
+            }
+        }
+    }
     // A triangle can contribute at most one root per edge and per vertex.
     let mut roots = CollisionRoots::default();
     for edge in 0..3 {
+        if let Some(active_edge) = only_active_edge
+            && edge != active_edge
+        {
+            continue;
+        }
         let a = triangle.vertices[edge];
         let b = triangle.vertices[(edge + 1) % 3];
-        let delta = super::math::sub(b, a);
-        let length2 = super::math::dot(delta, delta);
+        // Per-edge AABB reject for non-active edges before dot/div/sphere_toi.
+        let test_edge = active_edge_idx == Some(edge)
+            || !(s_max[0] < a[0].min(b[0])
+                || s_min[0] > a[0].max(b[0])
+                || s_max[1] < a[1].min(b[1])
+                || s_min[1] > a[1].max(b[1])
+                || s_max[2] < a[2].min(b[2])
+                || s_min[2] > a[2].max(b[2]));
         let offset = super::math::sub(p, a);
-        let projected = super::math::sub(
-            offset,
-            scale(delta, super::math::dot(offset, delta) / length2),
-        );
-        let projected_velocity = super::math::sub(
-            local_velocity,
-            scale(delta, super::math::dot(local_velocity, delta) / length2),
-        );
-        if let Some(candidate) =
-            super::collision::sphere_toi(projected, projected_velocity, radius, duration)
-        {
-            let along = super::math::dot(
-                super::math::add(offset, scale(local_velocity, candidate)),
-                delta,
-            ) / length2;
-            let directed_edge = |feature: super::proximity::Feature| {
-                let (a, b) = feature.edge_vertices();
-                (matches!(feature, super::proximity::Feature::Edge(_))
-                    && ((a == edge && b == (edge + 1) % 3) || (b == edge && a == (edge + 1) % 3)))
-                    .then_some((a, b))
-            };
-            let active = tracked.and_then(|(feature, _)| directed_edge(feature));
-            // The tracked edge's collision event uses the infinite line.
-            // The closest-feature walk at impact may then select an endpoint.
-            if active.is_some() || (0.0..=1.0).contains(&along) {
-                let (start, finish) = active
-                    .or_else(|| {
-                        tracked
-                            .map(|(feature, _)| {
-                                feature.advance(
-                                    triangle,
-                                    super::math::add(p, scale(local_velocity, candidate)),
-                                )
-                            })
-                            .and_then(directed_edge)
-                    })
-                    .unwrap_or((edge, (edge + 1) % 3));
-                let code = super::proximity::Feature::directed(start, finish);
-                let a = triangle.vertices[start];
-                let b = triangle.vertices[finish];
-                let offset = super::math::sub(p, a);
-                let edge_direction = super::math::sub(b, a);
-                let edge_square = super::math::dot(edge_direction, edge_direction);
-                let along_start = super::math::dot(offset, edge_direction) / edge_square;
-                let along_speed = super::math::dot(local_velocity, edge_direction) / edge_square;
-                // A sector transition rebuilds the edge distance function at
-                // the query's event time. Using the preceding PSI instead
-                // changes its separating plane and the secant root.
-                let mut start =
-                    tracked.map_or(anchor.time, |(_, event_base)| event_base.max(anchor.time));
-                if active.is_none() {
-                    if along_start < 0. && along_speed > 0. {
-                        start = start.max(anchor.time - along_start / along_speed);
-                    } else if along_start > 1. && along_speed < 0. {
-                        start = start.max(anchor.time + (1. - along_start) / along_speed);
-                    }
-                }
-                start = clock.last_psi_seconds + f64::from((start - clock.last_psi_seconds) as f32);
-                let point = add_world(surface.origin, transform(matrix, a));
-                let unit = || normalized(edge_direction, 3);
-                let direction = transform(
-                    matrix,
-                    geometry.map_or_else(unit, |g| *g.directions[code].get_or_init(unit)),
-                );
-                let start_position = position(start);
-                let cross_at_start =
-                    cross_double(super::math::sub(point, start_position), direction);
-                let plane = normalized(cross_at_start, 4);
-                let plane_offset = 0.5 * radius;
-                let distance = |h| {
-                    let distance = store_double(square_root(squared(h)));
-                    distance.min(store_double(add(dot(h, plane), load(plane_offset))))
-                };
-                let sample = |time| {
-                    distance(cross_double(
-                        super::math::sub(point, position(time)),
-                        direction,
-                    ))
-                };
-                let local = inverse(matrix, super::math::sub(start_position, surface.origin));
-                let offset = super::math::sub(local, a);
-                // BK's projected-speed bound comes from its two cross
-                // products, not an analytically projected segment distance.
-                // Keeping the directed edge and the double stores matters
-                // when two ledges share the same geometric segment.
-                let (_, normal) = edge_projection(
-                    edge_direction,
-                    offset,
-                    matrix,
-                    0.,
-                    geometry.map(|g| &g.inverse_squares[code]),
-                );
-                let initial = distance(cross_at_start);
-                let time = if active.is_some() && initial <= radius {
-                    // calc_next_event_BK calls the same collision bracket
-                    // as BP with the edge-specific surface at 0x1002d281.
-                    let [a, b] = surface.speeds();
-                    let speed =
-                        super::polyhedron::projected_speed(sphere, surface.body, normal, a, b);
-                    collision_event(
-                        start,
-                        end,
+        if test_edge {
+            let delta = super::math::sub(b, a);
+            let length2 = super::math::dot(delta, delta);
+            let inv_length2 = 1.0 / length2;
+            let projected = super::math::sub(
+                offset,
+                scale(delta, super::math::dot(offset, delta) * inv_length2),
+            );
+            let projected_velocity = super::math::sub(
+                local_velocity,
+                scale(delta, super::math::dot(local_velocity, delta) * inv_length2),
+            );
+            if let Some(candidate) =
+                super::collision::sphere_toi(projected, projected_velocity, radius, duration)
+            {
+                let along = super::math::dot(
+                    super::math::add(offset, scale(local_velocity, candidate)),
+                    delta,
+                ) / length2;
+                let active_matches = active_edge_idx == Some(edge);
+                if active_matches || (0.0..=1.0).contains(&along) {
+                    if let Some((time, retry)) = solve_edge_feature_hit(
+                        clock,
+                        surface,
+                        triangle,
+                        tracked,
+                        &mut geometry,
+                        edge,
+                        candidate,
+                        p,
+                        local_velocity,
                         radius,
-                        f64::from(0.001_f32) + f64::from(0.9_f32) * sphere.radius(),
-                        speed,
-                        initial,
-                        &sample,
-                    )
-                } else {
-                    let projected_speed = -store_double(dot(velocity, normal));
-                    raster_event(start, end, radius, projected_speed, initial, sample)
-                };
-                if let Some(time) = time {
-                    let local = inverse(matrix, super::math::sub(position(time), surface.origin));
-                    let along =
-                        super::math::dot(super::math::sub(local, a), edge_direction) / edge_square;
-                    if active.is_some() || (0.0..=1.0).contains(&along) {
-                        let retry = active.is_some() && time - start < f64::from(1e-6_f32);
-                        roots.push(CollisionRoot { time, retry });
+                        end,
+                    ) {
+                        roots.push(time, retry);
                     }
                 }
             }
         }
-        if super::collision::sphere_toi(offset, local_velocity, radius, duration).is_some() {
-            let point = add_world(surface.origin, transform(matrix, a));
-            // A rechecked edge can become a vertex partway through the PSI.
-            // Its new raster starts at that query's time.
-            let active = tracked.filter(|(feature, _)| {
-                matches!(feature, super::proximity::Feature::Vertex(i) if i % 3 == edge)
-            });
-            let start = active.map_or(anchor.time, |(_, event_base)| event_base.max(anchor.time));
-            let sample = |time| {
-                store_double(square_root(squared(super::math::sub(
-                    point,
-                    position(time),
-                ))))
-            };
-            let start_position = position(start);
-            let difference = super::math::sub(start_position, point);
-            let normal = normalized(difference, 4).map(|v| f64::from(v as f32));
-            let initial = store_double(square_root(squared(difference)));
-            let inside = active.is_some() && initial <= radius;
-            let time = if inside {
-                // calc_next_event_BP (0x1002c409) uses the collision bracket
-                // for a retained vertex already inside the collision margin.
-                // An immediate result is delayed by queued_collision.
-                let direction = normal.map(|v| -v);
-                let sample = |time| point_pair_value(position(time), point, direction);
-                let [a, b] = surface.speeds();
-                let speed = super::polyhedron::projected_speed(sphere, surface.body, normal, a, b);
-                collision_event(
-                    start,
-                    end,
-                    radius,
-                    f64::from(0.001_f32) + sphere.radius() * 0.5,
-                    speed,
-                    point_pair_value(start_position, point, direction),
-                    &sample,
-                )
-            } else {
-                let projected_speed = -store_double(dot(velocity, normal));
-                raster_event(start, end, radius, projected_speed, initial, sample)
-            };
-            if let Some(time) = time {
-                // The queue can delay a sub-microsecond root beyond the
-                // current input frame. Keep it until queued_collision has
-                // applied the delay relative to the original query time.
-                let retry = active.is_some() && time - start < f64::from(1e-6_f32);
-                roots.push(CollisionRoot { time, retry });
+        if only_active_edge.is_none()
+            && a[0] >= s_min[0]
+            && a[0] <= s_max[0]
+            && a[1] >= s_min[1]
+            && a[1] <= s_max[1]
+            && a[2] >= s_min[2]
+            && a[2] <= s_max[2]
+            && super::collision::sphere_toi(offset, local_velocity, radius, duration).is_some()
+        {
+            if let Some((time, retry)) =
+                solve_vertex_feature_hit(surface, a, tracked, edge, radius, end)
+            {
+                roots.push(time, retry);
             }
         }
     }
     roots
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn solve_edge_feature_hit(
+    clock: SweepClock,
+    surface: &StaticSurface<'_>,
+    triangle: &Triangle,
+    tracked: Option<(super::proximity::Feature, f64)>,
+    geometry: &mut GeometrySlot<'_>,
+    edge: usize,
+    candidate: f64,
+    p: V,
+    local_velocity: V,
+    radius: f64,
+    end: f64,
+) -> Option<(f64, bool)> {
+    let sphere = surface.sphere;
+    let anchor = &surface.anchor;
+    let matrix = surface.basis();
+    let position = |time| anchor.position_at(time);
+    let velocity = anchor.velocity.map(f64::from);
+    let directed_edge = |feature: super::proximity::Feature| {
+        let (a, b) = feature.edge_vertices();
+        (matches!(feature, super::proximity::Feature::Edge(_))
+            && ((a == edge && b == (edge + 1) % 3) || (b == edge && a == (edge + 1) % 3)))
+            .then_some((a, b))
+    };
+    let active = tracked.and_then(|(feature, _)| directed_edge(feature));
+    let (start, finish) = active
+        .or_else(|| {
+            tracked
+                .map(|(feature, _)| {
+                    feature.advance(
+                        triangle,
+                        super::math::add(p, scale(local_velocity, candidate)),
+                    )
+                })
+                .and_then(directed_edge)
+        })
+        .unwrap_or((edge, (edge + 1) % 3));
+    let code = super::proximity::Feature::directed(start, finish);
+    let a = triangle.vertices[start];
+    let b = triangle.vertices[finish];
+    let offset = super::math::sub(p, a);
+    let edge_direction = super::math::sub(b, a);
+    let edge_square = super::math::dot(edge_direction, edge_direction);
+    let along_start = super::math::dot(offset, edge_direction) / edge_square;
+    let along_speed = super::math::dot(local_velocity, edge_direction) / edge_square;
+    // A sector transition rebuilds the edge distance function at
+    // the query's event time. Using the preceding PSI instead
+    // changes its separating plane and the secant root.
+    let mut start = tracked.map_or(anchor.time, |(_, event_base)| event_base.max(anchor.time));
+    if active.is_none() {
+        if along_start < 0. && along_speed > 0. {
+            start = start.max(anchor.time - along_start / along_speed);
+        } else if along_start > 1. && along_speed < 0. {
+            start = start.max(anchor.time + (1. - along_start) / along_speed);
+        }
+    }
+    start = clock.last_psi_seconds + f64::from((start - clock.last_psi_seconds) as f32);
+    let point = add_world(surface.origin, transform(matrix, a));
+    let geom = geometry.get_or_alloc();
+    let unit = || normalized(edge_direction, 3);
+    let direction = transform(
+        matrix,
+        geom.map_or_else(unit, |g| *g.directions[code].get_or_init(unit)),
+    );
+    let start_position = position(start);
+    let cross_at_start = cross_double(super::math::sub(point, start_position), direction);
+    let plane = normalized(cross_at_start, 4);
+    let plane_offset = 0.5 * radius;
+    let distance = |h: V| {
+        let d = crate::numerics::length_to_double(h)
+            .unwrap_or_else(|| store_double(square_root(squared(h))));
+        let proj = crate::numerics::dot3_add_to_double(
+            [h[2], h[1], h[0]],
+            [plane[2], plane[1], plane[0]],
+            plane_offset,
+        )
+        .unwrap_or_else(|| store_double(add(dot(h, plane), load(plane_offset))));
+        d.min(proj)
+    };
+    let sample = |time| {
+        distance(cross_double(
+            super::math::sub(point, position(time)),
+            direction,
+        ))
+    };
+    let local = inverse(matrix, super::math::sub(start_position, surface.origin));
+    let offset = super::math::sub(local, a);
+    // BK's projected-speed bound comes from its two cross
+    // products, not an analytically projected segment distance.
+    // Keeping the directed edge and the double stores matters
+    // when two ledges share the same geometric segment.
+    let (_, normal) = edge_projection(
+        edge_direction,
+        offset,
+        matrix,
+        0.,
+        geom.map(|g| &g.inverse_squares[code]),
+    );
+    let initial = distance(cross_at_start);
+    let time = if active.is_some() && initial <= radius {
+        // calc_next_event_BK calls the same collision bracket
+        // as BP with the edge-specific surface at 0x1002d281.
+        let [a, b] = surface.speeds();
+        let speed = super::polyhedron::projected_speed(sphere, surface.body, normal, a, b);
+        collision_event(
+            start,
+            end,
+            radius,
+            f64::from(0.001_f32) + f64::from(0.9_f32) * sphere.radius(),
+            speed,
+            initial,
+            &sample,
+        )
+    } else {
+        let projected_speed = -crate::numerics::dot3_to_double(
+            [velocity[2], velocity[1], velocity[0]],
+            [normal[2], normal[1], normal[0]],
+        )
+        .unwrap_or_else(|| store_double(dot(velocity, normal)));
+        raster_event(start, end, radius, projected_speed, initial, sample)
+    }?;
+    let local = inverse(matrix, super::math::sub(position(time), surface.origin));
+    let along = super::math::dot(super::math::sub(local, a), edge_direction) / edge_square;
+    if active.is_some() || (0.0..=1.0).contains(&along) {
+        let retry = active.is_some() && time - start < f64::from(1e-6_f32);
+        Some((time, retry))
+    } else {
+        None
+    }
+}
+
+#[inline(never)]
+fn solve_vertex_feature_hit(
+    surface: &StaticSurface<'_>,
+    a: V,
+    tracked: Option<(super::proximity::Feature, f64)>,
+    edge: usize,
+    radius: f64,
+    end: f64,
+) -> Option<(f64, bool)> {
+    let sphere = surface.sphere;
+    let anchor = &surface.anchor;
+    let matrix = surface.basis();
+    let position = |time| anchor.position_at(time);
+    let velocity = anchor.velocity.map(f64::from);
+    let point = add_world(surface.origin, transform(matrix, a));
+    // A rechecked edge can become a vertex partway through the PSI.
+    // Its new raster starts at that query's time.
+    let active = tracked.filter(|(feature, _)| {
+        matches!(feature, super::proximity::Feature::Vertex(i) if i % 3 == edge)
+    });
+    let start = active.map_or(anchor.time, |(_, event_base)| event_base.max(anchor.time));
+    let sample = |time| {
+        let d = super::math::sub(point, position(time));
+        crate::numerics::length_to_double(d)
+            .unwrap_or_else(|| store_double(square_root(squared(d))))
+    };
+    let start_position = position(start);
+    let difference = super::math::sub(start_position, point);
+    let normal = normalized(difference, 4).map(|v| f64::from(v as f32));
+    let initial = crate::numerics::length_to_double(difference)
+        .unwrap_or_else(|| store_double(square_root(squared(difference))));
+    let inside = active.is_some() && initial <= radius;
+    let time = if inside {
+        // calc_next_event_BP (0x1002c409) uses the collision bracket
+        // for a retained vertex already inside the collision margin.
+        // An immediate result is delayed by queued_collision.
+        let direction = normal.map(|v| -v);
+        let sample = |time| point_pair_value(position(time), point, direction);
+        let [a, b] = surface.speeds();
+        let speed = super::polyhedron::projected_speed(sphere, surface.body, normal, a, b);
+        collision_event(
+            start,
+            end,
+            radius,
+            f64::from(0.001_f32) + sphere.radius() * 0.5,
+            speed,
+            point_pair_value(start_position, point, direction),
+            &sample,
+        )
+    } else {
+        let projected_speed = -crate::numerics::dot3_to_double(
+            [velocity[2], velocity[1], velocity[0]],
+            [normal[2], normal[1], normal[0]],
+        )
+        .unwrap_or_else(|| store_double(dot(velocity, normal)));
+        raster_event(start, end, radius, projected_speed, initial, sample)
+    }?;
+    // The queue can delay a sub-microsecond root beyond the
+    // current input frame. Keep it until queued_collision has
+    // applied the delay relative to the original query time.
+    let retry = active.is_some() && time - start < f64::from(1e-6_f32);
+    Some((time, retry))
 }
 
 /// A query already within the collision margin steps forward until it
@@ -1664,6 +2342,13 @@ pub(super) fn collision_event_sampled(
 
 #[inline]
 fn inverse_deviation(speed: E) -> E {
+    let bits = speed.to_bits();
+    if (bits as u64) & 0x7ff == 0 {
+        let d = store_double(speed);
+        if d.is_normal() {
+            return load(crate::numerics::div_to_double(1., d));
+        }
+    }
     crate::numerics::spill_double(div(load(1.), speed))
 }
 
@@ -1705,8 +2390,24 @@ pub(super) fn raster_event_sampled(
     if max_speed <= load(0.) || initial <= load(value) {
         return None;
     }
+    let v0 = store_double(initial);
+    // Fast certified tick-0 unreachable reject before computing 1/max_speed.
+    let speed_f64 = store_double(max_speed);
+    if speed_f64 > 0.
+        && speed_f64.is_finite()
+        && v0.is_finite()
+        && value.is_finite()
+        && start.is_finite()
+        && end.is_finite()
+    {
+        let dt = (end - start).max(0.0);
+        let bound = dt * speed_f64 * (1.0 + 1e-11) + (v0.abs() + value.abs()) * 1e-12 + 1e-300;
+        if v0 - value > bound {
+            return None;
+        }
+    }
     raster_search(
-        (start, store_double(initial), 0),
+        (start, v0, 0),
         end,
         value,
         inverse_deviation(max_speed),
@@ -1725,7 +2426,16 @@ fn raster_search(
     const MAX_TICKS: usize = 20;
     let target = load(value);
     let end_wide = load(end);
+    let inv_f64 = store_double(inverse);
     for _ in 0..MAX_TICKS {
+        let safe_f64 = (v0 - value) * inv_f64;
+        let rem_f64 = t0 - end;
+        let exit_margin = ((v0.abs() + value.abs()) * inv_f64.abs() + t0.abs() + end.abs())
+            * (16. * f64::EPSILON)
+            + 1e-300;
+        if safe_f64.is_finite() && rem_f64.is_finite() && rem_f64 + safe_f64 > exit_margin {
+            return None;
+        }
         let safe = mul(sub(load(v0), target), inverse);
         let remaining = sub(load(t0), end_wide);
         if add(remaining, safe) > load(0.) {
@@ -2082,5 +2792,78 @@ mod tests {
         let expected = (0.8 - (0.5 + super::super::COLLISION_DISTANCE) / 2_f64.sqrt()) / 30.;
         assert!((times[0] - expected).abs() < 1e-8, "{times:?}");
         assert!((times[0] - times[1]).abs() < 1e-12, "{times:?}");
+    }
+
+    #[test]
+    fn normalized_4_and_edge_projection_and_plane_sample_are_bit_exact() {
+        let mut seed = 0x7f4a_7c15_9e37_79b9_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut next_f64 = || {
+            let b = next();
+            let exp = 1023 + ((b >> 58) as i32 - 32);
+            f64::from_bits((b & 0x800f_ffff_ffff_ffff) | ((exp as u64) << 52))
+        };
+        for i in 0..30_000 {
+            let v = if i % 7 == 0 {
+                [0.0, -0.0, next_f64()]
+            } else if i % 11 == 0 {
+                [2.0, 0.0, 0.0]
+            } else {
+                [next_f64(), next_f64(), next_f64()]
+            };
+            let got = normalized(v, 4);
+            let x = inverse_sqrt(squared(v), 4);
+            let exp = v.map(|c| store_double(mul(load(c), x)));
+            assert_eq!(got.map(f64::to_bits), exp.map(f64::to_bits), "v={v:?}");
+        }
+        let basis = super::super::math::rotation([0.2, -0.3, 0.4, (1.0 - 0.04 - 0.09 - 0.16_f64).sqrt()]);
+        let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        for case in 0..10_000 {
+            let (edge, offset, mat) = if case < 16 {
+                let s = if case & 1 == 0 { 1.0 } else { -1.0 };
+                let z = if case & 2 == 0 { 0.0 } else { -0.0 };
+                ([s * 2.5, z, z], [z, s * 1.25, z], identity)
+            } else {
+                (
+                    [next_f64(), next_f64(), next_f64()],
+                    [next_f64(), next_f64(), next_f64()],
+                    basis,
+                )
+            };
+            let radius = next_f64().abs().min(10.0);
+            let inv_sq = store_double(div(load(1.), load(store_double(squared(edge)))));
+            if let Some((g_fast, n_fast)) = edge_projection_fast(edge, offset, mat, radius, inv_sq)
+            {
+                let perp = cross_double(edge, offset);
+                let dist_sq = store_double(mul(squared(perp), load(inv_sq)));
+                let lot = transform(mat, cross_double(edge, perp));
+                let inv_d = inverse_sqrt(load(dist_sq), 4);
+                let factor = -mul(inv_d, load(inv_sq));
+                let n_exp = lot.map(|v| f64::from(store_single(mul(load(v), factor))));
+                let g_exp = store_single(sub(mul(load(dist_sq), inv_d), load(radius)));
+                assert_eq!(g_fast.to_bits(), g_exp.to_bits());
+                assert_eq!(n_fast.map(f64::to_bits), n_exp.map(f64::to_bits));
+            } else if case < 16 {
+                panic!("axis-aligned edge_projection_fast should succeed on case {case}");
+            }
+            let pos = [next_f64(), next_f64(), next_f64()];
+            let plane = [next_f64(), next_f64(), next_f64()];
+            let normal = normalized([next_f64(), next_f64(), next_f64()], 4);
+            let got = plane_sample_certified(pos, plane, normal);
+            let d = std::array::from_fn::<_, 3, _>(|i| sub(load(pos[i]), load(plane[i])));
+            let exp = store_double(add(
+                add(
+                    mul(d[2], load(normal[2])),
+                    mul(load(store_double(d[1])), load(normal[1])),
+                ),
+                mul(load(store_double(d[0])), load(normal[0])),
+            ));
+            assert_eq!(got.to_bits(), exp.to_bits());
+        }
     }
 }

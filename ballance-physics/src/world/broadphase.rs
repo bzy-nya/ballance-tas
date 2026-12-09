@@ -1,7 +1,7 @@
 //! Persistent object spheres used by the long-range collision delegator.
 use super::{Body, BodyMap, FastMap, math::*, mindist::HullClock};
 use crate::numerics::{add as wide_add, load, mul, store_double, store_single, sub as wide_sub};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -29,17 +29,20 @@ struct ProxyStamp {
 #[derive(Default)]
 pub(super) struct Broadphase {
     proxies: FastMap<u32, Proxy>,
+    next_clock_id: u32,
     pairs: Arc<BTreeMap<(u32, u32), Pair>>,
-    neighbors: Arc<BTreeMap<u32, BTreeSet<u32>>>,
-    spheres: Arc<BTreeSet<u32>>,
+    revived_pairs_count: usize,
+    neighbors: Arc<FastMap<u32, Vec<u32>>>,
+    spheres: Arc<Vec<u32>>,
     active_pairs: Arc<Vec<(u32, u32)>>,
     active_pairs_gen: u64,
     pairs_changed: bool,
     hull_events: AtomicBool,
-    pending_enable: BTreeSet<u32>,
+    pending_enable: Vec<u32>,
     revivals: Vec<u32>,
     removed_overlaps: Vec<(u32, u32)>,
     clock_updates: Vec<u32>,
+    overlaps_scratch: Vec<u32>,
 }
 #[derive(Clone)]
 struct Pair {
@@ -111,9 +114,11 @@ impl Broadphase {
         if same_len && matched != source.proxies.len() {
             self.proxies.retain(|id, _| source.proxies.contains_key(id));
         }
+        self.next_clock_id = source.next_clock_id;
         if !Arc::ptr_eq(&self.pairs, &source.pairs) {
             self.pairs = Arc::clone(&source.pairs);
         }
+        self.revived_pairs_count = source.revived_pairs_count;
         if !Arc::ptr_eq(&self.neighbors, &source.neighbors) {
             self.neighbors = Arc::clone(&source.neighbors);
         }
@@ -147,12 +152,22 @@ impl Broadphase {
     pub fn active_pairs_gen(&self) -> u64 {
         self.active_pairs_gen
     }
+    #[inline]
+    pub fn has_clock_updates(&self) -> bool {
+        !self.clock_updates.is_empty()
+    }
     pub fn drain_clock_updates(&mut self) -> std::vec::Drain<'_, u32> {
         self.clock_updates.drain(..)
     }
+    #[inline]
     pub fn neighbors(&self, id: u32) -> impl Iterator<Item = u32> + '_ {
-        self.neighbors.get(&id).into_iter().flatten().copied()
+        self.neighbors
+            .get(&id)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .copied()
     }
+    #[inline]
     pub fn spheres(&self) -> impl Iterator<Item = u32> + '_ {
         self.spheres.iter().copied()
     }
@@ -162,14 +177,20 @@ impl Broadphase {
     pub fn pair_owner(&self, a: u32, b: u32) -> Option<u32> {
         self.pairs.get(&pair(a, b)).map(|pair| pair.owner)
     }
+    #[inline]
     pub fn pair_revived_at(&self, a: u32, b: u32) -> Option<f64> {
+        if self.revived_pairs_count == 0 {
+            return None;
+        }
         self.pairs.get(&pair(a, b))?.revived_at
     }
-    pub fn clocks(&self, a: u32, b: u32) -> Option<[HullClock; 2]> {
-        Some([
-            self.proxies.get(&a)?.clock.clone(),
-            self.proxies.get(&b)?.clock.clone(),
-        ])
+    #[inline]
+    pub fn clock_ref(&self, id: u32) -> Option<&HullClock> {
+        Some(&self.proxies.get(&id)?.clock)
+    }
+    #[inline]
+    pub fn clock_refs(&self, a: u32, b: u32) -> Option<[&HullClock; 2]> {
+        Some([&self.proxies.get(&a)?.clock, &self.proxies.get(&b)?.clock])
     }
     pub fn note_hull_event(&self, id: u32) {
         if let Some(proxy) = self.proxies.get(&id) {
@@ -190,9 +211,11 @@ impl Broadphase {
     }
 
     pub fn remove(&mut self, id: u32) {
-        self.pending_enable.remove(&id);
-        if self.spheres.contains(&id) {
-            Arc::make_mut(&mut self.spheres).remove(&id);
+        if !self.pending_enable.is_empty() {
+            self.pending_enable.retain(|&pending| pending != id);
+        }
+        if let Ok(idx) = self.spheres.binary_search(&id) {
+            Arc::make_mut(&mut self.spheres).remove(idx);
         }
         self.proxies.remove(&id);
         if self.neighbors.contains_key(&id)
@@ -206,15 +229,25 @@ impl Broadphase {
     }
     fn drop_neighbor(&mut self, id: u32, other: u32) {
         let key = pair(id, other);
-        Arc::make_mut(&mut self.pairs).remove(&key);
+        if let Some(removed) = Arc::make_mut(&mut self.pairs).remove(&key)
+            && removed.revived_at.is_some()
+        {
+            self.revived_pairs_count -= 1;
+        }
         self.pairs_changed = true;
         self.removed_overlaps.push(key);
         let neighbors = Arc::make_mut(&mut self.neighbors);
         let peers = neighbors.get_mut(&other).unwrap();
-        peers.remove(&id);
+        if let Ok(idx) = peers.binary_search(&id) {
+            peers.remove(idx);
+        }
         if peers.is_empty() {
             neighbors.remove(&other);
         }
+    }
+    #[inline]
+    pub fn has_removed_overlaps(&self) -> bool {
+        !self.removed_overlaps.is_empty()
     }
     pub fn take_removed_overlaps(&mut self) -> Vec<(u32, u32)> {
         std::mem::take(&mut self.removed_overlaps)
@@ -225,7 +258,9 @@ impl Broadphase {
         }
     }
     pub fn queue_enable(&mut self, id: u32) {
-        self.pending_enable.insert(id);
+        if !self.pending_enable.contains(&id) {
+            self.pending_enable.push(id);
+        }
     }
     fn recheck(
         &mut self,
@@ -250,7 +285,9 @@ impl Broadphase {
         let center = proxy.center;
         let radius = proxy.radius;
         let moving = !body.fixed && !proxy.sleeping;
-        let mut overlaps = BTreeSet::new();
+        let mut overlaps = std::mem::take(&mut self.overlaps_scratch);
+        overlaps.clear();
+        const PAD: f64 = 16. * f64::EPSILON;
         for (&other, p) in &self.proxies {
             if other == id || !(moving || (!bodies[&other].fixed && !p.sleeping)) {
                 continue;
@@ -259,140 +296,217 @@ impl Broadphase {
             // The retail overlap tree prunes disjoint boxes before checking
             // sphere distance (insert_ov_element, called at 0x10017283).
             // Round the quick bound outwards and keep PC64 for survivors.
-            let bound = (f64::from(radius) + f64::from(p.radius)).abs().next_up();
-            if delta.iter().any(|axis| axis.abs() > bound) {
+            let r_sum = f64::from(radius) + f64::from(p.radius);
+            let bound = r_sum.abs().next_up();
+            let dx = delta[0].abs();
+            let dy = delta[1].abs();
+            let dz = delta[2].abs();
+            if dx > bound || dy > bound || dz > bound {
                 continue;
             }
-            let d = delta.map(load);
-            let square = wide_add(wide_add(mul(d[0], d[0]), mul(d[1], d[1])), mul(d[2], d[2]));
-            let r = wide_add(load(f64::from(radius)), load(f64::from(p.radius)));
-            if square <= mul(r, r) {
-                overlaps.insert(other);
+            let sq = (dx * dx + dy * dy) + dz * dz;
+            let r_sq = r_sum * r_sum;
+            let hits = if sq > r_sq * (1. + PAD) {
+                false
+            } else if sq < r_sq * (1. - PAD) {
+                true
+            } else {
+                let d = delta.map(load);
+                let square =
+                    wide_add(wide_add(mul(d[0], d[0]), mul(d[1], d[1])), mul(d[2], d[2]));
+                let r = wide_add(load(f64::from(radius)), load(f64::from(p.radius)));
+                square <= mul(r, r)
+            };
+            if hits {
+                overlaps.push(other);
             }
         }
+        overlaps.sort_unstable();
         // Fast path: if the neighbor set for `id` is unchanged, avoid cloning `Arc<neighbors>`.
         let unchanged = match self.neighbors.get(&id) {
-            Some(prev) => *prev == overlaps,
+            Some(prev) => prev.as_slice() == overlaps.as_slice(),
             None => overlaps.is_empty(),
         };
         if !unchanged {
             let previous = Arc::make_mut(&mut self.neighbors)
                 .remove(&id)
                 .unwrap_or_default();
-            for &other in previous.difference(&overlaps) {
-                self.drop_neighbor(id, other);
+            // Remove neighbors in `previous` but not in `overlaps` (both sorted).
+            let mut j = 0usize;
+            for &other in &previous {
+                while j < overlaps.len() && overlaps[j] < other {
+                    j += 1;
+                }
+                if j >= overlaps.len() || overlaps[j] != other {
+                    self.drop_neighbor(id, other);
+                }
             }
             let pairs = Arc::make_mut(&mut self.pairs);
             let neighbors = Arc::make_mut(&mut self.neighbors);
-            for &other in overlaps.difference(&previous) {
-                // The delegator initializes the new mindist with the owner of
-                // this overlap query as synapse zero. Both objects keep that order.
-                self.pairs_changed = true;
-                pairs.insert(
-                    pair(id, other),
-                    Pair {
-                        owner: id,
-                        revived_at: revived_at.filter(|_| bodies[&other].fixed),
-                    },
-                );
-                neighbors.entry(other).or_default().insert(id);
+            // Insert neighbors in `overlaps` but not in `previous` (both sorted).
+            let mut i = 0usize;
+            for &other in &overlaps {
+                while i < previous.len() && previous[i] < other {
+                    i += 1;
+                }
+                if i >= previous.len() || previous[i] != other {
+                    // The delegator initializes the new mindist with the owner of
+                    // this overlap query as synapse zero. Both objects keep that order.
+                    self.pairs_changed = true;
+                    let revived = revived_at.filter(|_| bodies[&other].fixed);
+                    if revived.is_some() {
+                        self.revived_pairs_count += 1;
+                    }
+                    if let Some(old) = pairs.insert(
+                        pair(id, other),
+                        Pair {
+                            owner: id,
+                            revived_at: revived,
+                        },
+                    ) && old.revived_at.is_some()
+                    {
+                        self.revived_pairs_count -= 1;
+                    }
+                    let peers = neighbors.entry(other).or_default();
+                    if let Err(pos) = peers.binary_search(&id) {
+                        peers.insert(pos, id);
+                    }
+                }
             }
             if !overlaps.is_empty() {
-                neighbors.insert(id, overlaps);
+                neighbors.insert(id, overlaps.clone());
             }
         }
+        overlaps.clear();
+        self.overlaps_scratch = overlaps;
     }
-    pub fn prepare(&mut self, bodies: &BodyMap, now: f64, psi: f64, horizon: f64) {
+    pub fn prepare(
+        &mut self,
+        bodies: &BodyMap,
+        movable_ids: &[u32],
+        now: f64,
+        psi: f64,
+        horizon: f64,
+    ) {
         let revivals = std::mem::take(&mut self.revivals);
-        for id in std::mem::take(&mut self.pending_enable) {
-            let b = &bodies[&id];
-            // The enable callback creates and scans a proxy (0x10017735,
-            // 0x1001774f). Keep initial scans before the queued-revival pass.
-            let sleeping = b.sleeping || revivals.contains(&id);
-            if matches!(b.shape, super::Shape::Sphere(_)) {
-                Arc::make_mut(&mut self.spheres).insert(id);
+        if !self.pending_enable.is_empty() {
+            let mut pending = std::mem::take(&mut self.pending_enable);
+            pending.sort_unstable();
+            pending.dedup();
+            for id in pending {
+                let b = &bodies[&id];
+                // The enable callback creates and scans a proxy (0x10017735,
+                // 0x1001774f). Keep initial scans before the queued-revival pass.
+                let sleeping = b.sleeping || revivals.contains(&id);
+                if matches!(b.shape, super::Shape::Sphere(_))
+                    && let Err(pos) = self.spheres.binary_search(&id)
+                {
+                    Arc::make_mut(&mut self.spheres).insert(pos, id);
+                }
+                self.next_clock_id = self.next_clock_id.wrapping_add(1).max(1);
+                self.proxies.insert(
+                    id,
+                    Proxy {
+                        clock: HullClock::with_id(self.next_clock_id),
+                        hull_event: AtomicBool::new(false),
+                        stamp: None,
+                        sleeping,
+                        center: b.position,
+                        radius: 0.,
+                        key: 0.,
+                    },
+                );
+                // The watcher scans before the new core publishes its first PSI
+                // speeds (0x10038000).
+                self.clock_updates.push(id);
+                let activation = (!b.fixed && !sleeping).then_some(now);
+                self.recheck(id, bodies, psi, 0., activation);
             }
-            self.proxies.insert(
-                id,
-                Proxy {
-                    clock: Default::default(),
-                    hull_event: AtomicBool::new(false),
-                    stamp: None,
-                    sleeping,
-                    center: b.position,
-                    radius: 0.,
-                    key: 0.,
-                },
-            );
-            // The watcher scans before the new core publishes its first PSI
-            // speeds (0x10038000).
-            self.clock_updates.push(id);
-            let activation = (!b.fixed && !sleeping).then_some(now);
-            self.recheck(id, bodies, psi, 0., activation);
         }
-        let queued = revivals.iter().filter_map(|id| bodies.get_key_value(id));
-        let rest = bodies
-            .iter()
-            .filter(|(id, body)| !body.fixed && !revivals.contains(id));
-        // Each activated core rechecks its overlap element before the next
-        // core revives. This order selects the owner of newly admitted pairs.
-        // calc_next_PSI_matrix advances hulls from touched cores (0x1001e6d0).
-        // A registered fixed core stays in the overlap tree with zero travel.
-        for (&id, b) in queued
-            .filter(|(_, body)| !body.fixed)
-            .chain(rest)
-            .filter(|(_, body)| body.collision_enabled)
-        {
-            let p = self.proxies.get_mut(&id).unwrap();
+        let visit_body = |this: &mut Self, id: u32, b: &Body| {
+            if !b.collision_enabled {
+                return;
+            }
+            let p = this.proxies.get_mut(&id).unwrap();
             if b.sleeping && p.sleeping && p.stamp.is_some() && p.key >= p.clock.next() {
                 // A dormant manager has zero gradient. Keep its time anchor
                 // current for revival without rebuilding a stationary pose stamp.
                 let prev_next = p.clock.next().to_bits();
                 p.clock.advance(now, horizon, 0., 0.);
                 if p.clock.next().to_bits() != prev_next {
-                    self.clock_updates.push(id);
+                    this.clock_updates.push(id);
                 }
-                continue;
+                return;
             }
             let current = stamp(b, now + horizon);
             let mobility_changed = p.sleeping != b.sleeping;
             if p.stamp.as_ref() == Some(&current) && !mobility_changed {
-                continue;
+                return;
             }
             p.stamp = Some(current);
             p.sleeping = b.sleeping;
-            self.pairs_changed |= mobility_changed;
+            this.pairs_changed |= mobility_changed;
             let (speed, center_speed) = if b.sleeping {
                 (0., 0.)
             } else {
                 let (center, _, surface, _) = b.collision_speeds();
-                (
-                    store_double(wide_add(load(f64::from(center)), load(f64::from(surface)))),
-                    center,
-                )
+                let sum = if center == 0.0 || surface == 0.0 {
+                    f64::from(center) + f64::from(surface)
+                } else {
+                    let lo = center.abs().min(surface.abs());
+                    let hi = center.abs().max(surface.abs());
+                    if hi.is_finite() && hi <= lo * (1u32 << 29) as f32 {
+                        f64::from(center) + f64::from(surface)
+                    } else {
+                        store_double(wide_add(load(f64::from(center)), load(f64::from(surface))))
+                    }
+                };
+                (sum, center)
             };
             let prev_next = p.clock.next().to_bits();
             p.clock.advance(now, horizon, speed, center_speed);
             if p.clock.next().to_bits() != prev_next || mobility_changed {
-                self.clock_updates.push(id);
+                this.clock_updates.push(id);
             }
             // Freezing refreshes the overlap element too. It can remove a
             // dormant pair, so the next revival can create a new mindist.
             let overlap_due = p.key < p.clock.next();
             if overlap_due && !b.sleeping {
                 *p.hull_event.get_mut() = true;
-                *self.hull_events.get_mut() = true;
+                *this.hull_events.get_mut() = true;
             }
             if mobility_changed || overlap_due {
                 let revived_at = (mobility_changed && !b.sleeping).then_some(now);
-                self.recheck(id, bodies, psi, speed, revived_at);
+                this.recheck(id, bodies, psi, speed, revived_at);
             }
             if mobility_changed && b.sleeping {
                 // stop_physical_movement clears hull progress without
                 // changing time_of_next_reset (0x1000ce74–0x1000ce98).
-                let p = self.proxies.get_mut(&id).unwrap();
+                let p = this.proxies.get_mut(&id).unwrap();
                 p.key += p.clock.clear_progress();
                 *p.hull_event.get_mut() = false;
+            }
+        };
+        if revivals.is_empty() {
+            for &id in movable_ids {
+                if let Some(b) = bodies.get(&id) {
+                    visit_body(self, id, b);
+                }
+            }
+        } else {
+            for &id in &revivals {
+                if let Some(b) = bodies.get(&id)
+                    && !b.fixed
+                {
+                    visit_body(self, id, b);
+                }
+            }
+            for &id in movable_ids {
+                if !revivals.contains(&id)
+                    && let Some(b) = bodies.get(&id)
+                {
+                    visit_body(self, id, b);
+                }
             }
         }
         if std::mem::take(&mut self.pairs_changed) || self.active_pairs_gen == 0 {
@@ -455,10 +569,14 @@ mod tests {
         }
         world.wake(2).unwrap();
         let psi = world.psi;
-        world.broadphase.prepare(&world.bodies, 0., psi, psi);
+        world
+            .broadphase
+            .prepare(&world.bodies, &world.movable_ids, 0., psi, psi);
         assert_eq!(world.broadphase.pair_owner(1, 2), Some(2));
         let key = world.broadphase.proxies[&1].key;
-        world.broadphase.prepare(&world.bodies, 2. * psi, psi, psi);
+        world
+            .broadphase
+            .prepare(&world.bodies, &world.movable_ids, 2. * psi, psi, psi);
         let fixed = &world.broadphase.proxies[&1];
         assert!(fixed.stamp.is_none());
         assert_eq!(fixed.key.to_bits(), key.to_bits());
@@ -516,7 +634,9 @@ impl Clone for Broadphase {
     fn clone(&self) -> Self {
         Self {
             proxies: self.proxies.clone(),
+            next_clock_id: self.next_clock_id,
             pairs: self.pairs.clone(),
+            revived_pairs_count: self.revived_pairs_count,
             neighbors: self.neighbors.clone(),
             spheres: self.spheres.clone(),
             active_pairs: self.active_pairs.clone(),
@@ -527,6 +647,7 @@ impl Clone for Broadphase {
             revivals: self.revivals.clone(),
             removed_overlaps: self.removed_overlaps.clone(),
             clock_updates: Vec::new(),
+            overlaps_scratch: Vec::new(),
         }
     }
 }

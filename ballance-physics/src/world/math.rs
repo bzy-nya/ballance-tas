@@ -86,21 +86,22 @@ pub(super) fn compact_vector(matrix: M, vector: V, transposed: bool) -> V {
     }
     let [a, b, c] = matrix;
     let [vx, vy, vz] = vector;
-    if let (Some(rx), Some(ry), Some(rz)) = (
-        crate::numerics::dot3_to_double([a[2], a[1], a[0]], [vz, vy, vx]),
-        crate::numerics::dot3_to_double([b[0], b[2], b[1]], [vx, vz, vy]),
-        crate::numerics::dot3_to_double([c[0], c[2], c[1]], [vx, vz, vy]),
-    ) {
-        return [rx, ry, rz];
-    }
-    let [x, y, z] = vector.map(load);
-    let sum =
-        |row: V| store_double((mul(load(row[0]), x) + mul(load(row[2]), z)) + mul(load(row[1]), y));
-    [
-        store_double((mul(load(a[2]), z) + mul(load(a[1]), y)) + mul(load(a[0]), x)),
-        sum(b),
-        sum(c),
-    ]
+    let rx = crate::numerics::dot3_to_double([a[2], a[1], a[0]], [vz, vy, vx]).unwrap_or_else(|| {
+        store_double(
+            (mul(load(a[2]), load(vz)) + mul(load(a[1]), load(vy))) + mul(load(a[0]), load(vx)),
+        )
+    });
+    let ry = crate::numerics::dot3_to_double([b[0], b[2], b[1]], [vx, vz, vy]).unwrap_or_else(|| {
+        store_double(
+            (mul(load(b[0]), load(vx)) + mul(load(b[2]), load(vz))) + mul(load(b[1]), load(vy)),
+        )
+    });
+    let rz = crate::numerics::dot3_to_double([c[0], c[2], c[1]], [vx, vz, vy]).unwrap_or_else(|| {
+        store_double(
+            (mul(load(c[0]), load(vx)) + mul(load(c[2]), load(vz))) + mul(load(c[1]), load(vy)),
+        )
+    });
+    [rx, ry, rz]
 }
 
 #[cfg(test)]
@@ -180,30 +181,20 @@ pub(super) fn compact_vertex_world(origin: V, matrix: M, point: V) -> V {
 
     let x1 = multiply_to_double(matrix[1][0], point[0]);
     let xy1 = add_mul_to_double(x1, matrix[1][1], point[1]);
-    let r1 = add_mul_add_to_double(xy1, matrix[1][2], point[2], origin[1]);
-    let r2 = dot3_add_to_double(matrix[2], point, origin[2]);
-    if let (Some(r1), Some(r2)) = (r1, r2) {
-        return [r0, r1, r2];
-    }
-
-    // Physics_RT 0x10018d10 spills the first two rows while computing the
-    // vertex. The third row keeps the products through the translation.
-    let point = point.map(load);
-    std::array::from_fn(|axis| {
-        let [x, y, z] = std::array::from_fn(|i| mul(load(matrix[axis][i]), point[i]));
-        let xy = if axis < 2 {
-            load(store_double(load(store_double(x)) + y))
-        } else {
-            x + y
-        };
-        let sum = xy + z;
-        let sum = if axis == 0 {
-            load(store_double(sum))
-        } else {
-            sum
-        };
-        store_double(sum + load(origin[axis]))
-    })
+    let r1 = add_mul_add_to_double(xy1, matrix[1][2], point[2], origin[1]).unwrap_or_else(|| {
+        let x = mul(load(matrix[1][0]), load(point[0]));
+        let y = mul(load(matrix[1][1]), load(point[1]));
+        let z = mul(load(matrix[1][2]), load(point[2]));
+        let xy = load(store_double(load(store_double(x)) + y));
+        store_double((xy + z) + load(origin[1]))
+    });
+    let r2 = dot3_add_to_double(matrix[2], point, origin[2]).unwrap_or_else(|| {
+        let x = mul(load(matrix[2][0]), load(point[0]));
+        let y = mul(load(matrix[2][1]), load(point[1]));
+        let z = mul(load(matrix[2][2]), load(point[2]));
+        store_double(((x + y) + z) + load(origin[2]))
+    });
+    [r0, r1, r2]
 }
 pub fn inverse(m: M, v: V) -> V {
     std::array::from_fn(|i| (m[0][i] * v[0] + m[1][i] * v[1]) + m[2][i] * v[2])

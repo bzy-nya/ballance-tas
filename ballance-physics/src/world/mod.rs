@@ -53,6 +53,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, OnceLock};
 use types::{
     BodyMap, BoundsPose, COLLISION_DISTANCE, ContactMap, ContactResponseScratch, CowFastMap,
+    PsiScratch,
     CowFlatMap, FastMap, FastSet, body_pair_mut, bounds_pose, next_body_epoch,
     stored_gravity_length, with_triangle_scratch,
 };
@@ -85,6 +86,7 @@ pub struct PhysicsWorld {
     friction_geometry: Vec<(ContactKey, friction::ContactGeometry)>,
     pressure_scratch: friction::PressureScratch,
     contact_response_scratch: ContactResponseScratch,
+    psi_scratch: PsiScratch,
     collisions: Vec<CollisionEvent>,
     joints: BTreeMap<ConstraintId, Joint>,
     springs: BTreeMap<ConstraintId, Spring>,
@@ -112,6 +114,8 @@ pub struct PhysicsWorld {
     movable_ids: Arc<Vec<u32>>,
     fixed_states_valid: bool,
     fixed_query_stamps_dirty: bool,
+    any_deferred_orientation: bool,
+    any_rebuild_force_order: bool,
     sphere_queries: CowFastMap<(u32, u32), proximity::Queries>,
     convex_face_roots: std::sync::Mutex<FastMap<(u32, u32), Option<f64>>>,
     broadphase: broadphase::Broadphase,
@@ -178,6 +182,7 @@ impl PhysicsWorld {
             joint_order: None,
             pressure_scratch: friction::PressureScratch::default(),
             contact_response_scratch: ContactResponseScratch::default(),
+            psi_scratch: PsiScratch::default(),
             next_constraint: 0,
             clock: PhysicsProgress {
                 time_seconds: 0.0,
@@ -209,6 +214,8 @@ impl PhysicsWorld {
             movable_ids: Arc::default(),
             fixed_states_valid: true,
             fixed_query_stamps_dirty: false,
+            any_deferred_orientation: false,
+            any_rebuild_force_order: false,
             sphere_queries: CowFastMap::default(),
             convex_face_roots: std::sync::Mutex::new(FastMap::default()),
             broadphase: Default::default(),
@@ -233,7 +240,10 @@ impl PhysicsWorld {
     }
     /// Iterate all movable bodies in stable ID order, including sleeping bodies.
     pub fn movable_bodies(&self) -> impl Iterator<Item = &Body> {
-        self.movable_ids.iter().map(|id| &self.bodies[id])
+        self.bodies
+            .movable_slots()
+            .iter()
+            .map(|&slot| self.bodies.by_slot(slot))
     }
     /// Iterate movable bodies whose poses are ready to publish to a scene.
     pub fn awake_bodies(&self) -> impl Iterator<Item = &Body> {
@@ -366,6 +376,26 @@ impl PhysicsWorld {
             let pos = movable.partition_point(|&body| body < id);
             movable.insert(pos, id);
         }
+        let damping = [0., 0.1_f32].map(|extra| {
+            (
+                super::numerics::linear_damping_scale(
+                    f64::from(body.linear_damping) + f64::from(extra),
+                    self.psi,
+                ),
+                super::numerics::angular_damping_scale(
+                    if extra == 0. {
+                        body.angular_damping
+                    } else {
+                        body.angular_damping.map(|value| add_single(value, extra))
+                    },
+                    self.psi,
+                ),
+            )
+        });
+        let linear_damping_f64 = [
+            super::numerics::store_double(damping[0].0),
+            super::numerics::store_double(damping[1].0),
+        ];
         self.bodies.insert(
             id,
             Body {
@@ -409,22 +439,8 @@ impl PhysicsWorld {
                 surface_deviation,
                 collision_radius: radius,
                 convex_ledge_order: convex_ledge_order.into(),
-                damping: [0., 0.1_f32].map(|extra| {
-                    (
-                        super::numerics::linear_damping_scale(
-                            f64::from(body.linear_damping) + f64::from(extra),
-                            self.psi,
-                        ),
-                        super::numerics::angular_damping_scale(
-                            if extra == 0. {
-                                body.angular_damping
-                            } else {
-                                body.angular_damping.map(|value| add_single(value, extra))
-                            },
-                            self.psi,
-                        ),
-                    )
-                }),
+                damping,
+                linear_damping_f64,
 
                 forces: vec![],
                 rebuilt_force_count: 0,

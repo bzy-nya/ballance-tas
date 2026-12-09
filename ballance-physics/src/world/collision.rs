@@ -40,6 +40,7 @@ impl Triangle {
     pub fn closest(&self, p: V) -> V {
         self.closest_feature(p).0
     }
+    #[inline(always)]
     pub(super) fn closest_feature(&self, p: V) -> (V, super::proximity::Feature) {
         use super::proximity::Feature;
         let [a, b, c] = self.vertices;
@@ -111,7 +112,7 @@ impl MeshNodeImage {
 }
 #[derive(Debug, Clone)]
 pub(super) struct CompactLeaf {
-    center: V,
+    center: [f32; 3],
     radius: f32,
     extent: V,
 }
@@ -120,6 +121,73 @@ impl CompactLeaf {
         Self::from_bounds(triangle.bounds())
     }
     pub(super) fn from_bounds(bounds: Aabb) -> Self {
+        let center = std::array::from_fn(|i| bounds.min[i] * 0.5 + bounds.max[i] * 0.5);
+        let dx = bounds.max[0] - center[0];
+        let dy = bounds.max[1] - center[1];
+        let dz = bounds.max[2] - center[2];
+        let sq = (dx * dx + dy * dy) + dz * dz;
+        if dx >= 0.0
+            && dy >= 0.0
+            && dz >= 0.0
+            && dx.is_finite()
+            && dy.is_finite()
+            && dz.is_finite()
+            && sq > 0.0
+            && sq.is_normal()
+            && sq < 1e70
+        {
+            let r = sq.sqrt();
+            let r_err = r * 1e-12 + 1e-300;
+            let r_lo = (r - r_err) as f32;
+            let r_hi = (r + r_err) as f32;
+            if r_lo.to_bits() == r_hi.to_bits() && r_lo.is_normal() {
+                let radius = r_lo;
+                let step = r * 0.004;
+                let stored_step_val = f64::from(radius) * 0.004;
+                let stored_step_err = stored_step_val * 1e-12 + 1e-300;
+                let ss_lo = (stored_step_val - stored_step_err) as f32;
+                let ss_hi = (stored_step_val + stored_step_err) as f32;
+                if ss_lo.to_bits() == ss_hi.to_bits() && ss_lo.is_normal() && step > 0.0 {
+                    let stored_step = ss_lo;
+                    let d = [dx, dy, dz];
+                    let mut size = [0u32; 3];
+                    let mut ok = true;
+                    for i in 0..3 {
+                        if d[i] == 0.0 {
+                            size[i] = 1;
+                        } else {
+                            let q = d[i] / step;
+                            let q_err = q * 1e-11 + 1e-11;
+                            let lo = q - q_err;
+                            let hi = q + q_err;
+                            if lo >= 0.0 && hi < 256.0 && (lo as u32) == (hi as u32) {
+                                size[i] = ((lo as u32) + 1).min(255);
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        // `size[i]` has <= 8 bits and `stored_step` has <= 24 bits,
+                        // so their product has <= 32 bits and is exact in f64 when normal.
+                        let extent = size.map(|v| f64::from(v) * f64::from(stored_step));
+                        if extent.iter().all(|v| v.is_normal()) {
+                            return Self {
+                                center: center.map(|v| v as f32),
+                                radius,
+                                extent,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        Self::from_bounds_slow(bounds)
+    }
+    #[cold]
+    #[inline(never)]
+    fn from_bounds_slow(bounds: Aabb) -> Self {
         use crate::numerics::{load, square_root, store_double, store_single};
         use rustc_apfloat::Round;
         let center = std::array::from_fn(|i| bounds.min[i] * 0.5 + bounds.max[i] * 0.5);
@@ -137,29 +205,46 @@ impl CompactLeaf {
         let radius = radius as f32;
         let stored_step = store_single(load(f64::from(radius)) * load(0.004));
         Self {
-            center: center.map(|v| f64::from(v as f32)),
+            center: center.map(|v| v as f32),
             radius,
             extent: size.map(|v| store_double(load(f64::from(v)) * load(f64::from(stored_step)))),
         }
     }
+    #[inline]
     pub(super) fn intersects(&self, center: V, radius: f64) -> bool {
-        use crate::numerics::load;
         // Binary64 bounds suffice away from the comparison boundary. The
         // sphere and box tests below use nonnegative terms; 16 ulps cover
         // the differences in the rounded differences, squares and sums.
-        let delta = sub(self.center, center).map(f64::abs);
-        let reach = self.extent.map(|extent| extent + radius);
-        let sphere = f64::from(self.radius) + radius;
-        let square = dot(delta, delta);
-        let limit = sphere * sphere;
         const PAD: f64 = 16. * f64::EPSILON;
-        if square > limit * (1. + PAD) || (0..3).any(|i| delta[i] > reach[i] * (1. + PAD)) {
+        let dx = (f64::from(self.center[0]) - center[0]).abs();
+        let dy = (f64::from(self.center[1]) - center[1]).abs();
+        let dz = (f64::from(self.center[2]) - center[2]).abs();
+        let sphere = f64::from(self.radius) + radius;
+        let square = (dx * dx + dy * dy) + dz * dz;
+        let limit = sphere * sphere;
+        let hi = 1. + PAD;
+        if square > limit * hi {
             return false;
         }
-        if square < limit * (1. - PAD) && (0..3).all(|i| delta[i] < reach[i] * (1. - PAD)) {
+        let rx = self.extent[0] + radius;
+        let ry = self.extent[1] + radius;
+        let rz = self.extent[2] + radius;
+        if dx > rx * hi || dy > ry * hi || dz > rz * hi {
+            return false;
+        }
+        let lo = 1. - PAD;
+        if square < limit * lo && dx < rx * lo && dy < ry * lo && dz < rz * lo {
             return true;
         }
-        let d = std::array::from_fn::<_, 3, _>(|i| load(self.center[i]) - load(center[i]));
+        self.intersects_slow(center, radius)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn intersects_slow(&self, center: V, radius: f64) -> bool {
+        use crate::numerics::load;
+        let d =
+            std::array::from_fn::<_, 3, _>(|i| load(f64::from(self.center[i])) - load(center[i]));
         let square = ((d[2] * d[2]) + (d[1] * d[1])) + (d[0] * d[0]);
         let range = load(f64::from(self.radius)) + load(radius);
         square <= (range * range)
@@ -171,6 +256,13 @@ struct TerminalGeometrySlot {
     feature: u32,
     triangle: usize,
     geometry: OnceLock<Box<super::poly_query::TriangleGeometry>>,
+}
+
+#[derive(Debug, Clone)]
+struct TerminalGeometryTable {
+    slots: Vec<TerminalGeometrySlot>,
+    /// Direct map `feature -> slot index` when feature IDs are compact.
+    dense: Vec<u32>,
 }
 
 #[inline]
@@ -279,7 +371,7 @@ pub struct CollisionMesh {
     compact_leaf: OnceLock<CompactLeaf>,
     compact_tree: OnceLock<super::ledge_order::Tree>,
     topology: OnceLock<super::poly_query::Topology>,
-    terminal_geometry: OnceLock<Vec<TerminalGeometrySlot>>,
+    terminal_geometry: OnceLock<TerminalGeometryTable>,
 }
 
 /// Prepared collision geometry in its original query order. Import it with
@@ -466,9 +558,13 @@ impl CollisionMesh {
             return;
         }
         if self.qbvh.is_empty() {
-            for index in self.nodes[0].start..self.nodes[0].end {
-                if self.triangle_bounds[index].overlaps(bounds) {
-                    visit(&self.triangles[index]);
+            let start = self.nodes[0].start;
+            let end = self.nodes[0].end;
+            let tbounds = &self.triangle_bounds[start..end];
+            let tris = &self.triangles[start..end];
+            for (tb, tri) in tbounds.iter().zip(tris) {
+                if tb.overlaps(bounds) {
+                    visit(tri);
                 }
             }
             return;
@@ -479,18 +575,21 @@ impl CollisionMesh {
         let qmax_x = f32_up(bounds.max[0]);
         let qmax_y = f32_up(bounds.max[1]);
         let qmax_z = f32_up(bounds.max[2]);
-        let mut stack = [(0u32, 0u32); 128];
+        let mut stack = [std::mem::MaybeUninit::<(u32, u32)>::uninit(); 64];
         let mut sp = 1usize;
-        stack[0] = (0, 0);
+        stack[0].write((0, 0));
         while sp > 0 {
             sp -= 1;
-            let (idx, count) = stack[sp];
+            // SAFETY: every slot below `sp` was initialized via `write` before incrementing `sp`.
+            let (idx, count) = unsafe { stack[sp].assume_init() };
             if count > 0 {
                 let start = idx as usize;
                 let end = start + count as usize;
-                for index in start..end {
-                    if self.triangle_bounds[index].overlaps(bounds) {
-                        visit(&self.triangles[index]);
+                let tbounds = &self.triangle_bounds[start..end];
+                let tris = &self.triangles[start..end];
+                for (tb, tri) in tbounds.iter().zip(tris) {
+                    if tb.overlaps(bounds) {
+                        visit(tri);
                     }
                 }
                 continue;
@@ -498,18 +597,18 @@ impl CollisionMesh {
             let node = &self.qbvh[idx as usize];
             let mut hit = [false; 4];
             for i in 0..4 {
-                hit[i] = node.min_x[i] <= qmax_x
-                    && node.max_x[i] >= qmin_x
-                    && node.min_y[i] <= qmax_y
-                    && node.max_y[i] >= qmin_y
-                    && node.min_z[i] <= qmax_z
-                    && node.max_z[i] >= qmin_z;
+                hit[i] = (node.min_x[i] <= qmax_x)
+                    & (node.max_x[i] >= qmin_x)
+                    & (node.min_y[i] <= qmax_y)
+                    & (node.max_y[i] >= qmin_y)
+                    & (node.min_z[i] <= qmax_z)
+                    & (node.max_z[i] >= qmin_z);
             }
             // Push in reverse order so LIFO pops in exact left-to-right DFS order.
             if sp + 4 <= stack.len() {
                 for i in (0..4).rev() {
                     if hit[i] {
-                        stack[sp] = (node.child[i], node.count[i]);
+                        stack[sp].write((node.child[i], node.count[i]));
                         sp += 1;
                     }
                 }
@@ -632,7 +731,7 @@ impl CollisionMesh {
         &self,
         triangle: &Triangle,
     ) -> Option<&super::poly_query::TriangleGeometry> {
-        let slots = self.terminal_geometry.get_or_init(|| {
+        let table = self.terminal_geometry.get_or_init(|| {
             let mut slots = self
                 .triangles
                 .iter()
@@ -644,12 +743,31 @@ impl CollisionMesh {
                 })
                 .collect::<Vec<_>>();
             slots.sort_unstable_by_key(|slot| slot.feature);
-            slots
+            let dense = if let Some(last) = slots.last()
+                && (last.feature as usize) < slots.len().saturating_mul(2).saturating_add(64)
+            {
+                let mut dense = vec![u32::MAX; last.feature as usize + 1];
+                for (slot_idx, slot) in slots.iter().enumerate() {
+                    dense[slot.feature as usize] = slot_idx as u32;
+                }
+                dense
+            } else {
+                Vec::new()
+            };
+            TerminalGeometryTable { slots, dense }
         });
-        let index = slots
-            .binary_search_by_key(&triangle.feature, |slot| slot.feature)
-            .ok()?;
-        let slot = &slots[index];
+        let index = if let Some(&slot_idx) = table.dense.get(triangle.feature as usize) {
+            if slot_idx == u32::MAX {
+                return None;
+            }
+            slot_idx as usize
+        } else {
+            table
+                .slots
+                .binary_search_by_key(&triangle.feature, |slot| slot.feature)
+                .ok()?
+        };
+        let slot = &table.slots[index];
         let bits = |vertices: [V; 3]| vertices.map(|p| p.map(f64::to_bits));
         (bits(triangle.vertices) == bits(self.triangles[slot.triangle].vertices)).then(|| {
             slot.geometry
@@ -1461,6 +1579,66 @@ mod tests {
             let exact_ids: Vec<u32> = exact.iter().map(|t| t.feature).collect();
             let fast_ids: Vec<u32> = fast.iter().map(|t| t.feature).collect();
             assert_eq!(fast_ids, exact_ids);
+        }
+    }
+
+    #[test]
+    fn compact_leaf_from_bounds_matches_extended_bit_for_bit() {
+        let mut seed = 0xfeed_face_cafe_babe_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed as f64) / (u64::MAX as f64)
+        };
+        let cases = [
+            // Flat horizontal floor triangle bounds
+            Aabb {
+                min: [-10.0, 2.5, -10.0],
+                max: [10.0, 2.5, 10.0],
+            },
+            // Axis-aligned segment (hits q == 250.0 exact boundary)
+            Aabb {
+                min: [1.0, 2.0, 3.0],
+                max: [5.0, 2.0, 3.0],
+            },
+            // Degenerate point
+            Aabb {
+                min: [3.0, 4.0, 5.0],
+                max: [3.0, 4.0, 5.0],
+            },
+            // Near-cancellation large coordinates
+            Aabb {
+                min: [1000.0, -500.0, 250.0],
+                max: [1000.001, -499.999, 250.002],
+            },
+        ];
+        for bounds in cases {
+            let fast = CompactLeaf::from_bounds(bounds);
+            let slow = CompactLeaf::from_bounds_slow(bounds);
+            assert_eq!(fast.center.map(f32::to_bits), slow.center.map(f32::to_bits));
+            assert_eq!(fast.radius.to_bits(), slow.radius.to_bits());
+            assert_eq!(fast.extent.map(f64::to_bits), slow.extent.map(f64::to_bits));
+        }
+        for i in 0..3000 {
+            let mut min = [0.0; 3];
+            let mut max = [0.0; 3];
+            for axis in 0..3 {
+                let base = (next() - 0.5) * 200.0;
+                let span = if i % 5 == 0 && axis == i % 3 {
+                    0.0
+                } else {
+                    next() * 20.0
+                };
+                min[axis] = base;
+                max[axis] = base + span;
+            }
+            let bounds = Aabb { min, max };
+            let fast = CompactLeaf::from_bounds(bounds);
+            let slow = CompactLeaf::from_bounds_slow(bounds);
+            assert_eq!(fast.center.map(f32::to_bits), slow.center.map(f32::to_bits));
+            assert_eq!(fast.radius.to_bits(), slow.radius.to_bits());
+            assert_eq!(fast.extent.map(f64::to_bits), slow.extent.map(f64::to_bits));
         }
     }
 }

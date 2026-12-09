@@ -33,6 +33,24 @@ fn with_feature_scratch<R>(f: impl FnOnce(&mut FastSet<u32>) -> R) -> R {
 /// Compact map for `Lifecycle` entries: zero heap allocation for empty and
 /// single-entry lifecycles (every `Lifecycle<()>` terminal pair stays `Single`),
 /// and O(1) `FastMap` for multi-triangle surface lifecycles.
+#[inline(always)]
+fn certified_f32(value: f64, error: f64) -> Option<f32> {
+    if !value.is_finite() || !error.is_finite() || value.abs() > 1e35 {
+        return None;
+    }
+    let lo = (value - error) as f32;
+    let hi = (value + error) as f32;
+    (lo.to_bits() == hi.to_bits()).then_some(lo)
+}
+
+#[inline(always)]
+fn certify_exact_f64(hi: f64, tail: f64, unc: f64) -> Option<f64> {
+    if hi.to_bits() == 0 && tail.to_bits() == 0 && unc == 0.0 {
+        return Some(0.0);
+    }
+    crate::numerics::certify_double_sum(hi, tail, unc)
+}
+
 #[derive(Clone, Default)]
 enum EntryMap<T> {
     #[default]
@@ -42,6 +60,14 @@ enum EntryMap<T> {
 }
 
 impl<T> EntryMap<T> {
+    #[inline]
+    fn is_unique(&self) -> bool {
+        match self {
+            Self::Empty | Self::Single(_, _) => true,
+            Self::Many(map) => Arc::strong_count(map) == 1,
+        }
+    }
+
     #[inline]
     fn len(&self) -> usize {
         match self {
@@ -78,10 +104,39 @@ impl<T> EntryMap<T> {
             Self::Empty => None,
             Self::Single(k, v) => (k == key).then_some(v),
             Self::Many(map) => {
-                if !map.contains_key(key) {
+                if Arc::strong_count(map) > 1 && !map.contains_key(key) {
                     return None;
                 }
                 Arc::make_mut(map).get_mut(key)
+            }
+        }
+    }
+
+    #[inline]
+    fn reserve(&mut self, additional: usize)
+    where
+        T: Clone,
+    {
+        if additional <= 1 {
+            return;
+        }
+        match self {
+            Self::Empty => {
+                let mut map = FastMap::default();
+                map.reserve(additional);
+                *self = Self::Many(Arc::new(map));
+            }
+            Self::Single(_, _) => {
+                let Self::Single(old_k, old_v) = std::mem::replace(self, Self::Empty) else {
+                    unreachable!()
+                };
+                let mut map = FastMap::default();
+                map.reserve(additional + 1);
+                map.insert(old_k, old_v);
+                *self = Self::Many(Arc::new(map));
+            }
+            Self::Many(map) => {
+                Arc::make_mut(map).reserve(additional);
             }
         }
     }
@@ -127,9 +182,10 @@ impl<T> EntryMap<T> {
             Self::Single(k, _) if k == key => *self = Self::Empty,
             Self::Single(_, _) => {}
             Self::Many(map) => {
-                if map.contains_key(key) {
-                    Arc::make_mut(map).remove(key);
+                if Arc::strong_count(map) > 1 && !map.contains_key(key) {
+                    return;
                 }
+                Arc::make_mut(map).remove(key);
             }
         }
     }
@@ -215,6 +271,8 @@ impl<T> std::ops::Index<&u32> for EntryMap<T> {
 
 #[derive(Default, Clone)]
 pub(super) struct HullClock {
+    clock_id: u32,
+    rev: u64,
     time: Option<f64>,
     gradient: f32,
     center_gradient: f32,
@@ -225,13 +283,29 @@ pub(super) struct HullClock {
     resets: Option<Arc<Vec<(f32, f32)>>>,
 }
 impl HullClock {
-    pub(super) fn rebase_clock(&mut self, old_time: f64) {
-        if let Some(time) = &mut self.time {
-            *time = (*time - old_time).min(0.);
+    pub(super) fn with_id(clock_id: u32) -> Self {
+        Self {
+            clock_id,
+            ..Self::default()
         }
     }
 
+    pub(super) fn rebase_clock(&mut self, old_time: f64) {
+        if let Some(time) = &mut self.time {
+            *time = (*time - old_time).min(0.);
+            self.rev = self.rev.wrapping_add(1);
+        }
+    }
+
+    #[inline]
     fn same_bits(&self, other: &Self) -> bool {
+        if self.clock_id != 0 && self.clock_id == other.clock_id && self.rev == other.rev {
+            return true;
+        }
+        self.same_bits_slow(other)
+    }
+
+    fn same_bits_slow(&self, other: &Self) -> bool {
         self.time.map(f64::to_bits) == other.time.map(f64::to_bits)
             && self.gradient.to_bits() == other.gradient.to_bits()
             && self.center_gradient.to_bits() == other.center_gradient.to_bits()
@@ -250,6 +324,24 @@ impl HullClock {
                 }
                 _ => false,
             }
+    }
+
+    #[inline]
+    fn copy_from(&mut self, src: &Self) {
+        self.clock_id = src.clock_id;
+        self.rev = src.rev;
+        self.time = src.time;
+        self.gradient = src.gradient;
+        self.center_gradient = src.center_gradient;
+        self.progress = src.progress;
+        self.center_progress = src.center_progress;
+        self.next = src.next;
+        self.reset = src.reset;
+        match (&mut self.resets, &src.resets) {
+            (None, None) => {}
+            (Some(dst), Some(src_arc)) if Arc::ptr_eq(dst, src_arc) => {}
+            _ => self.resets = src.resets.clone(),
+        }
     }
 
     fn resets(&self) -> &[(f32, f32)] {
@@ -274,10 +366,83 @@ impl HullClock {
             && self.time.is_none_or(f64::is_finite)
             && horizon.is_finite()
         {
-            self.time = Some(now);
-            self.next = 0.;
+            if self.time.map(f64::to_bits) != Some(now.to_bits()) || self.next.to_bits() != 0 {
+                self.time = Some(now);
+                self.next = 0.;
+                self.rev = self.rev.wrapping_add(1);
+            }
             return;
         }
+        let speed_f32 = speed as f32;
+        // Both speed_f32 and 1.00001_f32 are 24-bit significand f32s, so their
+        // product has at most 48 bits and is exact in hardware f64 when normal.
+        let grad_exact = f64::from(speed_f32) * f64::from(1.00001_f32);
+        if (grad_exact.is_normal() || (speed_f32.to_bits() == 0 && grad_exact.to_bits() == 0))
+            && now.is_finite()
+            && horizon.is_finite()
+        {
+            let new_progress = if let Some(previous) = self.time {
+                if previous.is_finite() {
+                    let (dt, e_dt) = crate::numerics::two_sum(now, -previous);
+                    if dt.is_finite() {
+                        let g = f64::from(self.gradient);
+                        let p = f64::from(self.progress);
+                        let err_p = (e_dt.abs() * g.abs()
+                            + ((dt * g).abs() + p.abs()) * 1e-13)
+                            + 1e-300;
+                        let cg = f64::from(self.center_gradient);
+                        let cp = f64::from(self.center_progress);
+                        let err_cp = (e_dt.abs() * cg.abs()
+                            + ((dt * cg).abs() + cp.abs()) * 1e-13)
+                            + 1e-300;
+                        let p_ok = if g == 0.0 && p.to_bits() == 0 {
+                            Some(0.0_f32)
+                        } else {
+                            certified_f32(p + g * dt, err_p)
+                        };
+                        let cp_ok = if cg == 0.0 && cp.to_bits() == 0 {
+                            Some(0.0_f32)
+                        } else {
+                            certified_f32(cp + cg * dt, err_cp)
+                        };
+                        p_ok.zip(cp_ok)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                Some((self.progress, self.center_progress))
+            };
+            if let Some((np, ncp)) = new_progress {
+                let next_val = f64::from(np) + f64::from(horizon) * grad_exact;
+                let next_err =
+                    (f64::from(np).abs() + (f64::from(horizon) * grad_exact).abs()) * 1e-12
+                        + 1e-300;
+                let next_ok = if grad_exact.to_bits() == 0 && np.to_bits() == 0 && !horizon.is_sign_negative() {
+                    Some(0.0_f32)
+                } else {
+                    certified_f32(next_val, next_err)
+                };
+                if let Some(nn) = next_ok {
+                    self.progress = np;
+                    self.center_progress = ncp;
+                    self.time = Some(now);
+                    self.gradient = grad_exact as f32;
+                    self.center_gradient = center_speed;
+                    self.next = nn;
+                    self.rev = self.rev.wrapping_add(1);
+                    return;
+                }
+            }
+        }
+        self.advance_slow(now, horizon, speed, center_speed);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn advance_slow(&mut self, now: f64, horizon: f32, speed: f64, center_speed: f32) {
         if let Some(previous) = self.time {
             let dt = wide_sub(load(now), load(previous));
             self.progress = store_single(
@@ -294,6 +459,7 @@ impl HullClock {
         self.center_gradient = center_speed;
         self.next =
             store_single(load(f64::from(self.progress)) + mul(load(f64::from(horizon)), gradient));
+        self.rev = self.rev.wrapping_add(1);
     }
     fn elapsed(&self, now: f64) -> Extended {
         wide_sub(load(now), load(self.time.unwrap_or(now)))
@@ -305,6 +471,22 @@ impl HullClock {
         )
     }
     fn watcher_key(&self, now: f64, distance: f64) -> f32 {
+        let prev = self.time.unwrap_or(now);
+        let (dt, e_dt) = crate::numerics::two_sum(now, -prev);
+        let g = f64::from(self.gradient);
+        let p = f64::from(self.progress);
+        let val = (dt * g + p) + distance;
+        let err = e_dt.abs() * g.abs()
+            + ((dt * g).abs() + p.abs() + distance.abs()) * 1e-13
+            + 1e-300;
+        if let Some(k) = certified_f32(val, err) {
+            return k;
+        }
+        self.watcher_key_slow(now, distance)
+    }
+    #[cold]
+    #[inline(never)]
+    fn watcher_key_slow(&self, now: f64, distance: f64) -> f32 {
         // IVP_OO_Watcher writes the new minlist key after adding the
         // elapsed travel since the last hull update (0x10037ee3–0x10037ef9).
         store_single(wide_add(
@@ -322,6 +504,71 @@ impl HullClock {
             load(f64::from(self.center_progress)),
         );
         wide_add(mul(elapsed, gradient), progress)
+    }
+    /// Certified hardware `f64` decomposition of `(progress_at, angular_at)`.
+    /// Returns `(progress_f64, progress_err, angular_hi, angular_tail, angular_unc)`.
+    #[inline]
+    fn terms_f64(&self, now: f64, spill_elapsed_f32: bool) -> Option<(f64, f64, f64, f64, f64)> {
+        use crate::numerics::{exact_mul_ok, two_sum};
+        let prev = self.time.unwrap_or(now);
+        if !now.is_finite() || !prev.is_finite() {
+            return None;
+        }
+        let g = f64::from(self.gradient);
+        let cg = f64::from(self.center_gradient);
+        let p = f64::from(self.progress);
+        let cp = f64::from(self.center_progress);
+        if !g.is_finite() || !cg.is_finite() || !p.is_finite() || !cp.is_finite() {
+            return None;
+        }
+        if ((self.gradient.to_bits() == 0 && self.center_gradient.to_bits() == 0) || now == prev)
+            && !self.progress.is_sign_negative()
+        {
+            if self.progress.to_bits() == 0 && self.center_progress.to_bits() == 0 {
+                return Some((0.0, 0.0, 0.0, 0.0, 0.0));
+            }
+            let (pd, e_pd) = two_sum(p, -cp);
+            if !pd.is_finite() {
+                return None;
+            }
+            return Some((p, 0.0, pd, e_pd, 0.0));
+        }
+        let (dt, e_dt) = two_sum(now, -prev);
+        if !dt.is_finite() {
+            return None;
+        }
+        let progress_f64 = dt * g + p;
+        let progress_err = e_dt.abs() * g.abs() + ((dt * g).abs() + p.abs()) * 1e-13 + 1e-300;
+        let (gd, e_gd) = two_sum(g, -cg);
+        let (pd, e_pd) = two_sum(p, -cp);
+        if !gd.is_finite() || !pd.is_finite() {
+            return None;
+        }
+        let (dt_a, e_dt_a) = if spill_elapsed_f32 {
+            let dt_f32 = certified_f32(dt, e_dt.abs() + dt.abs() * 1e-14 + 1e-300)?;
+            (f64::from(dt_f32), 0.0)
+        } else {
+            (dt, e_dt)
+        };
+        if gd == 0.0 && e_gd == 0.0 && !self.progress.is_sign_negative() {
+            return Some((progress_f64, progress_err, pd, e_pd, 0.0));
+        }
+        let prod = dt_a * gd;
+        if !exact_mul_ok(dt_a, gd, prod) {
+            return None;
+        }
+        let e_prod = dt_a.mul_add(gd, -prod) + dt_a * e_gd + e_dt_a * gd;
+        let (ang, e_s) = two_sum(prod, pd);
+        if !ang.is_finite() {
+            return None;
+        }
+        let e_ang = e_s + e_prod + e_pd;
+        let u_ang = if e_s == 0.0 && e_prod == 0.0 && e_pd == 0.0 && e_gd == 0.0 && e_dt_a == 0.0 {
+            0.0
+        } else {
+            (prod.abs() + pd.abs() + ang.abs()) * 2.0_f64.powi(-61)
+        };
+        Some((progress_f64, progress_err, ang, e_ang, u_ang))
     }
     pub fn progress(&self) -> f32 {
         self.progress
@@ -344,23 +591,45 @@ impl HullClock {
         self.next += delta;
         self.progress = 0.;
         self.center_progress = 0.;
+        self.rev = self.rev.wrapping_add(1);
         delta
     }
 }
+#[inline(always)]
+fn f32_total_order_key(x: f32) -> u32 {
+    let bits = x.to_bits();
+    let mask = ((bits as i32) >> 31) as u32 | 0x8000_0000;
+    bits ^ mask
+}
+
 #[derive(Copy, Clone)]
 struct HullListener {
+    key_ord: u32,
     key: f32,
     order: u64,
     feature: u32,
 }
 
+impl HullListener {
+    #[inline(always)]
+    fn new(feature: u32, key: f32, order: u64) -> Self {
+        Self {
+            key_ord: f32_total_order_key(key),
+            key,
+            order,
+            feature,
+        }
+    }
+}
+
 impl Ord for HullListener {
+    #[inline(always)]
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         other
-            .key
-            .total_cmp(&self.key)
-            .then(self.order.cmp(&other.order))
-            .then(other.feature.cmp(&self.feature))
+            .key_ord
+            .cmp(&self.key_ord)
+            .then_with(|| self.order.cmp(&other.order))
+            .then_with(|| other.feature.cmp(&self.feature))
     }
 }
 impl PartialOrd for HullListener {
@@ -381,11 +650,12 @@ pub(super) struct Lifecycle<T = Triangle> {
     parent: Option<[f32; 2]>,
     serial: u64,
     entries: EntryMap<T>,
+    exact_features: Vec<u32>,
     exact_refresh: Vec<ExactRefresh>,
-    exact_active: Vec<(u32, f64)>,
     external: bool,
     earliest_hull: Option<[f32; 2]>,
-    listeners: Option<Arc<[BinaryHeap<HullListener>; 2]>>,
+    listeners: [Option<Arc<BinaryHeap<HullListener>>>; 2],
+    min_hull_key: [f32; 2],
     started: bool,
     reviving: bool,
 }
@@ -396,11 +666,12 @@ impl<T> Default for Lifecycle<T> {
             parent: None,
             serial: 0,
             entries: EntryMap::Empty,
+            exact_features: Vec::new(),
             exact_refresh: Vec::new(),
-            exact_active: Vec::new(),
             external: false,
             earliest_hull: None,
-            listeners: None,
+            listeners: [None, None],
+            min_hull_key: [f32::NEG_INFINITY; 2],
             started: false,
             reviving: false,
         }
@@ -421,20 +692,26 @@ struct ExactRefresh {
     triangle: Triangle,
     order: u64,
     invalid_at: Option<f64>,
+    held_for_revival: bool,
 }
 
 impl ExactRefresh {
+    #[inline]
     fn from_entry(entry: &Entry<Triangle>) -> Option<Self> {
         entry.hull.is_none().then_some(Self {
             triangle: entry.geometry,
             order: entry.order,
             invalid_at: entry.invalid_at,
+            held_for_revival: entry.held_for_revival,
         })
     }
 }
 
 pub(super) enum QueryUpdate<T> {
     Closest(f64, Option<V>, T),
+    /// Certified `distance as f32 <= exact_threshold`, so an existing entry
+    /// stays/becomes exact and its halfspace normal/length are unread.
+    StayExact,
     Intrusion,
     Unavailable,
 }
@@ -458,25 +735,90 @@ struct Halfspace {
     angular: f64,
     length: f32,
 }
+#[derive(Clone, Copy)]
+struct DeferParams {
+    speeds_f64: [f64; 2],
+    speed_f64: f64,
+    limit_f64: f64,
+}
+
 struct HalfspaceOrigin<'a> {
     centers: [&'a V; 2],
+    delta_f64: [f64; 3],
     delta: OnceCell<[Extended; 3]>,
     now: f64,
     first_synapse: usize,
-    insertion: OnceCell<([Extended; 2], f64)>,
-    callback: OnceCell<([Extended; 2], Extended)>,
+    insertion_f64: OnceCell<Option<([f64; 2], [f64; 2], f64)>>,
+    insertion_ext: OnceCell<([Extended; 2], f64)>,
+    callback_f64: OnceCell<Option<([f64; 2], [f64; 2], f64)>>,
+    callback_ext: OnceCell<([Extended; 2], Extended, f64)>,
+    defer_params: OnceCell<DeferParams>,
 }
 
 impl<'a> HalfspaceOrigin<'a> {
     fn new(centers: [&'a V; 2], now: f64, first_synapse: usize) -> Self {
+        let [a, b] = centers;
         Self {
             centers,
+            delta_f64: [a[0] - b[0], a[1] - b[1], a[2] - b[2]],
             delta: OnceCell::new(),
             now,
             first_synapse,
-            insertion: OnceCell::new(),
-            callback: OnceCell::new(),
+            insertion_f64: OnceCell::new(),
+            insertion_ext: OnceCell::new(),
+            callback_f64: OnceCell::new(),
+            callback_ext: OnceCell::new(),
+            defer_params: OnceCell::new(),
         }
+    }
+
+    fn clear_clock_caches(&mut self) {
+        self.insertion_f64.take();
+        self.insertion_ext.take();
+        self.callback_f64.take();
+        self.callback_ext.take();
+    }
+
+    #[inline]
+    fn defer_params(&self, speeds: [CollisionSpeeds; 2], psi: f64) -> DeferParams {
+        *self.defer_params.get_or_init(|| {
+            let s0 = (f64::from(speeds[0].2) + f64::from(speeds[0].0)) + 1e-19;
+            let s1 = (f64::from(speeds[1].2) + f64::from(speeds[1].0)) + 1e-19;
+            let speed_f64 = s0 + s1;
+            DeferParams {
+                speeds_f64: [s0, s1],
+                speed_f64,
+                limit_f64: (psi * speed_f64) * 6.0,
+            }
+        })
+    }
+
+    #[inline(always)]
+    fn projection_f32(&self, normal: V, hull_callback: bool) -> f32 {
+        let [x, y, z] = self.delta_f64;
+        let [nx, ny, nz] = normal;
+        let t1 = y * ny;
+        let t2 = z * nz;
+        let t0 = x * nx;
+        let val = (t1 + t2) + t0;
+        let mut err = (t0.abs() + t1.abs() + t2.abs()) * 1e-12 + 1e-300;
+        if !hull_callback {
+            let [a, b] = self.centers;
+            err += ((a[0].abs() + b[0].abs()) * nx.abs()
+                + (a[1].abs() + b[1].abs()) * ny.abs()
+                + (a[2].abs() + b[2].abs()) * nz.abs())
+                * 1e-12;
+        }
+        if let Some(p) = certified_f32(val, err) {
+            return p;
+        }
+        self.projection_f32_slow(normal, hull_callback)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn projection_f32_slow(&self, normal: V, hull_callback: bool) -> f32 {
+        store_single(self.projection(normal, hull_callback))
     }
 
     fn projection(&self, normal: V, hull_callback: bool) -> Extended {
@@ -494,8 +836,40 @@ impl<'a> HalfspaceOrigin<'a> {
         wide_add(mul(y, ny), mul(z, nz)) + mul(x, nx)
     }
 
-    fn insertion(&self, clocks: &[HullClock; 2]) -> ([Extended; 2], f64) {
-        *self.insertion.get_or_init(|| {
+    #[inline]
+    fn insertion_f64(&self, clocks: &[HullClock; 2]) -> Option<([f64; 2], [f64; 2], f64)> {
+        *self.insertion_f64.get_or_init(|| {
+            use crate::numerics::{certify_double_sum, two_sum};
+            let t0 = clocks[0].terms_f64(self.now, true)?;
+            let t1 = clocks[1].terms_f64(self.now, true)?;
+            let (first, second) = if self.first_synapse == 0 {
+                (t0, t1)
+            } else {
+                (t1, t0)
+            };
+            let first_ang = certify_exact_f64(first.2, first.3, first.4)?;
+            let angular = if second.2.to_bits() == 0 && second.3.to_bits() == 0 && second.4 == 0.0 {
+                first_ang
+            } else if first_ang.to_bits() == 0 {
+                certify_exact_f64(second.2, second.3, second.4)?
+            } else {
+                let (sum, e_s) = two_sum(first_ang, second.2);
+                if !sum.is_finite() {
+                    return None;
+                }
+                let tail = e_s + second.3;
+                let unc =
+                    second.4 + (first_ang.abs() + second.2.abs() + sum.abs()) * 2.0_f64.powi(-61);
+                certify_double_sum(sum, tail, unc)?
+            };
+            Some(([t0.0, t1.0], [t0.1, t1.1], angular))
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn insertion_ext(&self, clocks: &[HullClock; 2]) -> ([Extended; 2], f64) {
+        *self.insertion_ext.get_or_init(|| {
             let elapsed = clocks.each_ref().map(|clock| clock.elapsed(self.now));
             let progress = std::array::from_fn(|i| clocks[i].progress_at(elapsed[i]));
             // insert_hull_mindist spills elapsed to f32 for the angular
@@ -512,8 +886,38 @@ impl<'a> HalfspaceOrigin<'a> {
         })
     }
 
-    fn callback(&self, clocks: &[HullClock; 2]) -> ([Extended; 2], Extended) {
-        *self.callback.get_or_init(|| {
+    #[cfg(test)]
+    fn insertion(&self, clocks: &[HullClock; 2]) -> ([Extended; 2], f64) {
+        self.insertion_ext(clocks)
+    }
+
+    #[inline]
+    fn callback_f64(&self, clocks: &[HullClock; 2]) -> Option<([f64; 2], [f64; 2], f64)> {
+        *self.callback_f64.get_or_init(|| {
+            use crate::numerics::{certify_double_sum, two_sum};
+            let t0 = clocks[0].terms_f64(self.now, false)?;
+            let t1 = clocks[1].terms_f64(self.now, false)?;
+            let angular = if t1.2.to_bits() == 0 && t1.3.to_bits() == 0 && t1.4 == 0.0 {
+                certify_exact_f64(t0.2, t0.3, t0.4)?
+            } else if t0.2.to_bits() == 0 && t0.3.to_bits() == 0 && t0.4 == 0.0 {
+                certify_exact_f64(t1.2, t1.3, t1.4)?
+            } else {
+                let (sum, e_s) = two_sum(t0.2, t1.2);
+                if !sum.is_finite() {
+                    return None;
+                }
+                let tail = e_s + t0.3 + t1.3;
+                let unc = t0.4 + t1.4 + (t0.2.abs() + t1.2.abs() + sum.abs()) * 2.0_f64.powi(-61);
+                certify_double_sum(sum, tail, unc)?
+            };
+            Some(([t0.0, t1.0], [t0.1, t1.1], angular))
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn callback_ext(&self, clocks: &[HullClock; 2]) -> ([Extended; 2], Extended, f64) {
+        *self.callback_ext.get_or_init(|| {
             let elapsed = clocks.each_ref().map(|clock| clock.elapsed(self.now));
             let progress = std::array::from_fn(|i| clocks[i].progress_at(elapsed[i]));
             // The hull listener comparison keeps both angular terms on
@@ -522,8 +926,15 @@ impl<'a> HalfspaceOrigin<'a> {
                 clocks[0].angular_at(elapsed[0]),
                 clocks[1].angular_at(elapsed[1]),
             );
-            (progress, angular)
+            let angular_f64 = store_double(angular);
+            (progress, angular, angular_f64)
         })
+    }
+
+    #[cfg(test)]
+    fn callback(&self, clocks: &[HullClock; 2]) -> ([Extended; 2], Extended) {
+        let (progress, angular, _) = self.callback_ext(clocks);
+        (progress, angular)
     }
 }
 
@@ -558,8 +969,35 @@ fn shares(distance: f32, a: &Body, b: &Body) -> [f64; 2] {
     if b.fixed || b.sleeping {
         return [f64::from(distance), 0.];
     }
-    let speeds = [a, b].map(|body| {
-        let s = body.collision_speeds();
+    let sa = a.collision_speeds();
+    let sb = b.collision_speeds();
+    let s0 = (f64::from(sa.2) + f64::from(sa.0)) + f64::from(1e-10_f32);
+    let s1 = (f64::from(sb.2) + f64::from(sb.0)) + f64::from(1e-10_f32);
+    let first_val = s0 + s1 * f64::from(0.1_f32);
+    let second_val = s1 + s0 * f64::from(0.1_f32);
+    if let Some(first_f32) = certified_f32(first_val, first_val.abs() * 1e-11 + 1e-300) {
+        let denom = f64::from(first_f32) + second_val;
+        if denom > 0.0 && denom.is_finite() {
+            let factor_val = f64::from(distance) / denom;
+            if let Some(factor_f32) = certified_f32(factor_val, factor_val.abs() * 1e-11 + 1e-300) {
+                let d1_val = factor_val * second_val;
+                let d0_val = f64::from(factor_f32) * f64::from(first_f32);
+                if let (Some(d0), Some(d1)) = (
+                    certified_f32(d0_val, d0_val.abs() * 1e-11 + 1e-300),
+                    certified_f32(d1_val, d1_val.abs() * 1e-11 + 1e-300),
+                ) {
+                    return [f64::from(d0), f64::from(d1)];
+                }
+            }
+        }
+    }
+    shares_slow(distance, sa, sb)
+}
+
+#[cold]
+#[inline(never)]
+fn shares_slow(distance: f32, sa: CollisionSpeeds, sb: CollisionSpeeds) -> [f64; 2] {
+    let speeds = [sa, sb].map(|s| {
         wide_add(
             wide_add(load(f64::from(s.2)), load(f64::from(s.0))),
             load(f64::from(1e-10_f32)),
@@ -580,12 +1018,29 @@ fn shares(distance: f32, a: &Body, b: &Body) -> [f64; 2] {
 }
 impl<T: Clone> Lifecycle<T> {
     pub fn rebase_clock(&mut self, old_time: f64) {
+        self.earliest_hull = None;
         for clock in &mut self.clocks {
             clock.rebase_clock(old_time);
         }
         self.entries.for_each_mut(|entry| {
             entry.invalid_at = entry.invalid_at.map(|t| (t - old_time).min(0.));
         });
+    }
+
+    #[inline]
+    pub fn is_hull_quiet(&self, clocks: [&HullClock; 2]) -> bool {
+        if !self.external {
+            return false;
+        }
+        let Some(keys) = self.earliest_hull else {
+            return false;
+        };
+        (0..2).all(|side| {
+            self.clocks[side].clock_id != 0
+                && self.clocks[side].clock_id == clocks[side].clock_id
+                && self.clocks[side].resets().len() == clocks[side].resets().len()
+                && clocks[side].next <= keys[side]
+        })
     }
 
     pub fn reviving() -> Self {
@@ -595,26 +1050,79 @@ impl<T: Clone> Lifecycle<T> {
         }
     }
 
-    pub fn synchronize(&mut self, clocks: [HullClock; 2]) {
+    #[inline]
+    fn add_exact_feature(&mut self, feature: u32) {
+        if !self.exact_features.contains(&feature) {
+            self.exact_features.push(feature);
+        }
+    }
+
+    #[inline]
+    fn remove_exact_feature(&mut self, feature: u32) {
+        if let Some(pos) = self.exact_features.iter().position(|&f| f == feature) {
+            self.exact_features.swap_remove(pos);
+        }
+    }
+
+    #[inline]
+    fn invalidate_listeners(&mut self) {
+        self.listeners = [None, None];
+        self.min_hull_key = [f32::NEG_INFINITY; 2];
+    }
+
+    #[inline]
+    fn invalidate_listener_side(&mut self, side: usize) {
+        self.listeners[side] = None;
+        self.min_hull_key[side] = f32::NEG_INFINITY;
+    }
+
+    #[inline]
+    fn note_min_hull_keys(&mut self, keys: [f32; 2]) {
         for side in 0..2 {
-            let prev_len = self.clocks[side].resets().len();
-            let cur_resets = clocks[side].resets();
-            if prev_len > cur_resets.len() {
-                // Defensive guard: if a hull clock was replaced or its sides
-                // swapped relative to this lifecycle, invalidate cached hull
-                // keys instead of panicking on an out-of-bounds slice.
-                self.earliest_hull = None;
-                self.listeners = None;
-                self.parent = None;
-                self.entries.for_each_mut(|e| {
-                    e.hull = None;
-                    e.halfspace = None;
-                });
+            let k = keys[side];
+            if !k.is_nan() && k < self.min_hull_key[side] {
+                self.min_hull_key[side] = k;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn synchronize(&mut self, clocks: [&HullClock; 2]) {
+        self.external = true;
+        for side in 0..2 {
+            if self.clocks[side].same_bits(clocks[side]) {
                 continue;
             }
+            let prev_len = self.clocks[side].resets().len();
+            let cur_resets = clocks[side].resets();
+            if prev_len != cur_resets.len() {
+                self.apply_clock_resets(side, prev_len, cur_resets);
+            }
+            self.clocks[side].copy_from(clocks[side]);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_clock_resets(&mut self, side: usize, prev_len: usize, cur_resets: &[(f32, f32)]) {
+        if prev_len > cur_resets.len() {
+            // Defensive guard: if a hull clock was replaced or its sides
+            // swapped relative to this lifecycle, invalidate cached hull
+            // keys instead of panicking on an out-of-bounds slice.
+            self.earliest_hull = None;
+            self.invalidate_listeners();
+            self.parent = None;
+            self.entries.for_each_mut(|e| {
+                e.hull = None;
+                e.halfspace = None;
+            });
+            self.exact_features.clear();
+            let exact_features = &mut self.exact_features;
+            self.entries.for_each(|f, _| exact_features.push(f));
+        } else {
             for &(delta, center_delta) in &cur_resets[prev_len..] {
                 self.earliest_hull = None;
-                self.listeners = None;
+                self.invalidate_listener_side(side);
                 self.entries.for_each_mut(|e| {
                     if let Some(keys) = &mut e.hull {
                         keys[side] += delta;
@@ -634,13 +1142,17 @@ impl<T: Clone> Lifecycle<T> {
                 }
             }
         }
-        self.clocks = clocks;
-        self.external = true;
     }
     pub fn is_exact(&self, feature: u32) -> bool {
         self.entries
             .get(&feature)
             .is_some_and(|e| e.hull.is_none() && e.invalid_at.is_none())
+    }
+    pub fn contains(&self, feature: u32) -> bool {
+        self.entries.contains_key(&feature)
+    }
+    pub fn len(&self) -> usize {
+        self.entries.len()
     }
     fn watcher_keys(&self, now: f64, distances: [f64; 2]) -> [f32; 2] {
         std::array::from_fn(|i| self.clocks[i].watcher_key(now, distances[i]))
@@ -653,6 +1165,58 @@ impl<T: Clone> Lifecycle<T> {
             length: distance as f32,
         });
     }
+    #[inline]
+    fn compute_hull(
+        &self,
+        distance: f64,
+        limit: f64,
+        a: &Body,
+        b: &Body,
+        origin: &HalfspaceOrigin<'_>,
+    ) -> Option<([f32; 2], f64)> {
+        let distance = f64::from(distance as f32);
+        if !(distance > limit) {
+            return None;
+        }
+        let distance = (distance - f64::from(0.01_f32)) as f32;
+        let distances = if origin.first_synapse == 0 {
+            shares(distance, a, b)
+        } else {
+            let [on_b, on_a] = shares(distance, b, a);
+            [on_a, on_b]
+        };
+        if let Some((progress_f64, progress_err, angular)) = origin.insertion_f64(&self.clocks) {
+            let mut keys = [0.0_f32; 2];
+            let mut ok = true;
+            for i in 0..2 {
+                if progress_f64[i].to_bits() == 0
+                    && progress_err[i] == 0.0
+                    && distances[i].to_bits() == 0
+                {
+                    keys[i] = 0.0_f32;
+                } else {
+                    let val = progress_f64[i] + distances[i];
+                    let err = progress_err[i]
+                        + (progress_f64[i].abs() + distances[i].abs()) * 1e-12
+                        + 1e-300;
+                    if let Some(k) = certified_f32(val, err) {
+                        keys[i] = k;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                return Some((keys, angular));
+            }
+        }
+        let (progress, angular) = origin.insertion_ext(&self.clocks);
+        let keys =
+            std::array::from_fn(|i| store_single(wide_add(progress[i], load(distances[i]))));
+        Some((keys, angular))
+    }
+
     fn admit(
         &mut self,
         feature: u32,
@@ -661,54 +1225,208 @@ impl<T: Clone> Lifecycle<T> {
         a: &Body,
         b: &Body,
         origin: &HalfspaceOrigin<'_>,
-    ) {
-        let distance = f64::from(distance as f32);
-        let hull = (distance > limit).then(|| {
-            let distance = (distance - f64::from(0.01_f32)) as f32;
-            let distances = if origin.first_synapse == 0 {
-                shares(distance, a, b)
-            } else {
-                let [on_b, on_a] = shares(distance, b, a);
-                [on_a, on_b]
-            };
-            let (progress, angular) = origin.insertion(&self.clocks);
-            let keys =
-                std::array::from_fn(|i| store_single(wide_add(progress[i], load(distances[i]))));
-            (keys, angular)
-        });
+    ) -> bool {
+        let hull = self.compute_hull(distance, limit, a, b, origin);
         self.serial += 1;
         let entry = self.entries.get_mut(&feature).unwrap();
+        let was_exact_or_invalid = entry.hull.is_none();
         entry.order = self.serial;
         // update_exact_mindist_events only requests hull admission after the
         // gap test (0x1001794b). Exact rows need no hull projection.
         entry.hull = hull.map(|(keys, angular)| {
             if let Some(halfspace) = &mut entry.halfspace {
-                halfspace.projection = store_single(origin.projection(halfspace.normal, false));
+                halfspace.projection = origin.projection_f32(halfspace.normal, false);
                 halfspace.angular = angular;
             }
             keys
         });
         entry.invalid_at = None;
         if let Some(keys) = entry.hull {
-            self.queue_listener(feature, keys);
+            if was_exact_or_invalid {
+                self.remove_exact_feature(feature);
+            }
+            self.queue_listener(feature, keys, None);
+            false
+        } else {
+            if !was_exact_or_invalid {
+                self.add_exact_feature(feature);
+            }
+            true
         }
     }
-    fn queue_listener(&mut self, feature: u32, keys: [f32; 2]) {
-        if let Some(listeners) = &mut self.listeners {
-            if keys.iter().any(|k| !k.is_nan()) {
-                let listeners = Arc::make_mut(listeners);
-                for (side, key) in keys.into_iter().enumerate() {
-                    if !key.is_nan() {
-                        listeners[side].push(HullListener {
-                            feature,
-                            key,
-                            order: self.serial,
-                        });
+    fn remember_and_admit(
+        &mut self,
+        feature: u32,
+        distance: f64,
+        normal: Option<V>,
+        limit: f64,
+        a: &Body,
+        b: &Body,
+        origin: &HalfspaceOrigin<'_>,
+        clear_held: bool,
+    ) -> Option<u64> {
+        let hull = self.compute_hull(distance, limit, a, b, origin);
+        self.serial += 1;
+        let order = self.serial;
+        let entry = self.entries.get_mut(&feature).unwrap();
+        let was_exact_or_invalid = entry.hull.is_none();
+        entry.order = order;
+        if clear_held {
+            entry.held_for_revival = false;
+        }
+        entry.invalid_at = None;
+        if let Some((keys, angular)) = hull {
+            entry.halfspace = normal.map(|normal| Halfspace {
+                normal,
+                projection: origin.projection_f32(normal, false),
+                angular,
+                length: distance as f32,
+            });
+            entry.hull = Some(keys);
+            if was_exact_or_invalid {
+                self.remove_exact_feature(feature);
+            }
+            self.queue_listener(feature, keys, None);
+            None
+        } else {
+            entry.hull = None;
+            if !was_exact_or_invalid {
+                self.add_exact_feature(feature);
+            }
+            Some(order)
+        }
+    }
+
+    fn admit_initial_hull(
+        &mut self,
+        feature: u32,
+        distance: f64,
+        limit: f64,
+        a: &Body,
+        b: &Body,
+        origin: &HalfspaceOrigin<'_>,
+    ) -> bool {
+        let hull = self.compute_hull(distance, limit, a, b, origin);
+        self.serial += 1;
+        let entry = self.entries.get_mut(&feature).unwrap();
+        entry.order = self.serial;
+        entry.invalid_at = None;
+        entry.hull = hull.map(|(keys, angular)| {
+            if let Some(halfspace) = &mut entry.halfspace {
+                halfspace.projection = origin.projection_f32(halfspace.normal, false);
+                halfspace.angular = angular;
+            }
+            keys
+        });
+        if let Some(keys) = entry.hull {
+            self.queue_listener(feature, keys, None);
+            false
+        } else {
+            true
+        }
+    }
+
+    fn queue_listener(&mut self, feature: u32, keys: [f32; 2], replace_top_side: Option<usize>) {
+        self.note_min_hull_keys(keys);
+        for (side, key) in keys.into_iter().enumerate() {
+            let Some(heap) = &mut self.listeners[side] else {
+                continue;
+            };
+            if replace_top_side == Some(side) {
+                let heap = Arc::make_mut(heap);
+                if let Some(mut top) = heap.peek_mut()
+                    && top.feature == feature
+                {
+                    if key.is_nan() {
+                        std::collections::binary_heap::PeekMut::pop(top);
+                    } else {
+                        top.key_ord = f32_total_order_key(key);
+                        top.key = key;
+                        top.order = self.serial;
                     }
+                    continue;
                 }
+            }
+            if !key.is_nan() {
+                Arc::make_mut(heap).push(HullListener::new(feature, key, self.serial));
             }
         }
     }
+    fn pop_top_listener(&mut self, side: usize, feature: u32) {
+        if let Some(heap) = &mut self.listeners[side]
+            && heap.peek().is_some_and(|l| l.feature == feature)
+        {
+            Arc::make_mut(heap).pop();
+        }
+    }
+    #[inline(always)]
+    fn eval_defer_f64(
+        delta_f64: [f64; 3],
+        h: &Halfspace,
+        hull_key: f32,
+        clock_next: f32,
+        progress_f64: [f64; 2],
+        progress_err: [f64; 2],
+        angular_f64: f64,
+        params: DeferParams,
+    ) -> Option<Option<([f32; 2], f32, f32)>> {
+        let [x, y, z] = delta_f64;
+        let [nx, ny, nz] = h.normal;
+        let t1 = y * ny;
+        let t2 = z * nz;
+        let t0 = x * nx;
+        let current = (t1 + t2) + t0;
+        let err_curr = (t0.abs() + t1.abs() + t2.abs()) * 1e-12 + 1e-300;
+        let intrusion = hull_key - clock_next;
+        let intrusion_f64 = f64::from(intrusion);
+        let h_len = f64::from(h.length);
+        let h_proj = f64::from(h.projection);
+        let est = ((h_len - (angular_f64 - h.angular)) - (h_proj - current)) + intrusion_f64;
+        let err_est = err_curr
+            + (h_len.abs()
+                + angular_f64.abs()
+                + h.angular.abs()
+                + h_proj.abs()
+                + current.abs()
+                + intrusion_f64.abs())
+                * 1e-11
+            + 1e-300;
+        let limit = params.limit_f64;
+        let err_limit = limit.abs() * 1e-11 + 1e-300;
+        if est.is_finite() && limit.is_finite() {
+            if est + err_est <= limit - err_limit {
+                return Some(None);
+            }
+            if est - err_est > limit + err_limit && params.speed_f64 > 0.0 {
+                let factor = est / params.speed_f64;
+                let err_factor = (err_est + est.abs() * 1e-11) / params.speed_f64;
+                let s0 = params.speeds_f64[0];
+                let s1 = params.speeds_f64[1];
+                let k0_val = progress_f64[0] + factor * s0;
+                let k0_err = progress_err[0]
+                    + (progress_f64[0].abs() + (factor * s0).abs()) * 1e-11
+                    + err_factor * s0
+                    + 1e-300;
+                let k1_val = progress_f64[1] + factor * s1;
+                let k1_err = progress_err[1]
+                    + (progress_f64[1].abs() + (factor * s1).abs()) * 1e-11
+                    + err_factor * s1
+                    + 1e-300;
+                let len_val = est - intrusion_f64;
+                let len_err = err_est + intrusion_f64.abs() * 1e-12 + 1e-300;
+                if let (Some(k0), Some(k1), Some(new_len), Some(new_proj)) = (
+                    certified_f32(k0_val, k0_err),
+                    certified_f32(k1_val, k1_err),
+                    certified_f32(len_val, len_err),
+                    certified_f32(current, err_curr),
+                ) {
+                    return Some(Some(([k0, k1], new_len, new_proj)));
+                }
+            }
+        }
+        None
+    }
+
     fn defer(
         &mut self,
         feature: u32,
@@ -716,12 +1434,92 @@ impl<T: Clone> Lifecycle<T> {
         speeds: [CollisionSpeeds; 2],
         psi: f64,
         origin: &HalfspaceOrigin<'_>,
+        replace_top_side: Option<usize>,
+    ) -> bool {
+        let Some((progress_f64, progress_err, angular_f64)) = origin.callback_f64(&self.clocks)
+        else {
+            return self.defer_slow(feature, side, speeds, psi, origin, replace_top_side);
+        };
+        let params = origin.defer_params(speeds, psi);
+        let clock_next = self.clocks[side].next;
+        if self.entries.is_unique() {
+            let entry = self.entries.get_mut(&feature).unwrap();
+            let Some(h) = entry.halfspace.as_mut() else {
+                return false;
+            };
+            match Self::eval_defer_f64(
+                origin.delta_f64,
+                h,
+                entry.hull.unwrap()[side],
+                clock_next,
+                progress_f64,
+                progress_err,
+                angular_f64,
+                params,
+            ) {
+                Some(None) => return false,
+                Some(Some((keys, new_len, new_proj))) => {
+                    h.length = new_len;
+                    h.projection = new_proj;
+                    h.angular = angular_f64;
+                    self.serial += 1;
+                    entry.order = self.serial;
+                    entry.hull = Some(keys);
+                    self.queue_listener(feature, keys, replace_top_side);
+                    return true;
+                }
+                None => {}
+            }
+        } else {
+            let entry = &self.entries[&feature];
+            let Some(h) = &entry.halfspace else {
+                return false;
+            };
+            match Self::eval_defer_f64(
+                origin.delta_f64,
+                h,
+                entry.hull.unwrap()[side],
+                clock_next,
+                progress_f64,
+                progress_err,
+                angular_f64,
+                params,
+            ) {
+                Some(None) => return false,
+                Some(Some((keys, new_len, new_proj))) => {
+                    let entry = self.entries.get_mut(&feature).unwrap();
+                    let h = entry.halfspace.as_mut().unwrap();
+                    h.length = new_len;
+                    h.projection = new_proj;
+                    h.angular = angular_f64;
+                    self.serial += 1;
+                    entry.order = self.serial;
+                    entry.hull = Some(keys);
+                    self.queue_listener(feature, keys, replace_top_side);
+                    return true;
+                }
+                None => {}
+            }
+        }
+        self.defer_slow(feature, side, speeds, psi, origin, replace_top_side)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn defer_slow(
+        &mut self,
+        feature: u32,
+        side: usize,
+        speeds: [CollisionSpeeds; 2],
+        psi: f64,
+        origin: &HalfspaceOrigin<'_>,
+        replace_top_side: Option<usize>,
     ) -> bool {
         let entry = &self.entries[&feature];
         let Some(h) = &entry.halfspace else {
             return false;
         };
-        let (progress, angular) = origin.callback(&self.clocks);
+        let (progress, angular, angular_f64) = origin.callback_ext(&self.clocks);
         let current = origin.projection(h.normal, true);
         let intrusion = entry.hull.unwrap()[side] - self.clocks[side].next;
         let estimated = ((load(f64::from(h.length)) - wide_sub(angular, load(h.angular)))
@@ -753,11 +1551,11 @@ impl<T: Clone> Lifecycle<T> {
         let h = entry.halfspace.as_mut().unwrap();
         h.length = store_single(wide_sub(estimated, load(f64::from(intrusion))));
         h.projection = store_single(current);
-        h.angular = store_double(angular);
+        h.angular = angular_f64;
         self.serial += 1;
         entry.order = self.serial;
         entry.hull = Some(keys);
-        self.queue_listener(feature, keys);
+        self.queue_listener(feature, keys, replace_top_side);
         true
     }
     fn reset_if_needed(&mut self, side: usize, now: f64) {
@@ -765,7 +1563,6 @@ impl<T: Clone> Lifecycle<T> {
         if now <= f64::from(clock.reset) {
             return;
         }
-        self.listeners = None;
         let delta = -clock.progress;
         let center_delta = -clock.center_progress;
         self.entries.for_each_mut(|entry| {
@@ -782,10 +1579,13 @@ impl<T: Clone> Lifecycle<T> {
         if let Some(keys) = &mut self.parent {
             keys[side] += delta;
         }
+        let clock = &mut self.clocks[side];
         clock.next += delta;
         clock.progress = 0.;
         clock.center_progress = 0.;
         clock.reset = (now + 10.) as i32;
+        clock.rev = clock.rev.wrapping_add(1);
+        self.invalidate_listener_side(side);
     }
 }
 
@@ -793,6 +1593,22 @@ impl<T: Clone> Lifecycle<T> {
 // surfaces are terminal. It still moves that query between the exact list
 // and the hull managers as distance and relative motion change.
 impl Lifecycle<()> {
+    #[inline]
+    pub fn is_terminal_hull_quiet(&self, clocks: [&HullClock; 2]) -> bool {
+        if !self.external {
+            return false;
+        }
+        let Some(keys) = self.entries.get(&0).and_then(|entry| entry.hull) else {
+            return false;
+        };
+        (0..2).all(|side| {
+            self.clocks[side].clock_id != 0
+                && self.clocks[side].clock_id == clocks[side].clock_id
+                && self.clocks[side].resets().len() == clocks[side].resets().len()
+                && keys[side] >= clocks[side].next
+        })
+    }
+
     pub fn promote_invalid_terminal(&mut self, closest: Closest) {
         self.entries.insert(
             0,
@@ -800,21 +1616,26 @@ impl Lifecycle<()> {
                 geometry: (),
                 hull: None,
                 order: 0,
-                halfspace: None,
+                halfspace: closest.plane.map(|normal| Halfspace {
+                    normal,
+                    projection: 0.,
+                    angular: 0.,
+                    length: closest.distance as f32,
+                }),
                 held_for_revival: false,
                 invalid_at: None,
             },
         );
-        self.remember(0, closest.distance, closest.plane);
+        self.add_exact_feature(0);
     }
     pub fn compound_is_current(&self, ctx: QueryContext<'_>, a: &Body, b: &Body) -> bool {
         let Some(keys) = self.parent else {
             return false;
         };
-        let Some(clocks) = ctx.broadphase.clocks(a.id, b.id) else {
+        let Some(clocks) = ctx.broadphase.clock_refs(a.id, b.id) else {
             return true;
         };
-        (0..2).all(|i| self.clocks[i].same_bits(&clocks[i]) && !(keys[i] < clocks[i].next))
+        (0..2).all(|i| self.clocks[i].same_bits(clocks[i]) && !(keys[i] < clocks[i].next))
     }
 
     pub fn compound_scan_range(
@@ -823,7 +1644,7 @@ impl Lifecycle<()> {
         a: &Body,
         b: &Body,
     ) -> Option<f64> {
-        self.synchronize(ctx.broadphase.clocks(a.id, b.id)?);
+        self.synchronize(ctx.broadphase.clock_refs(a.id, b.id)?);
         if let Some(keys) = self.parent {
             let mut due = false;
             for (i, body) in [a, b].into_iter().enumerate() {
@@ -870,7 +1691,7 @@ impl Lifecycle<()> {
         allow_hull_conversion: bool,
         mut query: impl FnMut() -> Option<Closest>,
     ) -> Option<Closest> {
-        if let Some(clocks) = broadphase.clocks(a.id, b.id) {
+        if let Some(clocks) = broadphase.clock_refs(a.id, b.id) {
             self.synchronize(clocks);
         }
         if let Some(keys) = self.entries.get(&0).and_then(|entry| entry.hull)
@@ -895,7 +1716,7 @@ impl Lifecycle<()> {
                     return false;
                 }
                 broadphase.note_hull_event(body.id);
-                !self.defer(0, side, [sa, sb], psi, &origin)
+                !self.defer(0, side, [sa, sb], psi, &origin, None)
             });
             if !due {
                 return None;
@@ -911,6 +1732,9 @@ impl Lifecycle<()> {
             held_for_revival: false,
             invalid_at: None,
         });
+        if self.entries.get(&0).is_some_and(|e| e.hull.is_none()) {
+            self.add_exact_feature(0);
+        }
         self.remember(0, closest.distance, closest.plane);
         // update_exact_mindist_events returns without changing list
         // membership when the gap exceeds the hull threshold and the
@@ -918,14 +1742,44 @@ impl Lifecycle<()> {
         if retain_exact && f64::from(closest.distance as f32) > threshold {
             return None;
         }
-        self.admit(0, closest.distance, threshold, a, b, &origin);
-        self.is_exact(0).then_some(closest)
+        let exact = self.admit(0, closest.distance, threshold, a, b, &origin);
+        exact.then_some(closest)
     }
 }
 
 type CollisionSpeeds = (f32, f32, f32, [f32; 3]);
 
+#[inline]
 pub(super) fn exact_threshold(psi: f64, sa: CollisionSpeeds, sb: CollisionSpeeds) -> f64 {
+    use crate::numerics::{certify_double_sum, exact_mul_ok, two_sum};
+    let (s0, e0) = two_sum(f64::from(sb.0), f64::from(sa.0));
+    let (s1, e1) = two_sum(f64::from(sa.2), f64::from(sb.2));
+    let (s, e2) = two_sum(s0, s1);
+    let speed_tail = (e0 + e1) + e2;
+    let speed_unc = (s0.abs() + s1.abs()) * 2.0_f64.powi(-62);
+    if let Some(speed) = certify_double_sum(s, speed_tail, speed_unc) {
+        let p1 = psi * speed;
+        if exact_mul_ok(psi, speed, p1) {
+            let e_p1 = psi.mul_add(speed, -p1);
+            let c21 = f64::from(2.1_f32);
+            let p2 = p1 * c21;
+            if exact_mul_ok(p1, c21, p2) {
+                let e_p2 = p1.mul_add(c21, -p2) + e_p1 * c21;
+                let (sum, e_sum) = two_sum(f64::from(0.01_f32), p2);
+                let tail = e_sum + e_p2;
+                let unc = (sum.abs() + p2.abs()) * 2.0_f64.powi(-60);
+                if let Some(out) = certify_double_sum(sum, tail, unc) {
+                    return out;
+                }
+            }
+        }
+    }
+    exact_threshold_slow(psi, sa, sb)
+}
+
+#[cold]
+#[inline(never)]
+fn exact_threshold_slow(psi: f64, sa: CollisionSpeeds, sb: CollisionSpeeds) -> f64 {
     let speed = store_double(
         wide_add(load(f64::from(sb.0)), load(f64::from(sa.0)))
             + wide_add(load(f64::from(sa.2)), load(f64::from(sb.2))),
@@ -937,7 +1791,8 @@ pub(super) fn exact_threshold(psi: f64, sa: CollisionSpeeds, sb: CollisionSpeeds
 
 impl Lifecycle<Triangle> {
     pub fn exact_triangles(&self) -> impl Iterator<Item = Triangle> + '_ {
-        self.entries.values().filter_map(|entry| {
+        self.exact_features.iter().filter_map(|f| {
+            let entry = self.entries.get(f)?;
             (entry.hull.is_none() && entry.invalid_at.is_none()).then_some(entry.geometry)
         })
     }
@@ -954,7 +1809,7 @@ impl Lifecycle<Triangle> {
         only: Option<u64>,
         rescues: &mut Vec<(u32, [f32; 3])>,
     ) -> Vec<(Triangle, Closest, u64)> {
-        if let Some(clocks) = ctx.broadphase.clocks(a.id, b.id) {
+        if let Some(clocks) = ctx.broadphase.clock_refs(a.id, b.id) {
             self.synchronize(clocks);
         }
         let reciprocal_hull = matches!(a.shape, super::Shape::Compound(_)).then_some(hull);
@@ -1021,63 +1876,259 @@ impl Lifecycle<Triangle> {
     }
     fn next_listener(&mut self, side: usize) -> Option<(f32, u64, u32, Triangle)> {
         let limit = self.clocks[side].next;
-        if self.listeners.is_none() && self.entries.len() < 8 {
+        if !(self.min_hull_key[side] < limit) {
+            return None;
+        }
+        let entries_len = self.entries.len();
+        if entries_len == 0 {
+            self.min_hull_key[side] = f32::INFINITY;
+            return None;
+        }
+        if self.listeners[side].is_none() && entries_len < 8 {
             let mut best: Option<(f32, u64, u32, Triangle)> = None;
+            let mut min_key = f32::INFINITY;
             self.entries.for_each(|f, e| {
-                if let Some(keys) = e.hull
-                    && keys[side] < limit
-                {
-                    let candidate = (keys[side], e.order, f, e.geometry);
-                    let better = best.is_none_or(|cur| {
-                        candidate
-                            .0
-                            .total_cmp(&cur.0)
-                            .then(cur.1.cmp(&candidate.1))
-                            .then(candidate.2.cmp(&cur.2))
-                            .is_lt()
-                    });
-                    if better {
-                        best = Some(candidate);
+                if let Some(keys) = e.hull {
+                    let key = keys[side];
+                    if !key.is_nan() && key < min_key {
+                        min_key = key;
+                    }
+                    if key < limit {
+                        let candidate = (key, e.order, f, e.geometry);
+                        let better = best.is_none_or(|cur| {
+                            candidate
+                                .0
+                                .total_cmp(&cur.0)
+                                .then(cur.1.cmp(&candidate.1))
+                                .then(candidate.2.cmp(&cur.2))
+                                .is_lt()
+                        });
+                        if better {
+                            best = Some(candidate);
+                        }
                     }
                 }
             });
+            self.min_hull_key[side] = min_key;
             return best;
         }
-        let queues = self.listeners.get_or_insert_with(|| {
-            Arc::new(std::array::from_fn(|side| {
-                let mut heap = BinaryHeap::with_capacity(self.entries.len());
-                self.entries.for_each(|feature, e| {
-                    if let Some(keys) = e.hull {
-                        let key = keys[side];
-                        if !key.is_nan() {
-                            heap.push(HullListener {
-                                feature,
-                                key,
-                                order: e.order,
-                            });
-                        }
+        let entries = &self.entries;
+        let heap = self.listeners[side].get_or_insert_with(|| {
+            let mut heap = BinaryHeap::with_capacity(entries_len);
+            entries.for_each(|feature, e| {
+                if let Some(keys) = e.hull {
+                    let key = keys[side];
+                    if !key.is_nan() {
+                        heap.push(HullListener::new(feature, key, e.order));
                     }
-                });
-                heap
-            }))
+                }
+            });
+            Arc::new(heap)
         });
         // Changing a child increments its serial. Old listeners can be
         // discarded when they reach the head, even after a parent rescan.
-        while let Some(&listener) = queues[side].peek() {
+        while let Some(&listener) = heap.peek() {
             if !(listener.key < limit) {
-                break;
+                self.min_hull_key[side] = listener.key;
+                return None;
             }
-            if let Some(e) = self.entries.get(&listener.feature)
+            if let Some(e) = entries.get(&listener.feature)
                 && e.order == listener.order
                 && e.hull.is_some()
             {
+                self.min_hull_key[side] = listener.key;
                 return Some((listener.key, e.order, listener.feature, e.geometry));
             }
-            Arc::make_mut(queues)[side].pop();
+            Arc::make_mut(heap).pop();
         }
+        self.min_hull_key[side] = f32::INFINITY;
         None
     }
-    #[inline]
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn rescan_parent_unit(
+        &mut self,
+        now: f64,
+        psi: f64,
+        bulk_psi: bool,
+        initial: bool,
+        a: &Body,
+        b: &Body,
+        sa: CollisionSpeeds,
+        sb: CollisionSpeeds,
+        threshold: f64,
+        surface: &CollisionMesh,
+        reciprocal_hull: Option<&CollisionMesh>,
+        halfspace_origin: &HalfspaceOrigin<'_>,
+        out: &mut Vec<(Triangle, u64)>,
+        query: &mut impl FnMut(&Triangle, QueryOrigin) -> QueryUpdate<()>,
+    ) {
+        let quiet = std::mem::take(&mut self.reviving);
+        let hold_for_revival = quiet && !bulk_psi;
+        let range = if quiet || (initial && self.parent.is_none() && !self.external) {
+            range(
+                a,
+                b,
+                psi,
+                (0., 0., 0., [1., 0., 0.]),
+                (0., 0., 0., [1., 0., 0.]),
+            )
+        } else {
+            range(a, b, psi, sa, sb)
+        };
+        let (position, matrix) = b.pose_at(now);
+        let center = inverse(matrix, sub(a.position, position));
+        let scan = range[0] + range[1];
+        let hull_admitted = reciprocal_hull.is_none_or(|hull| {
+            let (origin, matrix) = a.pose_at(now);
+            let center = inverse(matrix, sub(b.position, origin));
+            hull.compact_bounds_intersect(center, b.radius() + scan)
+        });
+        let initial_admit = initial && !hold_for_revival;
+        let mut initial_rows: Vec<(Triangle, u64, f64)> = Vec::new();
+        super::with_triangle_scratch(|triangles| {
+            if hull_admitted {
+                surface.query_terminal_sphere_into(center, a.radius() + scan, triangles);
+            }
+            if !initial {
+                if triangles.len() >= 12 && self.entries.len() >= 12 {
+                    with_feature_scratch(|present| {
+                        for t in triangles.iter() {
+                            present.insert(t.feature);
+                        }
+                        self.entries.retain(|f, _| present.contains(f));
+                    });
+                } else {
+                    self.entries
+                        .retain(|f, _| triangles.iter().any(|t| t.feature == *f));
+                }
+                self.exact_features
+                    .retain(|f| self.entries.contains_key(f));
+                out.retain(|(t, _)| self.entries.contains_key(&t.feature));
+            }
+            if triangles.len() > self.entries.len() {
+                self.entries.reserve(triangles.len() - self.entries.len());
+            }
+            if initial_admit {
+                initial_rows.reserve(triangles.len());
+            }
+            for &triangle in triangles.iter().rev() {
+                if self.entries.contains_key(&triangle.feature) {
+                    continue;
+                }
+                let origin = if quiet {
+                    QueryOrigin::Revival
+                } else {
+                    QueryOrigin::New
+                };
+                let (distance, normal) = match query(&triangle, origin) {
+                    QueryUpdate::Closest(distance, normal, ()) => (distance, normal),
+                    QueryUpdate::StayExact => {
+                        debug_assert!(false, "StayExact is only valid for Retained queries");
+                        continue;
+                    }
+                    QueryUpdate::Intrusion => {
+                        self.mark_invalid(triangle, now);
+                        continue;
+                    }
+                    QueryUpdate::Unavailable => continue,
+                };
+                let halfspace = normal.map(|normal| Halfspace {
+                    normal,
+                    projection: 0.,
+                    angular: 0.,
+                    length: distance as f32,
+                });
+                if initial_admit {
+                    self.serial += 1;
+                    let order = self.serial;
+                    self.entries.insert(
+                        triangle.feature,
+                        Entry {
+                            geometry: triangle,
+                            hull: None,
+                            order,
+                            halfspace,
+                            held_for_revival: false,
+                            invalid_at: None,
+                        },
+                    );
+                    initial_rows.push((triangle, order, distance));
+                } else if hold_for_revival {
+                    self.serial += 1;
+                    let order = self.serial;
+                    self.entries.insert(
+                        triangle.feature,
+                        Entry {
+                            geometry: triangle,
+                            hull: None,
+                            order,
+                            halfspace,
+                            held_for_revival: true,
+                            invalid_at: None,
+                        },
+                    );
+                    self.exact_features.push(triangle.feature);
+                    out.push((triangle, order));
+                } else {
+                    let hull =
+                        self.compute_hull(distance, threshold, a, b, halfspace_origin);
+                    let mut halfspace = halfspace;
+                    let hull_keys = hull.map(|(keys, angular)| {
+                        if let Some(h) = &mut halfspace {
+                            h.projection = halfspace_origin.projection_f32(h.normal, false);
+                            h.angular = angular;
+                        }
+                        keys
+                    });
+                    self.serial += 1;
+                    let order = self.serial;
+                    self.entries.insert(
+                        triangle.feature,
+                        Entry {
+                            geometry: triangle,
+                            hull: hull_keys,
+                            order,
+                            halfspace,
+                            held_for_revival: false,
+                            invalid_at: None,
+                        },
+                    );
+                    if let Some(keys) = hull_keys {
+                        self.queue_listener(triangle.feature, keys, None);
+                    } else {
+                        self.exact_features.push(triangle.feature);
+                        out.push((triangle, order));
+                    }
+                }
+            }
+        });
+        if initial_admit {
+            // `initial_rows` were inserted with strictly increasing `order`, so
+            // reverse iteration matches `(Reverse(order), feature)` exactly.
+            for &(triangle, order, distance) in initial_rows.iter().rev() {
+                if distance > threshold {
+                    if self.admit_initial_hull(
+                        triangle.feature,
+                        distance,
+                        threshold,
+                        a,
+                        b,
+                        halfspace_origin,
+                    ) {
+                        self.exact_features.push(triangle.feature);
+                    }
+                } else {
+                    self.exact_features.push(triangle.feature);
+                    out.push((triangle, order));
+                }
+            }
+        }
+        self.parent = Some(self.watcher_keys(now, range));
+    }
+
+    #[inline(never)]
     pub fn update_unit_into(
         &mut self,
         now: f64,
@@ -1102,14 +2153,14 @@ impl Lifecycle<Triangle> {
         {
             return;
         }
-        let mut active = std::mem::take(&mut self.exact_active);
-        active.clear();
-        if self
-            .listeners
-            .as_ref()
-            .is_some_and(|queues| queues.iter().any(|q| q.len() > 2 * self.entries.len() + 32))
-        {
-            self.listeners = None;
+        let max_heap = 2 * self.entries.len() + 32;
+        for side in 0..2 {
+            if self.listeners[side]
+                .as_ref()
+                .is_some_and(|q| q.len() > max_heap)
+            {
+                self.invalidate_listener_side(side);
+            }
         }
         self.earliest_hull = None;
         let sa = a.collision_speeds();
@@ -1133,20 +2184,28 @@ impl Lifecycle<Triangle> {
                         .and_then(ExactRefresh::from_entry),
                 );
             }
-        } else {
-            pending.extend(self.entries.values().filter_map(ExactRefresh::from_entry));
-            pending.sort_unstable_by_key(|row| {
-                (
-                    std::cmp::Reverse((row.invalid_at.is_some(), row.order)),
-                    row.triangle.feature,
-                )
-            });
+        } else if !self.exact_features.is_empty() {
+            pending.reserve(self.exact_features.len());
+            for &feature in &self.exact_features {
+                if let Some(row) = self.entries.get(&feature).and_then(ExactRefresh::from_entry) {
+                    pending.push(row);
+                }
+            }
+            if pending.len() > 1 {
+                pending.sort_unstable_by_key(|row| {
+                    (
+                        std::cmp::Reverse((row.invalid_at.is_some(), row.order)),
+                        row.triangle.feature,
+                    )
+                });
+            }
         }
-        active.reserve(pending.len());
+        out.reserve(pending.len());
         for ExactRefresh {
             triangle,
+            order,
             invalid_at,
-            ..
+            held_for_revival,
         } in pending.drain(..)
         {
             let feature = triangle.feature;
@@ -1159,20 +2218,36 @@ impl Lifecycle<Triangle> {
                 QueryOrigin::Retained
             };
             match query(&triangle, origin) {
-                QueryUpdate::Closest(distance, normal, ()) => {
-                    self.remember(feature, distance, normal);
-                    let entry = self.entries.get_mut(&feature).unwrap();
-                    if bulk_psi && only.is_none() {
-                        entry.held_for_revival = false;
+                QueryUpdate::StayExact => {
+                    if bulk_psi && only.is_none() && held_for_revival {
+                        self.entries.get_mut(&feature).unwrap().held_for_revival = false;
                     }
+                    out.push((triangle, order));
+                }
+                QueryUpdate::Closest(distance, normal, ()) => {
                     let outside_hull = f64::from(distance as f32) > threshold;
                     if invalid_at.is_some() || (bulk_psi && only.is_none() && outside_hull) {
-                        self.admit(feature, distance, threshold, a, b, &halfspace_origin);
-                    } else if outside_hull && !entry.held_for_revival {
-                        continue;
-                    }
-                    if self.is_exact(feature) {
-                        active.push((feature, distance));
+                        if let Some(new_order) = self.remember_and_admit(
+                            feature,
+                            distance,
+                            normal,
+                            threshold,
+                            a,
+                            b,
+                            &halfspace_origin,
+                            bulk_psi && only.is_none(),
+                        ) {
+                            out.push((triangle, new_order));
+                        }
+                    } else {
+                        let clear_held = bulk_psi && only.is_none() && held_for_revival;
+                        if clear_held {
+                            self.entries.get_mut(&feature).unwrap().held_for_revival = false;
+                        }
+                        let held = held_for_revival && !clear_held;
+                        if !outside_hull || held {
+                            out.push((triangle, order));
+                        }
                     }
                 }
                 QueryUpdate::Intrusion => {
@@ -1185,6 +2260,12 @@ impl Lifecycle<Triangle> {
         if only.is_none() {
             let sides = hull_callback_sides(a, b, bulk_psi);
             for side in sides {
+                let limit = self.clocks[side].next;
+                if self.parent.is_some_and(|key| !(key[side] < limit))
+                    && !(self.min_hull_key[side] < limit)
+                {
+                    continue;
+                }
                 let mut checked_hull = false;
                 for _ in 0..102 {
                     let candidate = self.next_listener(side);
@@ -1195,134 +2276,58 @@ impl Lifecycle<Triangle> {
                         && candidate.is_none_or(|c| self.parent.is_none_or(|key| key[side] <= c.0))
                     {
                         checked_hull |= self.parent.is_some();
-                        let quiet = std::mem::take(&mut self.reviving);
-                        let hold_for_revival = quiet && !bulk_psi;
-                        let range = if quiet || (initial && self.parent.is_none() && !self.external)
-                        {
-                            range(
-                                a,
-                                b,
-                                psi,
-                                (0., 0., 0., [1., 0., 0.]),
-                                (0., 0., 0., [1., 0., 0.]),
-                            )
-                        } else {
-                            range(a, b, psi, sa, sb)
-                        };
-                        let (position, matrix) = b.pose_at(now);
-                        let center = inverse(matrix, sub(a.position, position));
-                        let scan = range[0] + range[1];
-                        let hull_admitted = reciprocal_hull.is_none_or(|hull| {
-                            let (origin, matrix) = a.pose_at(now);
-                            let center = inverse(matrix, sub(b.position, origin));
-                            hull.compact_bounds_intersect(center, b.radius() + scan)
-                        });
-                        super::with_triangle_scratch(|triangles| {
-                            if hull_admitted {
-                                surface.query_terminal_sphere_into(
-                                    center,
-                                    a.radius() + scan,
-                                    triangles,
-                                );
-                            }
-                            if triangles.len() >= 12 && self.entries.len() >= 12 {
-                                with_feature_scratch(|present| {
-                                    for t in triangles.iter() {
-                                        present.insert(t.feature);
-                                    }
-                                    self.entries.retain(|f, _| present.contains(f));
-                                });
-                            } else {
-                                self.entries
-                                    .retain(|f, _| triangles.iter().any(|t| t.feature == *f));
-                            }
-                            active.retain(|(feature, _)| self.entries.contains_key(feature));
-                            for &triangle in triangles.iter().rev() {
-                                if self.entries.contains_key(&triangle.feature) {
-                                    continue;
-                                }
-                                let origin = if quiet {
-                                    QueryOrigin::Revival
-                                } else {
-                                    QueryOrigin::New
-                                };
-                                let (distance, normal) = match query(&triangle, origin) {
-                                    QueryUpdate::Closest(distance, normal, ()) => {
-                                        (distance, normal)
-                                    }
-                                    QueryUpdate::Intrusion => {
-                                        self.mark_invalid(triangle, now);
-                                        continue;
-                                    }
-                                    QueryUpdate::Unavailable => continue,
-                                };
-                                self.entries.insert(
-                                    triangle.feature,
-                                    Entry {
-                                        geometry: triangle,
-                                        hull: None,
-                                        order: 0,
-                                        halfspace: None,
-                                        held_for_revival: hold_for_revival,
-                                        invalid_at: None,
-                                    },
-                                );
-                                self.remember(triangle.feature, distance, normal);
-                                if initial || hold_for_revival {
-                                    self.serial += 1;
-                                    self.entries.get_mut(&triangle.feature).unwrap().order =
-                                        self.serial;
-                                } else {
-                                    self.admit(
-                                        triangle.feature,
-                                        distance,
-                                        threshold,
-                                        a,
-                                        b,
-                                        &halfspace_origin,
-                                    );
-                                }
-                                if self.is_exact(triangle.feature) {
-                                    active.push((triangle.feature, distance));
-                                }
-                            }
-                        });
-                        if initial && !hold_for_revival {
-                            active.sort_unstable_by_key(|(feature, _)| {
-                                (std::cmp::Reverse(self.entries[feature].order), *feature)
-                            });
-                            active.retain(|&(feature, distance)| {
-                                if distance > threshold {
-                                    self.admit(
-                                        feature,
-                                        distance,
-                                        threshold,
-                                        a,
-                                        b,
-                                        &halfspace_origin,
-                                    );
-                                    false
-                                } else {
-                                    true
-                                }
-                            });
-                        }
-                        self.parent = Some(self.watcher_keys(now, range));
+                        self.rescan_parent_unit(
+                            now,
+                            psi,
+                            bulk_psi,
+                            initial,
+                            a,
+                            b,
+                            sa,
+                            sb,
+                            threshold,
+                            surface,
+                            reciprocal_hull,
+                            &halfspace_origin,
+                            out,
+                            &mut query,
+                        );
                         continue;
                     }
                     let Some((_, _, feature, triangle)) = candidate else {
                         break;
                     };
                     checked_hull = true;
-                    if self.defer(feature, side, [sa, sb], psi, &halfspace_origin) {
+                    if self.defer(feature, side, [sa, sb], psi, &halfspace_origin, Some(side)) {
                         continue;
                     }
+                    self.pop_top_listener(side, feature);
                     match query(&triangle, QueryOrigin::Retained) {
+                        QueryUpdate::StayExact => {
+                            self.serial += 1;
+                            let new_order = self.serial;
+                            let entry = self.entries.get_mut(&feature).unwrap();
+                            let was_exact_or_invalid = entry.hull.is_none();
+                            entry.order = new_order;
+                            entry.hull = None;
+                            entry.invalid_at = None;
+                            if !was_exact_or_invalid {
+                                self.add_exact_feature(feature);
+                            }
+                            out.push((triangle, new_order));
+                        }
                         QueryUpdate::Closest(distance, normal, ()) => {
-                            self.remember(feature, distance, normal);
-                            self.admit(feature, distance, threshold, a, b, &halfspace_origin);
-                            if self.is_exact(feature) {
-                                active.push((feature, distance));
+                            if let Some(new_order) = self.remember_and_admit(
+                                feature,
+                                distance,
+                                normal,
+                                threshold,
+                                a,
+                                b,
+                                &halfspace_origin,
+                                false,
+                            ) {
+                                out.push((triangle, new_order));
                             }
                         }
                         QueryUpdate::Intrusion => {
@@ -1330,6 +2335,7 @@ impl Lifecycle<Triangle> {
                         }
                         QueryUpdate::Unavailable => {
                             self.entries.remove(&feature);
+                            self.remove_exact_feature(feature);
                         }
                     }
                 }
@@ -1338,13 +2344,12 @@ impl Lifecycle<Triangle> {
                         broadphase.note_hull_event([a, b][side].id);
                     } else if !self.external {
                         self.reset_if_needed(side, now);
-                        halfspace_origin.insertion.take();
-                        halfspace_origin.callback.take();
+                        halfspace_origin.clear_clock_caches();
                     }
                 }
             }
         }
-        if self.external && only.is_none() && active.is_empty() {
+        if self.external && only.is_none() && out.is_empty() && self.exact_features.is_empty() {
             self.earliest_hull = self.parent.and_then(|parent| {
                 self.entries.values().try_fold(parent, |keys, entry| {
                     entry
@@ -1353,14 +2358,9 @@ impl Lifecycle<Triangle> {
                 })
             });
         }
-        if active.len() > 1 {
-            active.sort_unstable_by_key(|(feature, _)| *feature);
+        if out.len() > 1 {
+            out.sort_unstable_by_key(|(triangle, _)| triangle.feature);
         }
-        out.extend(active.drain(..).map(|(f, _)| {
-            let e = &self.entries[&f];
-            (e.geometry, e.order)
-        }));
-        self.exact_active = active;
     }
 
     pub fn update_with<T>(
@@ -1385,12 +2385,14 @@ impl Lifecycle<Triangle> {
         {
             return Vec::new();
         }
-        if self
-            .listeners
-            .as_ref()
-            .is_some_and(|queues| queues.iter().any(|q| q.len() > 2 * self.entries.len() + 32))
-        {
-            self.listeners = None;
+        let max_heap = 2 * self.entries.len() + 32;
+        for side in 0..2 {
+            if self.listeners[side]
+                .as_ref()
+                .is_some_and(|q| q.len() > max_heap)
+            {
+                self.invalidate_listener_side(side);
+            }
         }
         self.earliest_hull = None;
         let sa = a.collision_speeds();
@@ -1415,15 +2417,22 @@ impl Lifecycle<Triangle> {
                         .and_then(ExactRefresh::from_entry),
                 );
             }
-        } else {
-            pending.extend(self.entries.values().filter_map(ExactRefresh::from_entry));
+        } else if !self.exact_features.is_empty() {
+            pending.reserve(self.exact_features.len());
+            for &feature in &self.exact_features {
+                if let Some(row) = self.entries.get(&feature).and_then(ExactRefresh::from_entry) {
+                    pending.push(row);
+                }
+            }
             // The native exact and invalid lists prepend new members.
-            pending.sort_unstable_by_key(|row| {
-                (
-                    std::cmp::Reverse((row.invalid_at.is_some(), row.order)),
-                    row.triangle.feature,
-                )
-            });
+            if pending.len() > 1 {
+                pending.sort_unstable_by_key(|row| {
+                    (
+                        std::cmp::Reverse((row.invalid_at.is_some(), row.order)),
+                        row.triangle.feature,
+                    )
+                });
+            }
         }
         let mut active = Vec::with_capacity(pending.len());
         for ExactRefresh {
@@ -1446,27 +2455,34 @@ impl Lifecycle<Triangle> {
             };
             match query(&triangle, origin) {
                 QueryUpdate::Closest(distance, normal, value) => {
-                    self.remember(feature, distance, normal);
                     let entry = self.entries.get_mut(&feature).unwrap();
+                    entry.halfspace = normal.map(|normal| Halfspace {
+                        normal,
+                        projection: 0.,
+                        angular: 0.,
+                        length: distance as f32,
+                    });
                     if bulk_psi && only.is_none() {
                         entry.held_for_revival = false;
                     }
+                    let held = entry.held_for_revival;
                     let outside_hull = f64::from(distance as f32) > threshold;
                     if invalid_at.is_some() || (bulk_psi && only.is_none() && outside_hull) {
-                        self.admit(feature, distance, threshold, a, b, &halfspace_origin);
-                    } else if outside_hull && !entry.held_for_revival {
+                        if self.admit(feature, distance, threshold, a, b, &halfspace_origin) {
+                            active.push((feature, distance, value));
+                        }
+                    } else if outside_hull && !held {
                         // Sector and post-impact updates drop the scheduled
                         // event but keep the exact synapse (0x1001794d).
                         continue;
-                    }
-                    if self.is_exact(feature) {
+                    } else {
                         active.push((feature, distance, value));
                     }
                 }
                 QueryUpdate::Intrusion => {
                     self.mark_invalid(triangle, now);
                 }
-                QueryUpdate::Unavailable => {}
+                QueryUpdate::StayExact | QueryUpdate::Unavailable => {}
             }
         }
         self.exact_refresh = pending;
@@ -1535,7 +2551,12 @@ impl Lifecycle<Triangle> {
                                 self.entries
                                     .retain(|f, _| triangles.iter().any(|t| t.feature == *f));
                             }
+                            self.exact_features
+                                .retain(|f| self.entries.contains_key(f));
                             active.retain(|(feature, _, _)| self.entries.contains_key(feature));
+                            if triangles.len() > self.entries.len() {
+                                self.entries.reserve(triangles.len() - self.entries.len());
+                            }
                             // The compact tree visits its leaves in rank order.
                             for &triangle in triangles.iter().rev() {
                                 if self.entries.contains_key(&triangle.feature) {
@@ -1554,36 +2575,64 @@ impl Lifecycle<Triangle> {
                                         self.mark_invalid(triangle, now);
                                         continue;
                                     }
-                                    QueryUpdate::Unavailable => continue,
+                                    QueryUpdate::StayExact | QueryUpdate::Unavailable => continue,
                                 };
-                                self.entries.insert(
-                                    triangle.feature,
-                                    Entry {
-                                        geometry: triangle,
-                                        hull: None,
-                                        order: 0,
-                                        halfspace: None,
-                                        held_for_revival: hold_for_revival,
-                                        invalid_at: None,
-                                    },
-                                );
-                                self.remember(triangle.feature, distance, normal);
+                                let halfspace = normal.map(|normal| Halfspace {
+                                    normal,
+                                    projection: 0.,
+                                    angular: 0.,
+                                    length: distance as f32,
+                                });
                                 if initial || hold_for_revival {
                                     self.serial += 1;
-                                    self.entries.get_mut(&triangle.feature).unwrap().order =
-                                        self.serial;
-                                } else {
-                                    self.admit(
+                                    self.entries.insert(
                                         triangle.feature,
+                                        Entry {
+                                            geometry: triangle,
+                                            hull: None,
+                                            order: self.serial,
+                                            halfspace,
+                                            held_for_revival: hold_for_revival,
+                                            invalid_at: None,
+                                        },
+                                    );
+                                    self.exact_features.push(triangle.feature);
+                                    active.push((triangle.feature, distance, value));
+                                } else {
+                                    let hull = self.compute_hull(
                                         distance,
                                         threshold,
                                         a,
                                         b,
                                         &halfspace_origin,
                                     );
-                                }
-                                if self.is_exact(triangle.feature) {
-                                    active.push((triangle.feature, distance, value));
+                                    let mut halfspace = halfspace;
+                                    let hull_keys = hull.map(|(keys, angular)| {
+                                        if let Some(h) = &mut halfspace {
+                                            h.projection =
+                                                halfspace_origin.projection_f32(h.normal, false);
+                                            h.angular = angular;
+                                        }
+                                        keys
+                                    });
+                                    self.serial += 1;
+                                    self.entries.insert(
+                                        triangle.feature,
+                                        Entry {
+                                            geometry: triangle,
+                                            hull: hull_keys,
+                                            order: self.serial,
+                                            halfspace,
+                                            held_for_revival: false,
+                                            invalid_at: None,
+                                        },
+                                    );
+                                    if let Some(keys) = hull_keys {
+                                        self.queue_listener(triangle.feature, keys, None);
+                                    } else {
+                                        self.exact_features.push(triangle.feature);
+                                        active.push((triangle.feature, distance, value));
+                                    }
                                 }
                             }
                         });
@@ -1620,22 +2669,23 @@ impl Lifecycle<Triangle> {
                         break;
                     };
                     checked_hull = true;
-                    if self.defer(feature, side, [sa, sb], psi, &halfspace_origin) {
+                    if self.defer(feature, side, [sa, sb], psi, &halfspace_origin, Some(side)) {
                         continue;
                     }
+                    self.pop_top_listener(side, feature);
                     match query(&triangle, QueryOrigin::Retained) {
                         QueryUpdate::Closest(distance, normal, value) => {
                             self.remember(feature, distance, normal);
-                            self.admit(feature, distance, threshold, a, b, &halfspace_origin);
-                            if self.is_exact(feature) {
+                            if self.admit(feature, distance, threshold, a, b, &halfspace_origin) {
                                 active.push((feature, distance, value));
                             }
                         }
                         QueryUpdate::Intrusion => {
                             self.mark_invalid(triangle, now);
                         }
-                        QueryUpdate::Unavailable => {
+                        QueryUpdate::StayExact | QueryUpdate::Unavailable => {
                             self.entries.remove(&feature);
+                            self.remove_exact_feature(feature);
                         }
                     }
                 }
@@ -1644,13 +2694,12 @@ impl Lifecycle<Triangle> {
                         broadphase.note_hull_event([a, b][side].id);
                     } else if !self.external {
                         self.reset_if_needed(side, now);
-                        halfspace_origin.insertion.take();
-                        halfspace_origin.callback.take();
+                        halfspace_origin.clear_clock_caches();
                     }
                 }
             }
         }
-        if self.external && only.is_none() && active.is_empty() {
+        if self.external && only.is_none() && active.is_empty() && self.exact_features.is_empty() {
             self.earliest_hull = self.parent.and_then(|parent| {
                 self.entries.values().try_fold(parent, |keys, entry| {
                     entry
@@ -1690,6 +2739,7 @@ impl Lifecycle<Triangle> {
                 invalid_at: Some(time),
             },
         );
+        self.add_exact_feature(triangle.feature);
     }
 }
 pub(super) fn range(
@@ -2084,13 +3134,180 @@ mod tests {
             Arc::make_mut(clock_b.resets.get_or_insert_with(Arc::default)).push((-0.5, -0.5));
         }
         let mut lifecycle = Lifecycle::<()>::default();
-        lifecycle.synchronize([clock_a.clone(), clock_b.clone()]);
+        lifecycle.synchronize([&clock_a, &clock_b]);
         lifecycle.parent = Some([10.0, 10.0]);
         // Swapping sides (5 resets -> 2 resets on side 0) must reset cached
         // hull keys rather than panicking with an out-of-bounds slice.
-        lifecycle.synchronize([clock_b, clock_a]);
+        lifecycle.synchronize([&clock_b, &clock_a]);
         assert!(lifecycle.parent.is_none());
         assert_eq!(lifecycle.clocks[0].resets().len(), 2);
         assert_eq!(lifecycle.clocks[1].resets().len(), 5);
+    }
+
+    #[test]
+    fn certified_f64_fast_paths_match_extended_bit_for_bit() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed as f64) / (u64::MAX as f64)
+        };
+        // 1. HullClock::advance vs advance_slow
+        for _ in 0..2000 {
+            let prev = next() * 500.0;
+            let now = prev + next() * 0.05;
+            let horizon = next() * 0.02;
+            let speed = next() * 30.0;
+            let center_speed = (next() * speed) as f32;
+            let base = HullClock {
+                time: Some(prev),
+                gradient: (next() * 20.0) as f32,
+                center_gradient: (next() * 20.0) as f32,
+                progress: (next() * 100.0) as f32,
+                center_progress: (next() * 100.0) as f32,
+                next: (next() * 100.0) as f32,
+                ..Default::default()
+            };
+            let mut fast = base.clone();
+            let mut slow = base;
+            fast.advance(now, horizon, speed, center_speed);
+            slow.advance_slow(now, horizon as f32, speed, center_speed);
+            assert_eq!(fast.gradient.to_bits(), slow.gradient.to_bits());
+            assert_eq!(fast.progress.to_bits(), slow.progress.to_bits());
+            assert_eq!(
+                fast.center_progress.to_bits(),
+                slow.center_progress.to_bits()
+            );
+            assert_eq!(fast.next.to_bits(), slow.next.to_bits());
+            // watcher_key vs watcher_key_slow
+            let dist = next() * 5.0;
+            assert_eq!(
+                fast.watcher_key(now + 0.005, dist).to_bits(),
+                fast.watcher_key_slow(now + 0.005, dist).to_bits()
+            );
+        }
+        // 2. HalfspaceOrigin::projection_f32 vs store_single(projection)
+        for _ in 0..2000 {
+            let a = [next() * 200. - 100., next() * 200. - 100., next() * 200. - 100.];
+            let b = [next() * 200. - 100., next() * 200. - 100., next() * 200. - 100.];
+            let normal = unit([next() * 2. - 1., next() * 2. - 1., next() * 2. - 1.]);
+            let origin = HalfspaceOrigin::new([&a, &b], 1.0, 0);
+            for hull_cb in [false, true] {
+                assert_eq!(
+                    origin.projection_f32(normal, hull_cb).to_bits(),
+                    store_single(origin.projection(normal, hull_cb)).to_bits()
+                );
+            }
+            // 3. exact_threshold vs exact_threshold_slow
+            let psi = 1. / 66.;
+            let sa = ((next() * 25.) as f32, 0., (next() * 25.) as f32, [0.; 3]);
+            let sb = ((next() * 25.) as f32, 0., (next() * 25.) as f32, [0.; 3]);
+            assert_eq!(
+                exact_threshold(psi, sa, sb).to_bits(),
+                exact_threshold_slow(psi, sa, sb).to_bits()
+            );
+            assert_eq!(
+                exact_threshold(psi, sa, (0., 0., 0., [0.; 3])).to_bits(),
+                exact_threshold_slow(psi, sa, (0., 0., 0., [0.; 3])).to_bits()
+            );
+        }
+        // 4. HalfspaceOrigin::insertion_f64 / callback_f64 vs Extended
+        let mut ins_hits = 0usize;
+        let mut cb_hits = 0usize;
+        let mut bulk_fixed_total = 0usize;
+        let mut bulk_fixed_hits = 0usize;
+        for i in 0..2000 {
+            let t0 = next() * 500.0;
+            let now = if i % 2 == 0 { t0 } else { t0 + next() * 0.02 };
+            let c0 = HullClock {
+                time: Some(t0),
+                gradient: (next() * 25.0) as f32,
+                center_gradient: (next() * 20.0) as f32,
+                progress: (next() * 100.0) as f32,
+                center_progress: if i % 7 == 0 {
+                    0.0
+                } else {
+                    (next() * 100.0) as f32
+                },
+                ..Default::default()
+            };
+            let c1 = if i % 3 == 0 {
+                HullClock {
+                    time: Some(now),
+                    ..Default::default()
+                }
+            } else {
+                HullClock {
+                    time: Some(if i % 5 == 0 { now } else { t0 - next() * 0.01 }),
+                    gradient: (next() * 15.0) as f32,
+                    center_gradient: (next() * 12.0) as f32,
+                    progress: (next() * 50.0) as f32,
+                    center_progress: (next() * 50.0) as f32,
+                    ..Default::default()
+                }
+            };
+            let clocks = [c0, c1];
+            let a = [1.0, 2.0, 3.0];
+            let b = [4.0, 5.0, 6.0];
+            let is_bulk_fixed = i % 2 == 0 && i % 3 == 0;
+            for first_synapse in [0, 1] {
+                let origin = HalfspaceOrigin::new([&a, &b], now, first_synapse);
+                if is_bulk_fixed {
+                    bulk_fixed_total += 1;
+                }
+                if let Some((pf, pe, ang_fast)) = origin.insertion_f64(&clocks) {
+                    ins_hits += 1;
+                    if is_bulk_fixed {
+                        bulk_fixed_hits += 1;
+                    }
+                    let (p_ext, ang_ext) = origin.insertion_ext(&clocks);
+                    assert_eq!(ang_fast.to_bits(), ang_ext.to_bits());
+                    for side in 0..2 {
+                        let p_exact = store_double(p_ext[side]);
+                        assert!(
+                            (pf[side] - p_exact).abs() <= pe[side] + p_exact.abs() * 1e-13 + 1e-300
+                        );
+                    }
+                }
+                if let Some((pf, pe, ang_fast)) = origin.callback_f64(&clocks) {
+                    cb_hits += 1;
+                    let (p_ext, _, ang_ext) = origin.callback_ext(&clocks);
+                    assert_eq!(ang_fast.to_bits(), ang_ext.to_bits());
+                    for side in 0..2 {
+                        let p_exact = store_double(p_ext[side]);
+                        assert!(
+                            (pf[side] - p_exact).abs() <= pe[side] + p_exact.abs() * 1e-13 + 1e-300
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(bulk_fixed_hits, bulk_fixed_total);
+        assert!(ins_hits > 3300, "ins_hits={ins_hits}");
+        assert!(cb_hits > 3800, "cb_hits={cb_hits}");
+        // 5. f32_total_order_key matches f32::total_cmp for all non-NaN floats
+        let samples = [
+            f32::NEG_INFINITY,
+            -1e20,
+            -1.0,
+            -f32::MIN_POSITIVE,
+            -f32::from_bits(1),
+            -0.0,
+            0.0,
+            f32::from_bits(1),
+            f32::MIN_POSITIVE,
+            1.0,
+            1e20,
+            f32::INFINITY,
+        ];
+        for &x in &samples {
+            for &y in &samples {
+                assert_eq!(
+                    f32_total_order_key(x).cmp(&f32_total_order_key(y)),
+                    x.total_cmp(&y)
+                );
+            }
+        }
     }
 }

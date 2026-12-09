@@ -30,9 +30,19 @@ impl FlatMatrix {
         self.has_sparsity = false;
     }
 
+    #[inline(never)]
     pub(super) fn normalize_and_index(&mut self, scale: SplitExtended) {
         let n = self.stride;
         let total = n * n;
+        if n < 24 {
+            for v in &mut self.data[..total] {
+                if *v != 0. {
+                    *v = scale.mul_to_double(*v);
+                }
+            }
+            self.has_sparsity = false;
+            return;
+        }
         let mut nnz = 0usize;
         for v in &mut self.data[..total] {
             if *v != 0. {
@@ -43,7 +53,7 @@ impl FlatMatrix {
         }
         // Only build CSR indices for larger, genuinely sparse matrices (< 50% nonzero).
         // Dense small contact islands (~97% nonzero) run faster with contiguous slices.
-        if n >= 24 && nnz * 2 < total {
+        if nnz * 2 < total {
             self.row_nz_offsets.clear();
             self.row_nz_cols.clear();
             self.row_nz_offsets.reserve(n + 1);
@@ -186,6 +196,7 @@ pub(super) struct WarmPressureScratch {
 /// Fast pure-f64 LU with partial pivoting + rigorous O(m^2) componentwise
 /// forward error bound. Returns `true` ONLY when `warm_pressures` is
 /// mathematically guaranteed to return `None` under exact PC64 elimination.
+#[inline(never)]
 fn try_fast_reject_warm(
     a: &FlatMatrix,
     b: &[f64],
@@ -263,10 +274,7 @@ fn try_fast_reject_warm(
             row[p] = mult;
             for (&src, dst) in pivot_row.iter().zip(&mut row[p + 1..m]) {
                 let v = *dst - mult * src;
-                let va = v.abs();
-                if va > max_u {
-                    max_u = va;
-                }
+                max_u = max_u.max(v.abs());
                 *dst = v;
             }
             *x_i -= mult * xp;
@@ -607,19 +615,8 @@ fn eliminate_in_place_flat(
                 continue;
             }
             let factor = multiply_to_double(row[p], inv);
-            let wide_factor = load(factor);
-            let factor_finite = factor.is_finite();
-            for (&source, target) in pivot.iter().zip(&mut row[p + 1..n]) {
-                if source == 0. && factor_finite && is_clean_f64(*target) {
-                    continue;
-                }
-                *target = if source != 0. && factor != 0. {
-                    scaled_entry_nonzero::<false>(*target, source, factor, wide_factor)
-                } else {
-                    scaled_entry::<false>(*target, source, factor, wide_factor)
-                };
-            }
-            *desired = scaled_entry::<false>(*desired, desired_pivot, factor, wide_factor);
+            scaled_row_update::<false>(&mut row[p + 1..n], pivot, factor);
+            *desired = scaled_entry::<false>(*desired, desired_pivot, factor);
         }
     }
     for i in (0..n).rev() {
@@ -686,19 +683,8 @@ fn eliminate_in_place<Row: AsRef<[f64]> + AsMut<[f64]>>(
                 continue;
             }
             let factor = multiply_to_double(row[p], inv);
-            let wide_factor = load(factor);
-            let factor_finite = factor.is_finite();
-            for (&source, target) in pivot.iter().zip(&mut row[p + 1..n]) {
-                if source == 0.
-                    && factor_finite
-                    && target.is_finite()
-                    && target.to_bits() != (-0.0_f64).to_bits()
-                {
-                    continue;
-                }
-                *target = scaled_entry::<false>(*target, source, factor, wide_factor);
-            }
-            *desired = scaled_entry::<false>(*desired, desired_pivot, factor, wide_factor);
+            scaled_row_update::<false>(&mut row[p + 1..n], pivot, factor);
+            *desired = scaled_entry::<false>(*desired, desired_pivot, factor);
         }
     }
     for i in (0..n).rev() {
@@ -745,13 +731,204 @@ fn accumulate_product(sum: Extended, a: f64, b: f64) -> Extended {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
-fn scaled_entry<const SUBTRACT: bool>(
-    target: f64,
-    source: f64,
+unsafe fn scaled_pair_neon<const HANDLE_ZERO: bool>(
+    t: std::arch::aarch64::float64x2_t,
+    s: std::arch::aarch64::float64x2_t,
+    f: std::arch::aarch64::float64x2_t,
+) -> (
+    std::arch::aarch64::float64x2_t,
+    std::arch::aarch64::uint64x2_t,
+) {
+    use std::arch::aarch64::*;
+    // SAFETY: Caller guarantees aarch64 NEON availability.
+    unsafe {
+        let prod = vmulq_f64(s, f);
+        let sum = vaddq_f64(t, prod);
+        let p_err = vfmaq_f64(vnegq_f64(prod), s, f);
+        let gt = vcagtq_f64(prod, t);
+        let big = vbslq_f64(gt, prod, t);
+        let sml = vbslq_f64(gt, t, prod);
+        let s_err = vaddq_f64(vsubq_f64(big, sum), sml);
+        let tail = vaddq_f64(p_err, s_err);
+        let rounded = vaddq_f64(sum, tail);
+        let residual = vabsq_f64(vaddq_f64(vsubq_f64(sum, rounded), tail));
+        let uncertainty = vmulq_f64(
+            vaddq_f64(vabsq_f64(prod), vabsq_f64(sum)),
+            vdupq_n_f64(2.0_f64.powi(-62)),
+        );
+
+        let exp_mask = vdupq_n_u64(0x7ff0_0000_0000_0000);
+        let one_exp = vdupq_n_u64(1u64 << 52);
+        let max_norm_exp = vdupq_n_u64(0x7fe0_0000_0000_0000);
+        let abs_prod = vreinterpretq_u64_f64(vabsq_f64(prod));
+        let abs_sum = vreinterpretq_u64_f64(vabsq_f64(sum));
+        let abs_rnd = vreinterpretq_u64_f64(vabsq_f64(rounded));
+        let prod_exp = vandq_u64(abs_prod, exp_mask);
+        let sum_exp = vandq_u64(abs_sum, exp_mask);
+        let binade = vandq_u64(abs_rnd, exp_mask);
+
+        let prod_norm = vcltq_u64(vsubq_u64(prod_exp, one_exp), max_norm_exp);
+        let sum_norm = vcltq_u64(vsubq_u64(sum_exp, one_exp), max_norm_exp);
+
+        let is_pow2 = vceqq_u64(abs_rnd, binade);
+        let shift = vbslq_u64(is_pow2, vdupq_n_u64(54u64 << 52), vdupq_n_u64(53u64 << 52));
+        let half_ulp_bits = vsubq_u64(binade, shift);
+        // Checks both `binade > shift` (half_ulp_bits >= 1<<52) and `binade < 0x7ff<<52`.
+        let binade_norm = vcltq_u64(
+            vsubq_u64(half_ulp_bits, one_exp),
+            vdupq_n_u64(0x7c80_0000_0000_0000),
+        );
+        let half_ulp = vreinterpretq_f64_u64(half_ulp_bits);
+        let certified = vcltq_f64(vaddq_f64(residual, uncertainty), half_ulp);
+        let normal_ok = vandq_u64(
+            vandq_u64(prod_norm, sum_norm),
+            vandq_u64(binade_norm, certified),
+        );
+
+        if HANDLE_ZERO {
+            // Also certify `source == 0 && target is clean` (finite and not -0.0) in SIMD.
+            let src_zero = vceqq_f64(s, vdupq_n_f64(0.0));
+            let t_bits = vreinterpretq_u64_f64(t);
+            let t_abs_bits = vreinterpretq_u64_f64(vabsq_f64(t));
+            let t_finite = vcltq_u64(t_abs_bits, exp_mask);
+            let t_is_neg_zero = vceqq_u64(t_bits, vdupq_n_u64(NEG_ZERO_BITS));
+            let skip_ok = vandq_u64(src_zero, vbicq_u64(t_finite, t_is_neg_zero));
+            let out = vbslq_f64(skip_ok, t, rounded);
+            let ok = vorrq_u64(normal_ok, skip_ok);
+            (out, ok)
+        } else {
+            (rounded, normal_ok)
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn scaled_row_fallback_slice<const SUBTRACT: bool>(
+    target: &mut [f64],
+    source: &[f64],
     factor: f64,
-    wide_factor: Extended,
-) -> f64 {
+) -> (bool, bool) {
+    let factor_finite = factor.is_finite();
+    let mut all_clean = true;
+    let mut all_finite = true;
+    for (&s, t) in source.iter().zip(target.iter_mut()) {
+        let next = if s == 0. && factor_finite && is_clean_f64(*t) {
+            *t
+        } else if s != 0. && factor != 0. && factor_finite {
+            scaled_entry_nonzero::<SUBTRACT>(*t, s, factor)
+        } else {
+            scaled_entry::<SUBTRACT>(*t, s, factor)
+        };
+        *t = next;
+        all_clean &= is_clean_f64(next);
+        all_finite &= next.is_finite();
+    }
+    (all_clean, all_finite)
+}
+
+/// Update `target[i] = store_double(load(target[i]) ± load(source[i]) * load(factor))`
+/// for all `i`, returning `(all_clean, all_finite)` of the resulting `target` slice.
+#[inline(always)]
+pub(super) fn scaled_row_update_ex<const SUBTRACT: bool, const HANDLE_ZERO: bool>(
+    target: &mut [f64],
+    source: &[f64],
+    factor: f64,
+) -> (bool, bool) {
+    debug_assert_eq!(target.len(), source.len());
+    let len = target.len();
+    let factor_finite = factor.is_finite();
+    if factor != 0. && factor_finite {
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::*;
+            let signed_factor = if SUBTRACT { -factor } else { factor };
+            let mut all_clean = true;
+            let mut all_finite = true;
+            let mut i = 0;
+            // SAFETY: NEON is unconditionally available on aarch64 and bounds
+            // `i + 4 <= len` / `i + 2 <= len` are checked explicitly.
+            unsafe {
+                let vf = vdupq_n_f64(signed_factor);
+                let t_ptr = target.as_mut_ptr();
+                let s_ptr = source.as_ptr();
+                while i + 4 <= len {
+                    let t0 = vld1q_f64(t_ptr.add(i));
+                    let s0 = vld1q_f64(s_ptr.add(i));
+                    let t1 = vld1q_f64(t_ptr.add(i + 2));
+                    let s1 = vld1q_f64(s_ptr.add(i + 2));
+                    let (r0, ok0) = scaled_pair_neon::<HANDLE_ZERO>(t0, s0, vf);
+                    let (r1, ok1) = scaled_pair_neon::<HANDLE_ZERO>(t1, s1, vf);
+                    let both = vandq_u64(ok0, ok1);
+                    if vminvq_u32(vreinterpretq_u32_u64(both)) == u32::MAX {
+                        vst1q_f64(t_ptr.add(i), r0);
+                        vst1q_f64(t_ptr.add(i + 2), r1);
+                    } else {
+                        let (c, f) = scaled_row_fallback_slice::<SUBTRACT>(
+                            &mut target[i..i + 4],
+                            &source[i..i + 4],
+                            factor,
+                        );
+                        all_clean &= c;
+                        all_finite &= f;
+                    }
+                    i += 4;
+                }
+                if i + 2 <= len {
+                    let t0 = vld1q_f64(t_ptr.add(i));
+                    let s0 = vld1q_f64(s_ptr.add(i));
+                    let (r0, ok0) = scaled_pair_neon::<HANDLE_ZERO>(t0, s0, vf);
+                    if vminvq_u32(vreinterpretq_u32_u64(ok0)) == u32::MAX {
+                        vst1q_f64(t_ptr.add(i), r0);
+                    } else {
+                        let (c, f) = scaled_row_fallback_slice::<SUBTRACT>(
+                            &mut target[i..i + 2],
+                            &source[i..i + 2],
+                            factor,
+                        );
+                        all_clean &= c;
+                        all_finite &= f;
+                    }
+                    i += 2;
+                }
+            }
+            if i < len {
+                let s = source[i];
+                let t = target[i];
+                let next = if s == 0. && is_clean_f64(t) {
+                    t
+                } else if s != 0. {
+                    scaled_entry_nonzero::<SUBTRACT>(t, s, factor)
+                } else {
+                    scaled_entry::<SUBTRACT>(t, s, factor)
+                };
+                target[i] = next;
+                all_clean &= is_clean_f64(next);
+                all_finite &= next.is_finite();
+            }
+            return (all_clean, all_finite);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            return scaled_row_fallback_slice::<SUBTRACT>(target, source, factor);
+        }
+    }
+    scaled_row_fallback_slice::<SUBTRACT>(target, source, factor)
+}
+
+#[inline(always)]
+pub(super) fn scaled_row_update<const SUBTRACT: bool>(
+    target: &mut [f64],
+    source: &[f64],
+    factor: f64,
+) -> (bool, bool) {
+    scaled_row_update_ex::<SUBTRACT, true>(target, source, factor)
+}
+
+#[inline(always)]
+fn scaled_entry<const SUBTRACT: bool>(target: f64, source: f64, factor: f64) -> f64 {
     // The Gaussian and LU update loops both do FMUL, FADD and FSTP m64
     // (0x10033e1f and 0x10035a19). LU negates the product before adding it.
     if ((factor == 0. && source.is_finite()) || (source == 0. && factor.is_finite()))
@@ -763,16 +940,11 @@ fn scaled_entry<const SUBTRACT: bool>(
             target + source * factor
         };
     }
-    scaled_entry_nonzero::<SUBTRACT>(target, source, factor, wide_factor)
+    scaled_entry_nonzero::<SUBTRACT>(target, source, factor)
 }
 
 #[inline(always)]
-fn scaled_entry_nonzero<const SUBTRACT: bool>(
-    target: f64,
-    source: f64,
-    factor: f64,
-    wide_factor: Extended,
-) -> f64 {
+fn scaled_entry_nonzero<const SUBTRACT: bool>(target: f64, source: f64, factor: f64) -> f64 {
     // Branchless TwoSum and the FMA residual recover the low part of the
     // binary64 multiply-add. Certify its final store away from a midpoint;
     // FMUL and FADD each contribute at most half a PC64 ulp.
@@ -798,33 +970,20 @@ fn scaled_entry_nonzero<const SUBTRACT: bool>(
         } else {
             53u64 << 52
         };
-        let half_ulp = if binade > shift {
-            f64::from_bits(binade - shift)
-        } else {
-            f64::from_bits(binade)
-                * if abs_bits == binade {
-                    2.0_f64.powi(-54)
-                } else {
-                    2.0_f64.powi(-53)
-                }
-        };
-        if residual + uncertainty < half_ulp {
-            return rounded;
+        if binade > shift {
+            let half_ulp = f64::from_bits(binade - shift);
+            if residual + uncertainty < half_ulp {
+                return rounded;
+            }
         }
     }
-    scaled_entry_fallback::<SUBTRACT>(target, source, factor, wide_factor)
+    scaled_entry_fallback::<SUBTRACT>(target, source, factor)
 }
 
 #[cold]
-fn scaled_entry_fallback<const SUBTRACT: bool>(
-    target: f64,
-    source: f64,
-    factor: f64,
-    wide_factor: Extended,
-) -> f64 {
+fn scaled_entry_fallback<const SUBTRACT: bool>(target: f64, source: f64, factor: f64) -> f64 {
     #[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
     {
-        let _ = wide_factor;
         return if SUBTRACT {
             crate::numerics::sub_mul_to_double(target, source, factor)
         } else {
@@ -833,8 +992,7 @@ fn scaled_entry_fallback<const SUBTRACT: bool>(
     }
     #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
     {
-        let _ = factor;
-        let product = mul(load(source), wide_factor);
+        let product = mul(load(source), load(factor));
         if target == 0. && product.is_finite() && !product.is_zero() {
             // A nonzero PC64 product is unchanged by adding either sign of
             // zero. Its final rounding still has to happen at the f64 store.
@@ -867,11 +1025,11 @@ mod tests {
             for x in [a, (b * c).next_up(), b * c, -(b * c).next_down()] {
                 let product = mul(load(b), load(c));
                 assert_eq!(
-                    scaled_entry::<true>(x, b, c, load(c)).to_bits(),
+                    scaled_entry::<true>(x, b, c).to_bits(),
                     store_double(load(x) - product).to_bits()
                 );
                 assert_eq!(
-                    scaled_entry::<false>(x, b, c, load(c)).to_bits(),
+                    scaled_entry::<false>(x, b, c).to_bits(),
                     store_double(load(x) + product).to_bits()
                 );
             }
@@ -908,7 +1066,7 @@ mod tests {
         let target = [0., -0., -0., 0., -2.];
         let expected = [factor, -0., 0., -0., -2.];
         for ((source, target), expected) in source.into_iter().zip(target).zip(expected) {
-            let actual = scaled_entry::<false>(target, source, factor, load(factor));
+            let actual = scaled_entry::<false>(target, source, factor);
             assert_eq!(actual.to_bits(), f64::to_bits(expected));
         }
     }
@@ -1105,5 +1263,72 @@ mod tests {
         assert_eq!(solve(&[0, 1], &[2., 3.]), Some(vec![2., 3.]));
         assert_eq!(solve(&[], &[0.]), Some(vec![0.]));
         assert_eq!(solve(&[1], &[0., 8.]), Some(vec![0., 8.]));
+    }
+
+    #[test]
+    fn simd_scaled_row_update_matches_pc64_across_lengths_zeros_and_cancellation() {
+        let mut seed = 0x51a7_9b23_c0de_f00d_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let exponent = 1023 + ((seed >> 55) as i32 % 40) - 20;
+            f64::from_bits((seed & 0x800f_ffff_ffff_ffff) | ((exponent as u64) << 52))
+        };
+        let specials = [0.0, -0.0, 1.0, -1.0, 2.0_f64.powi(-60), f64::MIN_POSITIVE];
+        for len in [0, 1, 2, 3, 4, 5, 7, 8, 13, 19] {
+            for trial in 0..50 {
+                let factor = if trial == 0 {
+                    0.0
+                } else if trial == 1 {
+                    -0.0
+                } else {
+                    next()
+                };
+                let source: Vec<f64> = (0..len)
+                    .map(|i| {
+                        if (i + trial) % 5 == 0 {
+                            specials[(i + trial) % specials.len()]
+                        } else {
+                            next()
+                        }
+                    })
+                    .collect();
+                let init: Vec<f64> = (0..len)
+                    .map(|i| {
+                        if (i + trial) % 7 == 0 {
+                            source[i] * factor
+                        } else if (i + trial) % 11 == 0 {
+                            specials[(i + trial) % specials.len()]
+                        } else {
+                            next()
+                        }
+                    })
+                    .collect();
+                let mut sub_out = init.clone();
+                let (clean_sub, fin_sub) = scaled_row_update::<true>(&mut sub_out, &source, factor);
+                let mut add_out = init.clone();
+                let (clean_add, fin_add) = scaled_row_update::<false>(&mut add_out, &source, factor);
+                let mut exp_clean_sub = true;
+                let mut exp_fin_sub = true;
+                let mut exp_clean_add = true;
+                let mut exp_fin_add = true;
+                for i in 0..len {
+                    let prod = mul(load(source[i]), load(factor));
+                    let exp_sub = store_double(wide_sub(load(init[i]), prod));
+                    let exp_add = store_double(wide_add(load(init[i]), prod));
+                    assert_eq!(sub_out[i].to_bits(), exp_sub.to_bits());
+                    assert_eq!(add_out[i].to_bits(), exp_add.to_bits());
+                    exp_clean_sub &= is_clean_f64(exp_sub);
+                    exp_fin_sub &= exp_sub.is_finite();
+                    exp_clean_add &= is_clean_f64(exp_add);
+                    exp_fin_add &= exp_add.is_finite();
+                }
+                assert!(clean_sub <= exp_clean_sub);
+                assert!(fin_sub <= exp_fin_sub);
+                assert!(clean_add <= exp_clean_add);
+                assert!(fin_add <= exp_fin_add);
+            }
+        }
     }
 }

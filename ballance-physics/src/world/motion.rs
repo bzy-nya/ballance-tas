@@ -9,8 +9,9 @@ use crate::{
     },
     rotation::{AngularSpeedLimit, Rotation},
 };
+use std::cell::Cell;
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicU64, Ordering},
 };
 
@@ -57,14 +58,14 @@ impl MotionCacheSnapshot {
 #[derive(Debug)]
 struct ObjectPoseCache {
     clock: Arc<AtomicU64>,
-    value: Mutex<Option<CachedObjectPose>>,
+    value: Cell<Option<CachedObjectPose>>,
 }
 
 impl Clone for ObjectPoseCache {
     fn clone(&self) -> Self {
         Self {
             clock: Arc::clone(&self.clock),
-            value: Mutex::new(*self.value.lock().unwrap()),
+            value: Cell::new(self.value.get()),
         }
     }
 }
@@ -81,22 +82,22 @@ struct CollisionSpeedInput {
 }
 
 #[derive(Debug, Default)]
-struct CollisionSpeedCache(Option<(CollisionSpeedInput, CollisionSpeeds)>);
+struct CollisionSpeedCache(Cell<Option<(CollisionSpeedInput, CollisionSpeeds)>>);
 
 impl Clone for CollisionSpeedCache {
     fn clone(&self) -> Self {
-        Self(self.0)
+        Self(Cell::new(self.0.get()))
     }
 }
 
 // A geometry probe may reuse a pure interpolation without publishing it as
 // an IVP object pose (which has a separate event-time lifetime).
 #[derive(Debug, Default)]
-struct SampledPose(Mutex<Option<(u64, (V, M))>>);
+struct SampledPose(Cell<Option<(u64, (V, M))>>);
 
 impl Clone for SampledPose {
     fn clone(&self) -> Self {
-        Self(Mutex::new(*self.0.lock().unwrap()))
+        Self(Cell::new(self.0.get()))
     }
 }
 
@@ -120,6 +121,7 @@ pub(super) struct Motion {
     inverse_duration: f32,
     rotation: Rotation,
     published_angular: [f32; 3],
+    angular_publish_pending: bool,
     publication_basis: Option<([u64; 4], M)>,
     pub(super) core_position: V,
     pub(super) impact_velocity_change: [f32; 3],
@@ -128,13 +130,15 @@ pub(super) struct Motion {
     collision_speeds: CollisionSpeedCache,
     sampled_pose: SampledPose,
     published_sample_time: Option<u64>,
+    orientation_sample_pending: Option<f64>,
 }
 impl Motion {
     pub(super) fn rebase_clock(&mut self, old_time: f64) {
         self.time = (self.time - old_time).min(0.);
-        *self.object_cache.value.get_mut().unwrap() = None;
-        *self.sampled_pose.0.get_mut().unwrap() = None;
+        self.object_cache.value.set(None);
+        self.sampled_pose.0.set(None);
         self.published_sample_time = None;
+        self.orientation_sample_pending = None;
     }
 
     pub(super) fn rebind_pose_clock(&mut self, clock: &Arc<AtomicU64>) {
@@ -155,8 +159,10 @@ impl Motion {
             && self.impact_angular_change.map(f32::to_bits)
                 == other.impact_angular_change.map(f32::to_bits)
             && self.published_sample_time == other.published_sample_time
+            && self.orientation_sample_pending.map(f64::to_bits)
+                == other.orientation_sample_pending.map(f64::to_bits)
             && self.publication_basis.map(|(q, _)| q) == other.publication_basis.map(|(q, _)| q)
-            && match (self.collision_speeds.0, other.collision_speeds.0) {
+            && match (self.collision_speeds.0.get(), other.collision_speeds.0.get()) {
                 (None, None) => true,
                 (Some((ia, _)), Some((ib, _))) => ia == ib,
                 _ => false,
@@ -172,13 +178,16 @@ impl Motion {
             && self.core_position.map(f64::to_bits) == other.core_position.map(f64::to_bits)
             && self.published_angular.map(f32::to_bits) == other.published_angular.map(f32::to_bits)
             && self.published_sample_time == other.published_sample_time
+            && self.orientation_sample_pending.map(f64::to_bits)
+                == other.orientation_sample_pending.map(f64::to_bits)
             && self.publication_basis.map(|(q, _)| q) == other.publication_basis.map(|(q, _)| q)
     }
 
     pub(super) fn snapshot_caches(&self) -> MotionCacheSnapshot {
+        debug_assert!(self.orientation_sample_pending.is_none());
         MotionCacheSnapshot {
-            object_cache: *self.object_cache.value.lock().unwrap(),
-            sampled_pose: *self.sampled_pose.0.lock().unwrap(),
+            object_cache: self.object_cache.value.get(),
+            sampled_pose: self.sampled_pose.0.get(),
         }
     }
 
@@ -195,6 +204,7 @@ impl Motion {
         self.inverse_duration = source.inverse_duration;
         self.rotation = source.rotation.clone();
         self.published_angular = source.published_angular;
+        self.angular_publish_pending = source.angular_publish_pending;
         self.publication_basis = source.publication_basis;
         self.core_position = source.core_position;
         self.impact_velocity_change = source.impact_velocity_change;
@@ -203,10 +213,11 @@ impl Motion {
             self.object_cache.clock = Arc::clone(clock);
         }
         let caches = cached.unwrap_or_else(|| source.snapshot_caches());
-        *self.object_cache.value.get_mut().unwrap() = caches.object_cache;
-        self.collision_speeds.0 = source.collision_speeds.0;
-        *self.sampled_pose.0.get_mut().unwrap() = caches.sampled_pose;
+        self.object_cache.value.set(caches.object_cache);
+        self.collision_speeds.0.set(source.collision_speeds.0.get());
+        self.sampled_pose.0.set(caches.sampled_pose);
         self.published_sample_time = source.published_sample_time;
+        self.orientation_sample_pending = source.orientation_sample_pending;
     }
 
     pub fn new(
@@ -236,17 +247,19 @@ impl Motion {
             inverse_duration: reciprocal_single(duration),
             rotation,
             published_angular: body.angular_velocity,
+            angular_publish_pending: false,
             publication_basis: None,
             core_position: body.position,
             impact_velocity_change: [0.; 3],
             impact_angular_change: [0.; 3],
             object_cache: ObjectPoseCache {
                 clock: pose_clock,
-                value: Mutex::new(None),
+                value: Cell::new(None),
             },
             collision_speeds: Default::default(),
             sampled_pose: Default::default(),
             published_sample_time: None,
+            orientation_sample_pending: None,
         }
     }
     pub fn core_angular(&self) -> [f32; 3] {
@@ -269,6 +282,29 @@ impl Motion {
         }
         crate::rotation::matrix(orientation)
     }
+    #[inline]
+    pub(super) fn pending_orientation_time(&self) -> Option<f64> {
+        self.orientation_sample_pending
+    }
+    #[cold]
+    pub(super) fn deferred_direct_basis(&self, time: f64) -> M {
+        let anchor = LinearAnchor {
+            time: self.time,
+            velocity: self.velocity,
+            position: self.position,
+        };
+        let orientation = if let Some(dt) = anchor.exact_f64_elapsed(time) {
+            self.rotation
+                .sample_with_f64_elapsed(dt, self.inverse_duration)
+                .expect("finite deferred orientation time")
+        } else {
+            let elapsed = load(time) - load(anchor.time);
+            self.rotation
+                .sample(elapsed, self.inverse_duration, false)
+                .expect("finite deferred orientation time")
+        };
+        self.publication_basis(orientation)
+    }
     pub(super) fn next_orientation(&self) -> [f64; 4] {
         self.rotation.next_orientation()
     }
@@ -282,12 +318,28 @@ pub(super) struct LinearAnchor {
 
 impl LinearAnchor {
     #[inline]
+    fn exact_f64_elapsed(&self, time: f64) -> Option<f64> {
+        if !time.is_finite() || time < 0. || self.time < 0. {
+            return None;
+        }
+        if self.time == 0. {
+            return (time.to_bits() != (-0.0_f64).to_bits()).then_some(time);
+        }
+        let (lo, hi) = if time <= self.time {
+            (time, self.time)
+        } else {
+            (self.time, time)
+        };
+        (lo >= hi * 0.5).then_some(time - self.time)
+    }
+
+    #[inline]
     fn elapsed_at(&self, time: f64) -> Extended {
         // calc_at_matrix (0x10009daa) and update_cache_object (0x10018b46)
         // keep the time difference on the x87 stack for all three FMULs.
-        // Nearby nonnegative clock values subtract exactly in binary64.
-        if time.is_finite() && (self.time == 0. || time >= self.time && self.time >= time * 0.5) {
-            load(time - self.time)
+        // Nearby nonnegative clock values subtract exactly in binary64 (Sterbenz).
+        if let Some(dt) = self.exact_f64_elapsed(time) {
+            load(dt)
         } else {
             load(time) - load(self.time)
         }
@@ -300,8 +352,7 @@ impl LinearAnchor {
 
     #[inline]
     pub fn position_at(&self, time: f64) -> V {
-        if time.is_finite() && (self.time == 0. || time >= self.time && self.time >= time * 0.5) {
-            let dt = time - self.time;
+        if let Some(dt) = self.exact_f64_elapsed(time) {
             return std::array::from_fn(|i| {
                 add_scaled_double_f64(self.position[i], self.velocity[i], dt)
             });
@@ -352,11 +403,10 @@ impl Body {
         }
         let samples = &self.motion.object_cache;
         let time_code = samples.clock.load(Ordering::Relaxed);
-        let mut cache = samples.value.lock().unwrap();
         // get_cache_object reads the environment time code (0x1001a1cd).
         // An anchor commit keeps its sampled pose within the current event.
         // The numeric time also distinguishes Rust's off-time probes.
-        if let Some(cached) = *cache
+        if let Some(cached) = samples.value.get()
             && cached.time_code == time_code
             && cached.time == time
         {
@@ -369,11 +419,11 @@ impl Body {
                 self.pose_at(time)
             };
         if cache_result {
-            *cache = Some(CachedObjectPose {
+            samples.value.set(Some(CachedObjectPose {
                 time_code,
                 time,
                 pose,
-            });
+            }));
         }
         pose
     }
@@ -399,14 +449,32 @@ impl Body {
     #[inline]
     fn compute_collision_speeds(&self) -> CollisionSpeeds {
         use crate::numerics::{load_single, square_root, store_single};
-        let v = self.velocity.map(load_single);
-        let squared = (mul(v[0], v[0]) + mul(v[1], v[1])) + mul(v[2], v[2]);
-        let current = store_single(square_root(squared));
+        let [vx, vy, vz] = self.velocity.map(f64::from);
+        let sq_f64 = (vx * vx + vy * vy) + vz * vz;
+        let current = if sq_f64 == 0.0 {
+            0.0_f32
+        } else if sq_f64.is_normal() && sq_f64 >= 2.0_f64.powi(-960) {
+            let r = sq_f64.sqrt();
+            let err = r * (16.0 * f64::EPSILON) + f64::MIN_POSITIVE;
+            if ((r - err) as f32).to_bits() == ((r + err) as f32).to_bits() {
+                r as f32
+            } else {
+                let v = self.velocity.map(load_single);
+                let squared = (mul(v[0], v[0]) + mul(v[1], v[1])) + mul(v[2], v[2]);
+                store_single(square_root(squared))
+            }
+        } else {
+            let v = self.velocity.map(load_single);
+            let squared = (mul(v[0], v[0]) + mul(v[1], v[1])) + mul(v[2], v[2]);
+            store_single(square_root(squared))
+        };
         let (omega, axis) = self
             .motion
             .rotation
             .collision_axis(self.motion.inverse_duration);
-        let surface = store_single(mul(load_single(omega), load_single(self.surface_deviation)));
+        // Both `omega` and `surface_deviation` are binary32, so their exact
+        // product fits in binary64 without intermediate rounding (48 <= 53 bits).
+        let surface = (f64::from(omega) * f64::from(self.surface_deviation)) as f32;
         (current, omega, surface, axis)
     }
     pub(super) fn refresh_collision_speeds(&mut self) {
@@ -418,25 +486,28 @@ impl Body {
             .motion
             .collision_speeds
             .0
-            .as_ref()
-            .is_some_and(|(saved, _)| *saved == input)
+            .get()
+            .is_some_and(|(saved, _)| saved == input)
         {
             return;
         }
         let speeds = self.compute_collision_speeds();
-        self.motion.collision_speeds.0 = Some((input, speeds));
+        self.motion.collision_speeds.0.set(Some((input, speeds)));
     }
+    #[inline]
     pub(super) fn collision_speeds(&self) -> CollisionSpeeds {
         if self.fixed || self.sleeping {
             return (0., 0., 0., [1., 0., 0.]);
         }
         let input = self.collision_speed_input();
-        let speeds = if let Some((saved, speeds)) = self.motion.collision_speeds.0
+        let speeds = if let Some((saved, speeds)) = self.motion.collision_speeds.0.get()
             && saved == input
         {
             speeds
         } else {
-            self.compute_collision_speeds()
+            let speeds = self.compute_collision_speeds();
+            self.motion.collision_speeds.0.set(Some((input, speeds)));
+            speeds
         };
         if super::trace::settings().ccd_samples == Some(self.id)
             && super::trace::settings()
@@ -474,38 +545,73 @@ impl Body {
             .rotation
             .sample_matrix(elapsed, self.motion.inverse_duration, false)
     }
+    #[inline]
+    fn trajectory_matrix_f64(&self, time: f64, dt: f64) -> Result<M> {
+        if self.motion.published_sample_time == Some(time.to_bits()) {
+            return Ok(if dt == 0.0 {
+                self.motion.core_matrix()
+            } else {
+                self.motion
+                    .rotation
+                    .basis_for_sample(self.orientation, || self.orientation_basis())
+            });
+        }
+        self.motion
+            .rotation
+            .sample_matrix_with_f64_elapsed(dt, self.motion.inverse_duration)
+    }
     pub(super) fn pose_at(&self, time: f64) -> (V, M) {
         if self.fixed || self.sleeping || !self.motion.started {
             let basis = self.orientation_basis();
             return (self.origin_with_matrix(|| basis), basis);
         }
-        let mut sampled = self.motion.sampled_pose.0.lock().unwrap();
-        if let Some((stamp, pose)) = *sampled
-            && stamp == time.to_bits()
+        let time_bits = time.to_bits();
+        if let Some((stamp, pose)) = self.motion.sampled_pose.0.get()
+            && stamp == time_bits
         {
             return pose;
         }
         let anchor = self.linear_anchor();
-        let elapsed = anchor.elapsed_at(time);
-        let position = anchor.position_after(elapsed);
-        let matrix = self
-            .trajectory_matrix(time, elapsed)
-            .expect("finite collision query time");
+        let (position, matrix) = if let Some(dt) = anchor.exact_f64_elapsed(time) {
+            let position = std::array::from_fn(|i| {
+                add_scaled_double_f64(anchor.position[i], anchor.velocity[i], dt)
+            });
+            let matrix = self
+                .trajectory_matrix_f64(time, dt)
+                .expect("finite collision query time");
+            (position, matrix)
+        } else {
+            let elapsed = load(time) - load(anchor.time);
+            let position = anchor.position_after(elapsed);
+            let matrix = self
+                .trajectory_matrix(time, elapsed)
+                .expect("finite collision query time");
+            (position, matrix)
+        };
         let pose = (self.origin_from_core(position, || matrix), matrix);
-        *sampled = Some((time.to_bits(), pose));
+        self.motion.sampled_pose.0.set(Some((time_bits, pose)));
         pose
     }
     pub(super) fn core_pose_for_constraint(&self, time: f64) -> (V, M) {
         // IVP_Real_Object::calc_at_matrix uses set_interpolate_smoothly
         // (0x10009da5) even when both stored quaternions are identical.
         let anchor = self.linear_anchor();
-        let elapsed = anchor.elapsed_at(time);
+        let (elapsed, position) = if let Some(dt) = anchor.exact_f64_elapsed(time) {
+            (
+                load(dt),
+                std::array::from_fn(|i| {
+                    add_scaled_double_f64(anchor.position[i], anchor.velocity[i], dt)
+                }),
+            )
+        } else {
+            let elapsed = load(time) - load(anchor.time);
+            (elapsed, anchor.position_after(elapsed))
+        };
         let orientation = self
             .motion
             .rotation
             .sample(elapsed, self.motion.inverse_duration, false)
             .expect("finite constraint time");
-        let position = anchor.position_after(elapsed);
         (position, crate::rotation::matrix(orientation))
     }
     pub fn integration_state(&self) -> IntegrationState {
@@ -551,30 +657,172 @@ impl Body {
     fn publish_angular(&mut self, matrix: M) {
         self.angular_velocity = super::impact::project(matrix, self.motion.core_angular(), false);
         self.motion.published_angular = self.angular_velocity;
+        self.motion.angular_publish_pending = false;
     }
-    pub(super) fn sample_motion(&mut self, time: f64) -> Result<()> {
+    #[inline]
+    pub(super) fn ensure_publication_basis(&mut self) {
+        debug_assert!(self.motion.orientation_sample_pending.is_none());
+        if self.fixed || self.sleeping || !self.motion.started {
+            return;
+        }
+        let bits = self.orientation.map(f64::to_bits);
+        if self
+            .motion
+            .publication_basis
+            .as_ref()
+            .is_some_and(|(saved, _)| *saved == bits)
+        {
+            return;
+        }
+        let elapsed_zero = self.motion.published_sample_time == Some(self.motion.time.to_bits());
+        let (matrix, direct) = self
+            .motion
+            .rotation
+            .basis_for_orientation(self.orientation, elapsed_zero);
+        if direct {
+            self.motion.cache_publication_basis(self.orientation, matrix);
+        }
+    }
+    #[inline]
+    pub(super) fn ensure_angular_published(&mut self) {
+        debug_assert!(self.motion.orientation_sample_pending.is_none());
+        if !self.motion.angular_publish_pending {
+            return;
+        }
+        self.motion.angular_publish_pending = false;
+        let elapsed_zero = self.motion.published_sample_time == Some(self.motion.time.to_bits());
+        let matrix = if elapsed_zero {
+            self.motion.core_matrix()
+        } else {
+            let bits = self.orientation.map(f64::to_bits);
+            if let Some((saved, basis)) = self.motion.publication_basis
+                && saved == bits
+            {
+                basis
+            } else {
+                let (m, direct) = self
+                    .motion
+                    .rotation
+                    .basis_for_orientation(self.orientation, false);
+                if direct {
+                    self.motion.cache_publication_basis(self.orientation, m);
+                }
+                m
+            }
+        };
+        self.publish_angular(matrix);
+    }
+    /// Sample translation immediately at `time` and defer quaternion sampling
+    /// (and angular velocity publication) until a reader needs `self.orientation`.
+    #[inline]
+    pub(super) fn sample_position_deferred(&mut self, time: f64) {
+        if self.fixed || self.sleeping || !self.motion.started {
+            return;
+        }
+        let time_bits = time.to_bits();
+        if (self.motion.published_sample_time == Some(time_bits)
+            && self.motion.orientation_sample_pending.is_none())
+            || self
+                .motion
+                .orientation_sample_pending
+                .is_some_and(|t| t.to_bits() == time_bits)
+        {
+            return;
+        }
+        let anchor = self.linear_anchor();
+        self.position = if let Some(dt) = anchor.exact_f64_elapsed(time) {
+            std::array::from_fn(|i| {
+                add_scaled_double_f64(anchor.position[i], anchor.velocity[i], dt)
+            })
+        } else {
+            let elapsed = load(time) - load(anchor.time);
+            anchor.position_after(elapsed)
+        };
+        self.motion.published_sample_time = None;
+        self.motion.orientation_sample_pending = Some(time);
+        self.motion.angular_publish_pending = true;
+    }
+    /// Complete any deferred quaternion sample so `self.orientation` and
+    /// `published_sample_time` match eager `sample_motion` bit-for-bit.
+    #[inline]
+    pub(super) fn ensure_orientation_sampled(&mut self) -> Result<()> {
+        let Some(time) = self.motion.orientation_sample_pending.take() else {
+            return Ok(());
+        };
         if self.fixed || self.sleeping || !self.motion.started {
             return Ok(());
         }
         let anchor = self.linear_anchor();
-        let elapsed = anchor.elapsed_at(time);
-        self.position = anchor.position_after(elapsed);
-        let (orientation, matrix, direct) = self
-            .motion
-            .rotation
-            .sample_pose(elapsed, self.motion.inverse_duration)?;
+        let orientation = if let Some(dt) = anchor.exact_f64_elapsed(time) {
+            self.motion
+                .rotation
+                .sample_with_f64_elapsed(dt, self.motion.inverse_duration)?
+        } else {
+            let elapsed = load(time) - load(anchor.time);
+            self.motion
+                .rotation
+                .sample(elapsed, self.motion.inverse_duration, false)?
+        };
         self.orientation = orientation;
         self.motion.published_sample_time = Some(time.to_bits());
-        // World matrix publication uses the direct quaternion conversion
-        // (0x10009e0d). The PSI basis can instead be a composed or older pose.
-        if direct {
-            self.motion.cache_publication_basis(orientation, matrix);
+        Ok(())
+    }
+    pub(super) fn sample_motion(&mut self, time: f64, publish_now: bool) -> Result<()> {
+        if self.fixed || self.sleeping || !self.motion.started {
+            return Ok(());
         }
-        self.publish_angular(matrix);
+        let time_bits = time.to_bits();
+        if self.motion.published_sample_time == Some(time_bits)
+            && self.motion.orientation_sample_pending.is_none()
+        {
+            if publish_now {
+                self.ensure_angular_published();
+            }
+            return Ok(());
+        }
+        self.motion.orientation_sample_pending = None;
+        let anchor = self.linear_anchor();
+        let (orientation, elapsed_zero, position) = if let Some(dt) = anchor.exact_f64_elapsed(time)
+        {
+            let pos = std::array::from_fn(|i| {
+                add_scaled_double_f64(anchor.position[i], anchor.velocity[i], dt)
+            });
+            let orient = self
+                .motion
+                .rotation
+                .sample_with_f64_elapsed(dt, self.motion.inverse_duration)?;
+            (orient, dt == 0.0, pos)
+        } else {
+            let elapsed = load(time) - load(anchor.time);
+            let pos = anchor.position_after(elapsed);
+            let orient =
+                self.motion
+                    .rotation
+                    .sample(elapsed, self.motion.inverse_duration, false)?;
+            (orient, elapsed.is_zero(), pos)
+        };
+        self.position = position;
+        self.orientation = orientation;
+        self.motion.published_sample_time = Some(time_bits);
+        if publish_now {
+            let (matrix, direct) = self
+                .motion
+                .rotation
+                .basis_for_orientation(orientation, elapsed_zero);
+            // World matrix publication uses the direct quaternion conversion
+            // (0x10009e0d). The PSI basis can instead be a composed or older pose.
+            if direct {
+                self.motion.cache_publication_basis(orientation, matrix);
+            }
+            self.publish_angular(matrix);
+        } else {
+            self.motion.angular_publish_pending = true;
+        }
         Ok(())
     }
     pub(super) fn begin_psi(&mut self, time: f64) {
-        self.motion.sampled_pose.0.get_mut().unwrap().take();
+        debug_assert!(self.motion.orientation_sample_pending.is_none());
+        self.motion.sampled_pose.0.set(None);
         if !self.motion.started {
             self.motion.time = time;
             self.motion.started = true;
@@ -633,8 +881,9 @@ impl Body {
     }
     pub(super) fn freeze_motion(&mut self, time: f64, duration: f64) {
         self.query_quiet = false;
-        self.motion.sampled_pose.0.get_mut().unwrap().take();
+        self.motion.sampled_pose.0.set(None);
         self.motion.published_sample_time = None;
+        self.motion.orientation_sample_pending = None;
         self.velocity = [0.; 3];
         self.angular_velocity = [0.; 3];
         self.motion.velocity = [0.; 3];
@@ -642,6 +891,7 @@ impl Body {
         self.motion.impact_angular_change = [0.; 3];
         self.motion.rotation.freeze();
         self.motion.published_angular = [0.; 3];
+        self.motion.angular_publish_pending = false;
         self.motion.time = time;
         self.motion.inverse_duration = reciprocal_single(duration);
         self.sleeping = true;
@@ -655,11 +905,12 @@ impl Body {
             .rotation
             .sample(load(0.), self.motion.inverse_duration, false)
             .expect("finite frozen pose");
-        *self.motion.object_cache.value.get_mut().unwrap() = None;
+        self.motion.object_cache.value.set(None);
     }
     pub(super) fn revive_at_impact(&mut self, time: f64, duration: f64) {
-        self.motion.sampled_pose.0.get_mut().unwrap().take();
+        self.motion.sampled_pose.0.set(None);
         self.motion.published_sample_time = None;
+        self.motion.orientation_sample_pending = None;
         use crate::numerics::{load, store_double};
 
         self.sleeping = false;
@@ -691,8 +942,28 @@ impl Body {
         limit: &AngularSpeedLimit,
         impact: bool,
     ) -> Result<()> {
-        self.motion.sampled_pose.0.get_mut().unwrap().take();
+        self.update_interpolation_mode(time, duration, limit, impact, false)
+    }
+    pub(super) fn update_interpolation_deferred(
+        &mut self,
+        time: f64,
+        duration: f64,
+        limit: &AngularSpeedLimit,
+        impact: bool,
+    ) -> Result<()> {
+        self.update_interpolation_mode(time, duration, limit, impact, true)
+    }
+    fn update_interpolation_mode(
+        &mut self,
+        time: f64,
+        duration: f64,
+        limit: &AngularSpeedLimit,
+        impact: bool,
+        defer_sample: bool,
+    ) -> Result<()> {
+        self.motion.sampled_pose.0.set(None);
         self.motion.published_sample_time = None;
+        self.motion.orientation_sample_pending = None;
         self.angular_to_core();
         self.motion.position = self.position;
         self.motion.core_position = self.position;
@@ -707,18 +978,32 @@ impl Body {
         } else {
             self.motion.rotation.integrate(duration, limit)?;
         }
-        self.sample_motion(time)
+        if defer_sample {
+            // `self.motion.time == time` (dt == 0), so translation only changes
+            // if a position coordinate is `-0.0`.
+            for i in 0..3 {
+                if self.position[i] == 0.0 {
+                    self.position[i] =
+                        add_scaled_double_f64(self.position[i], self.velocity[i], 0.0);
+                }
+            }
+            self.motion.orientation_sample_pending = Some(time);
+            self.motion.angular_publish_pending = true;
+            Ok(())
+        } else {
+            self.sample_motion(time, true)
+        }
     }
     pub(super) fn cache_revived_object_pose(&mut self, time: f64) {
         // revive_simulation_core anchors the core at the event time
         // (ivp_physic_private.cxx, 0x1000aea0).
         let pose = self.object_anchor_pose();
         let cache = &mut self.motion.object_cache;
-        *cache.value.get_mut().unwrap() = Some(CachedObjectPose {
+        cache.value.set(Some(CachedObjectPose {
             time_code: cache.clock.load(Ordering::Relaxed),
             time,
             pose,
-        });
+        }));
     }
 
     fn object_anchor_pose(&self) -> (V, M) {
@@ -733,14 +1018,16 @@ impl Body {
         if self.fixed {
             return Ok(());
         }
+        debug_assert!(self.motion.orientation_sample_pending.is_none());
         // The distance query reads the pose before synchronization replaces
         // the next quaternion. Contact refreshes at this time reuse that
         // pose, including queries made against a leaf of a compound body.
         self.object_pose(time);
         self.angular_to_core();
         let elapsed = self.linear_anchor().elapsed_at(time);
-        self.motion.sampled_pose.0.get_mut().unwrap().take();
+        self.motion.sampled_pose.0.set(None);
         self.motion.published_sample_time = None;
+        self.motion.orientation_sample_pending = None;
         self.orientation = self
             .motion
             .rotation
@@ -750,6 +1037,7 @@ impl Body {
         Ok(())
     }
     pub(super) fn pre_impact_pose(&self) -> PreImpactPose {
+        debug_assert!(self.motion.orientation_sample_pending.is_none());
         PreImpactPose {
             next_orientation: self.motion.rotation.next_orientation(),
             core_angular: self.motion.core_angular(),
@@ -760,8 +1048,9 @@ impl Body {
         }
     }
     pub(super) fn undo_impact_sync(&mut self, original: &PreImpactPose) {
-        self.motion.sampled_pose.0.get_mut().unwrap().take();
+        self.motion.sampled_pose.0.set(None);
         self.motion.published_sample_time = None;
+        self.motion.orientation_sample_pending = None;
         // A delayed push restores the trajectory but keeps the core-space
         // matrix and translation established by impact synchronization.
         self.motion
@@ -770,17 +1059,19 @@ impl Body {
         self.orientation = original.orientation;
         self.angular_velocity = original.angular_velocity;
         self.motion.published_angular = original.published_angular;
+        self.motion.angular_publish_pending = false;
     }
     pub(super) fn set_core_angular(&mut self, angular: [f32; 3]) {
         self.motion.rotation.replace_velocity(angular);
         self.publish_angular(self.motion.core_matrix());
     }
     pub(super) fn reset_mass_center_motion(&mut self) {
-        self.motion.sampled_pose.0.get_mut().unwrap().take();
+        self.motion.sampled_pose.0.set(None);
         self.motion.published_sample_time = None;
+        self.motion.orientation_sample_pending = None;
         self.motion.position = self.position;
         self.motion.core_position = self.position;
-        *self.motion.object_cache.value.get_mut().unwrap() = None;
+        self.motion.object_cache.value.set(None);
     }
     pub(super) fn adjust_impulse_angular(&mut self) {
         self.angular_to_core();
@@ -850,6 +1141,81 @@ mod tests {
         assert_eq!(
             anchor.position_at(1.).map(f64::to_bits),
             expected.map(f64::to_bits)
+        );
+    }
+
+    #[test]
+    fn deferred_orientation_sampling_matches_eager_bit_for_bit() {
+        let make_world = || {
+            let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+            world
+                .insert(BodyDefinition {
+                    id: 1,
+                    body: BodyParameters {
+                        position: [1.25, -3.5, 4.75],
+                        orientation: [0.1, -0.3, 0.2, 0.9],
+                        velocity: [4.0, -1.5, 2.25],
+                        angular_velocity: [8.0, -5.0, 6.0],
+                        mass: 2.5,
+                        ..Default::default()
+                    },
+                    shape: Shape::Sphere(1.0),
+                    material: Material {
+                        friction: 0.5,
+                        elasticity: 0.2,
+                    },
+                    fixed: false,
+                    frozen: false,
+                    collision_enabled: true,
+                    group: String::new(),
+                })
+                .unwrap();
+            let dt = world.psi;
+            let limit = world.angular_speed_limit;
+            let body = world.bodies.get_mut(&1).unwrap();
+            body.sleeping = false;
+            body.begin_psi(0.0);
+            body.update_interpolation(0.0, dt, &limit, false).unwrap();
+            world
+        };
+        let mut eager = make_world();
+        let mut deferred = make_world();
+        let t1 = eager.psi * 0.37;
+        let t2 = eager.psi * 0.83;
+
+        let eb = eager.bodies.get_mut(&1).unwrap();
+        let db = deferred.bodies.get_mut(&1).unwrap();
+        eb.sample_motion(t1, false).unwrap();
+        db.sample_position_deferred(t1);
+        // While deferred, position, orientation_basis, origin, and pose_at match bit-for-bit.
+        assert_eq!(
+            db.position.map(f64::to_bits),
+            eb.position.map(f64::to_bits)
+        );
+        assert_eq!(
+            db.orientation_basis().map(|r| r.map(f64::to_bits)),
+            eb.orientation_basis().map(|r| r.map(f64::to_bits))
+        );
+        assert_eq!(
+            db.pose_at(t1).1.map(|r| r.map(f64::to_bits)),
+            eb.pose_at(t1).1.map(|r| r.map(f64::to_bits))
+        );
+        // Advance to a second sub-step without ever flushing t1, then flush and publish.
+        eb.sample_motion(t2, true).unwrap();
+        db.sample_position_deferred(t2);
+        db.ensure_orientation_sampled().unwrap();
+        db.ensure_angular_published();
+        assert_eq!(
+            db.position.map(f64::to_bits),
+            eb.position.map(f64::to_bits)
+        );
+        assert_eq!(
+            db.orientation.map(f64::to_bits),
+            eb.orientation.map(f64::to_bits)
+        );
+        assert_eq!(
+            db.angular_velocity.map(f32::to_bits),
+            eb.angular_velocity.map(f32::to_bits)
         );
     }
 }

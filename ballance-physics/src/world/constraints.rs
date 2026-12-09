@@ -3,13 +3,17 @@
 //! Constraint descriptions use body-local anchors and axes. They participate
 //! in the world's shared PSI solver, rather than advancing private clocks.
 use super::{
-    Body, ConstraintId, PhysicsWorld, ccd,
+    Body, ConstraintId, FastMap, PhysicsWorld, ccd,
     friction::EnergyPush,
     impact::{self, Core},
     lcp,
     math::{M, V, compact_vector, cross_double, sub, unit},
 };
-use crate::numerics::{add_single, load, store_double, store_single};
+use crate::numerics::{
+    add_mul_add_to_double, add_mul_to_double, add_single, add_to_double, certify_double_sum,
+    certify_single, div_to_double, dot3_to_double, exact_mul_ok, load, multiply_to_double,
+    store_double, store_single, sub_to_double, two_sum,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod frame;
@@ -58,7 +62,7 @@ impl Spring {
     pub(super) fn accumulate(
         &self,
         bodies: [&Body; 2],
-        pending: &mut BTreeMap<u32, EnergyPush>,
+        pending: &mut FastMap<u32, EnergyPush>,
         dt: f64,
     ) {
         let inactive = bodies.map(|body| body.fixed || body.sleeping);
@@ -140,21 +144,62 @@ fn anchor_position(body: &Body, anchor: [f32; 3]) -> V {
 }
 
 fn transform_position(matrix: M, origin: V, anchor: [f32; 3]) -> V {
-    let anchor = anchor.map(|v| load(f64::from(v)));
-    std::array::from_fn(|axis| {
-        let products = std::array::from_fn::<_, 3, _>(|i| load(matrix[axis][i]) * anchor[i]);
-        let mut sum = products[0];
-        if axis != 2 {
-            sum = load(store_double(sum));
+    let a = anchor.map(f64::from);
+    // axis 0: spill after each product/addition
+    let r0 = matrix[0];
+    let s0 = multiply_to_double(r0[0], a[0]);
+    let s0 = add_mul_to_double(s0, r0[1], a[1]);
+    let s0 = add_mul_to_double(s0, r0[2], a[2]);
+    let out0 = add_to_double(s0, origin[0]);
+
+    // axis 1: spill after product 0 and after sum with product 1; keep product 2 wide before adding origin[1]
+    let r1 = matrix[1];
+    let s1 = multiply_to_double(r1[0], a[0]);
+    let s1 = add_mul_to_double(s1, r1[1], a[1]);
+    let out1 = add_mul_add_to_double(s1, r1[2], a[2], origin[1]).unwrap_or_else(|| {
+        let sum = (load(s1) + load(r1[2]) * load(a[2])) + load(origin[1]);
+        store_double(sum)
+    });
+
+    // axis 2: all 3 products + origin[2] accumulated wide before final f64 store
+    let r2 = matrix[2];
+    let out2 = (|| -> Option<f64> {
+        let p0 = r2[0] * a[0];
+        let p1 = r2[1] * a[1];
+        let p2 = r2[2] * a[2];
+        if !exact_mul_ok(r2[0], a[0], p0)
+            || !exact_mul_ok(r2[1], a[1], p1)
+            || !exact_mul_ok(r2[2], a[2], p2)
+            || !origin[2].is_finite()
+        {
+            return None;
         }
-        for (column, product) in products.into_iter().enumerate().skip(1) {
-            sum = product + sum;
-            if axis == 0 || (axis == 1 && column == 1) {
-                sum = load(store_double(sum));
-            }
+        let e0 = r2[0].mul_add(a[0], -p0);
+        let e1 = r2[1].mul_add(a[1], -p1);
+        let e2 = r2[2].mul_add(a[2], -p2);
+        let (s01, t01) = two_sum(p0, p1);
+        let (s012, t2) = two_sum(s01, p2);
+        let (sum, t3) = two_sum(s012, origin[2]);
+        let tail = ((t01 + t2) + t3) + ((e0 + e1) + e2);
+        let mag = p0.abs()
+            + p1.abs()
+            + p2.abs()
+            + s01.abs()
+            + s012.abs()
+            + origin[2].abs()
+            + sum.abs();
+        if p0 == 0. && p1 == 0. && p2 == 0. {
+            return Some(((p1 + p0) + p2) + origin[2]);
         }
-        store_double(sum + load(origin[axis]))
-    })
+        certify_double_sum(sum, tail, mag * 2.0_f64.powi(-60))
+    })()
+    .unwrap_or_else(|| {
+        let p0 = load(r2[0]) * load(a[0]);
+        let p1 = load(r2[1]) * load(a[1]);
+        let p2 = load(r2[2]) * load(a[2]);
+        store_double(((p1 + p0) + p2) + load(origin[2]))
+    });
+    [out0, out1, out2]
 }
 
 #[derive(Debug, Clone)]
@@ -236,11 +281,10 @@ impl Joint {
         };
         // IVP_Environment::set_delta_PSI_time (0x10013240) stores the
         // reciprocal as a double, which the controller reads from the event.
-        let inv_dt = load(store_double(load(1.) / load(dt)));
+        let inv_dt = div_to_double(1., dt);
         let dt = f64::from(dt as f32);
-        let relative_speed = |after: f32, before: f32| {
-            store_double(load(f64::from(after)) - load(f64::from(before)))
-        };
+        let relative_speed =
+            |after: f32, before: f32| sub_to_double(f64::from(after), f64::from(before));
         let dx = std::array::from_fn::<_, 3, _>(|i| relative_speed(velocity[1][i], velocity[0][i]));
         let da = std::array::from_fn::<_, 3, _>(|i| relative_speed(angular[1][i], angular[0][i]));
         let mut predicted = std::array::from_fn::<_, 6, _>(|i| {
@@ -275,7 +319,7 @@ impl Joint {
         let n = axes.len();
         let mut desired = [0.; 6];
         for (&axis, value) in axes.iter().zip(&mut desired) {
-            *value = store_double(load(predicted[axis]) * inv_dt);
+            *value = multiply_to_double(predicted[axis], inv_dt);
         }
         let inertia = bodies.map(|body| body.inverse_inertia.map(|v| v as f32));
         // The retail joint controller allocates the selected matrix and
@@ -344,13 +388,21 @@ impl Joint {
                 std::array::from_fn(|axis| add_single(body.velocity[axis], linear[axis]));
             body.set_core_angular(std::array::from_fn(|axis| {
                 let spin = add_single(spin[i][axis], angular[axis]);
-                let delta = load(f64::from(torque[axis])) * load(f64::from(inertia[i][axis]));
-                let delta = if axis == 0 {
-                    delta
-                } else {
-                    load(f64::from(store_single(delta)))
-                };
-                store_single(load(f64::from(spin)) + delta)
+                let delta_f64 = f64::from(torque[axis]) * f64::from(inertia[i][axis]);
+                if axis != 0 {
+                    // Product of two f32 values is exact in f64; single store then single add.
+                    return add_single(spin, delta_f64 as f32);
+                }
+                if delta_f64 == 0. && spin.is_finite() {
+                    return (f64::from(spin) + delta_f64) as f32;
+                }
+                let sum = f64::from(spin) + delta_f64;
+                let err = (f64::from(spin).abs() + delta_f64.abs()) * (8. * f64::EPSILON)
+                    + f64::MIN_POSITIVE;
+                certify_single(sum, err).unwrap_or_else(|| {
+                    let delta = load(f64::from(torque[axis])) * load(f64::from(inertia[i][axis]));
+                    store_single(load(f64::from(spin)) + delta)
+                })
             }));
         }
     }
@@ -359,8 +411,7 @@ impl Joint {
 fn predict_constraint_error(error: f64, speed: f64, dt: f64) -> f64 {
     // IVP_Constraint_Local::do_simulation_controller spills the predicted
     // position or angle after adding the displacement (0x10029113, 0x100292d6).
-    let displacement = load(speed) * load(dt);
-    store_double(load(error) + displacement)
+    add_mul_to_double(error, speed, dt)
 }
 
 #[cfg(test)]
@@ -402,6 +453,47 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn transform_position_matches_pc64_including_zero_anchor_and_signed_zero() {
+        let reference = |matrix: M, origin: V, anchor: [f32; 3]| -> V {
+            let a = anchor.map(|v| load(f64::from(v)));
+            let out0 = {
+                let s = load(store_double(load(matrix[0][0]) * a[0]));
+                let s = load(store_double(s + load(matrix[0][1]) * a[1]));
+                let s = load(store_double(s + load(matrix[0][2]) * a[2]));
+                store_double(s + load(origin[0]))
+            };
+            let out1 = {
+                let s = load(store_double(load(matrix[1][0]) * a[0]));
+                let s = load(store_double(s + load(matrix[1][1]) * a[1]));
+                store_double((s + load(matrix[1][2]) * a[2]) + load(origin[1]))
+            };
+            let out2 = {
+                let p0 = load(matrix[2][0]) * a[0];
+                let p1 = load(matrix[2][1]) * a[1];
+                let p2 = load(matrix[2][2]) * a[2];
+                store_double(((p1 + p0) + p2) + load(origin[2]))
+            };
+            [out0, out1, out2]
+        };
+        let cases: &[(M, V, [f32; 3])] = &[
+            ([[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]], [10.5, -20.25, 30.75], [0., 0., 0.]),
+            ([[1., 0., 0.], [0., 1., 0.], [0., 0., -1.]], [0., -0., -0.], [0., 0., 0.]),
+            ([[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]], [1., 2., -3.], [0.5, -0.25, 0.]),
+            (
+                [[0.5, -0.75, 0.25], [0.125, 0.875, -0.5], [-0.3, 0.6, 0.7]],
+                [53.25, 16.5, -153.125],
+                [1.25, -2.5, 0.75],
+            ),
+        ];
+        for &(m, o, a) in cases {
+            assert_eq!(
+                transform_position(m, o, a).map(f64::to_bits),
+                reference(m, o, a).map(f64::to_bits)
+            );
+        }
+    }
 }
 
 fn transpose(matrix: M) -> M {
@@ -412,8 +504,12 @@ fn constraint_product(left: M, right: M) -> M {
     left.map(|row| {
         std::array::from_fn(|j| {
             let order = if j == 0 { [1, 0, 2] } else { [2, 1, 0] };
-            let [a, b, c] = order.map(|i| load(row[i]) * load(right[i][j]));
-            store_double((a + b) + c)
+            let a = [row[order[0]], row[order[1]], row[order[2]]];
+            let b = [right[order[0]][j], right[order[1]][j], right[order[2]][j]];
+            dot3_to_double(a, b).unwrap_or_else(|| {
+                let [x, y, z] = [0, 1, 2].map(|k| load(a[k]) * load(b[k]));
+                store_double((x + y) + z)
+            })
         })
     })
 }
@@ -421,8 +517,16 @@ fn constraint_product(left: M, right: M) -> M {
 fn project_double(matrix: M, v: V) -> V {
     std::array::from_fn(|i| {
         let order = if i == 0 { [2, 1, 0] } else { [0, 2, 1] };
-        let [a, b, c] = order.map(|j| load(matrix[i][j]) * load(v[j]));
-        store_double((a + b) + c)
+        let a = [
+            matrix[i][order[0]],
+            matrix[i][order[1]],
+            matrix[i][order[2]],
+        ];
+        let b = [v[order[0]], v[order[1]], v[order[2]]];
+        dot3_to_double(a, b).unwrap_or_else(|| {
+            let [x, y, z] = [0, 1, 2].map(|k| load(a[k]) * load(b[k]));
+            store_double((x + y) + z)
+        })
     })
 }
 

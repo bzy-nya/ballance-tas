@@ -219,8 +219,8 @@ impl Div for Extended {
             // FDIVR (e.g. the LU row reciprocal at 0x100357b7) leaves its
             // correctly rounded PC64 result in the x87 register. Normalize
             // the quotient and use the exact remainder for nearest-even.
-            let numerator = u128::from(lhs_significand) << (63 + shift);
-            let (quotient, remainder) = divide_significands(numerator, rhs_significand);
+            let (quotient, remainder) =
+                divide_significands(lhs_significand, shift, rhs_significand);
             let divisor = u128::from(rhs_significand);
             let twice_remainder = u128::from(remainder) << 1;
             let round_up =
@@ -231,17 +231,25 @@ impl Div for Extended {
 }
 
 #[inline]
-fn divide_significands(numerator: u128, divisor: u64) -> (u64, u64) {
+fn divide_significands(lhs_sig: u64, shift: u32, divisor: u64) -> (u64, u64) {
     // `divisor` has bit 63 set and `numerator / divisor` lies in [2^63, 2^64).
-    // Hardware f64 division supplies ~53 accurate top bits; one 128-bit
-    // multiply-subtract leaves a residual of at most ~2^12 * divisor.
+    // Hardware u64->f64 division supplies ~53 accurate top bits without calling
+    // software u128->f64 (`__floatuntidf`); one 128-bit multiply-subtract
+    // leaves a residual of at most ~2^13 * divisor (< 2^77).
+    let numerator = u128::from(lhs_sig) << (63 + shift);
     let d = u128::from(divisor);
-    let d_f64 = divisor as f64;
-    let mut q = ((numerator as f64) / d_f64).min(18446744073709550592.0) as u64;
+    let scale = if shift == 0 {
+        9223372036854775808.0_f64 // 2^63
+    } else {
+        18446744073709551616.0_f64 // 2^64
+    };
+    let mut q = (((lhs_sig as f64) * scale) / (divisor as f64)).min(18446744073709550592.0) as u64;
     let mut prod = u128::from(q) * d;
+    let d_hi_f64 = (divisor >> 16) as f64;
     if prod > numerator {
         let excess = prod - numerator;
-        let dec = (((excess as f64) / d_f64) as u64).saturating_add(1).min(q);
+        let dec = ((((excess >> 16) as u64) as f64) / d_hi_f64) as u64;
+        let dec = dec.saturating_add(1).min(q);
         q -= dec;
         prod -= u128::from(dec) * d;
         while prod > numerator {
@@ -251,7 +259,7 @@ fn divide_significands(numerator: u128, divisor: u64) -> (u64, u64) {
     }
     let mut rem = numerator - prod;
     if rem >= d {
-        let mut step = (((rem as f64) / d_f64) as u64).min(u64::MAX - q);
+        let mut step = (((((rem >> 16) as u64) as f64) / d_hi_f64) as u64).min(u64::MAX - q);
         if step > 0 {
             let mut sub = u128::from(step) * d;
             if sub > rem {
@@ -314,7 +322,7 @@ pub(crate) fn mul(a: Extended, b: Extended) -> Extended {
             (high, low)
         };
         let half = 1 << 63;
-        let round_up = discarded > half || (discarded == half && significand & 1 != 0);
+        let round_up = (discarded | (significand & 1)) > half;
         let (significand, carry) = significand.overflowing_add(u64::from(round_up));
         exponent += i32::from(carry);
         Extended::from_bits(sign | ((exponent as u128) << 64) | u128::from(significand | half))
@@ -517,31 +525,104 @@ pub(crate) fn half(value: Extended) -> Extended {
     mul(value, load(0.5))
 }
 
-#[cold]
-#[inline(never)]
-fn add_wide_special(
-    left: u128,
-    signed_right: u128,
-    subtract: bool,
-    head: u64,
-    high_sig: u64,
-    low_sig: u64,
-    exponent: i32,
-    gap: u32,
-) -> Extended {
-    if gap == exponent as u32 {
-        if low_sig == 0 && exponent != 0x7fff {
-            let bits = if exponent == 0 && high_sig == 0 {
-                left & signed_right
-            } else {
-                ((head as u128) << 64) | u128::from(high_sig)
-            };
-            return Extended::from_bits(bits);
-        }
-        return sum_fallback(left, signed_right, subtract);
+#[inline]
+pub(crate) fn inverse_sqrt_fast(square: Extended, refinements: usize) -> Option<Extended> {
+    #[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
+    {
+        let _ = (square, refinements);
+        return None;
     }
-    sum_fallback(left, signed_right, subtract)
+    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+    {
+        const HALF_BIT: u64 = 1 << 63;
+        let bits = square.to_bits();
+        let head = (bits >> 64) as u64;
+        // Must be positive normal, well away from exponent limits so every
+        // intermediate product stays normal.
+        if (head & 0x8000) != 0 {
+            return None;
+        }
+        let s_exp = (head & 0x7fff) as i32;
+        if !(WIDE_BIAS - 1020..=WIDE_BIAS + 1020).contains(&s_exp) {
+            return None;
+        }
+        let s_sig = bits as u64;
+        if s_sig == HALF_BIT && s_exp & 1 != 0 {
+            let rec_exp = WIDE_BIAS - (s_exp - WIDE_BIAS) / 2;
+            return Some(Extended::from_bits(((rec_exp as u128) << 64) | u128::from(HALF_BIT)));
+        }
+
+        #[inline(always)]
+        fn mul_pos_normal(ea: i32, sa: u64, eb: i32, sb: u64) -> (i32, u64) {
+            let prod = u128::from(sa) * u128::from(sb);
+            let high = (prod >> 64) as u64;
+            let low = prod as u64;
+            let hi_set = (high >> 63) as i32;
+            let mut exp = ea + eb - WIDE_BIAS + hi_set;
+            let (sig, disc) = if hi_set == 0 {
+                ((high << 1) | (low >> 63), low << 1)
+            } else {
+                (high, low)
+            };
+            let round_up = (disc | (sig & 1)) > HALF_BIT;
+            let (sig, carry) = sig.overflowing_add(u64::from(round_up));
+            exp += i32::from(carry);
+            (exp, sig | HALF_BIT)
+        }
+
+        #[inline(always)]
+        fn corr_pos_normal(ep: i32, sp: u64) -> Option<(i32, u64)> {
+            if ((ep - (WIDE_BIAS - 2)) as u32) > 1 {
+                return None;
+            }
+            let res1 = HALF_BIT.wrapping_sub(sp);
+            let exp1 = WIDE_BIAS - i32::from(res1 != 0);
+            let sig1 = res1 | HALF_BIT;
+            let kept = sp >> 2;
+            let rem = sp & 3;
+            let rounded = kept + u64::from(rem > 2 || (rem == 2 && (kept & 1) != 0));
+            let sig2 = (3_u64 << 62) - rounded;
+            if ep == WIDE_BIAS - 1 {
+                Some((exp1, sig1))
+            } else {
+                Some((WIDE_BIAS, sig2))
+            }
+        }
+
+        // `s_exp` is in [WIDE_BIAS - 1020, WIDE_BIAS + 1020], so rounding to f64 is guaranteed normal.
+        let kept_d = s_sig >> 11;
+        let rem_d = s_sig & 0x7ff;
+        let rounded_d = kept_d + u64::from(rem_d > 0x400 || (rem_d == 0x400 && (kept_d & 1) != 0));
+        let d_bits = (((s_exp - DOUBLE_BIAS_OFFSET - 1) as u64) << 52) + rounded_d;
+        let high = (d_bits >> 32) as u32;
+        let seed_bits = u64::from(((0x7ff0_0000_u32.wrapping_sub(high)) >> 1) + 0x1ff0_0000) << 32;
+        let seed_exp = ((seed_bits >> 52) & 0x7ff) as i32;
+        if seed_exp == 0 || seed_exp == 0x7ff {
+            return None;
+        }
+        let mut xe = seed_exp + DOUBLE_BIAS_OFFSET;
+        let mut xs = (seed_bits << 11) | HALF_BIT;
+        let he = s_exp - 1;
+        let hs = s_sig;
+
+        // First iteration: x = x * (1.5 - (half * x) * x)
+        let (p1e, p1s) = mul_pos_normal(he, hs, xe, xs);
+        let (p2e, p2s) = mul_pos_normal(p1e, p1s, xe, xs);
+        let (ce, cs) = corr_pos_normal(p2e, p2s)?;
+        (xe, xs) = mul_pos_normal(xe, xs, ce, cs);
+
+        // Subsequent refinements: x = x * (1.5 - (x * x) * half)
+        for _ in 0..refinements {
+            let (xxe, xxs) = mul_pos_normal(xe, xs, xe, xs);
+            let (pe, ps) = mul_pos_normal(xxe, xxs, he, hs);
+            let (ce, cs) = corr_pos_normal(pe, ps)?;
+            (xe, xs) = mul_pos_normal(xe, xs, ce, cs);
+        }
+
+        Some(Extended::from_bits(((xe as u128) << 64) | u128::from(xs)))
+    }
 }
+
 
 #[cold]
 #[inline(never)]
@@ -579,123 +660,102 @@ fn add_wide_large_gap(
 
 #[inline]
 fn add_wide_bits(left: u128, signed_right: u128, subtract: bool) -> Extended {
-    let left_head = (left >> 64) as u64;
-    let right_head = (signed_right >> 64) as u64;
-    let left_exp = (left_head & 0x7fff) as i32;
-    let right_exp = (right_head & 0x7fff) as i32;
-    let exponent_delta = left_exp - right_exp;
-    let (head, high_sig, low_sig, mut exponent, gap) = if exponent_delta >= 0 {
-        (
-            left_head,
-            left as u64,
-            signed_right as u64,
-            left_exp,
-            exponent_delta as u32,
-        )
-    } else {
-        (
-            right_head,
-            signed_right as u64,
-            left as u64,
-            right_exp,
-            (-exponent_delta) as u32,
-        )
-    };
+    // Order by magnitude branchlessly so `high_mag >= low_mag`.
+    let left_mag = left & !WIDE_SIGN;
+    let right_mag = signed_right & !WIDE_SIGN;
+    let swap = left_mag < right_mag;
+    let high = if swap { signed_right } else { left };
+    let low = if swap { left } else { signed_right };
+    let high_head = (high >> 64) as u64;
+    let low_head = (low >> 64) as u64;
+    let high_sig = high as u64;
+    let low_sig = low as u64;
+    let high_exp = (high_head & 0x7fff) as i32;
+    let low_exp = (low_head & 0x7fff) as i32;
+
     // Fast inline zero path: adding/subtracting ±0.0 with a finite value is
     // very common in physics vectors and should not hit the cold fallback.
-    if gap == exponent as u32 && low_sig == 0 && exponent != 0x7fff {
-        let bits = if exponent == 0 && high_sig == 0 {
-            left & signed_right
-        } else {
-            ((head as u128) << 64) | u128::from(high_sig)
-        };
-        return Extended::from_bits(bits);
+    if low_exp == 0 {
+        if low_sig == 0 && high_exp != 0x7fff {
+            let bits = if high_exp == 0 && high_sig == 0 {
+                left & signed_right
+            } else {
+                high
+            };
+            return Extended::from_bits(bits);
+        }
+        return sum_fallback(left, signed_right, subtract);
     }
-    // Fast check: neither operand is zero/denormal/inf/NaN and exponent in [65, 0x7ffe).
-    if gap >= exponent as u32 || ((exponent - 65) as u32) >= (0x7ffe - 65) {
-        return add_wide_special(
-            left,
-            signed_right,
-            subtract,
-            head,
-            high_sig,
-            low_sig,
-            exponent,
-            gap,
-        );
+    // Neither operand is zero/denormal/inf/NaN and high_exp in [65, 0x7ffe).
+    if ((high_exp - 65) as u32) >= (0x7ffe - 65) {
+        return sum_fallback(left, signed_right, subtract);
     }
-    let same_sign = (left_head ^ right_head) & 0x8000 == 0;
+    let gap = (high_exp - low_exp) as u32;
+    let same_sign = (high_head ^ low_head) & 0x8000 == 0;
     if gap >= 64 {
-        return add_wide_large_gap(head, high_sig, low_sig, exponent, gap, same_sign);
+        return add_wide_large_gap(high_head, high_sig, low_sig, high_exp, gap, same_sign);
     }
 
-    let sign = ((head as u128) << 64) & WIDE_SIGN;
-    let half = 1_u64 << 63;
-    if gap == 0 {
-        if same_sign {
-            // Normal significands always carry at equal exponents. The
-            // lost low bit is an exact halfway case.
-            let sum = high_sig.wrapping_add(low_sig);
-            let kept = (sum >> 1) | half;
-            let (rounded, carry) = kept.overflowing_add(sum & kept & 1);
-            return Extended::from_bits(
-                sign | (((exponent + 1 + i32::from(carry)) as u128) << 64)
-                    | u128::from(rounded | half),
-            );
-        }
-        let difference = high_sig.abs_diff(low_sig);
-        if difference == 0 {
+    // 0 <= gap < 64, both normal, high_mag >= low_mag.
+    const HALF: u64 = 1 << 63;
+    let sign = ((high_head as u128) << 64) & WIDE_SIGN;
+    let aligned = low_sig >> gap;
+    let fraction = if gap == 0 {
+        0
+    } else {
+        low_sig.wrapping_shl(64u32.wrapping_sub(gap))
+    };
+
+    // Addition path (same_sign) — branchless.
+    let (sum_hi, add_carry) = high_sig.overflowing_add(aligned);
+    let add_kept = if add_carry {
+        (sum_hi >> 1) | HALF
+    } else {
+        sum_hi
+    };
+    let add_disc = if add_carry {
+        ((sum_hi & 1) << 63) | u64::from(fraction != 0)
+    } else {
+        fraction
+    };
+    let add_exp_delta = i32::from(add_carry);
+
+    // Subtraction path (!same_sign) — exact 128-bit difference (high_sig, 0) - (aligned, fraction).
+    let (diff_lo, borrow) = 0u64.overflowing_sub(fraction);
+    let diff_hi = high_sig
+        .wrapping_sub(aligned)
+        .wrapping_sub(u64::from(borrow));
+    // Single rarely-taken branch (avoids branching 50/50 on `same_sign`).
+    if (diff_hi | u64::from(same_sign)) == 0 {
+        if diff_lo == 0 {
             return Extended::ZERO;
         }
-        let shift = difference.leading_zeros();
-        let out_sign = if high_sig < low_sig {
-            sign ^ WIDE_SIGN
-        } else {
-            sign
-        };
+        // Only reachable when gap == 1, high_sig == 2^63, low_sig == u64::MAX
+        // (diff_lo == 1 << 63), giving an exact power of two at high_exp - 64.
         return Extended::from_bits(
-            out_sign
-                | (((exponent - shift as i32) as u128) << 64)
-                | u128::from(difference << shift),
+            sign | (((high_exp - 64) as u128) << 64) | u128::from(HALF),
         );
     }
+    let lz = diff_hi.leading_zeros();
+    let sub_kept = diff_hi.wrapping_shl(lz)
+        | if lz == 0 {
+            0
+        } else {
+            diff_lo.wrapping_shr(64u32.wrapping_sub(lz))
+        };
+    let sub_disc = diff_lo.wrapping_shl(lz);
+    let sub_exp_delta = -(lz as i32);
 
-    // 0 < gap < 64: split aligned operand at the 64-bit significand.
-    let aligned = low_sig >> gap;
-    let fraction = low_sig << (64 - gap);
-    if same_sign {
-        let (sum, carry) = high_sig.overflowing_add(aligned);
-        let (kept, round_up) = if carry {
-            exponent += 1;
-            let kept = (sum >> 1) | half;
-            (kept, sum & 1 != 0 && (fraction != 0 || kept & 1 != 0))
-        } else {
-            (sum, fraction > half || (fraction == half && sum & 1 != 0))
-        };
-        let (rounded, round_carry) = kept.overflowing_add(u64::from(round_up));
-        return Extended::from_bits(
-            sign | (((exponent + i32::from(round_carry)) as u128) << 64)
-                | u128::from(rounded | half),
-        );
-    }
-    let difference = high_sig - aligned;
-    if difference > half || (difference == half && fraction == 0) {
-        let round_down = fraction > half || (fraction == half && difference & 1 != 0);
-        return Extended::from_bits(
-            sign | ((exponent as u128) << 64) | u128::from(difference - u64::from(round_down)),
-        );
-    }
-    if gap == 1 {
-        let exact = (high_sig << 1).wrapping_sub(low_sig);
-        let shift = exact.leading_zeros();
-        return Extended::from_bits(
-            sign | (((exponent - 1 - shift as i32) as u128) << 64) | u128::from(exact << shift),
-        );
-    }
-    let kept = (u128::from(difference) << 1) - u128::from(fraction >> 63);
-    let remainder = fraction << 1;
-    let round_down = remainder > half || (remainder == half && kept & 1 != 0);
-    pack_wide(sign, exponent - 1, kept - u128::from(round_down))
+    // Select between add and sub paths branchlessly, then apply nearest-even rounding once.
+    let (kept, disc, exp_delta) = if same_sign {
+        (add_kept, add_disc, add_exp_delta)
+    } else {
+        (sub_kept, sub_disc, sub_exp_delta)
+    };
+    let round_up = (disc | (kept & 1)) > HALF;
+    let (rounded, round_carry) = kept.overflowing_add(u64::from(round_up));
+    let out_exp = high_exp + exp_delta + i32::from(round_carry);
+    Extended::from_bits(sign | ((out_exp as u128) << 64) | u128::from(rounded | HALF))
 }
 
 #[inline]

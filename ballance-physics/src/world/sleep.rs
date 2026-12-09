@@ -1,5 +1,5 @@
 //! Movement references and simulation-unit sleep decisions from Physics_RT.
-use super::{PhysicsWorld, math::V};
+use super::{FastSet, PhysicsWorld, math::V};
 use crate::numerics::load;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -74,6 +74,36 @@ impl Movement {
         self.time = self.time.map(|t| (t - old_time).min(0.));
     }
     fn moved(&self, index: usize, position: V, orientation: [f64; 4], radius: f32) -> bool {
+        let d_f64: [f64; 3] =
+            std::array::from_fn(|i| position[i] - f64::from(self.position[index][i]));
+        let dist_f64 = (d_f64[2] * d_f64[2] + d_f64[1] * d_f64[1]) + d_f64[0] * d_f64[0];
+        let limit = f64::from(if index == 0 { 0.01_f32 } else { 0.1_f32 });
+        let lim2 = limit * limit;
+        if dist_f64.is_finite() {
+            let tol = (dist_f64 + lim2 + 1.0) * 1e-11;
+            if dist_f64 > lim2 + tol {
+                return true;
+            }
+            if dist_f64 < lim2 - tol {
+                let r_f64 = self.orientation[index].map(f64::from);
+                let cos = ((r_f64[3] * orientation[3] + r_f64[2] * orientation[2])
+                    + r_f64[1] * orientation[1])
+                    + r_f64[0] * orientation[0];
+                let rad = f64::from(radius);
+                let disp = ((1.0 - cos * cos) * 2.0) * rad * rad;
+                let rlimit = f64::from(if index == 0 { 0.005_f32 } else { 0.2_f32 });
+                let rlim2 = rlimit * rlimit;
+                let rtol = (rad * rad + rlim2 + 1.0) * 1e-11;
+                if cos.abs() < 4.0 && disp.is_finite() && (disp - rlim2).abs() > rtol {
+                    return disp > rlim2;
+                }
+            }
+        }
+        self.moved_slow(index, position, orientation, radius)
+    }
+    #[cold]
+    #[inline(never)]
+    fn moved_slow(&self, index: usize, position: V, orientation: [f64; 4], radius: f32) -> bool {
         let d = std::array::from_fn::<_, 3, _>(|i| {
             load(position[i]) - load(f64::from(self.position[index][i]))
         });
@@ -246,13 +276,6 @@ impl PhysicsWorld {
         }
     }
 
-    fn active_components(&self) -> impl Iterator<Item = Vec<u32>> {
-        self.connected_units()
-            .iter()
-            .filter(|ids| ids.iter().any(|id| !self.bodies[id].sleeping))
-            .cloned()
-    }
-
     fn first_core(&self, ids: &[u32]) -> &Movement {
         ids.iter()
             .map(|id| &self.bodies[id].movement)
@@ -260,13 +283,18 @@ impl PhysicsWorld {
             .unwrap()
     }
 
-    pub(super) fn moving_units(&self) -> Vec<Vec<u32>> {
+    pub(super) fn moving_units_into(
+        &self,
+        out: &mut Vec<Vec<u32>>,
+        order: &mut Vec<(u64, usize)>,
+    ) {
         // IVP_Simulation_Unit::simulate_single_sim_unit_psi checks movement
         // at 0x10012406 before doing the union-find split at 0x1001244c.
         // Disconnected cores still share the old unit for that check.
         let mut awake = self.awake_bodies();
         let Some(first) = awake.next() else {
-            return Vec::new();
+            out.clear();
+            return;
         };
         if awake.next().is_none() {
             let unit = self
@@ -274,68 +302,118 @@ impl PhysicsWorld {
                 .iter()
                 .find(|ids| ids.binary_search(&first.id).is_ok())
                 .expect("movable core belongs to a simulation unit");
-            return vec![unit.clone()];
+            if out.is_empty() {
+                out.push(unit.clone());
+            } else {
+                out[0].clear();
+                out[0].extend_from_slice(unit);
+                out.truncate(1);
+            }
+            return;
         }
-        let mut units = BTreeMap::<u64, Vec<u32>>::new();
-        for ids in self.active_components() {
-            units
-                .entry(self.first_core(&ids).serial)
-                .or_default()
-                .extend(ids);
+        order.clear();
+        let connected = self.connected_units();
+        for (comp_idx, ids) in connected.iter().enumerate() {
+            if ids.iter().any(|id| !self.bodies[id].sleeping) {
+                order.push((self.first_core(ids).serial, comp_idx));
+            }
         }
-        // New units are prepended to the simulation manager's moving list.
-        let mut groups = units.into_values().rev().collect::<Vec<_>>();
+        // New units are prepended to the simulation manager's moving list
+        // (descending serial; ascending component index within a shared serial).
+        order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut group_count = 0usize;
+        let mut idx = 0usize;
+        while idx < order.len() {
+            let serial = order[idx].0;
+            if group_count == out.len() {
+                out.push(Vec::new());
+            }
+            let slot = &mut out[group_count];
+            slot.clear();
+            while idx < order.len() && order[idx].0 == serial {
+                slot.extend_from_slice(&connected[order[idx].1]);
+                idx += 1;
+            }
+            group_count += 1;
+        }
+        out.truncate(group_count);
         // 0x100124c0 keeps three look-ahead links while processing the
         // prefix, then dispatches those saved units from tail to head.
-        let tail = groups.len().saturating_sub(3);
-        groups[tail..].reverse();
-        groups
+        let tail = out.len().saturating_sub(3);
+        out[tail..].reverse();
     }
 
+    #[cfg(test)]
     pub(super) fn split_units(&mut self, scope: Option<&BTreeSet<u32>>) {
+        let mut entries = Vec::new();
+        self.split_units_with_scratch(scope, &mut entries);
+    }
+
+    pub(super) fn split_units_with_scratch(
+        &mut self,
+        scope: Option<&BTreeSet<u32>>,
+        entries: &mut Vec<(u64, usize, usize)>,
+    ) {
         // Splitting requires two active connected components sharing one
         // simulation serial. A single awake core can activate only one.
         if self.awake_bodies().nth(1).is_none() {
             return;
         }
-        let groups = self.active_components().collect::<Vec<_>>();
-        let mut by_serial = BTreeMap::<u64, Vec<(usize, usize)>>::new();
-        for (index, ids) in groups.iter().enumerate() {
+        entries.clear();
+        let connected = self.connected_units();
+        for (comp_idx, ids) in connected.iter().enumerate() {
+            if !ids.iter().any(|id| !self.bodies[id].sleeping) {
+                continue;
+            }
             if scope.is_some_and(|scope| !ids.iter().any(|id| scope.contains(id))) {
                 continue;
             }
             let first = self.first_core(ids);
-            by_serial
-                .entry(first.serial)
-                .or_default()
-                .push((first.unit_rank, index));
+            entries.push((first.serial, first.unit_rank, comp_idx));
         }
-        for components in by_serial.values_mut().filter(|parts| parts.len() > 1) {
-            components.sort_unstable();
-            for &(_, index) in components.iter() {
-                for id in &groups[index] {
-                    let body = self.bodies.get_mut(id).unwrap();
-                    body.rebuilt_force_count = body.forces.len();
+        if entries.len() <= 1 {
+            return;
+        }
+        entries.sort_unstable();
+        if !entries.windows(2).any(|w| w[0].0 == w[1].0) {
+            return;
+        }
+        let groups = self.connected_units().to_vec();
+        let mut start = 0;
+        while start < entries.len() {
+            let serial = entries[start].0;
+            let mut end = start + 1;
+            while end < entries.len() && entries[end].0 == serial {
+                end += 1;
+            }
+            if end - start > 1 {
+                let components = &mut entries[start..end];
+                for &(_, _, comp_idx) in components.iter() {
+                    for id in &groups[comp_idx] {
+                        let body = self.bodies.get_mut(id).unwrap();
+                        body.rebuilt_force_count = body.forces.len();
+                    }
+                }
+                // IVP_Simulation_Unit::perform_test_and_split first extracts
+                // the second component (0x100115c9). If more than one remains,
+                // split_sim_unit continues from the first remaining core
+                // (0x10011510, 0x10011592), leaving the last in the old slot.
+                components.swap(0, 1);
+                let extracted = components.len() - 1;
+                for &(_, _, comp_idx) in &components[..extracted] {
+                    self.next_body_serial += 1;
+                    for id in &groups[comp_idx] {
+                        let movement = &mut self.bodies.get_mut(id).unwrap().movement;
+                        movement.serial = self.next_body_serial;
+                        movement.fast = false;
+                        movement.just_slowed = false;
+                    }
                 }
             }
-            // IVP_Simulation_Unit::perform_test_and_split first extracts
-            // the second component (0x100115c9). If more than one remains,
-            // split_sim_unit continues from the first remaining core
-            // (0x10011510, 0x10011592), leaving the last in the old slot.
-            components.swap(0, 1);
-            let extracted = components.len() - 1;
-            for &(_, index) in &components[..extracted] {
-                self.next_body_serial += 1;
-                for id in &groups[index] {
-                    let movement = &mut self.bodies.get_mut(id).unwrap().movement;
-                    movement.serial = self.next_body_serial;
-                    movement.fast = false;
-                    movement.just_slowed = false;
-                }
-            }
+            start = end;
         }
     }
-    pub(super) fn classify_units(&mut self, units: &[Vec<u32>], fast: &BTreeSet<u32>) {
+    pub(super) fn classify_units(&mut self, units: &[Vec<u32>], fast: &FastSet<u32>) {
         let now = self.clock.time_seconds;
         let trace = super::trace::settings().sleep;
         for ids in units {

@@ -46,8 +46,8 @@ fn a_fast_psi_preserves_the_slowdown_flag() {
     let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
     world.insert(body(1, [0.; 3], [0.; 3], [0.; 3])).unwrap();
     let unit = [vec![1]];
-    let fast = BTreeSet::from([1]);
-    let slow = BTreeSet::new();
+    let fast: FastSet<u32> = [1].into_iter().collect();
+    let slow = FastSet::default();
 
     world.classify_units(&unit, &fast);
     world.classify_units(&unit, &slow);

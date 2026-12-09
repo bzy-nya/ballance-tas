@@ -11,8 +11,9 @@ use crate::numerics::{
 };
 use crate::numerics::{sub_double, sub_double_spilled};
 use std::{
-    cell::{Cell, OnceCell},
+    cell::{Cell, OnceCell, UnsafeCell},
     collections::BTreeMap,
+    mem::MaybeUninit,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -202,7 +203,16 @@ fn compute_gradient_scales(
     let face_step = [step[0], step[1], spill_double(step[2])];
     let face_sq = store_single(dot_ordered(face_step, face_step, [0, 1, 2]));
     let face = super::ccd::inverse_sqrt(load(f64::from(face_sq)), 3);
-    GradientScales { point, face }
+    // calc_next_event_PF (0x1002b1e4–0x1002b245) spills Y before squaring.
+    let pf_step = difference_wide(origin, target);
+    let pf_edge = [pf_step[0], spill_double(pf_step[1]), pf_step[2]];
+    let pf_sq = store_single(dot_ordered(pf_edge, pf_edge, [0, 1, 2]));
+    let point_face = super::ccd::inverse_sqrt(load(f64::from(pf_sq)), 3);
+    GradientScales {
+        point,
+        face,
+        point_face,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -429,6 +439,10 @@ impl<'a> TopologyView<'a> {
         .take(self.edges.len())
     }
 
+    pub(super) fn point_face_gradient_scale(&self, incident: usize) -> Option<Extended> {
+        self.edge_cache.get(incident).map(|cached| cached.gradients.point_face)
+    }
+
     fn point_gradient_scale(&self, neighbor: usize) -> Extended {
         match self.edge_cache.get(neighbor) {
             Some(cached) => cached.gradients.point,
@@ -484,6 +498,7 @@ impl<'a> TopologyView<'a> {
 struct GradientScales {
     point: Extended,
     face: Extended,
+    point_face: Extended,
 }
 
 #[derive(Debug, Clone)]
@@ -625,11 +640,47 @@ impl HessePlane {
     }
 }
 
-#[derive(Default)]
 struct QueryFrameCache {
-    vertices: [Cell<Option<(usize, V)>>; 4],
+    vertex_mask: Cell<u8>,
+    vertices: UnsafeCell<[MaybeUninit<(usize, V)>; 8]>,
     expanded_pose: OnceCell<ExpandedPose>,
     signed_diagonal: bool,
+}
+
+impl QueryFrameCache {
+    #[inline]
+    fn new(signed_diagonal: bool) -> Self {
+        Self {
+            vertex_mask: Cell::new(0),
+            vertices: UnsafeCell::new([const { MaybeUninit::uninit() }; 8]),
+            expanded_pose: OnceCell::new(),
+            signed_diagonal,
+        }
+    }
+
+    #[inline]
+    fn get_vertex(&self, vertex: usize) -> Option<V> {
+        let slot = vertex & 7;
+        if (self.vertex_mask.get() & (1u8 << slot)) != 0 {
+            // SAFETY: bit `slot` is only set after writing a valid `(usize, V)` into `slot`,
+            // and `QueryFrameCache` is strictly stack-local within `query_topologies`.
+            let (index, point) = unsafe { (*self.vertices.get())[slot].assume_init() };
+            if index == vertex {
+                return Some(point);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn set_vertex(&self, vertex: usize, point: V) {
+        let slot = vertex & 7;
+        // SAFETY: no reference into `self.vertices` is live across this write.
+        unsafe {
+            (*self.vertices.get())[slot].write((vertex, point));
+        }
+        self.vertex_mask.set(self.vertex_mask.get() | (1u8 << slot));
+    }
 }
 
 struct ExpandedPose {
@@ -860,13 +911,8 @@ impl Frame<'_> {
         // ivp_compact_ledge_solver.cxx) keep the first row's z product
         // through translation. give_world_coords_AT spills before translation.
         let vertex = self.topology.edges[edge].0;
-        let slot = self
-            .other_space
-            .map(|cache| &cache.vertices[vertex % cache.vertices.len()]);
-        if let Some((index, point)) = slot.and_then(Cell::get) {
-            if index == vertex {
-                return point;
-            }
+        if let Some(point) = self.other_space.and_then(|cache| cache.get_vertex(vertex)) {
+            return point;
         }
         let p = self.topology.points[vertex];
         let world = if self.signed_diagonal() && p.iter().all(|axis| axis.is_finite()) {
@@ -910,8 +956,8 @@ impl Frame<'_> {
             }
         };
         let point = other.native_local(world);
-        if let Some(slot) = slot {
-            slot.set(Some((vertex, point)));
+        if let Some(cache) = self.other_space {
+            cache.set_vertex(vertex, point);
         }
         point
     }
@@ -941,20 +987,25 @@ impl Frame<'_> {
         // products (0x10018ca0 and 0x100207ae–0x10020803). In an exact
         // signed diagonal all the off-diagonal products are signed zeros.
         if self.signed_diagonal() && p.iter().chain(&self.origin).all(|axis| axis.is_finite()) {
-            let d = difference_wide(p, self.origin);
+            let d = [
+                crate::numerics::sub_to_double(p[0], self.origin[0]),
+                crate::numerics::sub_to_double(p[1], self.origin[1]),
+                crate::numerics::sub_to_double(p[2], self.origin[2]),
+            ];
             return std::array::from_fn(|i| {
-                if d[i].is_zero() {
+                if d[i] == 0. {
                     // A sum of zeros is negative only if every product is negative.
-                    if (0..3).all(|j| d[j].is_negative() != self.rotation[j][i].is_sign_negative())
+                    if (0..3)
+                        .all(|j| d[j].is_sign_negative() != self.rotation[j][i].is_sign_negative())
                     {
                         -0.
                     } else {
                         0.
                     }
                 } else if self.rotation[i][i].is_sign_negative() {
-                    store_double(-d[i])
+                    -d[i]
                 } else {
-                    store_double(d[i])
+                    d[i]
                 }
             });
         }
@@ -1092,19 +1143,24 @@ fn point_pair_is_separated(a: V, b: V) -> bool {
 
 #[inline]
 fn transform_vec_between_certified(ra: M, rb: M, d: V) -> Option<V> {
-    use crate::numerics::{certify_double_sum, exact_mul_ok, two_sum};
+    use crate::numerics::{certify_double_sum, exact_mul_ok, safe_f64_for_mul, two_sum};
 
+    let d_safe = safe_f64_for_mul(d[2]) & safe_f64_for_mul(d[1]) & safe_f64_for_mul(d[0]);
     let mut w_hi = [0.; 3];
     let mut w_lo = [0.; 3];
     let mut w_abs = [0.; 3];
+    let mut w_safe = true;
     for r in 0..3 {
         let row = ra[r];
         let p2 = row[2] * d[2];
         let p1 = row[1] * d[1];
         let p0 = row[0] * d[0];
-        if !exact_mul_ok(row[2], d[2], p2)
-            || !exact_mul_ok(row[1], d[1], p1)
-            || !exact_mul_ok(row[0], d[0], p0)
+        let fast_ok =
+            d_safe & safe_f64_for_mul(row[2]) & safe_f64_for_mul(row[1]) & safe_f64_for_mul(row[0]);
+        if !fast_ok
+            && (!exact_mul_ok(row[2], d[2], p2)
+                || !exact_mul_ok(row[1], d[1], p1)
+                || !exact_mul_ok(row[0], d[0], p0))
         {
             return None;
         }
@@ -1112,16 +1168,17 @@ fn transform_vec_between_certified(ra: M, rb: M, d: V) -> Option<V> {
         let e1 = row[1].mul_add(d[1], -p1);
         let e0 = row[0].mul_add(d[0], -p0);
         let (s21, t21) = two_sum(p2, p1);
-        if !s21.is_finite() {
+        if !fast_ok && !s21.is_finite() {
             return None;
         }
         let (hi, t0) = two_sum(s21, p0);
-        if !hi.is_finite() {
+        if !fast_ok && !hi.is_finite() {
             return None;
         }
         w_hi[r] = hi;
         w_lo[r] = (t21 + t0) + ((e2 + e1) + e0);
         w_abs[r] = p2.abs() + p1.abs() + p0.abs() + s21.abs() + hi.abs();
+        w_safe &= safe_f64_for_mul(hi);
     }
     let mut out = [0.; 3];
     for c in 0..3 {
@@ -1131,9 +1188,12 @@ fn transform_vec_between_certified(ra: M, rb: M, d: V) -> Option<V> {
         let q2 = m2 * w_hi[2];
         let q1 = m1 * w_hi[1];
         let q0 = m0 * w_hi[0];
-        if !exact_mul_ok(m2, w_hi[2], q2)
-            || !exact_mul_ok(m1, w_hi[1], q1)
-            || !exact_mul_ok(m0, w_hi[0], q0)
+        let fast_ok =
+            w_safe & safe_f64_for_mul(m2) & safe_f64_for_mul(m1) & safe_f64_for_mul(m0);
+        if !fast_ok
+            && (!exact_mul_ok(m2, w_hi[2], q2)
+                || !exact_mul_ok(m1, w_hi[1], q1)
+                || !exact_mul_ok(m0, w_hi[0], q0))
         {
             return None;
         }
@@ -1141,7 +1201,7 @@ fn transform_vec_between_certified(ra: M, rb: M, d: V) -> Option<V> {
         let qe1 = m1.mul_add(w_hi[1], -q1) + m1 * w_lo[1];
         let qe0 = m0.mul_add(w_hi[0], -q0) + m0 * w_lo[0];
         let (u21, ut21) = two_sum(q2, q1);
-        if !u21.is_finite() {
+        if !fast_ok && !u21.is_finite() {
             return None;
         }
         let (sum, ut0) = two_sum(u21, q0);
@@ -1812,10 +1872,9 @@ fn query_topologies(
     invalid: bool,
     trace_origin: Option<V>,
 ) -> Result<(Closest, [Handle; 2]), QueryFailure> {
-    let cache = poses.each_ref().map(|(_, rotation)| QueryFrameCache {
-        signed_diagonal: signed_diagonal(rotation),
-        ..Default::default()
-    });
+    let cache = poses
+        .each_ref()
+        .map(|(_, rotation)| QueryFrameCache::new(signed_diagonal(rotation)));
     let frames: [Frame<'_>; 2] = std::array::from_fn(|side| {
         let (origin, rotation) = poses[side];
         Frame {
@@ -2418,7 +2477,11 @@ fn query_topologies(
                 // (0x1003107e–0x1003108f). Event admission reads those same
                 // fields at mindist+0x68. Orient it towards canonical side A.
                 query.plane = Some(normal.map(|axis| {
-                    let axis = store_single(load(axis));
+                    let axis = if axis.is_finite() {
+                        axis as f32
+                    } else {
+                        store_single(load(axis))
+                    };
                     f64::from(if first == 0 { axis } else { -axis })
                 }));
             }
@@ -2429,20 +2492,56 @@ fn query_topologies(
             if let Some((h, value, side)) = edge_plane {
                 // The mindist stores a rounded local-space plane distance,
                 // rather than the length between reconstructed closest points.
-                let hs = h.map(load);
-                let square = store_double(dot_ordered(hs, hs, [2, 1, 0]));
-                let inverse = super::ccd::inverse_sqrt(load(square), 4);
-                query.distance =
-                    f64::from(store_single(mul(load(f64::from(value)), inverse)).abs());
                 let world = frames[side].native_vector(h, false);
-                let factor = mul(
-                    load(if value.is_sign_negative() { -1. } else { 1. }),
-                    inverse,
-                );
                 let sign = if first == 0 { -1. } else { 1. };
-                query.plane = Some(
-                    world.map(|v| f64::from(store_single(mul(mul(load(v), factor), load(sign))))),
-                );
+                let sq_f64 = (h[2] * h[2] + h[1] * h[1]) + h[0] * h[0];
+                let mut certified = None;
+                if (1e-200..1e200).contains(&sq_f64) && value.is_finite() {
+                    let inv = 1.0 / sq_f64.sqrt();
+                    let val_f64 = f64::from(value);
+                    let dist_raw = val_f64 * inv;
+                    let dist_err = dist_raw.abs() * 1e-12 + f64::MIN_POSITIVE;
+                    if let Some(d_f32) = crate::numerics::certify_single(dist_raw, dist_err) {
+                        let signed_factor =
+                            (if value.is_sign_negative() { -inv } else { inv }) * sign;
+                        let mut plane = [0.0; 3];
+                        let mut ok = true;
+                        for i in 0..3 {
+                            let c = world[i] * signed_factor;
+                            if world[i] == 0.0 {
+                                plane[i] = c;
+                            } else if let Some(v) = crate::numerics::certify_single(
+                                c,
+                                c.abs() * 1e-12 + f64::MIN_POSITIVE,
+                            ) {
+                                plane[i] = f64::from(v);
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            certified = Some((f64::from(d_f32.abs()), plane));
+                        }
+                    }
+                }
+                if let Some((dist, plane)) = certified {
+                    query.distance = dist;
+                    query.plane = Some(plane);
+                } else {
+                    let hs = h.map(load);
+                    let square = store_double(dot_ordered(hs, hs, [2, 1, 0]));
+                    let inverse = super::ccd::inverse_sqrt(load(square), 4);
+                    query.distance =
+                        f64::from(store_single(mul(load(f64::from(value)), inverse)).abs());
+                    let factor = mul(
+                        load(if value.is_sign_negative() { -1. } else { 1. }),
+                        inverse,
+                    );
+                    query.plane = Some(world.map(|v| {
+                        f64::from(store_single(mul(mul(load(v), factor), load(sign))))
+                    }));
+                }
             }
             return Ok((query, canonical));
         }

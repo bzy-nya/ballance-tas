@@ -15,6 +15,12 @@ pub(super) struct BodySnapshot {
     cache: MotionCacheSnapshot,
 }
 
+// SAFETY: `BodySnapshot` is immutable once placed in an `Arc` inside a
+// `PhysicsCheckpoint`. No crate-internal pose-caching methods (`pose_at`,
+// `object_pose`, `query_pose`) are ever invoked on `self.body`, so the
+// `Cell` pose caches inside `Body::motion` are strictly read-only across threads.
+unsafe impl Sync for BodySnapshot {}
+
 impl BodySnapshot {
     fn from_body(body: &Body, cache: MotionCacheSnapshot) -> Self {
         Self {
@@ -46,6 +52,11 @@ pub struct PhysicsCheckpoint {
     /// Lock-free copy of cached exact sphere-convex face roots (usually empty).
     convex_face_roots: Vec<((u32, u32), Option<f64>)>,
 }
+
+// SAFETY: `PhysicsCheckpoint` stores an empty `world.bodies` entry table (all
+// live bodies are stored as immutable `Arc<BodySnapshot>` in `self.bodies`) and
+// only performs read-only cloning of shell metadata through `&PhysicsCheckpoint`.
+unsafe impl Sync for PhysicsCheckpoint {}
 
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
@@ -212,6 +223,7 @@ fn restore_body_in_place(
         dst.surface_deviation = src.surface_deviation;
         dst.collision_radius = src.collision_radius;
         dst.damping = src.damping;
+        dst.linear_damping_f64 = src.linear_damping_f64;
         dst.forces.clone_from(&src.forces);
         dst.rebuilt_force_count = src.rebuilt_force_count;
         dst.rebuild_force_order = src.rebuild_force_order;
@@ -456,6 +468,8 @@ impl PhysicsWorld {
         }
         self.fixed_states_valid = src.fixed_states_valid;
         self.fixed_query_stamps_dirty = src.fixed_query_stamps_dirty;
+        self.any_deferred_orientation = false;
+        self.any_rebuild_force_order = src.any_rebuild_force_order;
         self.sphere_queries.restore_from(&src.sphere_queries);
         let dst_roots = self.convex_face_roots.get_mut().unwrap();
         if !dst_roots.is_empty() || !checkpoint.convex_face_roots.is_empty() {
@@ -516,6 +530,7 @@ impl PhysicsWorld {
             friction_geometry: self.friction_geometry.clone(),
             pressure_scratch: Default::default(),
             contact_response_scratch: Default::default(),
+            psi_scratch: Default::default(),
             collisions: self.collisions.clone(),
             joints: self.joints.clone(),
             springs: self.springs.clone(),
@@ -543,6 +558,8 @@ impl PhysicsWorld {
             movable_ids: Arc::clone(&self.movable_ids),
             fixed_states_valid: self.fixed_states_valid,
             fixed_query_stamps_dirty: self.fixed_query_stamps_dirty,
+            any_deferred_orientation: false,
+            any_rebuild_force_order: self.any_rebuild_force_order,
             sphere_queries: self.sphere_queries.clone(),
             convex_face_roots: std::sync::Mutex::new(FastMap::default()),
             broadphase: self.broadphase.clone(),

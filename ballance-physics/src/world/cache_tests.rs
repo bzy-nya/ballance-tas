@@ -458,7 +458,7 @@ fn the_first_pending_revival_owns_a_new_overlap() {
 
     world
         .broadphase
-        .prepare(&world.bodies, 0., world.psi, world.psi);
+        .prepare(&world.bodies, &world.movable_ids, 0., world.psi, world.psi);
     assert_eq!(world.broadphase.pair_owner(1, 2), Some(1));
     assert!(world.broadphase.neighbors(1).eq([2]));
     assert!(world.broadphase.neighbors(2).eq([1]));

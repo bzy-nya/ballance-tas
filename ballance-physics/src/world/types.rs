@@ -6,8 +6,8 @@ use crate::numerics::{Extended, load, mul, square_root, store_single};
 use crate::{BodyParameters, DeltaTime, Error, ForceController, Result};
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 #[derive(Default)]
 pub(super) struct FxHasher(u64);
@@ -147,6 +147,7 @@ impl<K, V> Clone for CowFlatMap<K, V> {
     }
 }
 
+#[allow(dead_code)]
 impl<K: Eq + std::hash::Hash + Clone, V: Clone> CowFlatMap<K, V> {
     #[inline]
     pub(super) fn contains_key(&self, key: &K) -> bool {
@@ -230,15 +231,64 @@ pub(super) fn with_triangle_scratch<R>(f: impl FnOnce(&mut Vec<collision::Triang
 
 const DENSE_BODY_LIMIT: u32 = 65_536;
 
-/// Contiguous, ID-sorted body storage with O(1) dense lookup for runtime IDs.
+/// Contiguous, ID-sorted body storage with O(1) dense lookup for runtime IDs
+/// and a precomputed list of movable entry slots to avoid random index lookups.
 #[derive(Debug, Clone, Default)]
 pub(super) struct BodyMap {
     entries: Vec<Body>,
     index: Arc<Vec<u32>>,
     overflow: FastMap<u32, usize>,
+    movable_slots: Arc<Vec<u32>>,
 }
 
 impl BodyMap {
+    #[inline]
+    pub(super) fn movable_slots(&self) -> &[u32] {
+        &self.movable_slots
+    }
+
+    #[inline]
+    pub(super) fn by_slot(&self, slot: u32) -> &Body {
+        &self.entries[slot as usize]
+    }
+
+    #[inline]
+    pub(super) fn for_each_movable_mut(&mut self, mut f: impl FnMut(&mut Body)) {
+        let entries = &mut self.entries;
+        for &slot in self.movable_slots.iter() {
+            f(&mut entries[slot as usize]);
+        }
+    }
+
+    #[inline]
+    pub(super) fn for_each_movable_mut_rev(&mut self, mut f: impl FnMut(&mut Body)) {
+        let entries = &mut self.entries;
+        for &slot in self.movable_slots.iter().rev() {
+            f(&mut entries[slot as usize]);
+        }
+    }
+
+    #[inline]
+    pub(super) fn try_for_each_movable_mut(
+        &mut self,
+        mut f: impl FnMut(&mut Body) -> Result<()>,
+    ) -> Result<()> {
+        let entries = &mut self.entries;
+        for &slot in self.movable_slots.iter() {
+            f(&mut entries[slot as usize])?;
+        }
+        Ok(())
+    }
+
+    fn rebuild_movable_slots(&mut self) {
+        let slots = Arc::make_mut(&mut self.movable_slots);
+        slots.clear();
+        for (slot, body) in self.entries.iter().enumerate() {
+            if !body.fixed {
+                slots.push(slot as u32);
+            }
+        }
+    }
     #[inline]
     pub(super) fn slot(&self, id: u32) -> Option<usize> {
         if id < DENSE_BODY_LIMIT {
@@ -278,6 +328,7 @@ impl BodyMap {
         self.entries.get(slot)
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub(super) fn get_key_value(&self, &id: &u32) -> Option<(&u32, &Body)> {
         let body = self.get(&id)?;
@@ -306,11 +357,6 @@ impl BodyMap {
     }
 
     #[inline]
-    pub(super) fn iter(&self) -> impl Iterator<Item = (&u32, &Body)> {
-        self.entries.iter().map(|b| (&b.id, b))
-    }
-
-    #[inline]
     pub(super) fn as_slice(&self) -> &[Body] {
         &self.entries
     }
@@ -322,7 +368,13 @@ impl BodyMap {
 
     pub(super) fn insert(&mut self, id: u32, body: Body) -> Option<Body> {
         if let Some(slot) = self.slot(id) {
-            return Some(std::mem::replace(&mut self.entries[slot], body));
+            let old_fixed = self.entries[slot].fixed;
+            let new_fixed = body.fixed;
+            let prev = std::mem::replace(&mut self.entries[slot], body);
+            if old_fixed != new_fixed {
+                self.rebuild_movable_slots();
+            }
+            return Some(prev);
         }
         let pos = self.entries.partition_point(|b| b.id < id);
         self.entries.insert(pos, body);
@@ -330,6 +382,7 @@ impl BodyMap {
             let entry_id = self.entries[slot].id;
             self.set_slot(entry_id, slot);
         }
+        self.rebuild_movable_slots();
         None
     }
 
@@ -341,6 +394,7 @@ impl BodyMap {
             let entry_id = self.entries[i].id;
             self.set_slot(entry_id, i);
         }
+        self.rebuild_movable_slots();
         Some(removed)
     }
 
@@ -363,6 +417,7 @@ impl BodyMap {
                 let entry_id = self.entries[slot].id;
                 self.set_slot(entry_id, slot);
             }
+            self.rebuild_movable_slots();
         }
     }
 
@@ -372,6 +427,7 @@ impl BodyMap {
             entries: Vec::new(),
             index: Arc::clone(&self.index),
             overflow: self.overflow.clone(),
+            movable_slots: Arc::clone(&self.movable_slots),
         }
     }
 
@@ -508,6 +564,7 @@ pub struct Body {
     pub(super) collision_radius: f32,
     pub(super) convex_ledge_order: Arc<[usize]>,
     pub(super) damping: [(Extended, [f32; 3]); 2],
+    pub(super) linear_damping_f64: [f64; 2],
     pub(super) forces: Vec<ForceController>,
     pub(super) rebuilt_force_count: usize,
     pub(super) rebuild_force_order: bool,
@@ -520,6 +577,9 @@ impl Body {
         self.origin_with_matrix(|| self.orientation_basis())
     }
     pub(super) fn orientation_basis(&self) -> M {
+        if let Some(time) = self.motion.pending_orientation_time() {
+            return self.motion.deferred_direct_basis(time);
+        }
         self.motion.publication_basis(self.orientation)
     }
     pub(super) fn origin_with_matrix(&self, matrix: impl FnOnce() -> M) -> V {
@@ -654,6 +714,7 @@ pub struct ContactKey {
     /// Separate constraints can coexist on the same triangle's edge and face.
     pub region: ContactRegion,
 }
+#[allow(dead_code)]
 impl ContactKey {
     pub(super) fn pair_range((a, b): (u32, u32)) -> std::ops::RangeInclusive<Self> {
         Self {
@@ -726,96 +787,389 @@ pub struct PhysicsProgress {
     pub last_physics_delta_seconds: f32,
 }
 
-/// Compact key-sorted contact storage (`contacts_max` is typically <= 30),
-/// replacing `BTreeMap` node allocations with contiguous slice storage.
+/// Compact key-sorted contact storage (`contacts_max` is typically <= 98),
+/// using Structure-of-Arrays plus a reusable sorted body-pair span index so
+/// lookups never allocate or hash and never binary-search over 40-byte keys.
 #[derive(Debug, Default)]
 pub(super) struct ContactMap {
-    entries: Vec<(ContactKey, Contact)>,
+    keys: Vec<ContactKey>,
+    values: Vec<Contact>,
+    pair_spans: Vec<(u64, u32, u32)>,
+    non_friction_count: usize,
 }
 
 impl Clone for ContactMap {
     fn clone(&self) -> Self {
         Self {
-            entries: self.entries.clone(),
+            keys: self.keys.clone(),
+            values: self.values.clone(),
+            pair_spans: self.pair_spans.clone(),
+            non_friction_count: self.non_friction_count,
         }
     }
 
     fn clone_from(&mut self, source: &Self) {
-        self.entries.clone_from(&source.entries);
+        self.keys.clone_from(&source.keys);
+        self.values.clone_from(&source.values);
+        self.pair_spans.clone_from(&source.pair_spans);
+        self.non_friction_count = source.non_friction_count;
     }
 }
 
 impl ContactMap {
     #[inline]
     pub(super) fn len(&self) -> usize {
-        self.entries.len()
+        self.keys.len()
+    }
+
+    #[inline]
+    pub(super) fn pair_count(&self) -> usize {
+        self.pair_spans.len()
+    }
+
+    #[inline]
+    pub(super) fn pair_spans(&self) -> &[(u64, u32, u32)] {
+        &self.pair_spans
+    }
+
+    #[inline]
+    pub(super) fn all_have_friction(&self) -> bool {
+        debug_assert_eq!(
+            self.non_friction_count,
+            self.values.iter().filter(|c| c.friction.is_none()).count()
+        );
+        self.non_friction_count == 0
+    }
+
+    #[inline]
+    pub(super) fn values_slice(&self) -> &[Contact] {
+        &self.values
+    }
+
+    #[inline]
+    pub(super) fn keys_and_values_mut(&mut self) -> (&[ContactKey], &mut [Contact]) {
+        (&self.keys, &mut self.values)
+    }
+
+    #[inline]
+    pub(super) fn pack_pair(a: u32, b: u32) -> u64 {
+        (u64::from(a) << 32) | u64::from(b)
+    }
+
+    #[inline]
+    pub(super) fn unpack_pair(packed: u64) -> (u32, u32) {
+        ((packed >> 32) as u32, packed as u32)
+    }
+
+    fn rebuild_pair_spans(&mut self) {
+        self.pair_spans.clear();
+        let mut i = 0usize;
+        let len = self.keys.len();
+        while i < len {
+            let pa = self.keys[i].a;
+            let pb = self.keys[i].b;
+            let start = i as u32;
+            i += 1;
+            while i < len && self.keys[i].a == pa && self.keys[i].b == pb {
+                i += 1;
+            }
+            self.pair_spans.push((Self::pack_pair(pa, pb), start, i as u32));
+        }
+    }
+
+    #[inline]
+    fn pair_bounds(&self, (a, b): (u32, u32)) -> (usize, usize) {
+        if self.pair_spans.is_empty() {
+            return (0, 0);
+        }
+        let packed = Self::pack_pair(a, b);
+        match self.pair_spans.binary_search_by_key(&packed, |&(p, _, _)| p) {
+            Ok(i) => {
+                let (_, s, e) = self.pair_spans[i];
+                (s as usize, e as usize)
+            }
+            Err(_) => (0, 0),
+        }
+    }
+
+    #[inline]
+    fn index_of(&self, key: &ContactKey) -> Option<usize> {
+        let (start, end) = self.pair_bounds((key.a, key.b));
+        for i in start..end {
+            let k = &self.keys[i];
+            if k.feature == key.feature && k.region == key.region {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub(super) fn pair_slice(&self, pair: (u32, u32)) -> (&[ContactKey], &[Contact]) {
+        let (start, end) = self.pair_bounds(pair);
+        (&self.keys[start..end], &self.values[start..end])
+    }
+
+    #[inline]
+    pub(super) fn find_in_pair<'a>(
+        keys: &[ContactKey],
+        values: &'a [Contact],
+        key: &ContactKey,
+    ) -> Option<&'a Contact> {
+        for (i, k) in keys.iter().enumerate() {
+            if k.feature == key.feature && k.region == key.region {
+                return Some(&values[i]);
+            }
+        }
+        None
+    }
+
+    /// Replace all entries from a `ContactKey`-sorted slice of incoming contacts
+    /// (keeping the last entry if any duplicate key occurs), in O(n) with zero
+    /// binary searches, shifts, or allocations.
+    pub(super) fn replace_from_sorted(&mut self, incoming: &mut Vec<Contact>) {
+        self.keys.clear();
+        self.values.clear();
+        self.pair_spans.clear();
+        self.non_friction_count = 0;
+        for contact in incoming.drain(..) {
+            let key = contact.key;
+            debug_assert!(self.keys.last().is_none_or(|&prev| prev <= key));
+            let is_none = usize::from(contact.friction.is_none());
+            if self.keys.last() == Some(&key) {
+                let last = self.values.last_mut().unwrap();
+                self.non_friction_count -= usize::from(last.friction.is_none());
+                self.non_friction_count += is_none;
+                *last = contact;
+            } else {
+                let idx = self.keys.len() as u32;
+                let packed = Self::pack_pair(key.a, key.b);
+                if let Some(last_span) = self.pair_spans.last_mut()
+                    && last_span.0 == packed
+                {
+                    last_span.2 = idx + 1;
+                } else {
+                    self.pair_spans.push((packed, idx, idx + 1));
+                }
+                self.non_friction_count += is_none;
+                self.keys.push(key);
+                self.values.push(contact);
+            }
+        }
+    }
+
+    /// Replace all entries belonging to a single contiguous pair `(pa, pb)` with
+    /// a `ContactKey`-sorted, deduplicated slice of contacts all belonging to
+    /// `(pa, pb)`, leaving all other entries completely untouched in place.
+    /// Calls `on_change(key, Some(previous))` for every removed old key and
+    /// `on_change(key, None)` (in sorted key order) for every key that newly
+    /// has `friction.is_some()`.
+    pub(super) fn replace_single_pair_sorted(
+        &mut self,
+        pair: (u32, u32),
+        incoming: &mut Vec<Contact>,
+        mut on_change: impl FnMut(ContactKey, Option<&Contact>),
+    ) {
+        let packed = Self::pack_pair(pair.0, pair.1);
+        let span_idx = self
+            .pair_spans
+            .binary_search_by_key(&packed, |&(p, _, _)| p)
+            .expect("single active pair must exist in pair_spans");
+        let (_, start_u32, end_u32) = self.pair_spans[span_idx];
+        let start = start_u32 as usize;
+        let end = end_u32 as usize;
+        let old_len = end - start;
+        let new_len = incoming.len();
+
+        // Two-pointer diff over the small pair slice to fire callbacks.
+        let mut oi = start;
+        let mut ni = 0usize;
+        while oi < end && ni < new_len {
+            let ok = self.keys[oi];
+            let nk = incoming[ni].key;
+            match ok.cmp(&nk) {
+                std::cmp::Ordering::Less => {
+                    on_change(ok, Some(&self.values[oi]));
+                    oi += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    if incoming[ni].friction.is_some() {
+                        on_change(nk, None);
+                    }
+                    ni += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    if self.values[oi].friction.is_none() && incoming[ni].friction.is_some() {
+                        on_change(nk, None);
+                    }
+                    oi += 1;
+                    ni += 1;
+                }
+            }
+        }
+        while oi < end {
+            on_change(self.keys[oi], Some(&self.values[oi]));
+            oi += 1;
+        }
+        while ni < new_len {
+            if incoming[ni].friction.is_some() {
+                on_change(incoming[ni].key, None);
+            }
+            ni += 1;
+        }
+
+        let old_non_friction: usize = self.values[start..end]
+            .iter()
+            .filter(|c| c.friction.is_none())
+            .count();
+        let new_non_friction: usize = incoming
+            .iter()
+            .filter(|c| c.friction.is_none())
+            .count();
+        self.non_friction_count = self.non_friction_count - old_non_friction + new_non_friction;
+
+        if new_len == old_len {
+            for (offset, contact) in incoming.drain(..).enumerate() {
+                self.keys[start + offset] = contact.key;
+                self.values[start + offset] = contact;
+            }
+        } else {
+            self.keys
+                .splice(start..end, incoming.iter().map(|c| c.key));
+            self.values.splice(start..end, incoming.drain(..));
+            if new_len == 0 {
+                self.pair_spans.remove(span_idx);
+                let delta = old_len as u32;
+                for span in &mut self.pair_spans[span_idx..] {
+                    span.1 -= delta;
+                    span.2 -= delta;
+                }
+            } else {
+                let diff = new_len as isize - old_len as isize;
+                self.pair_spans[span_idx].2 = (end as isize + diff) as u32;
+                for span in &mut self.pair_spans[span_idx + 1..] {
+                    span.1 = (span.1 as isize + diff) as u32;
+                    span.2 = (span.2 as isize + diff) as u32;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn keys_slice(&self) -> &[ContactKey] {
+        &self.keys
     }
 
     #[inline]
     pub(super) fn get(&self, key: &ContactKey) -> Option<&Contact> {
-        let idx = self.entries.binary_search_by_key(key, |(k, _)| *k).ok()?;
-        Some(&self.entries[idx].1)
+        let idx = self.index_of(key)?;
+        Some(&self.values[idx])
     }
 
     #[inline]
     pub(super) fn get_mut(&mut self, key: &ContactKey) -> Option<&mut Contact> {
-        let idx = self.entries.binary_search_by_key(key, |(k, _)| *k).ok()?;
-        Some(&mut self.entries[idx].1)
+        let idx = self.index_of(key)?;
+        Some(&mut self.values[idx])
     }
 
     #[inline]
-    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut Contact> {
-        self.entries.iter_mut().map(|(_, v)| v)
+    pub(super) fn values_mut(&mut self) -> std::slice::IterMut<'_, Contact> {
+        self.values.iter_mut()
     }
 
     #[inline]
     pub(super) fn contains_key(&self, key: &ContactKey) -> bool {
-        self.entries.binary_search_by_key(key, |(k, _)| *k).is_ok()
+        self.index_of(key).is_some()
     }
 
     #[inline]
     pub(super) fn insert(&mut self, key: ContactKey, value: Contact) {
-        if let Some((last_key, _)) = self.entries.last()
-            && key > *last_key
-        {
-            self.entries.push((key, value));
+        let is_none = usize::from(value.friction.is_none());
+        if self.keys.last().is_none_or(|&last_key| key > last_key) {
+            let idx = self.keys.len() as u32;
+            let packed = Self::pack_pair(key.a, key.b);
+            if let Some(last_span) = self.pair_spans.last_mut()
+                && last_span.0 == packed
+            {
+                last_span.2 = idx + 1;
+            } else {
+                self.pair_spans.push((packed, idx, idx + 1));
+            }
+            self.keys.push(key);
+            self.values.push(value);
+            self.non_friction_count += is_none;
             return;
         }
-        match self.entries.binary_search_by_key(&key, |(k, _)| *k) {
-            Ok(idx) => self.entries[idx].1 = value,
-            Err(idx) => self.entries.insert(idx, (key, value)),
+        match self.keys.binary_search(&key) {
+            Ok(idx) => {
+                self.non_friction_count -= usize::from(self.values[idx].friction.is_none());
+                self.non_friction_count += is_none;
+                self.values[idx] = value;
+            }
+            Err(idx) => {
+                self.keys.insert(idx, key);
+                self.values.insert(idx, value);
+                self.non_friction_count += is_none;
+                self.rebuild_pair_spans();
+            }
         }
     }
 
     #[cfg(test)]
     pub(super) fn remove(&mut self, key: &ContactKey) -> Option<Contact> {
-        let idx = self.entries.binary_search_by_key(key, |(k, _)| *k).ok()?;
-        Some(self.entries.remove(idx).1)
+        let idx = self.index_of(key)?;
+        self.keys.remove(idx);
+        let removed = self.values.remove(idx);
+        self.non_friction_count -= usize::from(removed.friction.is_none());
+        self.rebuild_pair_spans();
+        Some(removed)
     }
 
     #[inline]
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&ContactKey, &mut Contact) -> bool) {
-        self.entries.retain_mut(|(k, v)| keep(k, v));
+        let orig_len = self.keys.len();
+        let mut write = 0;
+        let mut non_friction = 0usize;
+        for read in 0..orig_len {
+            let k = self.keys[read];
+            if keep(&k, &mut self.values[read]) {
+                if self.values[read].friction.is_none() {
+                    non_friction += 1;
+                }
+                if write != read {
+                    self.keys[write] = k;
+                    self.values.swap(write, read);
+                }
+                write += 1;
+            }
+        }
+        self.non_friction_count = non_friction;
+        if write < orig_len {
+            self.keys.truncate(write);
+            self.values.truncate(write);
+            self.rebuild_pair_spans();
+        }
     }
 
     #[inline]
-    pub(super) fn keys(&self) -> impl Iterator<Item = &ContactKey> {
-        self.entries.iter().map(|(k, _)| k)
+    pub(super) fn keys(&self) -> std::slice::Iter<'_, ContactKey> {
+        self.keys.iter()
     }
 
     #[inline]
-    pub(super) fn values(&self) -> impl Iterator<Item = &Contact> {
-        self.entries.iter().map(|(_, v)| v)
+    pub(super) fn values(&self) -> std::slice::Iter<'_, Contact> {
+        self.values.iter()
     }
 
     #[inline]
-    pub(super) fn range(
-        &self,
-        bounds: std::ops::RangeInclusive<ContactKey>,
-    ) -> impl Iterator<Item = (&ContactKey, &Contact)> {
-        let start = self.entries.partition_point(|(k, _)| k < bounds.start());
-        let end = self.entries[start..].partition_point(|(k, _)| k <= bounds.end()) + start;
-        self.entries[start..end].iter().map(|(k, v)| (k, v))
+    pub(super) fn range_pair(&self, pair: (u32, u32)) -> (&[ContactKey], &[Contact]) {
+        self.pair_slice(pair)
+    }
+
+    #[inline]
+    pub(super) fn range_pair_mut(&mut self, pair: (u32, u32)) -> (&[ContactKey], &mut [Contact]) {
+        let (start, end) = self.pair_bounds(pair);
+        (&self.keys[start..end], &mut self.values[start..end])
     }
 }
 
@@ -845,7 +1199,40 @@ impl FromIterator<(ContactKey, Contact)> for ContactMap {
 }
 
 #[derive(Default)]
+pub(super) struct PsiScratch {
+    pub(super) fast: FastSet<u32>,
+    pub(super) slowed: FastSet<u32>,
+    pub(super) pending: FastMap<u32, friction::EnergyPush>,
+    pub(super) rebuild: FastSet<u64>,
+    pub(super) sort_indices: Vec<usize>,
+    pub(super) moving_units: Vec<Vec<u32>>,
+    pub(super) unit_order: Vec<(u64, usize)>,
+    pub(super) split_entries: Vec<(u64, usize, usize)>,
+    pub(super) awake_in_batch: Vec<u32>,
+}
+
+pub(super) struct ImpactRow {
+    pub(super) persistent: bool,
+    pub(super) resolved: bool,
+    pub(super) unchanged: bool,
+    pub(super) pushes: u32,
+    pub(super) geometry: Option<friction::ImpactGeometry>,
+    pub(super) prediction: Option<(f32, f32)>,
+}
+
+#[derive(Default)]
 pub(super) struct ContactResponseScratch {
+    pub(super) detect_pairs: Vec<(u32, u32)>,
+    pub(super) detect_movable: Vec<(u32, Aabb, bool)>,
+    pub(super) impact_island: FastSet<u32>,
+    pub(super) impact_island_pending: Vec<u32>,
+    pub(super) island_pairs: Vec<(u32, u32)>,
+    pub(super) geom_idx: Vec<u32>,
+    pub(super) known: Vec<u32>,
+    pub(super) synchronized: FastMap<u32, motion::PreImpactPose>,
+    pub(super) impact_rows: Vec<ImpactRow>,
+    pub(super) existing: Vec<bool>,
+    pub(super) impact_order: Vec<usize>,
     pub(super) impacts: Vec<(ContactKey, CollisionEvent)>,
     pub(super) impact_keys: FastSet<ContactKey>,
     pub(super) impacted: FastSet<u32>,
@@ -880,5 +1267,120 @@ impl Default for WorldConfig {
             random_seed: 1,
             initial_average_delta: DeltaTime::from_millis(0.0).unwrap(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_contact(a: u32, b: u32, feature: u64) -> Contact {
+        Contact {
+            key: ContactKey {
+                a,
+                b,
+                feature,
+                region: ContactRegion::Face,
+            },
+            point: [0.0; 3],
+            normal: [0.0, 1.0, 0.0],
+            penetration: 0.0,
+            normal_impulse: 0.0,
+            friction_impulse: [0.0; 3],
+            first_seen: 0.0,
+            last_seen: 0.0,
+            target_velocity: 0.0,
+            friction: None,
+            exact_convex_order: None,
+        }
+    }
+
+    #[test]
+    fn contact_map_pair_spans_and_single_pair_replace_stay_consistent() {
+        let mut map = ContactMap::default();
+        for &(a, b, f) in &[(1, 2, 10), (1, 2, 20), (3, 4, 1), (5, 6, 7), (5, 6, 8)] {
+            let c = dummy_contact(a, b, f);
+            map.insert(c.key, c);
+        }
+        assert_eq!(map.len(), 5);
+        assert_eq!(map.pair_count(), 3);
+        assert_eq!(map.pair_slice((3, 4)).0.len(), 1);
+        assert_eq!(map.pair_slice((5, 6)).0.len(), 2);
+
+        // Grow middle pair (3, 4) from 1 -> 2 entries.
+        let mut removed = Vec::new();
+        let mut incoming = vec![dummy_contact(3, 4, 2), dummy_contact(3, 4, 3)];
+        map.replace_single_pair_sorted((3, 4), &mut incoming, |k, prev| {
+            if prev.is_some() {
+                removed.push(k.feature);
+            }
+        });
+        assert_eq!(removed, vec![1]);
+        assert_eq!(map.len(), 6);
+        assert_eq!(map.pair_count(), 3);
+        assert_eq!(
+            map.pair_slice((3, 4))
+                .0
+                .iter()
+                .map(|k| k.feature)
+                .collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        assert_eq!(
+            map.pair_slice((5, 6))
+                .0
+                .iter()
+                .map(|k| k.feature)
+                .collect::<Vec<_>>(),
+            vec![7, 8]
+        );
+
+        // Same-length in-place swap on (3, 4).
+        removed.clear();
+        let mut incoming = vec![dummy_contact(3, 4, 3), dummy_contact(3, 4, 9)];
+        map.replace_single_pair_sorted((3, 4), &mut incoming, |k, prev| {
+            if prev.is_some() {
+                removed.push(k.feature);
+            }
+        });
+        assert_eq!(removed, vec![2]);
+        assert_eq!(map.len(), 6);
+        assert_eq!(
+            map.pair_slice((3, 4))
+                .0
+                .iter()
+                .map(|k| k.feature)
+                .collect::<Vec<_>>(),
+            vec![3, 9]
+        );
+
+        // Shrink (3, 4) to empty and verify neighbor spans shift properly.
+        removed.clear();
+        let mut incoming = Vec::new();
+        map.replace_single_pair_sorted((3, 4), &mut incoming, |k, prev| {
+            if prev.is_some() {
+                removed.push(k.feature);
+            }
+        });
+        assert_eq!(removed, vec![3, 9]);
+        assert_eq!(map.len(), 4);
+        assert_eq!(map.pair_count(), 2);
+        assert_eq!(map.pair_slice((3, 4)).0.len(), 0);
+        assert_eq!(
+            map.pair_slice((1, 2))
+                .0
+                .iter()
+                .map(|k| k.feature)
+                .collect::<Vec<_>>(),
+            vec![10, 20]
+        );
+        assert_eq!(
+            map.pair_slice((5, 6))
+                .0
+                .iter()
+                .map(|k| k.feature)
+                .collect::<Vec<_>>(),
+            vec![7, 8]
+        );
     }
 }

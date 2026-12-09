@@ -2,8 +2,8 @@
 //! stores follow the pinned IVP reference, including its approximate integrator.
 
 use super::numerics::{
-    Extended, add, add_single, finite, load, load_single, mul, mul_single, sine, square_root,
-    store_double, store_single, sub,
+    CertifiedDot, Extended, add, add_single, certify_double_sum, finite, load, load_single, mul,
+    mul_single, sine, square_root, store_double, store_single, sub, two_sum,
 };
 use crate::{Error, Result};
 
@@ -93,19 +93,34 @@ impl Rotation {
             && self.equal_inertia == other.equal_inertia
             && self.delta.map(f64::to_bits) == other.delta.map(f64::to_bits)
             && match (&self.interpolation, &other.interpolation) {
-                (Interpolation::Linear(a), Interpolation::Linear(b)) => {
-                    a.map(Extended::to_bits) == b.map(Extended::to_bits)
+                (
+                    Interpolation::Linear {
+                        diff_hi: ah,
+                        diff_lo: al,
+                        sign: sa,
+                    },
+                    Interpolation::Linear {
+                        diff_hi: bh,
+                        diff_lo: bl,
+                        sign: sb,
+                    },
+                ) => {
+                    ah.map(f64::to_bits) == bh.map(f64::to_bits)
+                        && al.map(f64::to_bits) == bl.map(f64::to_bits)
+                        && sa.to_bits() == sb.to_bits()
                 }
                 (
                     Interpolation::Spherical {
                         omega: oa,
                         inverse: ia,
                         sign: sa,
+                        ..
                     },
                     Interpolation::Spherical {
                         omega: ob,
                         inverse: ib,
                         sign: sb,
+                        ..
                     },
                 ) => {
                     oa.to_bits() == ob.to_bits()
@@ -288,22 +303,59 @@ impl Rotation {
         Ok(value)
     }
 
-    pub fn sample_pose(
+    #[inline]
+    pub fn sample_with_f64_elapsed(
         &self,
-        elapsed: Extended,
+        dt: f64,
         inverse_duration: f32,
-    ) -> Result<(Quaternion, [[f64; 3]; 3], bool)> {
-        let orientation = self.sample(elapsed, inverse_duration, false)?;
+    ) -> Result<Quaternion> {
+        let fraction = super::numerics::multiply_to_double(dt, f64::from(inverse_duration));
+        let value = self.interpolation.sample(self.last, self.next, fraction);
+        finite_quaternion(value)?;
+        Ok(value)
+    }
+
+    #[inline]
+    pub fn basis_for_orientation(
+        &self,
+        orientation: Quaternion,
+        elapsed_zero: bool,
+    ) -> ([[f64; 3]; 3], bool) {
         let same_orientation = orientation.map(f64::to_bits) == self.cached.map(f64::to_bits);
-        let (basis, direct) = if elapsed.is_zero() || same_orientation {
+        if elapsed_zero || same_orientation {
             (
                 self.cached_basis,
                 same_orientation && self.cached_basis_is_direct,
             )
         } else {
             (matrix(orientation), true)
-        };
+        }
+    }
+
+    #[cfg(test)]
+    pub fn sample_pose(
+        &self,
+        elapsed: Extended,
+        inverse_duration: f32,
+    ) -> Result<(Quaternion, [[f64; 3]; 3], bool)> {
+        let orientation = self.sample(elapsed, inverse_duration, false)?;
+        let (basis, direct) = self.basis_for_orientation(orientation, elapsed.is_zero());
         Ok((orientation, basis, direct))
+    }
+
+    #[inline]
+    pub fn sample_matrix_with_f64_elapsed(
+        &self,
+        dt: f64,
+        inverse_duration: f32,
+    ) -> Result<[[f64; 3]; 3]> {
+        let q = if dt == 0.0 {
+            self.cached
+        } else {
+            self.sample_with_f64_elapsed(dt, inverse_duration)?
+        };
+        finite_quaternion(q)?;
+        Ok(self.matrix_for_sample(q))
     }
 
     pub fn sample_matrix(
@@ -531,7 +583,250 @@ pub(super) fn accumulate_offset_impulse(
     }
 }
 
+const CERT_SCALE: f64 = 1.0 + (1.0 / 512.0);
+// 2^-450: any nonzero product of values with magnitude >= 2^-450 has magnitude >= 2^-900,
+// strictly above subnormal range (2^-1022) and safe for pure-FP midpoint certification.
+const MATRIX_MIN_NONZERO: f64 = f64::from_bits((1023_u64 - 450) << 52);
+
+#[inline(always)]
+fn cert_exact_fp(val: f64, err_abs: f64) -> bool {
+    let ap = val.abs();
+    (-err_abs).mul_add(CERT_SCALE, ap) == ap
+}
+
+#[inline(always)]
+fn cert_signed_fp(val: f64, err: f64) -> bool {
+    err.mul_add(CERT_SCALE, val) == val
+}
+
+#[inline(always)]
+fn add_unit_fp(a: f64, b: f64) -> (f64, bool) {
+    let s = a + b;
+    let aa = a.abs();
+    let ab = b.abs();
+    // When exponents differ by <= 10, `a + b` spans at most 64 bits and is
+    // exact in x87 PC64 (zero double-rounding even at binary64 midpoints).
+    if aa == 0.0 || ab == 0.0 || (aa < 1024.0 * ab && ab < 1024.0 * aa) {
+        return (s, true);
+    }
+    let v = s - a;
+    let err = (a - (s - v)) + (b - v);
+    (s, cert_signed_fp(s, err))
+}
+
+#[inline(always)]
+fn one_minus_sum_fp(a: f64, b: f64) -> (f64, bool) {
+    let (ab_s, ab_e) = two_sum(a, b);
+    let (s, s_e) = two_sum(1.0, -ab_s);
+    let tail = s_e - ab_e;
+    // When a, b in {0} U [2^-9, 2] and |1 - (a + b)| < 4, every input is an
+    // exact multiple of 2^-61 and both PC64 steps span <= 63 bits (exact),
+    // while `tail = s_e - ab_e` fits in <= 11 bits (exact in binary64), so
+    // `s + tail` equals RN_53(1 - (a + b)) bit-for-bit even at midpoints.
+    const MIN_EXACT: f64 = 1.0 / 512.0; // 2^-9
+    if a >= 0.0
+        && b >= 0.0
+        && a <= 2.0
+        && b <= 2.0
+        && (a == 0.0 || a >= MIN_EXACT)
+        && (b == 0.0 || b >= MIN_EXACT)
+        && s.abs() < 2.0
+    {
+        return (s + tail, true);
+    }
+    let (sum, rem) = two_sum(s, tail);
+    let unc = (a.abs() + b.abs() + ab_s.abs() + s.abs()) * 2.0_f64.powi(-62);
+    let ok = cert_exact_fp(sum, rem.abs() + unc)
+        || (s == 0.0 && s_e == 0.0 && ab_e == 0.0);
+    (if tail == 0.0 { s } else { sum }, ok)
+}
+
+#[inline(always)]
+fn add_prod_fp(base: f64, p: f64, pe: f64) -> (f64, bool) {
+    let (s, se) = two_sum(base, p);
+    let tail = se + pe;
+    let (sum, rem) = two_sum(s, tail);
+    let unc = (p.abs() + s.abs()) * 2.0_f64.powi(-62);
+    let ok = cert_exact_fp(sum, rem.abs() + unc)
+        || (s == 0.0 && se == 0.0 && pe == 0.0);
+    (if tail == 0.0 { s } else { sum }, ok)
+}
+
+#[inline(always)]
+fn fast_add_unit_fallback(a: f64, b: f64) -> f64 {
+    let (s, ok) = add_unit_fp(a, b);
+    if ok {
+        s
+    } else {
+        super::numerics::add_to_double(a, b)
+    }
+}
+
+#[inline(always)]
+fn fast_one_minus_sum_fallback(a: f64, b: f64) -> f64 {
+    let (sum, ok) = one_minus_sum_fp(a, b);
+    if ok {
+        return sum;
+    }
+    super::numerics::one_minus_sum_to_double(a, b)
+}
+
+#[inline(always)]
+fn fast_add_prod_fallback<const SUB: bool>(base: f64, p: f64, pe: f64, a: f64, b: f64) -> f64 {
+    let (sum, ok) = add_prod_fp(base, p, pe);
+    if ok {
+        return sum;
+    }
+    if SUB {
+        super::numerics::sub_mul_to_double(base, a, b)
+    } else {
+        super::numerics::add_mul_to_double(base, a, b)
+    }
+}
+
+#[inline(always)]
+#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+fn matrix_fast_try(q: Quaternion) -> Option<[[f64; 3]; 3]> {
+    let [x, y, z, w] = q;
+    let ax = x.abs();
+    let ay = y.abs();
+    let az = z.abs();
+    let aw = w.abs();
+    let in_range = (ax < 2.0)
+        & (ay < 2.0)
+        & (az < 2.0)
+        & (aw < 2.0)
+        & ((ax == 0.0) | (ax >= MATRIX_MIN_NONZERO))
+        & ((ay == 0.0) | (ay >= MATRIX_MIN_NONZERO))
+        & ((az == 0.0) | (az >= MATRIX_MIN_NONZERO))
+        & ((aw == 0.0) | (aw >= MATRIX_MIN_NONZERO));
+    if !in_range {
+        return None;
+    }
+    let x2 = x + x;
+    let y2 = y + y;
+    let z2 = z + z;
+    let xx = x2 * x;
+    let xy = y2 * x;
+    let xz = z2 * x;
+    let yy = y2 * y;
+    let yz = z2 * y;
+    let zz = z2 * z;
+    let wx = x2 * w;
+    let wy = y2 * w;
+    let wz_p = z2 * w;
+    let wz_e = if z2 == 0.0 || w == 0.0 {
+        0.0
+    } else {
+        z2.mul_add(w, -wz_p)
+    };
+    let (m00, ok00) = one_minus_sum_fp(zz, yy);
+    let (m01, ok01) = add_prod_fp(xy, -wz_p, -wz_e);
+    let (m02, ok02) = add_unit_fp(wy, xz);
+    let (m10, ok10) = add_prod_fp(xy, wz_p, wz_e);
+    let (m11, ok11) = one_minus_sum_fp(zz, xx);
+    let (m12, ok12) = add_unit_fp(yz, -wx);
+    let (m20, ok20) = add_unit_fp(xz, -wy);
+    let (m21, ok21) = add_unit_fp(wx, yz);
+    let (m22, ok22) = one_minus_sum_fp(yy, xx);
+    let all_ok = cert_signed_fp(xx, x2.mul_add(x, -xx))
+        & cert_signed_fp(xy, y2.mul_add(x, -xy))
+        & cert_signed_fp(xz, z2.mul_add(x, -xz))
+        & cert_signed_fp(yy, y2.mul_add(y, -yy))
+        & cert_signed_fp(yz, z2.mul_add(y, -yz))
+        & cert_signed_fp(zz, z2.mul_add(z, -zz))
+        & cert_signed_fp(wx, x2.mul_add(w, -wx))
+        & cert_signed_fp(wy, y2.mul_add(w, -wy))
+        & ok00
+        & ok01
+        & ok02
+        & ok10
+        & ok11
+        & ok12
+        & ok20
+        & ok21
+        & ok22;
+    all_ok.then_some([[m00, m01, m02], [m10, m11, m12], [m20, m21, m22]])
+}
+
 pub(super) fn matrix(q: Quaternion) -> [[f64; 3]; 3] {
+    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+    {
+        if let Some(m) = matrix_fast_try(q) {
+            return m;
+        }
+        let [x, y, z, w] = q;
+        let ax = x.abs();
+        let ay = y.abs();
+        let az = z.abs();
+        let aw = w.abs();
+        if (ax < 2.0)
+            & (ay < 2.0)
+            & (az < 2.0)
+            & (aw < 2.0)
+            & ((ax == 0.0) | (ax >= MATRIX_MIN_NONZERO))
+            & ((ay == 0.0) | (ay >= MATRIX_MIN_NONZERO))
+            & ((az == 0.0) | (az >= MATRIX_MIN_NONZERO))
+            & ((aw == 0.0) | (aw >= MATRIX_MIN_NONZERO))
+        {
+            return matrix_fallback(q);
+        }
+    }
+    matrix_slow(q)
+}
+
+#[cold]
+#[inline(never)]
+#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+fn matrix_fallback(q: Quaternion) -> [[f64; 3]; 3] {
+    let [x, y, z, w] = q;
+    let x2 = x + x;
+    let y2 = y + y;
+    let z2 = z + z;
+    let mul = |a: f64, b: f64| {
+        let p = a * b;
+        if cert_signed_fp(p, a.mul_add(b, -p)) {
+            p
+        } else {
+            super::numerics::multiply_to_double(a, b)
+        }
+    };
+    let xx = mul(x2, x);
+    let xy = mul(y2, x);
+    let xz = mul(z2, x);
+    let yy = mul(y2, y);
+    let yz = mul(z2, y);
+    let zz = mul(z2, z);
+    let wx = mul(x2, w);
+    let wy = mul(y2, w);
+    let wz_p = z2 * w;
+    let wz_e = if z2 == 0.0 || w == 0.0 {
+        0.0
+    } else {
+        z2.mul_add(w, -wz_p)
+    };
+    [
+        [
+            fast_one_minus_sum_fallback(zz, yy),
+            fast_add_prod_fallback::<true>(xy, -wz_p, -wz_e, z2, w),
+            fast_add_unit_fallback(wy, xz),
+        ],
+        [
+            fast_add_prod_fallback::<false>(xy, wz_p, wz_e, z2, w),
+            fast_one_minus_sum_fallback(zz, xx),
+            fast_add_unit_fallback(yz, -wx),
+        ],
+        [
+            fast_add_unit_fallback(xz, -wy),
+            fast_add_unit_fallback(wx, yz),
+            fast_one_minus_sum_fallback(yy, xx),
+        ],
+    ]
+}
+
+#[cold]
+#[inline(never)]
+fn matrix_slow(q: Quaternion) -> [[f64; 3]; 3] {
     use super::numerics::{
         add_mul_to_double, add_to_double, multiply_to_double, one_minus_sum_to_double,
         spill_double, sub_mul_to_double, sub_to_double,
@@ -688,7 +983,172 @@ fn gyroscopic_substeps(angular: [f32; 3], delta: f64) -> (usize, f64) {
     }
 }
 
+#[inline(always)]
+fn dd_mul(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
+    let ph = ah * bh;
+    let pl = ah.mul_add(bh, -ph) + (ah * bl + al * bh);
+    (ph, pl)
+}
+
+/// 70+ bit double-double evaluation of `sin(xh + xl)` for `|xh| <= 0.85`
+/// (covering the full `AngularSpeedLimit` half-angle range up to `pi / 4`).
+#[inline]
+fn fast_sin_dd(xh: f64, xl: f64) -> Option<(f64, f64)> {
+    let ax = xh.abs();
+    if ax > 0.85 || !xh.is_finite() || !xl.is_finite() {
+        return None;
+    }
+    if ax < 2.0_f64.powi(-32) {
+        if xh == 0.0 && xl == 0.0 {
+            return Some((xh, 0.0));
+        }
+        // FSIN returns the argument unchanged for |x| < 2^-32.
+        return if ax >= 2.0_f64.powi(-960) {
+            Some((xh, xl))
+        } else {
+            None
+        };
+    }
+    const C3_HI: f64 = -1.0 / 6.0;
+    const C3_LO: f64 = -(1.0 / 3.0) * 2.775_557_561_562_891_4e-17; // -(1/3) * 2^-55
+    const C5_HI: f64 = 1.0 / 120.0;
+    const C5_LO: f64 = (1.0 / 15.0) * 1.734_723_475_976_807e-18; // (1/15) * 2^-59
+    const C7: f64 = -1.0 / 5040.0;
+    const C9: f64 = 1.0 / 362_880.0;
+    const C11: f64 = -1.0 / 39_916_800.0;
+    const C13: f64 = 1.0 / 6_227_020_800.0;
+    const C15: f64 = -1.0 / 1_307_674_368_000.0;
+    const C17: f64 = 1.0 / 355_687_428_096_000.0;
+    const C19: f64 = -1.0 / 121_645_100_408_832_000.0;
+    const C21: f64 = 1.0 / 51_090_942_171_709_440_000.0;
+    let x2h = xh * xh;
+    let x2l = xh.mul_add(xh, -x2h) + (2.0 * xh) * xl;
+    let x3h = xh * x2h;
+    let x3l = xh.mul_add(x2h, -x3h) + (xh * x2l + xl * x2h);
+    let t3h = x3h * C3_HI;
+    let t3l = x3h.mul_add(C3_HI, -t3h) + (x3h * C3_LO + x3l * C3_HI);
+    let (x5h, x5l) = dd_mul(x3h, x3l, x2h, x2l);
+    let (t5h, t5l) = dd_mul(x5h, x5l, C5_HI, C5_LO);
+    // Split Horner into even/odd powers of `x^2` (Estrin) to halve FMA latency.
+    let x4 = x2h * x2h;
+    let p_even = x4.mul_add(x4.mul_add(x4.mul_add(C19, C15), C11), C7);
+    let p_odd = x4.mul_add(x4.mul_add(x4.mul_add(C21, C17), C13), C9);
+    let poly = x2h * x2h.mul_add(p_odd, p_even);
+    let rem = x5h * poly;
+    let (s1h, s1e) = two_sum(xh, t3h);
+    let (s2h, s2e) = two_sum(s1h, t5h);
+    Some(two_sum(s2h, (s1e + s2e) + (xl + t3l + t5l + rem)))
+}
+
+#[inline]
+fn delta_quaternion_fast(angular: [f32; 3], delta: f64, polynomial: bool) -> Option<Quaternion> {
+    if !delta.is_finite() || delta.abs() < 2.0_f64.powi(-100) || delta.abs() > 1.0 {
+        return None;
+    }
+    let half = delta * 0.5;
+    let mut q = [0.0; 4];
+    let mut zh = 0.0;
+    let mut zl = 0.0;
+    for i in 0..3 {
+        let w = f64::from(angular[i]);
+        if !w.is_finite() {
+            return None;
+        }
+        if w == 0.0 {
+            let z = if polynomial { 0.0 } else { w * half };
+            q[i] = z;
+            if i == 2 {
+                zh = z;
+                zl = 0.0;
+            }
+            continue;
+        }
+        let ah = w * half;
+        let ax = ah.abs();
+        if ax > 0.85 || ax < 2.0_f64.powi(-450) {
+            return None;
+        }
+        let al = w.mul_add(half, -ah);
+        let (sh, sl) = if polynomial {
+            if ax < 2.0_f64.powi(-33) {
+                (ah, al)
+            } else {
+                let c3 = f64::from(1.0_f32 / 6.0);
+                let x2h = ah * ah;
+                let x2l = ah.mul_add(ah, -x2h) + (2.0 * ah) * al;
+                let x3h = ah * x2h;
+                let x3l = ah.mul_add(x2h, -x3h) + (ah * x2l + al * x2h);
+                let t3h = x3h * c3;
+                let t3l = x3h.mul_add(c3, -t3h) + x3l * c3;
+                let (rh, se) = two_sum(ah, -t3h);
+                two_sum(rh, se + (al - t3l))
+            }
+        } else {
+            fast_sin_dd(ah, al)?
+        };
+        if i == 2 {
+            zh = sh;
+            zl = sl;
+        }
+        let unc = sh.abs() * 2.0_f64.powi(-61);
+        q[i] = if cert_exact_fp(sh, sl.abs() + unc) {
+            sh
+        } else {
+            certify_double_sum(sh, sl, unc)?
+        };
+    }
+    let sq0h = q[0] * q[0];
+    let sq0l = if q[0] == 0.0 {
+        0.0
+    } else {
+        q[0].mul_add(q[0], -sq0h)
+    };
+    let sq1h = q[1] * q[1];
+    let sq1l = if q[1] == 0.0 {
+        0.0
+    } else {
+        q[1].mul_add(q[1], -sq1h)
+    };
+    let sqzh = zh * zh;
+    let sqzl = if zh == 0.0 {
+        0.0
+    } else {
+        zh.mul_add(zh, -sqzh) + (2.0 * zh) * zl
+    };
+    let (s01h, s01e) = two_sum(sq0h, sq1h);
+    let (sh, se) = two_sum(s01h, sqzh);
+    let sl = (s01e + se) + (sq0l + sq1l + sqzl);
+    if sh >= 0.99 {
+        return None;
+    }
+    if sh == 0.0 && sl == 0.0 {
+        q[3] = 1.0;
+        return Some(q);
+    }
+    let (dh, de) = two_sum(1.0, -sh);
+    let dl = de - sl;
+    let r = dh.sqrt();
+    let rl = ((-r).mul_add(r, dh) + dl) / (2.0 * r);
+    let r_unc = r.abs() * 2.0_f64.powi(-61);
+    q[3] = if cert_exact_fp(r, rl.abs() + r_unc) {
+        r
+    } else {
+        certify_double_sum(r, rl, r_unc)?
+    };
+    Some(q)
+}
+
 fn delta_quaternion(angular: [f32; 3], delta: f64, polynomial: bool) -> Quaternion {
+    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+    if let Some(q) = delta_quaternion_fast(angular, delta, polynomial) {
+        return q;
+    }
+    delta_quaternion_slow(angular, delta, polynomial)
+}
+
+#[cold]
+#[inline(never)]
+fn delta_quaternion_slow(angular: [f32; 3], delta: f64, polynomial: bool) -> Quaternion {
     let half = mul(load(delta), load(0.5));
     let sin = |a: Extended| {
         if polynomial {
@@ -728,6 +1188,99 @@ fn delta_quaternion(angular: [f32; 3], delta: f64, polynomial: bool) -> Quaterni
 }
 
 fn multiply(a: Quaternion, b: Quaternion) -> Quaternion {
+    if let Some(q) = multiply_fast(a, b) {
+        return q;
+    }
+    multiply_slow(a, b)
+}
+
+#[inline]
+fn multiply_component_fast(
+    t0: (f64, f64),
+    t1: (f64, f64),
+    t2: (f64, f64),
+    t3: (f64, f64),
+    sub1: bool,
+    sub2: bool,
+    sub3: bool,
+) -> Option<f64> {
+    let mut dot = CertifiedDot::new();
+    dot.push(t0.0, t0.1);
+    if sub1 {
+        dot.push_sub(t1.0, t1.1);
+    } else {
+        dot.push(t1.0, t1.1);
+    }
+    if sub2 {
+        dot.push_sub(t2.0, t2.1);
+    } else {
+        dot.push(t2.0, t2.1);
+    }
+    if sub3 {
+        dot.push_sub(t3.0, t3.1);
+    } else {
+        dot.push(t3.0, t3.1);
+    }
+    if !dot.is_nonzero() {
+        if !dot.is_ok() {
+            return None;
+        }
+        let p0 = t0.0 * t0.1;
+        let p1 = t1.0 * t1.1;
+        let p2 = t2.0 * t2.1;
+        let p3 = t3.0 * t3.1;
+        let s1 = if sub1 { p0 - p1 } else { p0 + p1 };
+        let s2 = if sub2 { s1 - p2 } else { s1 + p2 };
+        return Some(if sub3 { s2 - p3 } else { s2 + p3 });
+    }
+    dot.finish_double()
+}
+
+#[inline]
+fn multiply_fast(a: Quaternion, b: Quaternion) -> Option<Quaternion> {
+    Some([
+        multiply_component_fast(
+            (a[0], b[3]),
+            (b[2], a[1]),
+            (a[3], b[0]),
+            (a[2], b[1]),
+            false,
+            false,
+            true,
+        )?,
+        multiply_component_fast(
+            (a[3], b[1]),
+            (b[3], a[1]),
+            (a[2], b[0]),
+            (b[2], a[0]),
+            false,
+            false,
+            true,
+        )?,
+        multiply_component_fast(
+            (a[3], b[2]),
+            (a[0], b[1]),
+            (a[2], b[3]),
+            (b[0], a[1]),
+            false,
+            false,
+            true,
+        )?,
+        multiply_component_fast(
+            (a[3], b[3]),
+            (a[0], b[0]),
+            (a[1], b[1]),
+            (a[2], b[2]),
+            true,
+            true,
+            true,
+        )?,
+    ])
+}
+
+#[cold]
+#[inline(never)]
+fn multiply_slow(a: Quaternion, b: Quaternion) -> Quaternion {
     let a = a.map(load);
     let b = b.map(load);
     [
@@ -752,6 +1305,19 @@ fn multiply(a: Quaternion, b: Quaternion) -> Quaternion {
 }
 
 fn fast_normalize(q: Quaternion) -> Result<Quaternion> {
+    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+    {
+        let s_approx = ((q[0] * q[0] + q[1] * q[1]) + q[2] * q[2]) + q[3] * q[3];
+        if (1.0 - s_approx).abs() < 0.9e-12 {
+            return Ok(q);
+        }
+    }
+    fast_normalize_slow(q)
+}
+
+#[cold]
+#[inline(never)]
+fn fast_normalize_slow(q: Quaternion) -> Result<Quaternion> {
     let s = load(store_double(square(q.map(load))));
     let one = load(1.0);
     let half = load(0.5);
@@ -772,16 +1338,62 @@ fn fast_normalize(q: Quaternion) -> Result<Quaternion> {
 
 #[derive(Debug, Clone, Copy)]
 enum Interpolation {
-    Linear([Extended; 4]),
+    Linear {
+        diff_hi: [f64; 4],
+        diff_lo: [f64; 4],
+        sign: f32,
+    },
     Spherical {
         omega: f64,
         inverse: Extended,
+        inv_hi: f64,
+        inv_lo: f64,
         sign: f32,
     },
 }
 
 impl Interpolation {
     fn new(from: Quaternion, to: Quaternion) -> Self {
+        // Fast hardware certification for the dominant linear-interpolation branch
+        // (|dot(from, to)| > 1 - 0.001_f32 + safety margin).
+        let p2 = from[2] * to[2];
+        let p1 = from[1] * to[1];
+        let p3 = to[3] * from[3];
+        let p0 = from[0] * to[0];
+        let abs_sum = p2.abs() + p1.abs() + p3.abs() + p0.abs();
+        if abs_sum.is_finite() && abs_sum <= 16.0 {
+            let cosine = ((p2 + p1) + p3) + p0;
+            let threshold = 1.0 - f64::from(0.001_f32) + 1e-11;
+            if cosine.abs() >= threshold {
+                let sign = if cosine > 0. { 1.0_f32 } else { -1.0_f32 };
+                let s = f64::from(sign);
+                let mut diff_hi = [0.0; 4];
+                let mut diff_lo = [0.0; 4];
+                let mut ok = true;
+                for i in 0..4 {
+                    let (hi, lo) = two_sum(s * to[i], -from[i]);
+                    if !hi.is_finite() || !lo.is_finite() {
+                        ok = false;
+                        break;
+                    }
+                    diff_hi[i] = hi;
+                    diff_lo[i] = lo;
+                }
+                if ok {
+                    return Self::Linear {
+                        diff_hi,
+                        diff_lo,
+                        sign,
+                    };
+                }
+            }
+        }
+        Self::new_slow(from, to)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn new_slow(from: Quaternion, to: Quaternion) -> Self {
         // set_interpolate_smoothly tests the unspilled dot product
         // (0x10019330–0x10019380). The branch and the coefficients up to
         // the first multiply by t depend only on the two PSI anchors.
@@ -800,56 +1412,262 @@ impl Interpolation {
             let cosine = load(cosine);
             let one = load(1.);
             let inverse = div(one, square_root(sub(one, mul(cosine, cosine))));
+            let inv_hi = store_double(inverse);
+            let inv_lo = store_double(sub(inverse, load(inv_hi)));
             Self::Spherical {
                 omega,
                 inverse,
+                inv_hi,
+                inv_lo,
                 sign,
             }
         } else {
-            Self::Linear(std::array::from_fn(|i| {
-                sub(mul(load_single(sign), b[i]), a[i])
-            }))
+            let s = f64::from(sign);
+            let mut diff_hi = [0.0; 4];
+            let mut diff_lo = [0.0; 4];
+            for i in 0..4 {
+                let (hi, lo) = two_sum(s * to[i], -from[i]);
+                diff_hi[i] = hi;
+                diff_lo[i] = lo;
+            }
+            Self::Linear {
+                diff_hi,
+                diff_lo,
+                sign,
+            }
         }
     }
 
-    fn sample(&self, from: Quaternion, to: Quaternion, time: f64) -> Quaternion {
+    #[inline]
+    fn sample_linear_fast(
+        from: Quaternion,
+        diff_hi: [f64; 4],
+        diff_lo: [f64; 4],
+        time: f64,
+    ) -> Option<Quaternion> {
+        if !time.is_finite() || time.abs() > 2.0 {
+            return None;
+        }
+        let mut q = [0.0; 4];
+        let mut w3h = 0.0;
+        let mut w3l = 0.0;
+        for i in 0..4 {
+            if from[i].abs() > 2.0 || diff_hi[i].abs() > 4.0 {
+                return None;
+            }
+            let ph = diff_hi[i] * time;
+            let pl = diff_hi[i].mul_add(time, -ph) + diff_lo[i] * time;
+            let (wh, w_se) = two_sum(ph, from[i]);
+            let wl = w_se + pl;
+            if i == 3 {
+                w3h = wh;
+                w3l = wl;
+            }
+            let unc = (ph.abs() + wh.abs()) * 2.0_f64.powi(-62);
+            if wh.abs() >= MATRIX_MIN_NONZERO && cert_exact_fp(wh, wl.abs() + unc) {
+                q[i] = wh;
+            } else if wh == 0.0 {
+                if diff_hi[i] == 0.0
+                    && diff_lo[i] == 0.0
+                    && from[i].to_bits() == 0
+                    && !time.is_sign_negative()
+                {
+                    q[i] = 0.0;
+                } else {
+                    return None;
+                }
+            } else {
+                q[i] = certify_double_sum(wh, wl, unc)?;
+            }
+        }
+        let sq0h = q[0] * q[0];
+        let sq0l = q[0].mul_add(q[0], -sq0h);
+        let sq1h = q[1] * q[1];
+        let sq1l = q[1].mul_add(q[1], -sq1h);
+        let sq2h = q[2] * q[2];
+        let sq2l = q[2].mul_add(q[2], -sq2h);
+        let sq3h = w3h * w3h;
+        let sq3l = w3h.mul_add(w3h, -sq3h) + (2.0 * w3h) * w3l;
+        let (s01h, s01e) = two_sum(sq0h, sq1h);
+        let (s012h, s012e) = two_sum(s01h, sq2h);
+        let (uh, ue) = two_sum(s012h, sq3h);
+        let ul = ((s01e + s012e) + ue) + ((sq0l + sq1l) + (sq2l + sq3l));
+        let (sh, sl) = (uh * 0.5, ul * 0.5);
+        if !(0.49..=0.51).contains(&sh) {
+            return None;
+        }
+        let (mut fh, se) = two_sum(1.5, -sh);
+        let mut fl = se - sl;
+        for _ in 0..2 {
+            let f2h = fh * fh;
+            let f2l = fh.mul_add(fh, -f2h) + (2.0 * fh) * fl;
+            let ph = f2h * sh;
+            let pl = f2h.mul_add(sh, -ph) + (f2h * sl + f2l * sh);
+            let (ch, ce) = two_sum(0.5, -ph);
+            let cl = ce - pl;
+            let (nfh, nfe) = two_sum(fh, ch);
+            fh = nfh;
+            fl = nfe + (fl + cl);
+        }
+        if !(0.98..=1.02).contains(&fh) {
+            return None;
+        }
+        let mut out = [0.0; 4];
+        for i in 0..4 {
+            if q[i] == 0.0 {
+                out[i] = q[i];
+            } else {
+                let oh = q[i] * fh;
+                let ol = q[i].mul_add(fh, -oh) + q[i] * fl;
+                let unc = oh.abs() * 2.0_f64.powi(-59);
+                out[i] = if oh.abs() >= MATRIX_MIN_NONZERO && cert_exact_fp(oh, ol.abs() + unc) {
+                    oh
+                } else {
+                    certify_double_sum(oh, ol, unc)?
+                };
+            }
+        }
+        Some(out)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sample_linear_slow(from: Quaternion, to: Quaternion, sign: f32, time: f64) -> Quaternion {
+        let a = from.map(load);
+        let b = to.map(load);
+        let t = load(time);
+        let difference: [Extended; 4] =
+            std::array::from_fn(|i| sub(mul(load_single(sign), b[i]), a[i]));
+        // The native instruction sequence keeps W extended for
+        // the norm while it reloads the first three components.
+        let wide = std::array::from_fn(|i| add(mul(difference[i], t), a[i]));
+        let q = wide.map(store_double);
+        let s = mul(
+            square([load(q[0]), load(q[1]), load(q[2]), wide[3]]),
+            load(0.5),
+        );
+        let mut factor = sub(load(1.5), s);
+        for _ in 0..2 {
+            factor = add(factor, sub(load(0.5), mul(mul(factor, factor), s)));
+        }
+        q.map(|v| store_double(mul(factor, load(v))))
+    }
+
+    #[inline]
+    fn sample_spherical_fast(
+        from: Quaternion,
+        to: Quaternion,
+        omega: f64,
+        inv_hi: f64,
+        inv_lo: f64,
+        sign: f32,
+        time: f64,
+    ) -> Option<Quaternion> {
+        if !time.is_finite()
+            || !(-0.5..=1.5).contains(&time)
+            || !(2.0_f64.powi(-32)..=0.85).contains(&omega)
+            || !inv_hi.is_finite()
+            || !inv_lo.is_finite()
+        {
+            return None;
+        }
+        let omt_h = omega * time;
+        let omt_l = omega.mul_add(time, -omt_h);
+        let (ot_h, ot_l) = two_sum(1.0, -time);
+        let (a0h, a0l) = dd_mul(ot_h, ot_l, omega, 0.0);
+        let (sn0h, sn0l) = fast_sin_dd(a0h, a0l)?;
+        let (s0h, s0l) = dd_mul(inv_hi, inv_lo, sn0h, sn0l);
+        let (sn1h, sn1l) = fast_sin_dd(omt_h, omt_l)?;
+        let s1_scale = f64::from(sign) * inv_hi;
+        let (s1h, s1l) = dd_mul(sn1h, sn1l, s1_scale, 0.0);
+        let mut out = [0.0; 4];
+        for axis in 0..4 {
+            let fa = from[axis];
+            let ta = to[axis];
+            if fa.abs() > 2.0 || ta.abs() > 2.0 {
+                return None;
+            }
+            let (p0h, p0l) = dd_mul(s0h, s0l, fa, 0.0);
+            let (p1h, p1l) = dd_mul(s1h, s1l, ta, 0.0);
+            let (qh, qe) = two_sum(p0h, p1h);
+            let ql = qe + (p0l + p1l);
+            let unc = (p0h.abs() + p1h.abs()) * 2.0_f64.powi(-58);
+            if qh.abs() >= MATRIX_MIN_NONZERO && cert_exact_fp(qh, ql.abs() + unc) {
+                out[axis] = qh;
+            } else if qh == 0.0 {
+                if fa.to_bits() == 0
+                    && ta.to_bits() == 0
+                    && !s0h.is_sign_negative()
+                    && !s1h.is_sign_negative()
+                {
+                    out[axis] = 0.0;
+                } else {
+                    return None;
+                }
+            } else {
+                out[axis] = certify_double_sum(qh, ql, unc)?;
+            }
+        }
+        Some(out)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sample_spherical_slow(
+        from: Quaternion,
+        to: Quaternion,
+        omega: f64,
+        inverse: Extended,
+        sign: f32,
+        time: f64,
+    ) -> Quaternion {
         let a = from.map(load);
         let t = load(time);
-        match self {
+        let b = to.map(load);
+        let omega = load(omega);
+        let s0 = mul(inverse, sine(mul(sub(load(1.), t), omega)));
+        let s1 = mul(
+            mul(sine(mul(omega, t)), load_single(sign)),
+            load(store_double(inverse)),
+        );
+        std::array::from_fn(|axis| {
+            store_double(if axis == 3 {
+                add(mul(s1, b[axis]), mul(s0, a[axis]))
+            } else {
+                add(mul(s0, a[axis]), mul(s1, b[axis]))
+            })
+        })
+    }
+
+    fn sample(&self, from: Quaternion, to: Quaternion, time: f64) -> Quaternion {
+        match *self {
             Self::Spherical {
                 omega,
                 inverse,
+                inv_hi,
+                inv_lo,
                 sign,
             } => {
-                let b = to.map(load);
-                let omega = load(*omega);
-                let s0 = mul(*inverse, sine(mul(sub(load(1.), t), omega)));
-                let s1 = mul(
-                    mul(sine(mul(omega, t)), load_single(*sign)),
-                    load(store_double(*inverse)),
-                );
-                std::array::from_fn(|axis| {
-                    store_double(if axis == 3 {
-                        add(mul(s1, b[axis]), mul(s0, a[axis]))
-                    } else {
-                        add(mul(s0, a[axis]), mul(s1, b[axis]))
-                    })
-                })
-            }
-            Self::Linear(difference) => {
-                // The native instruction sequence keeps W extended for
-                // the norm while it reloads the first three components.
-                let wide = std::array::from_fn(|i| add(mul(difference[i], t), a[i]));
-                let q = wide.map(store_double);
-                let s = mul(
-                    square([load(q[0]), load(q[1]), load(q[2]), wide[3]]),
-                    load(0.5),
-                );
-                let mut factor = sub(load(1.5), s);
-                for _ in 0..2 {
-                    factor = add(factor, sub(load(0.5), mul(mul(factor, factor), s)));
+                #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+                if let Some(q) =
+                    Self::sample_spherical_fast(from, to, omega, inv_hi, inv_lo, sign, time)
+                {
+                    return q;
                 }
-                q.map(|v| store_double(mul(factor, load(v))))
+                let _ = (inv_hi, inv_lo);
+                Self::sample_spherical_slow(from, to, omega, inverse, sign, time)
+            }
+            Self::Linear {
+                diff_hi,
+                diff_lo,
+                sign,
+            } => {
+                #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+                if let Some(q) = Self::sample_linear_fast(from, diff_hi, diff_lo, time) {
+                    return q;
+                }
+                let _ = (diff_hi, diff_lo);
+                Self::sample_linear_slow(from, to, sign, time)
             }
         }
     }
@@ -1107,6 +1925,191 @@ mod tests {
             assert_eq!(
                 rotation.sample(load(time), 1., false).unwrap()[0].to_bits(),
                 x
+            );
+        }
+    }
+
+    #[test]
+    fn certified_rotation_fast_paths_match_pc64_bit_for_bit() {
+        let mut seed = 0x1234_5678_9abc_def0_u64;
+        let next_u64 = |s: &mut u64| {
+            *s ^= *s << 13;
+            *s ^= *s >> 7;
+            *s ^= *s << 17;
+            *s
+        };
+        let next_unit_quat = |s: &mut u64| {
+            let mut q = [0.0_f64; 4];
+            for v in &mut q {
+                *v = (next_u64(s) as f64 / u64::MAX as f64) * 2.0 - 1.0;
+            }
+            let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+            q.map(|v| v / len)
+        };
+        for _ in 0..4000 {
+            let a = next_unit_quat(&mut seed);
+            let b = next_unit_quat(&mut seed);
+            assert_eq!(
+                multiply(a, b).map(f64::to_bits),
+                multiply_slow(a, b).map(f64::to_bits)
+            );
+            assert_eq!(
+                matrix(a).map(|r| r.map(f64::to_bits)),
+                matrix_slow(a).map(|r| r.map(f64::to_bits))
+            );
+            // Small delta quaternion so interpolation uses Linear branch
+            let eps = 0.03;
+            let raw = [
+                a[0] + b[0] * eps,
+                a[1] + b[1] * eps,
+                a[2] + b[2] * eps,
+                a[3] + b[3] * eps,
+            ];
+            let len =
+                (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2] + raw[3] * raw[3]).sqrt();
+            let near = raw.map(|v| v / len);
+            let interp_fast = Interpolation::new(a, near);
+            let interp_slow = Interpolation::new_slow(a, near);
+            let t = next_u64(&mut seed) as f64 / u64::MAX as f64;
+            let got = interp_fast.sample(a, near, t);
+            let expected = match interp_slow {
+                Interpolation::Linear { sign, .. } => {
+                    Interpolation::sample_linear_slow(a, near, sign, t)
+                }
+                _ => interp_slow.sample(a, near, t),
+            };
+            assert_eq!(got.map(f64::to_bits), expected.map(f64::to_bits));
+        }
+        // Zero and signed-zero edge cases
+        let id = [0.0, 0.0, 0.0, 1.0];
+        let neg_z = [-0.0, 0.0, -0.0, 1.0];
+        assert_eq!(
+            multiply(id, neg_z).map(f64::to_bits),
+            multiply_slow(id, neg_z).map(f64::to_bits)
+        );
+        let interp = Interpolation::new(neg_z, id);
+        let expected = Interpolation::sample_linear_slow(neg_z, id, 1.0, 0.5);
+        assert_eq!(
+            interp.sample(neg_z, id, 0.5).map(f64::to_bits),
+            expected.map(f64::to_bits)
+        );
+        // Spherical interpolation fast path vs slow path across varied omega up to 0.85
+        for _ in 0..4000 {
+            let a = next_unit_quat(&mut seed);
+            let b = next_unit_quat(&mut seed);
+            let eps = 0.06 + (next_u64(&mut seed) as f64 / u64::MAX as f64) * 1.1;
+            let raw = [
+                a[0] + b[0] * eps,
+                a[1] + b[1] * eps,
+                a[2] + b[2] * eps,
+                a[3] + b[3] * eps,
+            ];
+            let len =
+                (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2] + raw[3] * raw[3]).sqrt();
+            let far = raw.map(|v| v / len);
+            let interp = Interpolation::new(a, far);
+            let t = next_u64(&mut seed) as f64 / u64::MAX as f64;
+            let got = interp.sample(a, far, t);
+            let expected = match interp {
+                Interpolation::Spherical {
+                    omega,
+                    inverse,
+                    sign,
+                    ..
+                } => Interpolation::sample_spherical_slow(a, far, omega, inverse, sign, t),
+                Interpolation::Linear { sign, .. } => {
+                    Interpolation::sample_linear_slow(a, far, sign, t)
+                }
+            };
+            assert_eq!(got.map(f64::to_bits), expected.map(f64::to_bits));
+        }
+        // delta_quaternion (sine & polynomial) + fast_normalize bit-exactness
+        let dt = 1.0 / 66.0;
+        let mut dq_hits = 0usize;
+        let dq_samples = 4000usize;
+        for _ in 0..dq_samples {
+            let w = [
+                ((next_u64(&mut seed) as f64 / u64::MAX as f64) * 60.0 - 30.0) as f32,
+                ((next_u64(&mut seed) as f64 / u64::MAX as f64) * 60.0 - 30.0) as f32,
+                ((next_u64(&mut seed) as f64 / u64::MAX as f64) * 60.0 - 30.0) as f32,
+            ];
+            for poly in [false, true] {
+                #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+                if delta_quaternion_fast(w, dt, poly).is_some() {
+                    dq_hits += 1;
+                }
+                assert_eq!(
+                    delta_quaternion(w, dt, poly).map(f64::to_bits),
+                    delta_quaternion_slow(w, dt, poly).map(f64::to_bits),
+                    "delta_quaternion mismatch for w={w:?} poly={poly}"
+                );
+            }
+            let q = next_unit_quat(&mut seed);
+            assert_eq!(
+                fast_normalize(q).unwrap().map(f64::to_bits),
+                fast_normalize_slow(q).unwrap().map(f64::to_bits),
+            );
+        }
+        #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+        assert!(
+            dq_hits * 100 >= dq_samples * 2 * 97,
+            "delta_quaternion fast path hit rate too low: {dq_hits}/{}",
+            dq_samples * 2
+        );
+        for w in [
+            [0.0_f32, 0.0, 0.0],
+            [-0.0_f32, 0.0, -0.0],
+            [1e-12_f32, -1e-12, 0.0],
+            [0.0, 15.0, -0.0],
+            [1e-35_f32, -1e-42_f32, 10.0],
+            [f32::MIN_POSITIVE, -f32::from_bits(1), -12.5],
+        ] {
+            for poly in [false, true] {
+                assert_eq!(
+                    delta_quaternion(w, dt, poly).map(f64::to_bits),
+                    delta_quaternion_slow(w, dt, poly).map(f64::to_bits),
+                );
+            }
+        }
+        // Tiny damped angular velocity components down to f32 subnormals stay on fast path.
+        #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+        assert!(delta_quaternion_fast([f32::MIN_POSITIVE, -f32::from_bits(1), 0.0], dt, false).is_some());
+        // Verify matrix() fast path hit rate (> 96%) and bit-exactness across
+        // arbitrary, 90°/180° axis-aligned, and signed-zero quaternions.
+        let mut fast_hits = 0usize;
+        let samples = 20_000usize;
+        for _ in 0..samples {
+            let q = next_unit_quat(&mut seed);
+            #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+            if matrix_fast_try(q).is_some() {
+                fast_hits += 1;
+            }
+            assert_eq!(
+                matrix(q).map(|r| r.map(f64::to_bits)),
+                matrix_slow(q).map(|r| r.map(f64::to_bits)),
+            );
+        }
+        #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+        assert!(
+            fast_hits * 100 >= samples * 95,
+            "matrix fast path hit rate too low: {fast_hits}/{samples}"
+        );
+        for q in [
+            [0.0, 0.0, 0.0, 1.0],
+            [-0.0, 0.0, -0.0, 1.0],
+            [-0.0, -0.0, -0.0, -1.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [std::f64::consts::FRAC_1_SQRT_2, 0.0, 0.0, std::f64::consts::FRAC_1_SQRT_2],
+            [0.0, std::f64::consts::FRAC_1_SQRT_2, 0.0, -std::f64::consts::FRAC_1_SQRT_2],
+            [0.5, 0.5, 0.5, 0.5],
+            [-0.5, 0.5, -0.5, 0.5],
+        ] {
+            assert_eq!(
+                matrix(q).map(|r| r.map(f64::to_bits)),
+                matrix_slow(q).map(|r| r.map(f64::to_bits)),
+                "matrix mismatch for special quaternion {q:?}"
             );
         }
     }

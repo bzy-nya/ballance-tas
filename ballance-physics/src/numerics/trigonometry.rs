@@ -82,48 +82,246 @@ fn reduce(value: Extended) -> (Quad, bool, u8) {
     )
 }
 
+const fn unpack_quad67(q: u128) -> (i32, u128) {
+    let exp = ((q >> 112) & 0x7fff) as i32;
+    let sig = (1_u128 << 127) | ((q & ((1_u128 << 112) - 1)) << 15);
+    (exp, sig)
+}
+
+const fn pack_quad67(neg: bool, exp: i32, sig: u128) -> u128 {
+    (if neg { 1_u128 << 127 } else { 0 })
+        | ((exp as u128) << 112)
+        | ((sig & ((1_u128 << 127) - 1)) >> 15)
+}
+
+const fn round_quad67_to_64(q: u128) -> (i32, u64) {
+    let (exp, sig) = unpack_quad67(q);
+    let kept = (sig >> 64) as u64;
+    let tail = sig as u64;
+    let round_up = (tail | (kept & 1)) > (1_u64 << 63);
+    let (rounded, carry) = kept.overflowing_add(round_up as u64);
+    (exp + carry as i32, rounded | (1_u64 << 63))
+}
+
+const A_U: [(i32, u128); 6] = [
+    unpack_quad67(A[0]),
+    unpack_quad67(A[1]),
+    unpack_quad67(A[2]),
+    unpack_quad67(A[3]),
+    unpack_quad67(A[4]),
+    unpack_quad67(A[5]),
+];
+const A0_R64: (i32, u64) = round_quad67_to_64(A[0]);
+const A1_R64: (i32, u64) = round_quad67_to_64(A[1]);
+
+const B_U: [(i32, u128); 6] = [
+    unpack_quad67(B[0]),
+    unpack_quad67(B[1]),
+    unpack_quad67(B[2]),
+    unpack_quad67(B[3]),
+    unpack_quad67(B[4]),
+    unpack_quad67(B[5]),
+];
+const B0_R64: (i32, u64) = round_quad67_to_64(B[0]);
+const B1_R64: (i32, u64) = round_quad67_to_64(B[1]);
+
+#[inline(always)]
+fn mul64_64_to_67(ae: i32, a: u64, be: i32, b: u64) -> (i32, u128) {
+    let prod = u128::from(a) * u128::from(b);
+    let carry = (prod >> 127) as u32;
+    let exp = ae + be - 16383 + carry as i32;
+    let sig = (prod << (1 - carry)) & !((1_u128 << 61) - 1);
+    (exp, sig)
+}
+
+#[inline(always)]
+fn mul67_64(ae: i32, a: u128, be: i32, b: u64) -> (i32, u128) {
+    let a_hi = (a >> 64) as u64;
+    let a_lo3 = ((a >> 61) as u64) & 7;
+    let b_wide = u128::from(b);
+    let prod = u128::from(a_hi) * b_wide + ((b_wide * u128::from(a_lo3)) >> 3);
+    let carry = (prod >> 127) as u32;
+    let exp = ae + be - 16383 + carry as i32;
+    let sig = (prod << (1 - carry)) & !((1_u128 << 61) - 1);
+    (exp, sig)
+}
+
+#[inline(always)]
+fn mul67_67(ae: i32, a: u128, be: i32, b: u128) -> (i32, u128) {
+    let a_hi = (a >> 64) as u64;
+    let a_lo3 = ((a >> 61) as u64) & 7;
+    let b_hi = (b >> 64) as u64;
+    let b_lo3 = ((b >> 61) as u64) & 7;
+    let prod = u128::from(a_hi) * u128::from(b_hi)
+        + (((u128::from(a_hi) * u128::from(b_lo3) + u128::from(b_hi) * u128::from(a_lo3)) * 8
+            + u128::from(a_lo3 * b_lo3))
+            >> 6);
+    let carry = (prod >> 127) as u32;
+    let exp = ae + be - 16383 + carry as i32;
+    let sig = (prod << (1 - carry)) & !((1_u128 << 61) - 1);
+    (exp, sig)
+}
+
+#[cold]
+#[inline(never)]
+fn add64_ordered_fallback(
+    big_e: i32,
+    big_s: u128,
+    small_e: i32,
+    small_s: u128,
+    same_sign: bool,
+) -> (i32, u64) {
+    let q = add64(
+        Quad::from_bits(pack_quad67(false, big_e, big_s)),
+        Quad::from_bits(pack_quad67(!same_sign, small_e, small_s)),
+    )
+    .to_bits();
+    let exp = ((q >> 112) & 0x7fff) as i32;
+    let sig = ((q >> 49) as u64) | (1_u64 << 63);
+    (exp, sig)
+}
+
+#[inline(always)]
+fn add64_ordered_same(big_e: i32, big_s: u128, small_e: i32, small_s: u128) -> (i32, u64) {
+    const HALF: u64 = 1 << 63;
+    let gap = (big_e - small_e) as u32;
+    if gap <= 45 {
+        let (sum, carry) = big_s.overflowing_add(small_s >> gap);
+        let (kept, tail, exp_inc) = if carry {
+            (
+                ((sum >> 65) as u64) | HALF,
+                (((sum >> 64) as u64 & 1) << 63) | u64::from(sum as u64 != 0),
+                1,
+            )
+        } else {
+            ((sum >> 64) as u64, sum as u64, 0)
+        };
+        let round_up = (tail | (kept & 1)) > HALF;
+        let (rounded, rcarry) = kept.overflowing_add(u64::from(round_up));
+        return (big_e + exp_inc + i32::from(rcarry), rounded | HALF);
+    }
+    if gap <= 67 {
+        let (sum, carry) = big_s.overflowing_add(small_s >> gap);
+        if !carry {
+            let tail = sum as u64;
+            if tail.abs_diff(HALF) > (1 << 16) {
+                let kept = (sum >> 64) as u64;
+                let (rounded, rcarry) = kept.overflowing_add(u64::from(tail > HALF));
+                return (big_e + i32::from(rcarry), rounded | HALF);
+            }
+        }
+    } else if (big_s as u64) != HALF {
+        let kept = (big_s >> 64) as u64;
+        let (rounded, rcarry) = kept.overflowing_add(u64::from((big_s as u64) > HALF));
+        return (big_e + i32::from(rcarry), rounded | HALF);
+    }
+    add64_ordered_fallback(big_e, big_s, small_e, small_s, true)
+}
+
+#[inline(always)]
+fn add64_ordered_diff(big_e: i32, big_s: u128, small_e: i32, small_s: u128) -> (i32, u64) {
+    const HALF: u64 = 1 << 63;
+    let gap = (big_e - small_e) as u32;
+    if gap <= 45 {
+        let diff = big_s - (small_s >> gap);
+        let lz = diff.leading_zeros();
+        let aligned = diff << lz;
+        let kept = (aligned >> 64) as u64;
+        let tail = aligned as u64;
+        let round_up = (tail | (kept & 1)) > HALF;
+        let (rounded, rcarry) = kept.overflowing_add(u64::from(round_up));
+        return (big_e - lz as i32 + i32::from(rcarry), rounded | HALF);
+    }
+    if gap <= 67 {
+        let diff = big_s - (small_s >> gap);
+        let lz = diff.leading_zeros();
+        let aligned = diff << lz;
+        let tail = aligned as u64;
+        if tail.abs_diff(HALF) > (1 << 16) {
+            let kept = (aligned >> 64) as u64;
+            let (rounded, rcarry) = kept.overflowing_add(u64::from(tail > HALF));
+            return (big_e - lz as i32 + i32::from(rcarry), rounded | HALF);
+        }
+    } else if (big_s as u64) != HALF {
+        let kept = (big_s >> 64) as u64;
+        let (rounded, rcarry) = kept.overflowing_add(u64::from((big_s as u64) > HALF));
+        return (big_e + i32::from(rcarry), rounded | HALF);
+    }
+    add64_ordered_fallback(big_e, big_s, small_e, small_s, false)
+}
+
 // Normal arguments below a quarter radian use the direct FSIN polynomial.
-// Keep the 67-bit intermediates in their encoded form between operations.
+// Keep unpacked 67-bit magnitudes in registers with statically known signs and ordering.
 pub(super) fn small_sine(bits: u128) -> u128 {
-    let head = bits >> 64;
-    let r = (head << 112) | (u128::from(bits as u64 & (u64::MAX >> 1)) << 49);
-    let square = product67(r, r);
-    let fourth = product67(square, square & !((1 << 49) - 1));
-    let polynomial = |i| {
-        let high = sum64(product67(fourth, A[i + 4]), A[i + 2]);
-        sum64(product67(fourth, high), A[i])
+    let sign = bits & (1_u128 << 79);
+    let r_exp = ((bits >> 64) & 0x7fff) as i32;
+    let r_sig = bits as u64;
+    let (sq_e, sq_s) = mul64_64_to_67(r_exp, r_sig, r_exp, r_sig);
+    let (f_e, f_s) = mul67_64(sq_e, sq_s, sq_e, (sq_s >> 64) as u64);
+    let (p0_e, p0_s, p1_e, p1_s) = if r_exp <= 16383 - 17 {
+        // |r| < 2^-16 => fourth < 2^-64, so fourth*high has gap >= 78 against A[0]/A[1].
+        (A0_R64.0, A0_R64.1, A1_R64.0, A1_R64.1)
+    } else {
+        let (t4_e, t4_s) = mul67_67(f_e, f_s, A_U[4].0, A_U[4].1);
+        let (h0_e, h0_s) = add64_ordered_same(A_U[2].0, A_U[2].1, t4_e, t4_s);
+        let (t2_e, t2_s) = mul67_64(f_e, f_s, h0_e, h0_s);
+        let (p0_e, p0_s) = add64_ordered_same(A_U[0].0, A_U[0].1, t2_e, t2_s);
+
+        let (t5_e, t5_s) = mul67_67(f_e, f_s, A_U[5].0, A_U[5].1);
+        let (h1_e, h1_s) = add64_ordered_same(A_U[3].0, A_U[3].1, t5_e, t5_s);
+        let (t3_e, t3_s) = mul67_64(f_e, f_s, h1_e, h1_s);
+        let (p1_e, p1_s) = add64_ordered_same(A_U[1].0, A_U[1].1, t3_e, t3_s);
+        (p0_e, p0_s, p1_e, p1_s)
     };
-    let p = product67(square, polynomial(0));
-    let q = product67(fourth, polynomial(1));
-    let result = sum64(r, product67(r, sum64(p, q)));
-    ((result >> 112) << 64) | u128::from(((result >> 49) as u64) | (1 << 63))
+    let (p_e, p_s) = mul67_64(sq_e, sq_s, p0_e, p0_s);
+    let (q_e, q_s) = mul67_64(f_e, f_s, p1_e, p1_s);
+    let (pq_e, pq_s) = add64_ordered_diff(p_e, p_s, q_e, q_s);
+    let (rpq_e, rpq_s) = mul64_64_to_67(r_exp, r_sig, pq_e, pq_s);
+    let (res_e, res_s) = add64_ordered_diff(r_exp, u128::from(r_sig) << 64, rpq_e, rpq_s);
+    sign | ((res_e as u128) << 64) | u128::from(res_s)
 }
 
 // Normal arguments in [2^-32, 0.25) use the direct FCOS polynomial without
 // constructing Quad apfloats.
 pub(super) fn small_cosine(bits: u128) -> u128 {
-    let head = (bits >> 64) & 0x7fff;
-    let r = (head << 112) | (u128::from(bits as u64 & (u64::MAX >> 1)) << 49);
-    let square = product67(r, r);
-    let fourth = product67(square, square & !((1 << 49) - 1));
-    let polynomial = |i| {
-        let high = sum64(product67(fourth, B[i + 4]), B[i + 2]);
-        sum64(product67(fourth, high), B[i])
+    let r_exp = ((bits >> 64) & 0x7fff) as i32;
+    let r_sig = bits as u64;
+    let (sq_e, sq_s) = mul64_64_to_67(r_exp, r_sig, r_exp, r_sig);
+    let (f_e, f_s) = mul67_64(sq_e, sq_s, sq_e, (sq_s >> 64) as u64);
+    let (p0_e, p0_s, p1_e, p1_s) = if r_exp <= 16383 - 17 {
+        (B0_R64.0, B0_R64.1, B1_R64.0, B1_R64.1)
+    } else {
+        let (t4_e, t4_s) = mul67_67(f_e, f_s, B_U[4].0, B_U[4].1);
+        let (h0_e, h0_s) = add64_ordered_same(B_U[2].0, B_U[2].1, t4_e, t4_s);
+        let (t2_e, t2_s) = mul67_64(f_e, f_s, h0_e, h0_s);
+        let (p0_e, p0_s) = add64_ordered_same(B_U[0].0, B_U[0].1, t2_e, t2_s);
+
+        let (t5_e, t5_s) = mul67_67(f_e, f_s, B_U[5].0, B_U[5].1);
+        let (h1_e, h1_s) = add64_ordered_same(B_U[3].0, B_U[3].1, t5_e, t5_s);
+        let (t3_e, t3_s) = mul67_64(f_e, f_s, h1_e, h1_s);
+        let (p1_e, p1_s) = add64_ordered_same(B_U[1].0, B_U[1].1, t3_e, t3_s);
+        (p0_e, p0_s, p1_e, p1_s)
     };
-    let p = product67(square, polynomial(0));
-    let q = product67(fourth, polynomial(1));
-    let pq = sum67(p, q);
-    let pq_exp = ((pq >> 112) & 0x7fff) as i32;
-    let gap = 16383 - pq_exp;
-    // pq is negative with |pq| < 2^-4, so 1 + pq lies in (0.5, 1.0).
-    // When gap <= 61, 1 - |pq| fits exactly in 128 bits (bit 127 = 1.0).
-    if (pq >> 127) != 0 && (5..=61).contains(&gap) {
-        let sig_pq = (1_u128 << 66) | ((pq & ((1 << 112) - 1)) >> 46);
-        let diff = (1_u128 << 127) - (sig_pq << (61 - gap as u32));
-        // Quad has 113 significand bits, so (1 + pq) in Quad rounds at bit
-        // 126 - 112 = 14 before narrow() rounds at bit 63. Away from the
-        // 64-bit midpoint, exact rounding matches Quad-then-PC64 bit-for-bit.
-        let tail = diff & ((1 << 63) - 1);
+    let (p_e, p_s) = mul67_64(sq_e, sq_s, p0_e, p0_s);
+    let (q_e, q_s) = mul67_64(f_e, f_s, p1_e, p1_s);
+    // sum67(p, q) where p < 0, q > 0, |p| > |q|.
+    let pq_gap = (p_e - q_e) as u32;
+    let (pq_e, pq_s) = if pq_gap <= 60 {
+        let diff = p_s - (q_s >> pq_gap);
+        let lz = diff.leading_zeros();
+        (p_e - lz as i32, (diff << lz) & !((1_u128 << 61) - 1))
+    } else {
+        let pq_bits = add67(
+            Quad::from_bits(pack_quad67(true, p_e, p_s)),
+            Quad::from_bits(pack_quad67(false, q_e, q_s)),
+        )
+        .to_bits();
+        unpack_quad67(pq_bits)
+    };
+    let gap = 16383 - pq_e;
+    if (5..=61).contains(&gap) {
+        let diff = (1_u128 << 127) - (pq_s >> gap as u32);
+        let tail = diff & ((1_u128 << 63) - 1);
         let half = 1_u128 << 62;
         if tail.abs_diff(half) > (1 << 16) {
             let kept = (diff >> 63) as u64;
@@ -134,104 +332,7 @@ pub(super) fn small_cosine(bits: u128) -> u128 {
         }
     }
     let one = Quad::from_u128(1).value;
-    narrow((one + Quad::from_bits(pq)).value).to_bits()
-}
-
-#[inline]
-fn sum67(a: u128, b: u128) -> u128 {
-    let exp = |bits: u128| ((bits >> 112) & 0x7fff) as i32;
-    let (big, small) = if exp(a) >= exp(b) { (a, b) } else { (b, a) };
-    let gap = (exp(big) - exp(small)) as u32;
-    if gap <= 60 {
-        let significand = |bits: u128| (1_u128 << 66) | ((bits & ((1 << 112) - 1)) >> 46);
-        let x = significand(big) << 60;
-        let y = significand(small) << (60 - gap);
-        let same_sign = (big ^ small) >> 127 == 0;
-        let (mag, sign) = if same_sign {
-            (x + y, big & (1 << 127))
-        } else if x >= y {
-            (x - y, big & (1 << 127))
-        } else {
-            (y - x, small & (1 << 127))
-        };
-        if mag != 0 {
-            let shift = mag.leading_zeros();
-            let aligned = mag << shift;
-            // Toward-zero 67-bit truncation: drop everything below the top 67 bits.
-            let kept = aligned >> 61;
-            let exponent = exp(big) + 1 - shift as i32;
-            return sign | ((exponent as u128) << 112) | ((kept & ((1 << 66) - 1)) << 46);
-        }
-    }
-    add67(Quad::from_bits(a), Quad::from_bits(b)).to_bits()
-}
-
-#[inline]
-fn product67(a: u128, b: u128) -> u128 {
-    let x = u128::from((a >> 49) as u64 | (1 << 63));
-    let y = u128::from((b >> 49) as u64 | (1 << 63));
-    let u = (a >> 46) & 7;
-    let v = (b >> 46) & 7;
-    let product = x * y + (((x * v + y * u) * 8 + u * v) >> 6);
-    let carry = product >> 127;
-    let exponent = ((a >> 112) & 0x7fff) + ((b >> 112) & 0x7fff) - 16383 + carry;
-    ((a ^ b) & (1 << 127)) | (exponent << 112) | (((product >> (60 + carry)) ^ (1 << 66)) << 46)
-}
-
-#[inline]
-fn sum64(a: u128, b: u128) -> u128 {
-    let exp = |bits: u128| ((bits >> 112) & 0x7fff) as i32;
-    let (big, small) = if exp(a) >= exp(b) { (a, b) } else { (b, a) };
-    let gap = (exp(big) - exp(small)) as u32;
-    if gap <= 45 {
-        // Both operands have at most 67 bits. Their sum is exact at Quad
-        // precision, so the only rounding is the final PC64 store.
-        let significand = |bits: u128| (1_i128 << 66) | ((bits & ((1 << 112) - 1)) >> 46) as i128;
-        let x = significand(big) << gap;
-        let y = significand(small);
-        let sum = if (big ^ small) >> 127 == 0 {
-            x + y
-        } else {
-            x - y
-        };
-        if sum != 0 {
-            let magnitude = sum.unsigned_abs();
-            let shift = magnitude.leading_zeros();
-            let aligned = magnitude << shift;
-            let kept = aligned >> 64;
-            let tail = aligned as u64;
-            let rounded = kept + u128::from(tail > 1 << 63 || (tail == 1 << 63 && kept & 1 != 0));
-            let exponent = exp(small) + 61 - shift as i32 + (rounded >> 64) as i32;
-            let sign = (big & (1 << 127)) ^ (u128::from(sum < 0) << 127);
-            return sign | ((exponent as u128) << 112) | ((rounded & ((1 << 63) - 1)) << 49);
-        }
-    } else if gap <= 67 {
-        let significand = |bits: u128| (1_u128 << 66) | ((bits & ((1 << 112) - 1)) >> 46);
-        let x = significand(big) << 60;
-        let y = if gap <= 60 {
-            significand(small) << (60 - gap)
-        } else {
-            significand(small) >> (gap - 60)
-        };
-        let same_sign = (big ^ small) >> 127 == 0;
-        let magnitude = if same_sign { x + y } else { x - y };
-        let shift = magnitude.leading_zeros();
-        let aligned = magnitude << shift;
-        let tail = aligned as u64;
-        // Away from the PC64 midpoint, Quad's 113-bit rounding and any
-        // truncated bits (gap > 60) cannot alter the 64-bit nearest-even result.
-        if tail.abs_diff(1 << 63) > (1 << 16) {
-            let kept = aligned >> 64;
-            let rounded = kept + u128::from(tail > 1 << 63);
-            let exponent = exp(big) + 1 - shift as i32 + (rounded >> 64) as i32;
-            let sign = big & (1 << 127);
-            return sign | ((exponent as u128) << 112) | ((rounded & ((1 << 63) - 1)) << 49);
-        }
-    } else if gap >= 68 && big & ((1 << 49) - 1) != 1 << 48 {
-        let kept = (big >> 49) + ((big >> 48) & 1);
-        return kept << 49;
-    }
-    add64(Quad::from_bits(a), Quad::from_bits(b)).to_bits()
+    narrow((one + Quad::from_bits(pack_quad67(true, pq_e, pq_s))).value).to_bits()
 }
 
 pub(super) fn sine(value: Extended) -> Extended {

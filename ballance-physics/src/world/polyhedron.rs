@@ -354,6 +354,22 @@ impl LedgePair {
             ledges: [usize::MAX; 2],
         }
     }
+    pub(super) fn leaf_range_a(bodies: [u32; 2], leaf_a: &Shape) -> std::ops::RangeInclusive<Self> {
+        let addr = match leaf_a {
+            Shape::Convex(mesh) | Shape::TriangleMesh(mesh) => {
+                std::sync::Arc::as_ptr(mesh) as usize
+            }
+            Shape::Sphere(_) => 0,
+            Shape::Compound(_) => unreachable!("polyhedron query requires individual mesh leaves"),
+        };
+        Self {
+            bodies,
+            ledges: [addr, 0],
+        }..=Self {
+            bodies,
+            ledges: [addr, usize::MAX],
+        }
+    }
 }
 pub(super) fn sphere_convex(
     ctx: QueryContext<'_>,
@@ -900,25 +916,30 @@ fn region_between(
                 (1 << 62) | (a.min(b) << 16) | a.max(b)
             }
             Feature::Face(v) => {
-                let matches = |t: &&Triangle, reverse: bool| {
-                    (0..3).any(|offset| {
-                        (0..3).all(|i| {
-                            v[i] == t.vertices[(offset + if reverse { 3 - i } else { i }) % 3]
-                        })
-                    })
-                };
-                let (face, side) = if let Some(t) = faces.iter().find(|t| matches(t, false)) {
-                    (t, 0)
-                } else {
-                    (
-                        faces
-                            .iter()
-                            .find(|t| matches(t, true))
-                            .expect("face belongs to ledge"),
-                        1 << 61,
-                    )
-                };
-                (2 << 62) | side | u64::from(face.feature)
+                let mut reversed_match = None;
+                for t in faces {
+                    let tv = t.vertices;
+                    let idx = if v[0] == tv[0] {
+                        0
+                    } else if v[0] == tv[1] {
+                        1
+                    } else if v[0] == tv[2] {
+                        2
+                    } else {
+                        continue;
+                    };
+                    if v[1] == tv[(idx + 1) % 3] && v[2] == tv[(idx + 2) % 3] {
+                        return (2 << 62) | u64::from(t.feature);
+                    }
+                    if reversed_match.is_none()
+                        && v[1] == tv[(idx + 2) % 3]
+                        && v[2] == tv[(idx + 1) % 3]
+                    {
+                        reversed_match = Some(t.feature);
+                    }
+                }
+                let feature = reversed_match.expect("face belongs to ledge");
+                (2 << 62) | (1 << 61) | u64::from(feature)
             }
         }
     }
@@ -1453,18 +1474,79 @@ pub(super) fn closest_convex(
 
 type ConvexWalkResult = Result<(Closest, [super::poly_query::Handle; 2]), QueryFailure>;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 struct ConvexWalkInput {
-    poses: [([u64; 3], [[u64; 3]; 3]); 2],
     previous: Option<[super::poly_query::Handle; 2]>,
     reverse: bool,
     invalid: bool,
+    poses: [([u64; 3], [[u64; 3]; 3]); 2],
+}
+
+impl ConvexWalkInput {
+    #[inline]
+    fn poses_match(&self, poses: &[(V, M); 2]) -> bool {
+        for s in 0..2 {
+            let (origin, basis) = &poses[s];
+            let (co, cb) = &self.poses[s];
+            if origin[0].to_bits() != co[0]
+                || origin[1].to_bits() != co[1]
+                || origin[2].to_bits() != co[2]
+            {
+                return false;
+            }
+            for r in 0..3 {
+                if basis[r][0].to_bits() != cb[r][0]
+                    || basis[r][1].to_bits() != cb[r][1]
+                    || basis[r][2].to_bits() != cb[r][2]
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn matches(
+        &self,
+        poses: &[(V, M); 2],
+        previous: Option<[super::poly_query::Handle; 2]>,
+        reverse: bool,
+        invalid: bool,
+        result: &ConvexWalkResult,
+    ) -> bool {
+        if self.reverse != reverse || self.invalid != invalid {
+            return false;
+        }
+        let prev_matches = self.previous == previous
+            || (!invalid && matches!(result, Ok((_, converged)) if previous == Some(*converged)));
+        prev_matches && self.poses_match(poses)
+    }
+
+    #[inline]
+    fn from_parts(
+        poses: [(V, M); 2],
+        previous: Option<[super::poly_query::Handle; 2]>,
+        reverse: bool,
+        invalid: bool,
+    ) -> Self {
+        Self {
+            previous,
+            reverse,
+            invalid,
+            poses: poses.map(|(origin, basis)| {
+                (
+                    origin.map(f64::to_bits),
+                    basis.map(|row| row.map(f64::to_bits)),
+                )
+            }),
+        }
+    }
 }
 
 #[derive(Clone, Default)]
 pub(super) struct ConvexWalks {
-    time: u64,
-    entries: std::collections::HashMap<LedgePair, (ConvexWalkInput, ConvexWalkResult)>,
+    entries: FastMap<LedgePair, (ConvexWalkInput, ConvexWalkResult)>,
 }
 
 impl ConvexWalks {
@@ -1476,18 +1558,41 @@ impl ConvexWalks {
         self.entries.retain(|pair, _| !pair.contains(id));
     }
 
-    fn lookup(
+    #[inline]
+    fn get_or_insert(
         &mut self,
-        time: u64,
         pair: LedgePair,
-        input: &ConvexWalkInput,
-    ) -> Option<ConvexWalkResult> {
-        if self.time != time {
-            self.time = time;
+        poses: [(V, M); 2],
+        previous: Option<[super::poly_query::Handle; 2]>,
+        reverse: bool,
+        invalid: bool,
+        compute: impl FnOnce() -> ConvexWalkResult,
+    ) -> ConvexWalkResult {
+        if self.entries.len() > 2048 {
             self.entries.clear();
         }
-        let (previous, result) = self.entries.get(&pair)?;
-        (previous == input).then_some(*result)
+        match self.entries.entry(pair) {
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let (saved, result) = slot.get();
+                if saved.matches(&poses, previous, reverse, invalid, result) {
+                    return *result;
+                }
+                let computed = compute();
+                *slot.get_mut() = (
+                    ConvexWalkInput::from_parts(poses, previous, reverse, invalid),
+                    computed,
+                );
+                computed
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let computed = compute();
+                slot.insert((
+                    ConvexWalkInput::from_parts(poses, previous, reverse, invalid),
+                    computed,
+                ));
+                computed
+            }
+        }
     }
 }
 
@@ -1545,26 +1650,9 @@ fn query_convex(
     let result = if trace_origin.is_some() {
         walk()
     } else {
-        // recalc_mindist reuses the current time code (0x10019973–0x1001998f).
-        // The Rust contact and event paths can supply different poses or
-        // starting handles at that time. Share only the identical walk.
-        let input = ConvexWalkInput {
-            poses: poses.map(|(origin, basis)| {
-                (
-                    origin.map(f64::to_bits),
-                    basis.map(|row| row.map(f64::to_bits)),
-                )
-            }),
-            previous,
-            reverse,
-            invalid,
-        };
-        let cached = convex_walks.lookup(time.to_bits(), pair, &input);
-        cached.unwrap_or_else(|| {
-            let result = walk();
-            convex_walks.entries.insert(pair, (input, result));
-            result
-        })
+        // The convex feature walk is a pure function of the two poses, starting
+        // handles, orientation, and invalid flag; converged Ok handles are also idempotent.
+        convex_walks.get_or_insert(pair, poses, previous, reverse, invalid, walk)
     };
     if cache_result {
         let handles = match result {
@@ -2097,9 +2185,13 @@ fn terminal_sweep(
             return terminal_event_in_window(queue, ctx.time_seconds, limit);
         }
     }
-    let queue = poly_queue.get_or_insert_with(pair, || {
-        Queue::new(LedgeLifecycle::Terminal(Default::default()))
-    });
+    let queue = if poly_queue.contains_key(&pair) {
+        poly_queue.get_mut(&pair).unwrap()
+    } else {
+        poly_queue.get_or_insert_with(pair, || {
+            Queue::new(LedgeLifecycle::Terminal(Default::default()))
+        })
+    };
     if queue.invalid_terminal || queue.failed_timed_recheck {
         return None;
     }
@@ -2208,8 +2300,11 @@ pub(super) fn sweep(
             return surface_event_in_window(queue, ctx.time_seconds, limit);
         }
     }
-    let queue =
-        poly_queue.get_or_insert_with(pair, || Queue::new(LedgeLifecycle::Surface(Box::default())));
+    let queue = if poly_queue.contains_key(&pair) {
+        poly_queue.get_mut(&pair).unwrap()
+    } else {
+        poly_queue.get_or_insert_with(pair, || Queue::new(LedgeLifecycle::Surface(Box::default())))
+    };
     let LedgeLifecycle::Surface(lifecycle) = &mut queue.lifecycle else {
         unreachable!()
     };
@@ -2651,7 +2746,153 @@ fn predict_one<'a>(
     }
     None
 }
+#[inline]
+fn projected_speed_fast(
+    a_vel: [f32; 3],
+    b_vel: [f32; 3],
+    normal: V,
+    sa: (f32, f32, f32, [f32; 3]),
+    sb: (f32, f32, f32, [f32; 3]),
+) -> Option<f64> {
+    use crate::numerics::{certify_double_sum, two_sum};
+
+    #[inline(always)]
+    fn dd_add(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
+        let (sh, se) = two_sum(ah, bh);
+        two_sum(sh, se + (al + bl))
+    }
+    #[inline(always)]
+    fn dd_mul(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
+        let ph = ah * bh;
+        let pe = ah.mul_add(bh, -ph) + (ah * bl + al * bh);
+        two_sum(ph, pe)
+    }
+    #[inline(always)]
+    fn dd_dot(n: V, v: [f32; 3]) -> Option<(f64, f64, f64)> {
+        if v.iter().all(|x| x.to_bits() == 0) {
+            return Some((0., 0., 0.));
+        }
+        let v0 = f64::from(v[0]);
+        let v1 = f64::from(v[1]);
+        let v2 = f64::from(v[2]);
+        let p2 = n[2] * v2;
+        let p1 = n[1] * v1;
+        let p0 = n[0] * v0;
+        let abs = p2.abs() + p1.abs() + p0.abs();
+        if !abs.is_finite() || abs > 1e100 {
+            return None;
+        }
+        let e2 = n[2].mul_add(v2, -p2);
+        let e1 = n[1].mul_add(v1, -p1);
+        let e0 = n[0].mul_add(v0, -p0);
+        let (s21, et1) = two_sum(p2, p1);
+        let (sh, et2) = two_sum(s21, p0);
+        let sl = (et1 + et2) + ((e2 + e1) + e0);
+        Some((sh, sl, abs + s21.abs() + sh.abs()))
+    }
+    #[inline(always)]
+    fn dd_rot(proj_h: f64, proj_l: f64, proj_abs: f64, surf: f32) -> Option<(f64, f64, f64)> {
+        if !surf.is_finite() {
+            return None;
+        }
+        if surf == 0. {
+            return (proj_h.abs() < 0.999999).then_some((f64::from(surf), 0., 0.));
+        }
+        let (p2h, p2l) = dd_mul(proj_h, proj_l, proj_h, proj_l);
+        let (rad_h, rad_l) = dd_add(f64::from(1.001_f32), 0.0, -p2h, -p2l);
+        if !(rad_h >= 1e-4 && rad_h < 1e10) {
+            return None;
+        }
+        let rh = rad_h.sqrt();
+        let (r2h, r2l) = dd_mul(rh, 0.0, rh, 0.0);
+        let rl = ((rad_h - r2h) + (rad_l - r2l)) / (2.0 * rh);
+        let sf = f64::from(surf);
+        let (oh, ol) = dd_mul(rh, rl, sf, 0.0);
+        // Error bound propagated from x87 dot + square + sub + sqrt + mul
+        let err = ((proj_h.abs() * proj_abs + rad_h) / rh + oh.abs())
+            * sf.abs().max(1.0)
+            * 2.0_f64.powi(-60);
+        Some((oh, ol, err))
+    }
+
+    #[inline(always)]
+    fn zero_surf_ok(normal: V, axis: [f32; 3]) -> bool {
+        if axis == [0.; 3] {
+            return true;
+        }
+        let p = (normal[2] * f64::from(axis[2]) + normal[1] * f64::from(axis[1]))
+            + normal[0] * f64::from(axis[0]);
+        p.abs() < 1.0004
+    }
+
+    if !normal.iter().all(|v| v.is_finite() && v.abs() <= 16.0) {
+        return None;
+    }
+    let sa_zero = sa.2.to_bits() == 0;
+    let sb_zero = sb.2.to_bits() == 0;
+    // Fast 1-dot path for centered sphere / non-rotating body against a fixed/stationary surface.
+    if sa_zero
+        && sb_zero
+        && b_vel.iter().all(|x| x.to_bits() == 0)
+        && zero_surf_ok(normal, sa.3)
+        && zero_surf_ok(normal, sb.3)
+    {
+        let (vah, val, va_abs) = dd_dot(normal, a_vel)?;
+        if vah == 0. && val == 0. && va_abs == 0. {
+            return Some(0.);
+        }
+        return certify_double_sum(-vah, -val, va_abs * 2.0_f64.powi(-61));
+    }
+    let (vah, val, va_abs) = dd_dot(normal, a_vel)?;
+    let (vbh, vbl, vb_abs) = dd_dot(normal, b_vel)?;
+    let (rah, ral, ra_err) = if sa.2 == 0. {
+        if !zero_surf_ok(normal, sa.3) {
+            return None;
+        }
+        (f64::from(sa.2), 0., 0.)
+    } else {
+        let (aah, aal, aa_abs) = dd_dot(normal, sa.3)?;
+        dd_rot(aah, aal, aa_abs, sa.2)?
+    };
+    let (rbh, rbl, rb_err) = if sb.2 == 0. {
+        if !zero_surf_ok(normal, sb.3) {
+            return None;
+        }
+        (f64::from(sb.2), 0., 0.)
+    } else {
+        let (abh, abl, ab_abs) = dd_dot(normal, sb.3)?;
+        dd_rot(abh, abl, ab_abs, sb.2)?
+    };
+
+    let (ch, cl) = dd_add(vbh, vbl, -vah, -val);
+    let (rh, rl) = dd_add(rah, ral, rbh, rbl);
+    let (th, tl) = dd_add(ch, cl, rh, rl);
+    let unc = (va_abs + vb_abs + ch.abs() + rh.abs() + th.abs()) * 2.0_f64.powi(-61)
+        + ra_err
+        + rb_err;
+    if th == 0. && tl == 0. && unc == 0. {
+        return (th.to_bits() == 0).then_some(0.);
+    }
+    certify_double_sum(th, tl, unc)
+}
+
 pub(super) fn projected_speed(
+    a: &Body,
+    b: &Body,
+    normal: V,
+    sa: (f32, f32, f32, [f32; 3]),
+    sb: (f32, f32, f32, [f32; 3]),
+) -> f64 {
+    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+    if let Some(speed) = projected_speed_fast(a.velocity, b.velocity, normal, sa, sb) {
+        return speed;
+    }
+    projected_speed_slow(a, b, normal, sa, sb)
+}
+
+#[cold]
+#[inline(never)]
+fn projected_speed_slow(
     a: &Body,
     b: &Body,
     normal: V,
@@ -2724,8 +2965,9 @@ fn face_sector(
     let angular = wide_add(load(max_omega), load(1e-19));
     let max_gradient = spill_double(mul(angular, wide_sub(load(end), load(start))));
     let world_normal = compact_vector(face_body.object_pose(start).1, normal, false);
-    let local_normal =
-        compact_vector(point_body.object_pose(start).1, world_normal, true).map(load);
+    let local_normal_f64 = compact_vector(point_body.object_pose(start).1, world_normal, true);
+    let local_normal = local_normal_f64.map(load);
+    let max_gradient_f64 = store_double(max_gradient);
     let length = length.min(super::COLLISION_DISTANCE);
     let inv_diameter = f64::from(0.5_f32 / face_body.radius() as f32);
     let margin = mul(load(-f64::from(0.01_f32 * 0.1_f32)), load(inv_diameter));
@@ -2733,13 +2975,32 @@ fn face_sector(
 
     // calc_next_event_PF begins at opposite(prev(P)) and ends at P
     // (0x1002b175–0x1002b1b9 and 0x1002b2cc–0x1002b2e7).
-    let [point, _] = topology.edge_vertices(point_edge);
-    let point = point.map(load);
+    let [point_f64, _] = topology.edge_vertices(point_edge);
+    let point = point_f64.map(load);
     let mut first = None;
     for incident in topology.point_sector_edges(point_edge) {
         let [_, neighbor] = topology.edge_vertices(incident);
+        let cached_inverse = topology.point_face_gradient_scale(incident);
+        // Fast hardware f64 guard: skip Extended gradient when clearly >= max_gradient.
+        if let Some(inv_wide) = cached_inverse {
+            let d0 = neighbor[0] - point_f64[0];
+            let d1 = neighbor[1] - point_f64[1];
+            let d2 = neighbor[2] - point_f64[2];
+            let p2 = local_normal_f64[2] * d2;
+            let p1 = local_normal_f64[1] * d1;
+            let p0 = local_normal_f64[0] * d0;
+            let proj = (p2 + p1) + p0;
+            let inv_f64 = store_double(inv_wide);
+            let approx = proj * inv_f64;
+            let err = ((p2.abs() + p1.abs() + p0.abs()) * inv_f64.abs() + max_gradient_f64.abs())
+                * (32. * f64::EPSILON)
+                + 1e-100;
+            if approx.is_finite() && err.is_finite() && approx >= max_gradient_f64 + err {
+                continue;
+            }
+        }
         let edge = std::array::from_fn(|axis| wide_sub(load(neighbor[axis]), point[axis]));
-        let (initial, inverse) = point_face_gradient(local_normal, edge);
+        let (initial, inverse) = point_face_gradient_with_scale(local_normal, edge, cached_inverse);
         if initial < max_gradient {
             let initial = store_double(initial);
             if initial <= threshold {
@@ -2768,16 +3029,27 @@ fn face_sector(
     first
 }
 
-fn point_face_gradient(normal: [Extended; 3], [x, y, z]: [Extended; 3]) -> (Extended, Extended) {
+fn point_face_gradient_with_scale(
+    normal: [Extended; 3],
+    [x, y, z]: [Extended; 3],
+    cached_inverse: Option<Extended>,
+) -> (Extended, Extended) {
     // 0x1002b1e4–0x1002b245 uses the register values of X and Z
     // and reloads Y for both the projection and the f32 squared length.
     let edge = [x, spill_double(y), z];
     let [x, y, z] = std::array::from_fn(|axis| mul(normal[axis], edge[axis]));
     let projection = spill_double(wide_add(wide_add(z, y), x));
-    let [x, y, z] = edge.map(|axis| mul(axis, axis));
-    let square = store_single(wide_add(wide_add(x, y), z));
-    let inverse = super::ccd::inverse_sqrt(load(f64::from(square)), 3);
+    let inverse = cached_inverse.unwrap_or_else(|| {
+        let [x, y, z] = edge.map(|axis| mul(axis, axis));
+        let square = store_single(wide_add(wide_add(x, y), z));
+        super::ccd::inverse_sqrt(load(f64::from(square)), 3)
+    });
     (mul(projection, inverse), inverse)
+}
+
+#[cfg(test)]
+fn point_face_gradient(normal: [Extended; 3], edge: [Extended; 3]) -> (Extended, Extended) {
+    point_face_gradient_with_scale(normal, edge, None)
 }
 
 #[cfg(test)]

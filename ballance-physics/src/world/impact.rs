@@ -5,8 +5,8 @@
 use super::{Body, Contact, math::*};
 use crate::numerics::Extended as E;
 use crate::numerics::{
-    add, dot_single_xyz, load, load_single, mul, spill_double, square_root, store_double,
-    store_single, sub, sub_double,
+    add, certify_single, dot_single_xyz, load, load_single, mul, spill_double, square_root,
+    store_double, store_single, sub, sub_double,
 };
 
 type F = [f32; 3];
@@ -18,6 +18,20 @@ fn div(a: E, b: E) -> E {
 }
 use crate::numerics::dot_single as dot;
 fn scaled(a: F, factor: E) -> F {
+    let factor_f64 = store_double(factor);
+    if factor_f64.is_finite() {
+        return a.map(|v| {
+            if !v.is_finite() {
+                return store_single(mul(f(v), factor));
+            }
+            if v == 0. || factor_f64 == 0. {
+                return (f64::from(v) * factor_f64) as f32;
+            }
+            let p = f64::from(v) * factor_f64;
+            certify_single(p, p.abs() * (8. * f64::EPSILON) + f64::MIN_POSITIVE)
+                .unwrap_or_else(|| store_single(mul(f(v), factor)))
+        });
+    }
     a.map(|v| store_single(mul(f(v), factor)))
 }
 fn plus(a: F, b: F) -> F {
@@ -38,7 +52,9 @@ fn cross(a: F, b: F) -> [E; 3] {
     c[2] = f(store_single(c[2]));
     c
 }
-pub(super) fn norm(a: F) -> F {
+#[cold]
+#[inline(never)]
+fn norm_slow(a: F) -> F {
     let square = dot_single_xyz(a, a);
     // IVP_U_Float_Point::fast_normize and normize (ivu_linear.cxx)
     // both compare against P_DOUBLE_EPS (0x1000e051, constant 0x10063480).
@@ -47,37 +63,46 @@ pub(super) fn norm(a: F) -> F {
     }
     super::ccd::normalized_single(a.map(f64::from), square, 3)
 }
-pub(super) fn project(matrix: M, p: F, inverse: bool) -> F {
-    let rows = if inverse {
-        std::array::from_fn(|i| [matrix[0][i], matrix[1][i], matrix[2][i]])
-    } else {
-        matrix
-    };
+
+#[inline]
+pub(super) fn norm(a: F) -> F {
+    let [x, y, z] = a.map(f64::from);
+    let sq = (x * x + y * y) + z * z;
+    if sq.is_finite() {
+        if sq < 0.99e-19 {
+            return a;
+        }
+        if sq > 1.01e-19 {
+            let inv = 1.0_f64 / sq.sqrt();
+            if inv.is_finite() {
+                let mut out = [0.0_f32; 3];
+                let mut ok = true;
+                for (i, &c) in [x, y, z].iter().enumerate() {
+                    let p = c * inv;
+                    if c == 0. {
+                        out[i] = p as f32;
+                    } else if let Some(val) = certify_single(
+                        p,
+                        p.abs() * 2.0_f64.powi(-45) + f64::MIN_POSITIVE,
+                    ) {
+                        out[i] = val;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    return out;
+                }
+            }
+        }
+    }
+    norm_slow(a)
+}
+#[cold]
+#[inline(never)]
+fn project_slow(rows: M, p: F) -> F {
     let [a, b, c] = rows;
-    // The float-vector transforms at 0x1000f690 and 0x1000f7d0 add
-    // Y + Z before X in the first row and spill the last row to f64.
-    if (signed_diagonal(&matrix) && p.iter().all(|axis| axis.is_finite()))
-        || (p == [0.; 3] && matrix.iter().flatten().all(|axis| axis.is_finite()))
-    {
-        let [x, y, z] = p.map(f64::from);
-        return [
-            ((a[1] * y + a[2] * z) + a[0] * x) as f32,
-            ((b[0] * x + b[1] * y) + b[2] * z) as f32,
-            ((c[0] * x + c[1] * y) + c[2] * z) as f32,
-        ];
-    }
-    let values = p.map(f64::from);
-    let mut rounded = [0.; 3];
-    let certified = rows.iter().zip(&mut rounded).all(|(row, output)| {
-        let [x, y, z] = std::array::from_fn(|i| row[i] * values[i]);
-        let sum = (x + y) + z;
-        let error = ((x.abs() + y.abs()) + z.abs()) * (16. * f64::EPSILON) + f64::MIN_POSITIVE;
-        *output = sum as f32;
-        ((sum - error) as f32).to_bits() == ((sum + error) as f32).to_bits() && sum.is_finite()
-    });
-    if certified {
-        return rounded;
-    }
     let [x, y, z] = p.map(load_single);
     let products = |[a, b, c]: V| (mul(load(a), x), mul(load(b), y), mul(load(c), z));
     let (ax, ay, az) = products(a);
@@ -88,6 +113,50 @@ pub(super) fn project(matrix: M, p: F, inverse: bool) -> F {
         store_single(add(add(bx, by), bz)),
         store_single(spill_double(add(add(cx, cy), cz))),
     ]
+}
+
+#[inline]
+pub(super) fn project(matrix: M, p: F, inverse: bool) -> F {
+    const MIN_CERT_F32: f64 = 7.52316384526264e-37; // 2^-120, well above f32::MIN_POSITIVE
+    const HALF_ULP_SAFE: f64 = 2.95e-8; // < 0.99 * 2^-25
+    let rows = if inverse {
+        [
+            [matrix[0][0], matrix[1][0], matrix[2][0]],
+            [matrix[0][1], matrix[1][1], matrix[2][1]],
+            [matrix[0][2], matrix[1][2], matrix[2][2]],
+        ]
+    } else {
+        matrix
+    };
+    let [vx, vy, vz] = p.map(f64::from);
+    if vx.is_finite() && vy.is_finite() && vz.is_finite() {
+        let mut rounded = [0.0_f32; 3];
+        let mut ok = true;
+        for idx in 0..3 {
+            let row = rows[idx];
+            let x = row[0] * vx;
+            let y = row[1] * vy;
+            let z = row[2] * vz;
+            let sum = if idx == 0 { (y + z) + x } else { (x + y) + z };
+            let mag = (x.abs() + y.abs()) + z.abs();
+            let r = sum as f32;
+            let r64 = f64::from(r);
+            let error = mag * (16. * f64::EPSILON) + f64::MIN_POSITIVE;
+            if (r64.abs() >= MIN_CERT_F32
+                && (sum - r64).abs() + error < r64.abs() * HALF_ULP_SAFE)
+                || (mag == 0. && row[0].is_finite() && row[1].is_finite() && row[2].is_finite())
+            {
+                rounded[idx] = r;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return rounded;
+        }
+    }
+    project_slow(rows, p)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -103,17 +172,54 @@ pub(super) struct Core {
 impl Core {
     fn new(body: &Body, point: V, second: bool) -> Self {
         let matrix = body.motion.core_matrix();
-        let delta =
-            std::array::from_fn::<_, 3, _>(|i| load(point[i] - body.motion.core_position[i]));
-        let point = std::array::from_fn(|axis| {
-            let order = if axis == 0 || !second {
-                [1, 2, 0]
-            } else {
-                [0, 1, 2]
-            };
-            let p = order.map(|i| mul(load(matrix[i][axis]), delta[i]));
-            store_single(add(add(p[0], p[1]), p[2]))
-        });
+        let d = [
+            point[0] - body.motion.core_position[0],
+            point[1] - body.motion.core_position[1],
+            point[2] - body.motion.core_position[2],
+        ];
+        let mut fast = [0.0_f32; 3];
+        let mut ok = d[0].is_finite() && d[1].is_finite() && d[2].is_finite();
+        if ok {
+            for axis in 0..3 {
+                let x = matrix[0][axis] * d[0];
+                let y = matrix[1][axis] * d[1];
+                let z = matrix[2][axis] * d[2];
+                let sum = if axis == 0 || !second {
+                    (y + z) + x
+                } else {
+                    (x + y) + z
+                };
+                let mag = x.abs() + y.abs() + z.abs();
+                if mag == 0.
+                    && matrix[0][axis].is_finite()
+                    && matrix[1][axis].is_finite()
+                    && matrix[2][axis].is_finite()
+                {
+                    fast[axis] = sum as f32;
+                } else if let Some(v) =
+                    certify_single(sum, mag * (16. * f64::EPSILON) + f64::MIN_POSITIVE)
+                {
+                    fast[axis] = v;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        let point = if ok {
+            fast
+        } else {
+            let delta = d.map(load);
+            std::array::from_fn(|axis| {
+                let order = if axis == 0 || !second {
+                    [1, 2, 0]
+                } else {
+                    [0, 1, 2]
+                };
+                let p = order.map(|i| mul(load(matrix[i][axis]), delta[i]));
+                store_single(add(add(p[0], p[1]), p[2]))
+            })
+        };
         Self::at_anchor(body, point)
     }
     pub(super) fn at_anchor(body: &Body, point: F) -> Self {
@@ -137,17 +243,145 @@ impl Core {
         if self.fixed {
             return ([0.; 3], [0.; 3]);
         }
-        let c = cross(self.point, local);
-        let angular = std::array::from_fn(|i| {
-            let p = mul(c[i], f(self.inverse_inertia[i]));
-            store_single(if i == 2 { load(store_double(p)) } else { p })
+        // Product of two f32 values is exact in binary64 (<= 48 bits), so
+        // rounding to f32 matches PC64 store_single bit-for-bit.
+        let im = f64::from(self.inverse_mass);
+        let linear = [
+            (f64::from(world[0]) * im) as f32,
+            (f64::from(world[1]) * im) as f32,
+            (f64::from(world[2]) * im) as f32,
+        ];
+        let p = self.point.map(f64::from);
+        let l = local.map(f64::from);
+        let inv_i = self.inverse_inertia.map(f64::from);
+        let fast_ang = (|| -> Option<F> {
+            let mut out = [0.0_f32; 3];
+            for i in 0..3 {
+                let j = (i + 1) % 3;
+                let k = (i + 2) % 3;
+                let a = p[j] * l[k];
+                let b = l[j] * p[k];
+                if !inv_i[i].is_finite() {
+                    return None;
+                }
+                if a == b && a.is_finite() {
+                    out[i] = ((a - b) * inv_i[i]) as f32;
+                    continue;
+                }
+                let diff = a - b;
+                let c_val = if i == 2 {
+                    f64::from(certify_single(
+                        diff,
+                        (a.abs() + b.abs()) * (8. * f64::EPSILON) + f64::MIN_POSITIVE,
+                    )?)
+                } else {
+                    diff
+                };
+                let prod = c_val * inv_i[i];
+                let err = ((a.abs() + b.abs()) * inv_i[i].abs() + prod.abs())
+                    * (16. * f64::EPSILON)
+                    + f64::MIN_POSITIVE;
+                out[i] = certify_single(prod, err)?;
+            }
+            Some(out)
+        })();
+        let angular = fast_ang.unwrap_or_else(|| {
+            let c = cross(self.point, local);
+            std::array::from_fn(|i| {
+                let p = mul(c[i], f(self.inverse_inertia[i]));
+                store_single(if i == 2 { load(store_double(p)) } else { p })
+            })
         });
-        (scaled(world, f(self.inverse_mass)), angular)
+        (linear, angular)
     }
     pub(super) fn surface_speed(&self, linear: F, angular: F) -> F {
         if self.fixed {
             return [0.; 3];
         }
+        if let Some(fast) = self.surface_speed_fast(linear, angular) {
+            return fast;
+        }
+        self.surface_speed_slow(linear, angular)
+    }
+
+    #[inline]
+    fn surface_speed_fast(&self, linear: F, angular: F) -> Option<F> {
+        let a = angular.map(f64::from);
+        let p = self.point.map(f64::from);
+        let p0a = a[1] * p[2];
+        let p0b = a[2] * p[1];
+        let c0 = p0a - p0b;
+        let c0_exact = p0a == p0b && p0a.is_finite();
+        let c0_err = if c0_exact {
+            0.0
+        } else {
+            (p0a.abs() + p0b.abs()) * (2. * f64::EPSILON)
+        };
+        let p1a = a[2] * p[0];
+        let p1b = a[0] * p[2];
+        let c1 = p1a - p1b;
+        let c1_exact = p1a == p1b && p1a.is_finite();
+        let c1_err = if c1_exact {
+            0.0
+        } else {
+            (p1a.abs() + p1b.abs()) * (2. * f64::EPSILON)
+        };
+        let p2a = a[0] * p[1];
+        let p2b = a[1] * p[0];
+        let c2_raw = p2a - p2b;
+        let c2_exact = p2a == p2b && p2a.is_finite();
+        let c2 = if c2_exact {
+            f64::from(c2_raw as f32)
+        } else {
+            let c2_err = (p2a.abs() + p2b.abs()) * (8. * f64::EPSILON) + f64::MIN_POSITIVE;
+            f64::from(certify_single(c2_raw, c2_err)?)
+        };
+        let mut out = [0.0_f32; 3];
+        for i in 0..3 {
+            let m = self.matrix[i];
+            let lin = f64::from(linear[i]);
+            if !lin.is_finite() {
+                return None;
+            }
+            let t2 = c2 * m[2];
+            let t1 = c1 * m[1];
+            let t0 = c0 * m[0];
+            let val = (t2 + t1) + t0;
+            let dot_exact_zero = t2 == 0.
+                && t1 == 0.
+                && t0 == 0.
+                && m[0].is_finite()
+                && m[1].is_finite()
+                && m[2].is_finite()
+                && (c1_exact || m[1] == 0.)
+                && (c0_exact || m[0] == 0.);
+            if dot_exact_zero {
+                out[i] = if i != 2 {
+                    crate::numerics::add_single(val as f32, linear[i])
+                } else {
+                    (val + lin) as f32
+                };
+                continue;
+            }
+            let mut err = (t2.abs() + t1.abs() + t0.abs()) * (16. * f64::EPSILON)
+                + c1_err * m[1].abs()
+                + c0_err * m[0].abs()
+                + f64::MIN_POSITIVE;
+            if i != 2 {
+                let v32 = certify_single(val, err)?;
+                out[i] = crate::numerics::add_single(v32, linear[i]);
+            } else {
+                let sum = val + lin;
+                err += (sum.abs() + lin.abs()) * (4. * f64::EPSILON);
+                out[2] = certify_single(sum, err)?;
+            }
+        }
+        Some(out)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn surface_speed_slow(&self, linear: F, angular: F) -> F {
         let c = cross(angular, self.point);
         std::array::from_fn(|i| {
             let mut v = add(
