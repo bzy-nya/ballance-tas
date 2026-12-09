@@ -482,7 +482,13 @@ mod tests {
             .send(Action::Transport(PlaybackAction::Seek(target)))
             .unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let timeout = if cfg!(debug_assertions) {
+            Duration::from_secs(300)
+        } else {
+            Duration::from_secs(60)
+        };
+        let deadline = Instant::now() + timeout;
+        let mut last_cursor = 0;
         loop {
             if let Ok(mail) = worker.mail.try_lock()
                 && let Some(status) = &mail.latest
@@ -492,6 +498,7 @@ mod tests {
                     "{:?}",
                     status.progress.error
                 );
+                last_cursor = status.progress.cursor;
                 if status.progress.cursor == target && status.progress.seek_target.is_none() {
                     break;
                 }
@@ -499,7 +506,7 @@ mod tests {
             assert!(worker.alive(), "TAS worker exited");
             assert!(
                 Instant::now() < deadline,
-                "worker did not reach the requested frame"
+                "worker did not reach requested frame {target} within {timeout:?} (last cursor: {last_cursor})"
             );
             std::thread::sleep(Duration::from_millis(5));
         }

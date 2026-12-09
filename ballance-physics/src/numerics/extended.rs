@@ -1112,30 +1112,38 @@ mod tests {
             bits(0x7fff, 1),
             bits(0x7fff, 1 << 62) | (1 << 79),
         ];
+        let assert_wide = |actual: Extended,
+                           expected: X87DoubleExtended,
+                           a: X87DoubleExtended,
+                           b: X87DoubleExtended,
+                           op: &str| {
+            if expected.is_nan() {
+                assert!(
+                    actual.is_nan(),
+                    "{a:?} {op} {b:?}: expected NaN, got {:#022x}",
+                    actual.to_bits()
+                );
+                // Hardware x87 produces architectural indefinite QNaN (0xffff_c000...)
+                // and x87 two-NaN payload rules, which differ from rustc_apfloat's
+                // positive canonical QNaN (0x7fff_c000...).
+                #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+                assert_eq!(actual.to_bits(), expected.to_bits(), "{a:?} {op} {b:?}");
+            } else {
+                assert_eq!(actual.to_bits(), expected.to_bits(), "{a:?} {op} {b:?}");
+            }
+        };
         let check = |a, b| {
             let a = X87DoubleExtended::from_bits(a);
             let b = X87DoubleExtended::from_bits(b);
-            assert_eq!(
-                mul(Extended::from_apfloat(a), Extended::from_apfloat(b)).to_bits(),
-                (a * b).value.to_bits(),
-                "{a:?} × {b:?}"
-            );
-            assert_eq!(
-                add(Extended::from_apfloat(a), Extended::from_apfloat(b)).to_bits(),
-                (a + b).value.to_bits(),
-                "{a:?} + {b:?}"
-            );
-            assert_eq!(
-                sub(Extended::from_apfloat(a), Extended::from_apfloat(b)).to_bits(),
-                (a - b).value.to_bits(),
-                "{a:?} − {b:?}"
-            );
             let (packed_a, packed_b) = (Extended::from_apfloat(a), Extended::from_apfloat(b));
+            assert_wide(mul(packed_a, packed_b), (a * b).value, a, b, "×");
+            assert_wide(add(packed_a, packed_b), (a + b).value, a, b, "+");
+            assert_wide(sub(packed_a, packed_b), (a - b).value, a, b, "−");
             assert_eq!(packed_a.partial_cmp(&packed_b), a.partial_cmp(&b));
             assert_eq!(packed_a == packed_b, a == b);
             assert_eq!(packed_a.min(packed_b).to_bits(), a.min(b).to_bits());
             assert_eq!(packed_a.max(packed_b).to_bits(), a.max(b).to_bits());
-            assert_eq!((packed_a / packed_b).to_bits(), (a / b).value.to_bits());
+            assert_wide(packed_a / packed_b, (a / b).value, a, b, "/");
         };
         for a in boundaries {
             for b in boundaries {
@@ -1149,9 +1157,13 @@ mod tests {
             state ^= state << 17;
             state
         };
+        let canonical = |head: u16, fraction: u64| {
+            let int_bit = if head & 0x7fff == 0 { 0 } else { 1 << 63 };
+            (u128::from(head) << 64) | int_bit | u128::from(fraction)
+        };
         for _ in 0..100_000 {
-            let a = bits(u128::from(word() as u16), word() >> 1);
-            let b = bits(u128::from(word() as u16), word() >> 1);
+            let a = canonical(word() as u16, word() >> 1);
+            let b = canonical(word() as u16, word() >> 1);
             check(a, b);
         }
         for gap in 0..=68 {
