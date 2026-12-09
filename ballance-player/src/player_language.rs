@@ -308,7 +308,6 @@ mod tests {
     const RUNTIMES: &[GameplayRuntime] = &[
         #[cfg(feature = "virtools")]
         GameplayRuntime::Virtools,
-        #[cfg(feature = "ballance-runtime")]
         GameplayRuntime::Rules,
     ];
 
@@ -462,7 +461,6 @@ mod tests {
                 if language == Language::German {
                     assert_ne!(key_name(simulation.runtime_state()), english_key);
                 }
-                #[cfg(feature = "ballance-runtime")]
                 if let Some(settings) = simulation.runtime_state().game_settings() {
                     assert_eq!(settings.language_column, language as i32 + 1);
                     if language == Language::German {

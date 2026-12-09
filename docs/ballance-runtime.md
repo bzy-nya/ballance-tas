@@ -1,6 +1,6 @@
 # ballance-runtime 架构与执行流程
 
-`ballance-core` 用 Cargo feature 选择运行时，默认启用 `ballance-runtime`（不编译 `virtools-runtime`），需要原版行为图执行器时再启用 `virtools`。`ballance-player` 与 `ballance-client` 同样默认走原生后端；`ballance-tas` 默认仅编入 `ballance-runtime`，传入 `--features virtools` 后同时编入两种后端（可用 `--ballance-runtime` 切换原生关卡包）。 [Core 依赖](../ballance-core/Cargo.toml) · [后端选择](../ballance-core/src/simulation/backend.rs)
+`ballance-core` 内置常开纯 Rust `ballance-runtime`（默认不编译 `virtools-runtime`），全仓仅保留 `virtools` 这一个可选后端 Cargo feature 供需要原版行为图执行器时启用。`ballance-player` 与 `ballance-tas` 传入 `--features virtools` 后同时编入两种后端（`ballance-tas` / `ballance-tas-studio` 可用 `--ballance-runtime` 参数显式切换回原生关卡包）。[Core 依赖](../ballance-core/Cargo.toml) · [后端选择](../ballance-core/src/simulation/backend.rs)
 
 两个后端共用 `ballance-host` 的场景对象、帧输入和物理接口，各自持有运行状态。Virtools 的 `Session` 解释零售版行为图。原生的 `ballance_runtime::Runtime` 直接调用 Rust 实现的关卡流程、玩家控制和机关。复制原生模拟时，进行中的变球、待投递的消息、计分时钟和机关进度会随实例一起复制。 [宿主接口](../ballance-core/host/src/host.rs) · [原版执行器](../virtools-runtime/src/session.rs) · [原生执行器](../ballance-runtime/src/runtime/mod.rs)
 

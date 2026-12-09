@@ -13,10 +13,10 @@
 
 ## 1. 添加依赖与选择 Feature
 
-在工作区或外部项目的 `Cargo.toml` 中引入 `ballance-core`（至少须启用 `ballance-runtime` 或 `virtools` 之一）：
+在工作区或外部项目的 `Cargo.toml` 中引入 `ballance-core`（内置常开 `ballance-runtime`，按需开启 `virtools`）：
 
 ```toml
-# 默认即纯原生运行时（适合 RL / 搜索 / 高吞吐回放，不编译 virtools-runtime）
+# 默认即内置纯原生运行时（适合 RL / 搜索 / 高吞吐回放，不编译 virtools-runtime）
 ballance-core = { path = "path/to/ballance-core" }
 
 # 若需要同时运行原版 Virtools .nmo/.cmo 行为图
@@ -25,7 +25,6 @@ ballance-core = { path = "path/to/ballance-core" }
 
 | Feature | 默认启用 | 作用 |
 | --- | :---: | --- |
-| `ballance-runtime` | 是 | 编入原生 Rust 关卡运行时与 `assets/runtime/*.pack` 加载器，启用 `SimulationCheckpoint` |
 | `virtools` | 否 | 编入 `virtools-runtime`，支持加载 NMO/CMO 并解释执行原版行为图 |
 | `physics-profile` / `runtime-profile` | 否 | 启用物理组件 / 运行时阶段分项计时 |
 | `physics-trace` | 否 | 启用底层物理诊断日志 |
@@ -161,7 +160,7 @@ fn minimal_step() -> Result<(), Box<dyn std::error::Error>> {
 | API | 说明 |
 | --- | --- |
 | `resources::load_for_runtime(root, b"..", level, runtime)` | 按选定运行时（`Rules` / `Virtools`）加载资源包并挂载客体文件，返回 `(ResourcePack, SimulationConfig)` |
-| `ResourcePack::load_native_level(root, level)` | 仅加载原生 `Level_XX.pack` 与共享包（需 `ballance-runtime` feature） |
+| `ResourcePack::load_native_level(root, level)` | 仅加载原生 `Level_XX.pack` 与共享包 |
 | `resources::load(root, b"..")` / `ResourcePack::load(root)` | 从目录加载原版 NMO/CMO 资产（需 `virtools` feature） |
 | `ResourcePack::decode(files)` | 从内存 `(path, bytes)` 迭代器构造资源包，适合嵌入式夹具（需 `virtools` feature） |
 | `SimulationConfig::with_headless_search()` | 关闭粒子、HUD 绑定、表现脚本、音乐与音效，保留完整玩法与物理确定性 |
@@ -200,7 +199,7 @@ fn minimal_step() -> Result<(), Box<dyn std::error::Error>> {
 
 ### 3.4 检查点与并行搜索（`ballance-runtime`）
 
-启用 `ballance-runtime` 后，原生 `Simulation<H>` 支持内存态写时复制（CoW）检查点：
+原生 `Simulation<H>` 支持内存态写时复制（CoW）检查点：
 
 | 接口 | 用途与开销特点 |
 | --- | --- |

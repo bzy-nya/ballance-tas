@@ -8,8 +8,8 @@ default-run = "ballance-tas"
 
 [features]
 default = []
-virtools = ["dep:virtools-runtime", "ballance-core/virtools", "ballance-client?/virtools"]
-gui = ["dep:ballance-client", "ballance-client/gui", "dep:rfd", "dep:tempfile"]
+virtools = ["dep:virtools-runtime", "ballance-core/virtools"]
+gui = ["dep:ballance-client", "dep:rfd", "dep:tempfile"]
 physics-profile = ["ballance-core/physics-profile"]
 physics-trace = ["ballance-core/physics-trace"]
 runtime-profile = ["ballance-core/runtime-profile"]
@@ -60,7 +60,7 @@ required-features = ["virtools"]
 
 [dependencies]
 ballance-client = { workspace = true, optional = true }
-ballance-core = { workspace = true, features = ["ballance-runtime"] }
+ballance-core.workspace = true
 ballance-host.workspace = true
 virtools-runtime = { workspace = true, optional = true }
 flate2.workspace = true

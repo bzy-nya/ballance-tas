@@ -11,9 +11,6 @@
 //! let report = simulation.step_batch(inputs, |_| ControlFlow::Continue(()))?;
 //! # Ok(()) }
 //! ```
-#[cfg(not(any(feature = "virtools", feature = "ballance-runtime")))]
-compile_error!("enable the virtools or ballance-runtime feature to build ballance-core");
-
 mod error;
 pub mod input;
 pub mod level;

@@ -2,7 +2,6 @@
 #[cfg(test)]
 use ballance_core::input::InputFrame;
 use ballance_core::{SimulationConfig, observation::Observation, resources::ResourcePack};
-#[cfg(any(feature = "gui", test))]
 use std::time::Duration;
 #[cfg(test)]
 pub(crate) mod fixture;
@@ -31,7 +30,6 @@ impl ReplaySource for NoReplay {
     }
 }
 
-#[cfg(feature = "gui")]
 #[derive(Clone, Default, serde::Serialize)]
 pub struct UpdateTimings {
     inputs: usize,
@@ -45,7 +43,6 @@ pub struct UpdateTimings {
     pub pending_ms: f64,
 }
 
-#[cfg(feature = "gui")]
 impl UpdateTimings {
     pub fn record_step(&mut self, input: Option<usize>, elapsed: Duration, physics: Duration) {
         let ms = elapsed.as_secs_f64() * 1000.;
@@ -77,13 +74,9 @@ pub struct Player<R: ReplaySource = NoReplay> {
     pub speed: f64,
     pub error: Option<String>,
     pub seek_target: Option<usize>,
-    #[cfg(feature = "gui")]
     pub(crate) presentation: Option<crate::gui::replay::Presentation>,
-    #[cfg(feature = "gui")]
     pub transport_pending: bool,
-    #[cfg(feature = "gui")]
     pub(crate) audio: crate::playback_audio::AudioCapture,
-    #[cfg(feature = "gui")]
     pub(crate) timings: UpdateTimings,
     #[cfg(test)]
     pub(crate) fixture: fixture::LocalFixture,
@@ -106,13 +99,9 @@ impl<R: ReplaySource> Player<R> {
             speed: 1.,
             error: None,
             seek_target: None,
-            #[cfg(feature = "gui")]
             presentation: None,
-            #[cfg(feature = "gui")]
             transport_pending: false,
-            #[cfg(feature = "gui")]
             audio: Default::default(),
-            #[cfg(feature = "gui")]
             timings: Default::default(),
             #[cfg(test)]
             fixture: fixture::LocalFixture::new(config, native),
@@ -120,11 +109,8 @@ impl<R: ReplaySource> Player<R> {
     }
 
     pub fn stop(&mut self) {
-        #[cfg(feature = "gui")]
-        {
-            self.audio.clear();
-            self.presentation = None;
-        }
+        self.audio.clear();
+        self.presentation = None;
         #[cfg(test)]
         self.fixture.clear();
         self.starting = false;
@@ -135,43 +121,19 @@ impl<R: ReplaySource> Player<R> {
     }
 
     pub fn observation(&self) -> Option<&Observation> {
-        #[cfg(feature = "gui")]
-        {
-            self.presentation
-                .as_ref()
-                .and_then(|presentation| presentation.observation.as_ref())
-        }
-        #[cfg(all(not(feature = "gui"), test))]
-        {
-            self.fixture.observation()
-        }
-        #[cfg(all(not(feature = "gui"), not(test)))]
-        {
-            None
-        }
+        self.presentation
+            .as_ref()
+            .and_then(|presentation| presentation.observation.as_ref())
     }
 
     pub fn has_simulation(&self) -> bool {
-        #[cfg(feature = "gui")]
-        {
-            self.presentation.is_some()
-        }
-        #[cfg(all(not(feature = "gui"), test))]
-        {
-            self.fixture.simulation.is_some()
-        }
-        #[cfg(all(not(feature = "gui"), not(test)))]
-        {
-            false
-        }
+        self.presentation.is_some()
     }
 
-    #[cfg(feature = "gui")]
     pub fn presentation_scene(&self) -> Option<ballance_host::scene::SharedScene> {
         self.presentation.as_ref().map(|p| p.scene.clone())
     }
 
-    #[cfg(feature = "gui")]
     pub(crate) fn presentation_parameters(
         &self,
     ) -> Option<ballance_host::scene::parameters::ParameterContext> {
@@ -180,7 +142,6 @@ impl<R: ReplaySource> Player<R> {
 
     /// Publish a presentation snapshot from a simulation owned by a frontend on the window thread.
     /// Worker threads use the snapshot channel instead.
-    #[cfg(feature = "gui")]
     pub fn present_live<H: ballance_core::simulation::SimulationHooks>(
         &mut self,
         simulation: &ballance_core::Simulation<H>,
@@ -206,13 +167,11 @@ impl<R: ReplaySource> Player<R> {
         }
     }
 
-    #[cfg(feature = "gui")]
     pub fn present_audio(&mut self, capture: &mut crate::gui::replay::AudioCapture) {
         self.audio
             .receive(capture.take_starts(), capture.take_instances());
     }
 
-    #[cfg(feature = "gui")]
     pub fn present_timings(&mut self, timings: UpdateTimings) {
         self.timings = timings;
     }
@@ -228,7 +187,6 @@ impl<R: ReplaySource> Player<R> {
     }
 }
 
-#[cfg(feature = "gui")]
 pub(crate) fn capture_presentation_parameters(
     scene: &ballance_host::scene::SceneContext,
     source: &ballance_host::scene::parameters::ParameterGraph,

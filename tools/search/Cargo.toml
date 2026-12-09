@@ -21,8 +21,12 @@ path = "src/bin/search_replay.rs"
 name = "branch_probe"
 path = "src/bin/branch_probe.rs"
 
+[[bin]]
+name = "build_pgo"
+path = "src/bin/build_pgo.rs"
+
 [dependencies]
-ballance-core = { workspace = true, features = ["ballance-runtime"] }
+ballance-core.workspace = true
 ballance-tas = { path = "../../ballance-tas" }
 rayon.workspace = true
 serde.workspace = true

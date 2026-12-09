@@ -6,15 +6,14 @@ description = "Desktop compatibility player for Ballance resources"
 publish.workspace = true
 
 [features]
-default = ["ballance-runtime"]
-virtools = ["ballance-core/virtools", "ballance-client/virtools"]
-ballance-runtime = ["ballance-core/ballance-runtime", "ballance-client/ballance-runtime"]
+default = []
+virtools = ["ballance-core/virtools"]
 
 [dependencies]
 ballance-core.workspace = true
 ballance-host.workspace = true
 rfd.workspace = true
-ballance-client = { workspace = true, features = ["gui"] }
+ballance-client.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

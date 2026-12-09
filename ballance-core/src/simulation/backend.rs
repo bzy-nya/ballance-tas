@@ -11,18 +11,15 @@ use std::cell::RefCell;
 enum Backend {
     #[cfg(feature = "virtools")]
     Virtools(virtools_runtime::session::Session),
-    #[cfg(feature = "ballance-runtime")]
     Native(ballance_runtime::Runtime),
 }
 
 /// Access the running scene and inspect scripts without assuming an engine's storage layout.
 pub struct RuntimeState(Backend);
 
-#[cfg(feature = "ballance-runtime")]
 #[derive(Clone)]
 pub(super) struct RuntimeStateSnapshot(ballance_runtime::RuntimeSnapshot);
 
-#[cfg(feature = "ballance-runtime")]
 impl RuntimeStateSnapshot {
     pub(super) fn frame(&self) -> u64 {
         self.0.frame()
@@ -62,7 +59,6 @@ impl ScriptState for virtools_runtime::behavior::Executor<'_> {
         self.executed_blocks()
     }
 }
-#[cfg(feature = "ballance-runtime")]
 impl ScriptState for ballance_runtime::SceneInstance {
     fn is_active(&self, node: u32) -> ballance_host::Result<bool> {
         self.is_active(node)
@@ -74,7 +70,6 @@ macro_rules! with_engine {
         match $backend {
             #[cfg(feature = "virtools")]
             Backend::Virtools($scene) => $value,
-            #[cfg(feature = "ballance-runtime")]
             Backend::Native($scene) => $value,
         }
     };
@@ -89,12 +84,7 @@ impl RuntimeState {
             false => Err(crate::Error(
                 "this ballance-core build requires a native scene archive".into(),
             )),
-            #[cfg(feature = "ballance-runtime")]
             true => Ok(Self(Backend::Native(Default::default()))),
-            #[cfg(not(feature = "ballance-runtime"))]
-            true => Err(crate::Error(
-                "the native runtime requires the ballance-core/ballance-runtime feature".into(),
-            )),
         }
     }
 
@@ -102,7 +92,6 @@ impl RuntimeState {
         match &self.0 {
             #[cfg(feature = "virtools")]
             Backend::Virtools(engine) => engine.scene_ref(),
-            #[cfg(feature = "ballance-runtime")]
             Backend::Native(engine) => engine.scene(),
         }
     }
@@ -110,7 +99,6 @@ impl RuntimeState {
         match &self.0 {
             #[cfg(feature = "virtools")]
             Backend::Virtools(engine) => engine.parameters_ref(),
-            #[cfg(feature = "ballance-runtime")]
             Backend::Native(engine) => engine.parameters(),
         }
     }
@@ -128,7 +116,6 @@ impl RuntimeState {
                 .iter()
                 .filter(|m| m.kind == kind)
                 .count(),
-            #[cfg(feature = "ballance-runtime")]
             Backend::Native(engine) => engine.received_kind_count(object, kind),
         }
     }
@@ -147,12 +134,10 @@ impl RuntimeState {
         match &self.0 {
             #[cfg(feature = "virtools")]
             Backend::Virtools(_) => None,
-            #[cfg(feature = "ballance-runtime")]
             Backend::Native(scene) => Some(scene.gameplay_runtime_stats()),
         }
     }
 
-    #[cfg(feature = "ballance-runtime")]
     pub fn level_progress(&self) -> Option<&ballance_runtime::LevelProgress> {
         match &self.0 {
             #[cfg(feature = "virtools")]
@@ -161,7 +146,6 @@ impl RuntimeState {
         }
     }
 
-    #[cfg(feature = "ballance-runtime")]
     pub fn game_settings(&self) -> Option<&ballance_runtime::GameSettings> {
         match &self.0 {
             #[cfg(feature = "virtools")]
@@ -179,7 +163,6 @@ impl RuntimeState {
                 let _ = (column_name, registry_index);
                 Ok(false)
             }
-            #[cfg(feature = "ballance-runtime")]
             Backend::Native(scene) => {
                 scene.apply_menu_language(column_name, registry_index)?;
                 Ok(true)
@@ -192,7 +175,6 @@ impl RuntimeState {
     pub fn virtools(&self) -> Option<&virtools_runtime::session::Session> {
         match &self.0 {
             Backend::Virtools(session) => Some(session),
-            #[cfg(feature = "ballance-runtime")]
             Backend::Native(_) => None,
         }
     }
@@ -223,7 +205,6 @@ impl RuntimeState {
             Backend::Virtools(engine) => {
                 engine.register(&entry.namespace, entry.original()?.clone())?
             }
-            #[cfg(feature = "ballance-runtime")]
             Backend::Native(engine) => {
                 engine.register(&entry.namespace, entry.native()?.clone())?
             }
@@ -267,7 +248,6 @@ impl RuntimeState {
             .activate(id, active, reset, awake))
     }
 
-    #[cfg(feature = "ballance-runtime")]
     pub(super) fn snapshot(&self) -> Result<RuntimeStateSnapshot> {
         match &self.0 {
             #[cfg(feature = "virtools")]
@@ -276,7 +256,6 @@ impl RuntimeState {
         }
     }
 
-    #[cfg(feature = "ballance-runtime")]
     pub(super) fn restore_snapshot(&mut self, snapshot: &RuntimeStateSnapshot) -> Result<()> {
         match &mut self.0 {
             #[cfg(feature = "virtools")]
@@ -289,7 +268,6 @@ impl RuntimeState {
         let message = match self.0 {
             #[cfg(feature = "virtools")]
             Backend::Virtools(_) => "Virtools Simulation dump/load is unimplemented",
-            #[cfg(feature = "ballance-runtime")]
             Backend::Native(_) => "native Simulation dump/load cannot yet restore all live state",
         };
         crate::Error(message.into())
@@ -309,7 +287,6 @@ impl RuntimeState {
                 }
                 session.step(input, host)
             }
-            #[cfg(feature = "ballance-runtime")]
             Backend::Native(scene) => scene.tick(start_entry, input, host),
         }
     }

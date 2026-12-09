@@ -122,7 +122,6 @@ fn set_message_parameter(scene: &mut SceneResource, parameter: u32, to: &[u8]) -
 /// hierarchy and ports; no saved node numbers or resource revisions are used.
 /// Audited against the archived Env_A Player executable (SkipOpening enabled).
 pub fn skip_opening(pack: &mut ResourcePack) -> Result<()> {
-    #[cfg(feature = "ballance-runtime")]
     if pack.use_native_preparation(SkipOpening)?.is_some() {
         return Ok(());
     }

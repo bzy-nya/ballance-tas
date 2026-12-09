@@ -35,7 +35,7 @@ jobs:
       - name: Run client & player tests
         if: runner.os != 'Linux'
         run: |
-          cargo test --locked -p ballance-client --features "gui ballance-runtime"
+          cargo test --locked -p ballance-client
           cargo test --locked -p ballance-player
       - name: Check Linux GUI build
         if: runner.os == 'Linux'

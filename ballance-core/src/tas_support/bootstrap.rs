@@ -8,7 +8,6 @@ use ballance_host::{
 
 pub fn prepare_ball_explosions(resources: &mut ResourcePack) -> Result<()> {
     use crate::resources::Preparation::TasStartup;
-    #[cfg(feature = "ballance-runtime")]
     if resources.use_native_preparation(TasStartup)?.is_some() {
         return Ok(());
     }

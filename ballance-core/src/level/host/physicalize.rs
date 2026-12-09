@@ -13,7 +13,6 @@ impl LevelHost {
         meshes: &[(bool, &ballance_host::assets::geometry::Mesh)],
         immutable_sources: bool,
     ) -> Result<Shape> {
-        #[cfg(feature = "ballance-runtime")]
         if let Some(cache) = &self.surface_cache {
             let pkey = immutable_sources
                 .then(|| crate::resources::native::surfaces::ptr_key(collision_scale, meshes));

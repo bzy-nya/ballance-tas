@@ -1028,7 +1028,7 @@ mod tests {
         let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
         #[cfg(feature = "virtools")]
         let runtime = ballance_core::runtime::GameplayRuntime::Virtools;
-        #[cfg(all(not(feature = "virtools"), feature = "ballance-runtime"))]
+        #[cfg(not(feature = "virtools"))]
         let runtime = ballance_core::runtime::GameplayRuntime::Rules;
         let (pack, config) =
             ballance_core::resources::load_for_runtime(&assets, b"..", 1, runtime).unwrap();
@@ -1340,7 +1340,6 @@ mod tests {
         assert_eq!(decoded, custom);
     }
 
-    #[cfg(feature = "ballance-runtime")]
     #[test]
     fn rule_player_rejects_only_levels_missing_from_its_pack() {
         let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");

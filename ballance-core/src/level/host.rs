@@ -12,7 +12,6 @@ use crate::physics::{
     DeltaTime, ForceController,
     world::{ConstraintId, PhysicsWorld, Shape, WorldConfig},
 };
-#[cfg(feature = "ballance-runtime")]
 use crate::resources::native::surfaces::SurfaceCache;
 use crate::{Error, Result, error::physics_error};
 use ballance_host::{
@@ -84,7 +83,6 @@ pub(crate) struct LevelHost {
     pending: Vec<Pending>,
     handles: ballance_host::scene::CowMap<u32, Handle>,
     surfaces: std::sync::Arc<BTreeMap<Vec<u8>, Shape>>,
-    #[cfg(feature = "ballance-runtime")]
     pub(crate) surface_cache: Option<std::sync::Arc<SurfaceCache>>,
     listeners: ballance_host::scene::CowMap<u32, collision::Listener>,
     continuous: ballance_host::scene::CowMap<u32, collision::Continuous>,
@@ -95,7 +93,6 @@ pub(crate) struct LevelHost {
     commands: Vec<ballance_host::host::Command>,
     profiler: PhysicsProfiler,
 }
-#[cfg(feature = "ballance-runtime")]
 pub(crate) struct LevelHostSnapshot {
     world: crate::physics::world::PhysicsCheckpoint,
     sphere_addresses: ballance_host::scene::CowMap<Vec<u8>, u32>,
@@ -109,13 +106,11 @@ pub(crate) struct LevelHostSnapshot {
     profiler: PhysicsProfiler,
 }
 
-#[cfg(feature = "ballance-runtime")]
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<LevelHostSnapshot>();
 };
 
-#[cfg(feature = "ballance-runtime")]
 impl LevelHostSnapshot {
     pub(crate) fn into_host(self) -> LevelHost {
         LevelHost {
@@ -166,7 +161,6 @@ impl LevelHostSnapshot {
 }
 
 impl LevelHost {
-    #[cfg(feature = "ballance-runtime")]
     pub(crate) fn snapshot(&self) -> Result<LevelHostSnapshot> {
         Ok(LevelHostSnapshot {
             world: self.world.checkpoint().map_err(physics_error)?,
@@ -182,7 +176,6 @@ impl LevelHost {
         })
     }
 
-    #[cfg(feature = "ballance-runtime")]
     pub(crate) fn restore_snapshot(&mut self, snapshot: &LevelHostSnapshot) -> Result<()> {
         self.world
             .restore_checkpoint(&snapshot.world)
@@ -222,7 +215,6 @@ impl LevelHost {
             pending: vec![],
             handles: ballance_host::scene::CowMap::new(),
             surfaces: std::sync::Arc::default(),
-            #[cfg(feature = "ballance-runtime")]
             surface_cache: None,
             listeners: ballance_host::scene::CowMap::new(),
             continuous: ballance_host::scene::CowMap::new(),
@@ -238,7 +230,6 @@ impl LevelHost {
             pending: vec![],
             handles: ballance_host::scene::CowMap::new(),
             surfaces: std::sync::Arc::default(),
-            #[cfg(feature = "ballance-runtime")]
             surface_cache: None,
             listeners: ballance_host::scene::CowMap::new(),
             continuous: ballance_host::scene::CowMap::new(),

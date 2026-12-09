@@ -80,7 +80,7 @@ cargo run --release --offline -p ballance-tas -- \
   replay-level assets fixtures/tas/SR04_315944aed766.tas --level Level_04
 
 # 构建 PGO + Fat LTO + native CPU 搜索二进制，并以 8 线程评估 HS01 分支
-tools/build_pgo.sh
+cargo run --offline -p ballance-search --bin build_pgo
 target/perf/branch_probe fixtures/tas/HS01_6f53e941c213.tas 4390 --threads 8
 ```
 

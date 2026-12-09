@@ -1,5 +1,3 @@
-#![cfg(feature = "gui")]
-
 use ballance_client::render::{overlay, scene::SceneView};
 use ballance_core::{
     Simulation, SimulationConfig,

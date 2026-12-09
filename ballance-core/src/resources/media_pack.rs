@@ -489,7 +489,6 @@ mod tests {
         assert!(system.file(b"..\\Textures\\sky\\Sky_A_Back.bmp").is_some());
     }
 
-    #[cfg(feature = "ballance-runtime")]
     #[test]
     fn headless_native_runtime_loads_zero_media_files_and_steps_level_one() {
         use crate::{

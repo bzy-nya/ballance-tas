@@ -8,8 +8,8 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
-ballance-client = { path = "ballance-client", default-features = false }
-ballance-core = { path = "ballance-core", default-features = false }
+ballance-client = { path = "ballance-client" }
+ballance-core = { path = "ballance-core" }
 ballance-host = { path = "ballance-core/host" }
 ballance-physics = { path = "ballance-physics" }
 ballance-runtime = { path = "ballance-runtime" }
@@ -49,7 +49,7 @@ codegen-units = 16
 incremental = true
 
 # Maximum-throughput profile for TAS search workers and benchmarks.
-# Pair with `RUSTFLAGS="-C target-cpu=native"` or `tools/build_pgo.sh`.
+# Pair with `RUSTFLAGS="-C target-cpu=native"` or `cargo run --offline -p ballance-search --bin build_pgo`.
 [profile.perf]
 inherits = "release"
 lto = "fat"

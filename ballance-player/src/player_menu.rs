@@ -19,10 +19,7 @@ pub trait PlayerMenu {
     fn reopen(&mut self);
 }
 
-#[cfg_attr(
-    any(not(feature = "ballance-runtime"), feature = "virtools"),
-    allow(dead_code)
-)]
+#[cfg_attr(feature = "virtools", allow(dead_code))]
 pub enum PlayerMenuClick {
     Forward,
     Consume,
@@ -153,12 +150,12 @@ mod tests {
         egui,
     };
     use ballance_client::player::{NoReplay, Player};
-    use ballance_core::{Result, runtime::GameplayRuntime};
-    use std::{cell::RefCell, rc::Rc, thread};
-    #[cfg(feature = "ballance-runtime")]
-    use {
-        ballance_core::resources::ResourcePack,
-        std::{cell::Cell, fs},
+    use ballance_core::{Result, resources::ResourcePack, runtime::GameplayRuntime};
+    use std::{
+        cell::{Cell, RefCell},
+        fs,
+        rc::Rc,
+        thread,
     };
 
     struct TestFrontend(Rc<RefCell<PlayerApp>>);
@@ -177,10 +174,8 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "ballance-runtime")]
     struct TestMenu(Rc<Cell<&'static str>>);
 
-    #[cfg(feature = "ballance-runtime")]
     impl PlayerMenu for TestMenu {
         fn scene_ready(&mut self) {
             if self.0.get() == "opening" {
@@ -383,14 +378,12 @@ mod tests {
     fn graphics_sync_changes_the_desktop_on_ok_and_fills_the_selected_button() {
         #[cfg(feature = "virtools")]
         check_graphics_sync(GameplayRuntime::Virtools, None);
-        #[cfg(feature = "ballance-runtime")]
         check_graphics_sync(
             GameplayRuntime::Rules,
             Some(Box::new(crate::menu::Menu::new(&Options::default().assets))),
         );
     }
 
-    #[cfg(feature = "ballance-runtime")]
     #[test]
     fn graphics_sync_persists_across_player_restarts() {
         let dir = tempfile::tempdir().unwrap();
@@ -473,7 +466,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "ballance-runtime")]
     #[test]
     fn plain_text_highscores_load_and_persist_without_database_tdb() {
         let workspace = Options::default().assets;
@@ -699,7 +691,6 @@ mod tests {
         assert_live_keyboard(&mut app);
     }
 
-    #[cfg(feature = "ballance-runtime")]
     #[test]
     fn rules_desktop_starts_a_level_and_samples_live_input() {
         let status = Rc::new(Cell::new("opening"));
@@ -720,7 +711,6 @@ mod tests {
         assert_live_keyboard(&mut app);
     }
 
-    #[cfg(feature = "ballance-runtime")]
     #[test]
     fn native_player_runs_menu_and_level_from_only_player_and_runtime_packs() {
         let workspace = Options::default().assets;
@@ -792,7 +782,6 @@ mod tests {
         assert_live_keyboard(&mut app);
     }
 
-    #[cfg(feature = "ballance-runtime")]
     #[test]
     fn authored_menu_opens_without_any_level_package_and_loads_level_one_only_after_selection() {
         let workspace = Options::default().assets;
@@ -885,7 +874,6 @@ mod tests {
         assert!(error.0.contains("hash does not match") && error.0.contains("shared.pack"));
     }
 
-    #[cfg(feature = "ballance-runtime")]
     #[test]
     fn rules_desktop_next_level_from_end_menu_loads_level_two() {
         let (mut app, frontend) = desktop_app(

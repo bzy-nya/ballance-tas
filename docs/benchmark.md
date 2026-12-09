@@ -8,7 +8,7 @@
 - 工具链：Rust 1.100.0
 - 构建配置：
   - 常规测量使用 `--release`（Thin LTO，热点 crate `codegen-units = 1`）。
-  - 最高吞吐无头搜索使用 `--profile perf`（Fat LTO + `codegen-units = 1` + `panic = "abort"`）配合 [PGO 构建脚本](../tools/build_pgo.sh)（`-C target-cpu=native` + `llvm-profdata`）。
+  - 最高吞吐无头搜索使用 `--profile perf`（Fat LTO + `codegen-units = 1` + `panic = "abort"`）配合 [PGO 构建工具](../tools/search/src/bin/build_pgo.rs)（`-C target-cpu=native` + `llvm-profdata`）。
   - 在 `x86_64` 主机上，`ballance-physics` 默认启用 `x87-native` 硬件 PC64 路径；ARM64 等非 `x86_64` 目标自动使用可移植软模拟。
 - 测量口径：
   - 「帧/秒」按所处理的模拟输入或合成测试帧计数；PSI 是物理世界内部的固定步进（默认 `1/66` 秒）；GUI 画面帧间隔单独统计。
@@ -255,7 +255,7 @@ cargo run --release --offline -p ballance-tas --features runtime-profile -- \
   --ballance-runtime
 
 # PGO + Fat LTO + native CPU 搜索二进制与 8 线程并行分支搜索
-tools/build_pgo.sh
+cargo run --offline -p ballance-search --bin build_pgo
 target/perf/branch_probe fixtures/tas/HS01_6f53e941c213.tas 4390 --threads 8
 ```
 
@@ -275,15 +275,15 @@ cargo bench --offline -p ballance-tas --bench checkpoint_benchmark -- \
 
 ```sh
 # CPU 画面准备与起播剖析（默认 ballance-runtime；设 BALLANCE_GUI_BENCH_VIRTOOLS=1 测 Virtools）
-cargo test --release --offline -p ballance-client --features gui --lib \
+cargo test --release --offline -p ballance-client --lib \
   gui::benchmark::profile_presentation -- --ignored --nocapture
-cargo test --release --offline -p ballance-client --features gui --lib \
+cargo test --release --offline -p ballance-client --lib \
   gui::benchmark::profile_startup -- --ignored --nocapture
 
 # 离屏 Metal GPU 绘制（默认 ballance-runtime；支持 BALLANCE_GPU_BENCH_SCALE=2 / BALLANCE_GPU_BENCH_LEVEL / BALLANCE_GPU_BENCH_TAS）
 BALLANCE_GPU_BENCH_DIAGNOSTICS=1 \
 BALLANCE_GPU_BENCH_OUT=/tmp/ballance-gpu-native-1x.json \
-  cargo test --release --offline -p ballance-client --features gui --lib \
+  cargo test --release --offline -p ballance-client --lib \
   gui::benchmark::profile_gpu_lifecycle -- --ignored --nocapture
 
 # 实际窗口逐帧 JSONL 剖析

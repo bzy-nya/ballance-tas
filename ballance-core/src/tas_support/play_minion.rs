@@ -11,9 +11,7 @@ use std::collections::BTreeSet;
 use virtools_runtime::assets::{effect_contract::PLAY_MINION, scene::SceneResource};
 
 pub fn prepare(resources: &mut ResourcePack) -> Result<usize> {
-    #[cfg(feature = "ballance-runtime")]
     use crate::resources::Preparation::RewritePlayMinion;
-    #[cfg(feature = "ballance-runtime")]
     if let Some(removed) = resources.use_native_preparation(RewritePlayMinion)? {
         return Ok(removed);
     }

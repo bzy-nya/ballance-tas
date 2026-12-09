@@ -217,7 +217,6 @@ mod tests {
         for runtime in [
             #[cfg(feature = "virtools")]
             GameplayRuntime::Virtools,
-            #[cfg(feature = "ballance-runtime")]
             GameplayRuntime::Rules,
         ] {
             let (pack, config) =

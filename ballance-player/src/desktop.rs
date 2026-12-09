@@ -11,10 +11,9 @@ use ballance_client::{
     player::NoReplay,
 };
 use ballance_core::{
-    Result, input::MouseState, resources::player_hotfix, runtime::GameplayRuntime,
+    Result, SimulationConfig, input::MouseState, resources::ResourcePack, resources::player_hotfix,
+    runtime::GameplayRuntime,
 };
-#[cfg(any(feature = "ballance-runtime", test))]
-use ballance_core::{SimulationConfig, resources::ResourcePack};
 use ballance_host::assets::table::Table;
 use std::{
     collections::BTreeMap,
@@ -151,7 +150,6 @@ impl PlayerApp {
             player_scores::build_database_tables(&self.preferences, &self.highscores);
         g.load_assets_with(keep_scene, move || {
             let load = || {
-                #[cfg(feature = "ballance-runtime")]
                 if entry == Entry::Menu {
                     return Ok((
                         ResourcePack::load_menu_assets(&root)?,
@@ -161,7 +159,6 @@ impl PlayerApp {
                         },
                     ));
                 }
-                #[cfg(feature = "ballance-runtime")]
                 if runtime == GameplayRuntime::Rules {
                     return Ok((
                         ResourcePack::load_native_level(&root, level)?,

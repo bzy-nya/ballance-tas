@@ -82,7 +82,6 @@ pub(crate) struct ObservationCache {
     value: Option<Observation>,
 }
 impl ObservationCache {
-    #[cfg(feature = "ballance-runtime")]
     pub fn restore_from(&mut self, source: &Self) {
         if self.revision != source.revision || self.revision.is_none() {
             self.revision = source.revision;
@@ -138,7 +137,6 @@ impl ObservationCache {
         self.revision = Some(scene.data_array_binding_revision());
         Ok(())
     }
-    #[cfg(feature = "ballance-runtime")]
     pub fn refresh_native(
         &mut self,
         progress: &ballance_runtime::LevelProgress,
@@ -695,11 +693,9 @@ mod lifecycle_tests {
         BodyParameters,
         world::{BodyDefinition, Material, Shape},
     };
-    #[cfg(feature = "ballance-runtime")]
     use ballance_host::assets::lifecycle::Dependencies;
     use ballance_host::assets::table::{Cell, Column, ColumnType};
 
-    #[cfg(feature = "ballance-runtime")]
     #[test]
     fn loaded_copied_and_restored_tables_invalidate_cached_bindings() {
         let session = TestScene::default();

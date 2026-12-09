@@ -1,6 +1,5 @@
 //! Local simulation fixtures for desktop rendering, timing and audio tests.
 use super::*;
-#[cfg(feature = "gui")]
 use ballance_core::resources::player_hotfix;
 use ballance_core::{
     Error, Result, Simulation,
@@ -81,15 +80,9 @@ impl LocalFixture {
         self.pending_steps = 0;
         self.clock.clear();
     }
-
-    #[cfg(not(feature = "gui"))]
-    pub(crate) fn observation(&self) -> Option<&Observation> {
-        self.simulation.as_ref().and_then(Simulation::observation)
-    }
 }
 
 impl<R: ReplaySource> Player<R> {
-    #[cfg(feature = "gui")]
     pub(crate) fn sync_fixture_presentation(&mut self) {
         if let Some(sim) = self.fixture.simulation.as_ref() {
             let state = sim.runtime_state();
@@ -117,18 +110,15 @@ impl<R: ReplaySource> Player<R> {
         }
     }
 
-    #[cfg(feature = "gui")]
     pub(crate) fn set_fixture_simulation(&mut self, simulation: Simulation<BmlCompatibility>) {
         self.fixture.simulation = Some(simulation);
         self.sync_fixture_presentation();
     }
 
-    #[cfg(feature = "gui")]
     pub(crate) fn fixture_simulation(&self) -> Option<&Simulation<BmlCompatibility>> {
         self.fixture.simulation.as_ref()
     }
 
-    #[cfg(feature = "gui")]
     pub fn with_gameplay_runtime(mut self, runtime: GameplayRuntime) -> Self {
         self.fixture.gameplay_runtime = runtime;
         self
@@ -137,7 +127,6 @@ impl<R: ReplaySource> Player<R> {
     /// Match Player's SkipOpening startup for replay, preserving the original
     /// pack for previews and manual game startup. Bypassing the intro graphs
     /// is observably different from executing them before the TAS anchor.
-    #[cfg(feature = "gui")]
     pub fn with_replay_skip_opening(mut self) -> Result<Self> {
         let mut pack = self.pack.clone();
         player_hotfix::skip_opening(&mut pack)?;
@@ -146,10 +135,7 @@ impl<R: ReplaySource> Player<R> {
     }
 
     pub fn restart(&mut self, play: bool) -> Result<()> {
-        #[cfg(feature = "gui")]
-        {
-            self.audio.clear();
-        }
+        self.audio.clear();
         let hooks = match self.fixture.mode {
             Mode::Replay => {
                 BmlCompatibility::with_tas_startup(SrTimerVersion::BmlPlus034, self.level)?
@@ -158,9 +144,8 @@ impl<R: ReplaySource> Player<R> {
                 BmlCompatibility::with_level_startup(SrTimerVersion::BmlPlusA6300084, self.level)?
             }
         }
-        .with_gameplay_runtime(self.fixture.gameplay_runtime)?;
-        #[cfg(feature = "gui")]
-        let hooks = hooks.with_physics_timing();
+        .with_gameplay_runtime(self.fixture.gameplay_runtime)?
+        .with_physics_timing();
         let pack = if self.fixture.mode == Mode::Replay {
             self.fixture.replay_pack.as_ref().unwrap_or(&self.pack)
         } else {
@@ -177,13 +162,11 @@ impl<R: ReplaySource> Player<R> {
         self.fixture.pending_steps = 0;
         self.fixture.clock.clear();
         self.fixture.pending_manual = Default::default();
-        #[cfg(feature = "gui")]
         self.sync_fixture_presentation();
         Ok(())
     }
 
     pub fn pause(&mut self) {
-        #[cfg(feature = "gui")]
         self.audio.mute();
         self.fixture.pending_manual = Default::default();
         self.playing = false;
@@ -201,7 +184,6 @@ impl<R: ReplaySource> Player<R> {
         Ok(())
     }
 
-    #[cfg(feature = "gui")]
     pub(crate) fn queue_step(&mut self) -> Result<()> {
         let waiting = self.fixture.pending_steps;
         self.step_once()?;
@@ -209,7 +191,6 @@ impl<R: ReplaySource> Player<R> {
         Ok(())
     }
 
-    #[cfg(feature = "gui")]
     pub(crate) fn stepping(&self) -> bool {
         self.fixture.pending_steps != 0
     }
@@ -232,7 +213,6 @@ impl<R: ReplaySource> Player<R> {
         Ok(())
     }
 
-    #[cfg(feature = "gui")]
     pub(crate) fn replay_wait(&self) -> Option<Duration> {
         if !self.needs_update() {
             return None;
@@ -278,10 +258,7 @@ impl<R: ReplaySource> Player<R> {
         budget: Duration,
         mut replay_input: impl FnMut(usize, &Observation),
     ) {
-        #[cfg(feature = "gui")]
-        {
-            self.timings = Default::default();
-        }
+        self.timings = Default::default();
         if !self.needs_update() {
             return;
         }
@@ -347,7 +324,6 @@ impl<R: ReplaySource> Player<R> {
                     }
                 }
                 self.fixture.startup_frames += 1;
-                #[cfg(feature = "gui")]
                 self.capture_audio(input.delta.millis(), false);
                 completed += 1;
                 self.starting = !self.fixture.simulation.as_ref().unwrap().hooks().ready();
@@ -393,7 +369,6 @@ impl<R: ReplaySource> Player<R> {
             if self.fixture.mode == Mode::Replay {
                 replay_input(self.cursor, self.observation().unwrap());
             }
-            #[cfg(feature = "gui")]
             self.capture_audio(
                 input.delta.millis(),
                 self.playing && self.seek_target.is_none(),
@@ -405,14 +380,10 @@ impl<R: ReplaySource> Player<R> {
             completed += 1;
             self.fixture.pending_steps = self.fixture.pending_steps.saturating_sub(1);
         }
-        #[cfg(feature = "gui")]
-        {
-            self.timings.pending_ms = self.fixture.clock.credit_ms;
-        }
+        self.timings.pending_ms = self.fixture.clock.credit_ms;
     }
 
     fn step_input(&mut self, input: &InputFrame) -> Result<()> {
-        #[cfg(feature = "gui")]
         let start = Instant::now();
         let result = self
             .fixture
@@ -421,22 +392,19 @@ impl<R: ReplaySource> Player<R> {
             .unwrap()
             .step(input)
             .map(|_| ());
-        #[cfg(feature = "gui")]
-        {
-            let physics = self
-                .fixture
-                .simulation
-                .as_ref()
-                .unwrap()
-                .hooks()
-                .physics_elapsed();
-            self.timings.record_step(
-                (!self.starting).then_some(self.cursor),
-                start.elapsed(),
-                physics,
-            );
-            self.sync_fixture_presentation();
-        }
+        let physics = self
+            .fixture
+            .simulation
+            .as_ref()
+            .unwrap()
+            .hooks()
+            .physics_elapsed();
+        self.timings.record_step(
+            (!self.starting).then_some(self.cursor),
+            start.elapsed(),
+            physics,
+        );
+        self.sync_fixture_presentation();
         result
     }
 
@@ -447,7 +415,6 @@ impl<R: ReplaySource> Player<R> {
         self.error = Some(error);
     }
 
-    #[cfg(feature = "gui")]
     fn capture_audio(&mut self, delta_ms: f32, audible: bool) {
         let start = Instant::now();
         if let Some(sim) = &self.fixture.simulation {

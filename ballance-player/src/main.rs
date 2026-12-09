@@ -6,7 +6,7 @@ mod desktop;
 #[cfg(all(test, feature = "virtools"))]
 mod game_flow_tests;
 mod gameplay;
-#[cfg(all(feature = "ballance-runtime", any(not(feature = "virtools"), test)))]
+#[cfg(any(not(feature = "virtools"), test))]
 mod menu;
 mod player_language;
 mod player_menu;
@@ -60,7 +60,7 @@ fn main() {
     {
         options.assets = installation;
     }
-    #[cfg(all(feature = "ballance-runtime", not(feature = "virtools")))]
+    #[cfg(not(feature = "virtools"))]
     {
         let menu = menu::Menu::new(&options.assets);
         desktop::run(options, runtime, Some(Box::new(menu)));

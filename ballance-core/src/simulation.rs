@@ -211,7 +211,7 @@ pub struct Simulation<H = ()> {
     observation: ObservationCache,
 }
 
-#[cfg(all(feature = "ballance-runtime", not(feature = "virtools")))]
+#[cfg(not(feature = "virtools"))]
 const _: fn() = || {
     fn assert_send<T: Send>() {}
     assert_send::<Simulation<crate::tas_support::SearchTracker>>();
@@ -219,7 +219,6 @@ const _: fn() = || {
 /// A thread-safe (`Send + Sync` when `H: Send + Sync`) in-memory snapshot of a
 /// completed native simulation frame. Shared scene definitions stay reference-counted
 /// while live state can be cloned onto any worker thread for parallel branching.
-#[cfg(feature = "ballance-runtime")]
 pub struct SimulationCheckpoint<H> {
     identity: std::sync::Arc<RuntimeIdentity>,
     backend: backend::RuntimeStateSnapshot,
@@ -231,7 +230,6 @@ pub struct SimulationCheckpoint<H> {
     observation: ObservationCache,
 }
 
-#[cfg(feature = "ballance-runtime")]
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<SimulationCheckpoint<()>>();
@@ -239,7 +237,6 @@ const _: fn() = || {
     assert_send_sync::<SimulationCheckpoint<crate::tas_support::SearchTracker>>();
 };
 
-#[cfg(feature = "ballance-runtime")]
 impl<H> SimulationCheckpoint<H> {
     pub fn identity(&self) -> &RuntimeIdentity {
         &self.identity
@@ -269,7 +266,6 @@ impl<H> SimulationCheckpoint<H> {
     }
 }
 
-#[cfg(feature = "ballance-runtime")]
 impl<H: Clone> SimulationCheckpoint<H> {
     /// Materialize an independent live `Simulation<H>` on the current thread from
     /// this reusable checkpoint without consuming it. Safe to call concurrently
@@ -303,7 +299,6 @@ impl<H: Clone> SimulationCheckpoint<H> {
     }
 }
 
-#[cfg(feature = "ballance-runtime")]
 impl<H: SimulationHooks + Clone> Simulation<H> {
     /// Capture a thread-safe snapshot of the live scene, physics and hooks.
     /// Hook clones must own their mutable state independently.
@@ -491,13 +486,8 @@ impl<H: SimulationHooks> Simulation<H> {
             }
             session.load_registered(&entry)?;
         }
-        let physics = LevelHost::with_world(world);
-        #[cfg(feature = "ballance-runtime")]
-        let physics = {
-            let mut physics = physics;
-            physics.surface_cache = resources.surface_cache.clone();
-            physics
-        };
+        let mut physics = LevelHost::with_world(world);
+        physics.surface_cache = resources.surface_cache.clone();
         Ok(Self {
             identity: std::sync::Arc::new(identity),
             backend,
@@ -678,7 +668,6 @@ impl<H: SimulationHooks> Simulation<H> {
         mode: ObservationMode,
     ) -> Result<()> {
         let scene = self.backend.scene().borrow();
-        #[cfg(feature = "ballance-runtime")]
         if let Some(progress) = self.backend.level_progress() {
             return self.observation.refresh_native(
                 progress,
