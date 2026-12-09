@@ -13,11 +13,7 @@ use ballance_host::{assets::parameter::Value, host::RuntimeContext};
 use std::{cell::Cell, ops::ControlFlow, sync::Arc};
 
 fn resources() -> ResourcePack {
-    ResourcePack::decode([(
-        "test.nmo".into(),
-        include_bytes!("../../fixtures/assets/two-nodes.nmo").to_vec(),
-    )])
-    .unwrap()
+    ResourcePack::empty_native(["test"])
 }
 fn config() -> SimulationConfig {
     SimulationConfig {
@@ -220,7 +216,7 @@ fn shared_resources_have_independent_variables_objects_physics_and_clocks() {
         1
     );
     assert_ne!(a.physics_world().progress(), b.physics_world().progress());
-    assert_eq!(source.objects.len(), 4);
+    assert_eq!(source.objects.len(), 0);
 }
 #[test]
 fn batch_failure_reports_completed_prefix_and_execution_failure_invalidates_instance() {

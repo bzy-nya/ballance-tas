@@ -46,6 +46,26 @@ impl std::ops::Deref for NativeScene {
 }
 
 impl NativeScene {
+    /// Construct an empty native scene with no authored objects or controllers.
+    pub fn empty() -> Self {
+        Self {
+            scene: Arc::new(SceneResource::default()),
+            map: None,
+            mechanism: None,
+            ball: None,
+            sound: None,
+            music: None,
+            menu: None,
+            menu_background: None,
+            opening: None,
+            setup: None,
+            level_gameplay: None,
+            base: None,
+            emitters: BTreeMap::new(),
+            references: BTreeMap::new(),
+        }
+    }
+
     pub fn scene(&self) -> &Arc<SceneResource> {
         &self.scene
     }

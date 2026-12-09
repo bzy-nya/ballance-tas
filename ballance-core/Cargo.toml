@@ -37,14 +37,6 @@ required-features = ["virtools"]
 name = "level_runtime"
 required-features = ["virtools"]
 
-[[test]]
-name = "resources"
-required-features = ["virtools"]
-
-[[test]]
-name = "simulation"
-required-features = ["virtools"]
-
 [dev-dependencies]
 serde_json.workspace = true
 tempfile.workspace = true

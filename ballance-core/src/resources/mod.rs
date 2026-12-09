@@ -286,6 +286,41 @@ pub struct ResourcePack {
     pub(crate) surface_cache: Option<Arc<native::surfaces::SurfaceCache>>,
 }
 impl ResourcePack {
+    /// Construct an in-memory native resource pack containing empty scenes for
+    /// lightweight host, UI, audio, and simulation tests without `.nmo` fixtures.
+    #[cfg(feature = "ballance-runtime")]
+    pub fn empty_native(namespaces: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        let mut resources = BTreeMap::new();
+        let empty = Arc::new(ballance_runtime::scene::NativeScene::empty());
+        let variants = Arc::new(BTreeMap::new());
+        for name in namespaces {
+            let namespace = name.into();
+            let path = format!("{namespace}.pack");
+            let key = namespace.to_ascii_lowercase();
+            resources.insert(
+                key,
+                Resource {
+                    namespace,
+                    path,
+                    sha256: "0".repeat(64),
+                    backend: ResourceBackend::Native {
+                        scene: empty.clone(),
+                        variants: variants.clone(),
+                    },
+                    preparations: Vec::new(),
+                },
+            );
+        }
+        Self {
+            resources,
+            native_sha256: Some("0".repeat(64)),
+            native_preparations: 0,
+            _shared_catalog: None,
+            inertia_cache: Arc::default(),
+            surface_cache: None,
+        }
+    }
+
     #[cfg(not(feature = "virtools"))]
     pub fn load(_root: &Path) -> Result<Self> {
         Err(Error(

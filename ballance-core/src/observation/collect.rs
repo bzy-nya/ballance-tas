@@ -695,19 +695,15 @@ mod lifecycle_tests {
         BodyParameters,
         world::{BodyDefinition, Material, Shape},
     };
-    #[cfg(feature = "virtools")]
+    #[cfg(feature = "ballance-runtime")]
     use ballance_host::assets::lifecycle::Dependencies;
     use ballance_host::assets::table::{Cell, Column, ColumnType};
 
-    #[cfg(feature = "virtools")]
+    #[cfg(feature = "ballance-runtime")]
     #[test]
     fn loaded_copied_and_restored_tables_invalidate_cached_bindings() {
         let session = TestScene::default();
-        let pack = crate::resources::ResourcePack::decode([(
-            "test.nmo".into(),
-            include_bytes!("../../../fixtures/assets/two-nodes.nmo").to_vec(),
-        )])
-        .unwrap();
+        let pack = crate::resources::ResourcePack::empty_native(["test"]);
         let mut cache = ObservationCache::default();
         let shared = session.scene();
         cache.bind(&shared.borrow()).unwrap();
