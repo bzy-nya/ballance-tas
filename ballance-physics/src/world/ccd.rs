@@ -1712,6 +1712,7 @@ fn squared(v: V) -> E {
         mul(load(v[2]), load(v[2])),
     )
 }
+#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 #[inline]
 fn normalized_4_fast(v: V) -> Option<V> {
     use crate::numerics::{certify_double_sum, safe_f64_for_mul, two_sum};

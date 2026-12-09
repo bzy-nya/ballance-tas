@@ -1,9 +1,11 @@
 //! IVP quaternion integration and angular dynamics. Operation order and f32/f64
 //! stores follow the pinned IVP reference, including its approximate integrator.
 
+#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+use super::numerics::certify_double_sum;
 use super::numerics::{
-    CertifiedDot, Extended, add, add_single, certify_double_sum, finite, load, load_single, mul,
-    mul_single, sine, square_root, store_double, store_single, sub, two_sum,
+    CertifiedDot, Extended, add, add_single, finite, load, load_single, mul, mul_single, sine,
+    square_root, store_double, store_single, sub, two_sum,
 };
 use crate::{Error, Result};
 
@@ -583,22 +585,27 @@ pub(super) fn accumulate_offset_impulse(
     }
 }
 
+#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 const CERT_SCALE: f64 = 1.0 + (1.0 / 512.0);
 // 2^-450: any nonzero product of values with magnitude >= 2^-450 has magnitude >= 2^-900,
 // strictly above subnormal range (2^-1022) and safe for pure-FP midpoint certification.
+#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 const MATRIX_MIN_NONZERO: f64 = f64::from_bits((1023_u64 - 450) << 52);
 
+#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 #[inline(always)]
 fn cert_exact_fp(val: f64, err_abs: f64) -> bool {
     let ap = val.abs();
     (-err_abs).mul_add(CERT_SCALE, ap) == ap
 }
 
+#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 #[inline(always)]
 fn cert_signed_fp(val: f64, err: f64) -> bool {
     err.mul_add(CERT_SCALE, val) == val
 }
 
+#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 #[inline(always)]
 fn add_unit_fp(a: f64, b: f64) -> (f64, bool) {
     let s = a + b;
@@ -614,6 +621,7 @@ fn add_unit_fp(a: f64, b: f64) -> (f64, bool) {
     (s, cert_signed_fp(s, err))
 }
 
+#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 #[inline(always)]
 fn one_minus_sum_fp(a: f64, b: f64) -> (f64, bool) {
     let (ab_s, ab_e) = two_sum(a, b);
@@ -641,6 +649,7 @@ fn one_minus_sum_fp(a: f64, b: f64) -> (f64, bool) {
     (if tail == 0.0 { s } else { sum }, ok)
 }
 
+#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 #[inline(always)]
 fn add_prod_fp(base: f64, p: f64, pe: f64) -> (f64, bool) {
     let (s, se) = two_sum(base, p);
@@ -652,6 +661,7 @@ fn add_prod_fp(base: f64, p: f64, pe: f64) -> (f64, bool) {
     (if tail == 0.0 { s } else { sum }, ok)
 }
 
+#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 #[inline(always)]
 fn fast_add_unit_fallback(a: f64, b: f64) -> f64 {
     let (s, ok) = add_unit_fp(a, b);
@@ -662,6 +672,7 @@ fn fast_add_unit_fallback(a: f64, b: f64) -> f64 {
     }
 }
 
+#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 #[inline(always)]
 fn fast_one_minus_sum_fallback(a: f64, b: f64) -> f64 {
     let (sum, ok) = one_minus_sum_fp(a, b);
@@ -671,6 +682,7 @@ fn fast_one_minus_sum_fallback(a: f64, b: f64) -> f64 {
     super::numerics::one_minus_sum_to_double(a, b)
 }
 
+#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 #[inline(always)]
 fn fast_add_prod_fallback<const SUB: bool>(base: f64, p: f64, pe: f64, a: f64, b: f64) -> f64 {
     let (sum, ok) = add_prod_fp(base, p, pe);
@@ -983,6 +995,7 @@ fn gyroscopic_substeps(angular: [f32; 3], delta: f64) -> (usize, f64) {
     }
 }
 
+#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 #[inline(always)]
 fn dd_mul(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
     let ph = ah * bh;
@@ -992,6 +1005,7 @@ fn dd_mul(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
 
 /// 70+ bit double-double evaluation of `sin(xh + xl)` for `|xh| <= 0.85`
 /// (covering the full `AngularSpeedLimit` half-angle range up to `pi / 4`).
+#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 #[inline]
 fn fast_sin_dd(xh: f64, xl: f64) -> Option<(f64, f64)> {
     let ax = xh.abs();
@@ -1040,6 +1054,7 @@ fn fast_sin_dd(xh: f64, xl: f64) -> Option<(f64, f64)> {
     Some(two_sum(s2h, (s1e + s2e) + (xl + t3l + t5l + rem)))
 }
 
+#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 #[inline]
 fn delta_quaternion_fast(angular: [f32; 3], delta: f64, polynomial: bool) -> Option<Quaternion> {
     if !delta.is_finite() || delta.abs() < 2.0_f64.powi(-100) || delta.abs() > 1.0 {
@@ -1438,6 +1453,7 @@ impl Interpolation {
         }
     }
 
+    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
     #[inline]
     fn sample_linear_fast(
         from: Quaternion,
@@ -1553,6 +1569,7 @@ impl Interpolation {
         q.map(|v| store_double(mul(factor, load(v))))
     }
 
+    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
     #[inline]
     fn sample_spherical_fast(
         from: Quaternion,
@@ -2025,6 +2042,7 @@ mod tests {
         }
         // delta_quaternion (sine & polynomial) + fast_normalize bit-exactness
         let dt = 1.0 / 66.0;
+        #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
         let mut dq_hits = 0usize;
         let dq_samples = 4000usize;
         for _ in 0..dq_samples {
@@ -2076,6 +2094,7 @@ mod tests {
         assert!(delta_quaternion_fast([f32::MIN_POSITIVE, -f32::from_bits(1), 0.0], dt, false).is_some());
         // Verify matrix() fast path hit rate (> 96%) and bit-exactness across
         // arbitrary, 90°/180° axis-aligned, and signed-zero quaternions.
+        #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
         let mut fast_hits = 0usize;
         let samples = 20_000usize;
         for _ in 0..samples {

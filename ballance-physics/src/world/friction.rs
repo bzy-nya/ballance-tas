@@ -5308,11 +5308,11 @@ fn assemble_normal_column<const SPILL_ROT: bool, const FIRST_SIDE: bool>(
     infos: &[PressureRow],
     matrix: &mut super::lcp::FlatMatrix,
 ) {
-    let mut i = 0;
     #[cfg(target_arch = "aarch64")]
-    {
+    let start = {
         use std::arch::aarch64::*;
         let len = entries.len();
+        let mut i = 0;
         unsafe {
             let t0_v = vdupq_n_f64(t_f64[0]);
             let t1_v = vdupq_n_f64(t_f64[1]);
@@ -5391,8 +5391,11 @@ fn assemble_normal_column<const SPILL_ROT: bool, const FIRST_SIDE: bool>(
                 i += 2;
             }
         }
-    }
-    for entry in &entries[i..] {
+        i
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let start = 0;
+    for entry in &entries[start..] {
         let row = entry.row as usize;
         let negate = entry.side != column_side;
         let current = if FIRST_SIDE { 0.0 } else { matrix[row][column] };

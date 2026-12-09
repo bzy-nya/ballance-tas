@@ -2746,6 +2746,7 @@ fn predict_one<'a>(
     }
     None
 }
+#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 #[inline]
 fn projected_speed_fast(
     a_vel: [f32; 3],

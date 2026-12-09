@@ -541,6 +541,7 @@ pub(super) fn safe_f64_for_mul(x: f64) -> bool {
     (m == 0) | (m.wrapping_sub(544 << 52) < (960 << 52))
 }
 
+#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 #[inline]
 fn pack_double_double_to_extended(hi: f64, lo: f64) -> Option<Extended> {
     const HALF: u64 = 1 << 63;
@@ -581,6 +582,7 @@ fn pack_double_double_to_extended(hi: f64, lo: f64) -> Option<Extended> {
     }
 }
 
+#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 #[inline]
 fn dot_single_ordered(p0: f64, p1: f64, p2: f64) -> Option<Extended> {
     // Evaluates `((load(p0) + load(p1)) + load(p2))` where each `p_i` is an exact
@@ -1850,6 +1852,9 @@ mod tests {
                 assert_eq!(got.to_bits(), exp.to_bits(), "v={v:?}");
             }
         }
+        #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
         assert!(length_hits > 29_000, "length_hits={length_hits}");
+        #[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
+        assert_eq!(length_hits, 0);
     }
 }

@@ -838,12 +838,12 @@ pub(super) fn scaled_row_update_ex<const SUBTRACT: bool, const HANDLE_ZERO: bool
     factor: f64,
 ) -> (bool, bool) {
     debug_assert_eq!(target.len(), source.len());
-    let len = target.len();
     let factor_finite = factor.is_finite();
     if factor != 0. && factor_finite {
         #[cfg(target_arch = "aarch64")]
         {
             use std::arch::aarch64::*;
+            let len = target.len();
             let signed_factor = if SUBTRACT { -factor } else { factor };
             let mut all_clean = true;
             let mut all_finite = true;
