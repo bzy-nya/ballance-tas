@@ -50,12 +50,12 @@ GUI 使用完整音效、粒子和 HUD。无界面 TAS 可跳过只用于显示�
 从仓库根目录执行完整 SR01 对照。
 
 ```sh
-cargo run --offline --release -p ballance-tas --features virtools --example reference_replay -- \
-  assets fixtures/reference/SR01_e51759cef1e6-env-A.reference.tar.gz \
+cargo run --offline --release -p ballance-tas -- \
+  reference-replay assets fixtures/reference/SR01_e51759cef1e6-env-A.reference.tar.gz \
   --ballance-runtime
 ```
 
-整关报告的验收状态为 `matched_to_level_finish`，并记录原版采样、检查点、通关事件和首个分歧帧。主 SR01 的完整回归还对比原生与 Virtools 两个后端采样的物理世界摘要。 [参考回放](../ballance-tas/examples/reference_replay.rs) · [整关回归](../ballance-tas/tests/original_game.rs)
+整关报告的验收状态为 `matched_to_level_finish`，并记录原版采样、检查点、通关事件和首个分歧帧。主 SR01 的完整回归还对比原生与 Virtools 两个后端采样的物理世界摘要。 [参考回放](../ballance-tas/src/bin/ballance-tas/reference_replay.rs) · [整关回归](../ballance-tas/tests/original_game.rs)
 
 13 个关卡在开球前分别对照机关、模板数量、检查点和重生点表，以及进入游戏的帧号。HS01-4741 的双后端回归使用相同的启动时长和录制输入，逐帧比较球、物理刚体、相机、扇区、计分、生命、事件顺序和 BML 计时。 [逐帧对照](../ballance-tas/tests/native_checkpoint.rs)
 

@@ -220,19 +220,19 @@ HS01 输入 900 起以 60 Hz 驱动默认回放（约 4 输入/显示帧），�
 
 ```sh
 # 合成物理负载
-cargo run --release --offline -p ballance-tas --example world_benchmark -- 96000
-cargo run --release --offline -p ballance-tas --example world_benchmark -- 96000 sphere
-cargo run --release --offline -p ballance-tas --example world_benchmark -- 160000 dense-convex
+cargo bench --offline -p ballance-tas --bench world_benchmark -- 96000
+cargo bench --offline -p ballance-tas --bench world_benchmark -- 96000 sphere
+cargo bench --offline -p ballance-tas --bench world_benchmark -- 160000 dense-convex
 
 # 实际关卡物理窗口
-cargo run --release --offline -p ballance-tas --features virtools --example physics_benchmark -- \
+cargo bench --offline -p ballance-tas --features virtools --bench physics_benchmark -- \
   Level_01 fixtures/tas/HS01_37c3b04d633b.tas 900 1600 3 env-a
-cargo run --release --offline -p ballance-tas --features virtools --example physics_benchmark -- \
+cargo bench --offline -p ballance-tas --features virtools --bench physics_benchmark -- \
   Level_12 fixtures/tas/HS12_02b04d02b259.tas 33000 3500 3 env-a
 
 # 物理组件分项耗时（physics-profile）
-cargo run --release --offline -p ballance-tas --features "virtools,physics-profile" \
-  --example physics_benchmark -- \
+cargo bench --offline -p ballance-tas --features "virtools,physics-profile" \
+  --bench physics_benchmark -- \
   Level_01 fixtures/tas/HS01_37c3b04d633b.tas 900 1600 3 env-a
 ```
 
@@ -240,34 +240,33 @@ cargo run --release --offline -p ballance-tas --features "virtools,physics-profi
 
 ```sh
 # 整关无界面回放（默认 ballance-runtime；测 Virtools 加 --features virtools 并去掉 --ballance-runtime）
-cargo run --release --offline -p ballance-tas --example rust_replay -- \
-  assets fixtures/tas/SR01_e51759cef1e6.tas 1 - 30000 skip-opening until-finish \
+cargo run --release --offline -p ballance-tas -- \
+  replay-level assets fixtures/tas/SR01_e51759cef1e6.tas --level 1 --skip-opening --until-finish \
   --ballance-runtime
 
 # 关卡前缀与资源加载（Virtools）
-cargo run --release --offline -p ballance-tas --features virtools --example level_benchmark -- \
+cargo bench --offline -p ballance-tas --features virtools --bench level_benchmark -- \
   Level_02 fixtures/tas/SR02_a0c50cf0d1b4.tas 1000 3
 
 # 运行时分阶段与入口耗时（runtime-profile）
-cargo run --release --offline -p ballance-tas --features runtime-profile \
-  --example rust_replay -- \
-  assets fixtures/tas/SR01_e51759cef1e6.tas 1 - 30000 skip-opening until-finish \
+cargo run --release --offline -p ballance-tas --features runtime-profile -- \
+  replay-level assets fixtures/tas/SR01_e51759cef1e6.tas --level 1 --skip-opening --until-finish \
   --ballance-runtime
 
 # PGO + Fat LTO + native CPU 搜索二进制与 8 线程并行分支搜索
 tools/build_pgo.sh
-target/perf/examples/branch_probe fixtures/tas/HS01_6f53e941c213.tas 4390 --threads 8
+target/perf/branch_probe fixtures/tas/HS01_6f53e941c213.tas 4390 --threads 8
 ```
 
 ### 检查点与保留型内存
 
 ```sh
 # HS01（单球常规场景）
-cargo run --release --offline -p ballance-tas --example checkpoint_benchmark -- \
+cargo bench --offline -p ballance-tas --bench checkpoint_benchmark -- \
   Level_01 fixtures/tas/HS01_6f53e941c213.tas 4390 200 200
 
 # HS12（重度多刚体场景）
-cargo run --release --offline -p ballance-tas --example checkpoint_benchmark -- \
+cargo bench --offline -p ballance-tas --bench checkpoint_benchmark -- \
   Level_12 fixtures/tas/HS12_02b04d02b259.tas 34000 200 200
 ```
 
@@ -292,7 +291,7 @@ BALLANCE_PLAYER_FRAME_PROFILE=/tmp/ballance-player.jsonl \
 BALLANCE_PLAYER_PROFILE_LIMIT=0 \
   cargo run --release --offline -p ballance-player
 
-cargo run --release --offline -p ballance-tas --features gui --bin ballance-tas-gui -- \
-  --assets assets --renderer metal --ballance-runtime \
+cargo run --release --offline -p ballance-tas --features gui --bin ballance-tas-studio -- \
+  --assets assets --ballance-runtime \
   --tas fixtures/tas/SR12_9354091d7b91.tas --play --profile /tmp/replay-profile.jsonl
 ```

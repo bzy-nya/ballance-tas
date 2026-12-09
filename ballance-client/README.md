@@ -8,25 +8,16 @@
 - 根据场景数据增量同步网格、材质、灯光、天空、粒子、图标和 HUD，并驱动音频输出。
 - 为 TAS Studio 提供播放、暂停、单步和跳转接口；后台回放线程发布最新场景快照并按顺序发送检查点等回放事件。
 
-## 图形后端与 macOS Vulkan 配置
+## 图形后端
 
-| 应用 | 默认图形后端 |
+| 应用 | 图形后端 |
 | --- | --- |
-| `ballance-player` | macOS 使用 Metal，其他平台使用 Vulkan |
-| `ballance-tas-gui` | 默认使用 Vulkan，可用 `--renderer vulkan` 或（macOS）`--renderer metal` 切换 |
-
-在 macOS 上日常可直接使用 Metal；若需测试 Vulkan 路径，可通过 Homebrew 安装 Vulkan Loader 与 MoltenVK：
-
-```sh
-brew install vulkan-loader molten-vk
-DYLD_LIBRARY_PATH="$(brew --prefix vulkan-loader)/lib" \
-VK_DRIVER_FILES="$(brew --prefix molten-vk)/etc/vulkan/icd.d/MoltenVK_icd.json" \
-cargo run --release --offline -p ballance-tas --features gui --bin ballance-tas-gui -- --renderer vulkan
-```
+| `ballance-player` | macOS 使用 Metal，Windows / Linux 使用 Vulkan |
+| `ballance-tas-studio` | macOS 使用 Metal，Windows / Linux 使用 Vulkan |
 
 ## 接入
 
-桌面应用启用 `gui` feature 并实现 `gui::Frontend`，通过 `gui::run_app` 启动窗口。独立播放器使用 `player::NoReplay`，TAS 前端用自己的录制类型实现 `player::ReplaySource`。 [Ballance Player](../ballance-player/README.md) · [TAS Studio 入口](../ballance-tas/src/gui/mod.rs)
+桌面应用启用 `gui` feature 并实现 `gui::Frontend`，通过 `gui::run_app` 启动窗口。独立播放器使用 `player::NoReplay`，TAS 前端用自己的录制类型实现 `player::ReplaySource`。 [Ballance Player](../ballance-player/README.md) · [TAS Studio 入口](../ballance-tas/src/bin/ballance-tas-studio/main.rs)
 
 ## 检查与测速
 

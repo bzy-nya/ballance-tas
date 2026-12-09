@@ -27,6 +27,6 @@ target/release/transfer assets --resources assets/runtime
 用归档的第一关参考回放检查通关帧、检查点、计时和物理采样。
 
 ```sh
-cargo run --offline --release -p ballance-tas --features virtools --example reference_replay -- \
-  assets fixtures/reference/SR01_e51759cef1e6-env-A.reference.tar.gz --ballance-runtime
+cargo run --offline --release -p ballance-tas -- \
+  reference-replay assets fixtures/reference/SR01_e51759cef1e6-env-A.reference.tar.gz --ballance-runtime
 ```

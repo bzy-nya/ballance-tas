@@ -45,12 +45,12 @@
 
 ```sh
 # Virtools 后端
-cargo run --release --offline -p ballance-tas --features virtools --example reference_replay -- \
-  assets fixtures/reference/SR04_315944aed766-env-A.reference.tar.gz
+cargo run --release --offline -p ballance-tas --features virtools -- \
+  reference-replay assets fixtures/reference/SR04_315944aed766-env-A.reference.tar.gz
 
 # 原生 ballance-runtime 后端
-cargo run --release --offline -p ballance-tas --features virtools --example reference_replay -- \
-  assets fixtures/reference/SR01_e51759cef1e6-env-A.reference.tar.gz --ballance-runtime
+cargo run --release --offline -p ballance-tas -- \
+  reference-replay assets fixtures/reference/SR01_e51759cef1e6-env-A.reference.tar.gz --ballance-runtime
 ```
 
 ### 2. 全场物理世界逐位对照（`compare-world`）

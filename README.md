@@ -14,7 +14,7 @@
 ![Graphics](https://img.shields.io/badge/Graphics-Metal%20%7C%20Vulkan-8B5CF6?style=flat-square)
 ![Parity](https://img.shields.io/badge/Env__A%20Parity-31%2F31%20Bit--Exact-10B981?style=flat-square)
 
-[快速开始](#快速开始) · [Core API](docs/core-api.md) · [性能基准](docs/benchmark.md) · [一致性说明](docs/consistency.md) · [HS01 4741 路线](results/Level01-HS4741/README.md)
+[快速开始](#快速开始) · [Core API](docs/core-api.md) · [性能基准](docs/benchmark.md) · [一致性说明](docs/consistency.md) · [HS01 4741 (25184) 路线](results/level01-HS4741-25184/README.md)
 
 </div>
 
@@ -22,7 +22,7 @@
 
 | 原版对齐 | 物理阶段 | 原生运行时 | 检查点与搜索 | 原生渲染 |
 | :---: | :---: | :---: | :---: | :---: |
-| 31 / 31 Env_A<br><sub>97 万+ 帧逐位一致</sub> | 极致优化 <br><sub>155k 帧/秒</sub> | Virtools 不使用<br><sub>27× 提速</sub> | 583k 帧/s 8线程搜索<br><sub>中间状态仅 54.5 KiB</sub> | Win/Linux/MacOS 三端支持<br><sub>1,100+ FPS</sub> |
+| 与 Env_A 逐位一致<br><sub>31/31 份 tas 97 万+ 帧</sub> | 深入 x87 指令集极致优化 <br><sub>155k 帧/秒</sub> | Virtools 不使用<br><sub>27× 提速</sub> | 583k 帧/s 8线程搜索<br><sub>中间状态仅 54.5 KiB</sub> | Win/Linux/MacOS 现代管线三端支持<br><sub>1,100+ FPS</sub> |
 
 ## 核心特性
 
@@ -35,11 +35,11 @@
 - 兼容原版 Virtools 的高性能原生运行时与关卡包 · [ballance-runtime](docs/ballance-runtime.md) · [原生关卡包](assets/runtime/README.md)<br>
   提供覆盖全 13 关的纯 Rust 原生运行时与预编译关卡包，同时支持通过可选 `virtools` feature 直接解释执行原版 Virtools `.nmo`/`.cmo` 行为图。脚本与机关执行阶段相比 Virtools 实现约 27× 提速，默认构建不依赖 `virtools-runtime`，以极简依赖树嵌入外部工具与训练环境。
 
-- 高吞吐并行搜索与写时复制检查点 · [Core API 接入指南](docs/core-api.md) · [HS01 4741 路线](results/Level01-HS4741/README.md)<br>
-  面向 RL、MCTS 与 Beam Search 提供零表现开销的无头模式与 `Send + Sync` 写时复制（CoW）内存检查点——HS01 单次保存仅 8.5 μs、就地恢复 6.1 μs、保留型快照低至 54.5 KiB/份，8 线程并行推演达 58 万+ 帧/秒；基于该引擎已探索并验证产出 HS01 4741 路线（较原 4740 纪录提前 95 帧）。
+- 高吞吐并行搜索与写时复制检查点 · [Core API 接入指南](docs/core-api.md) · [HS01 4741 (25184) 路线](results/level01-HS4741-25184/README.md) · [4740→4741 报告](results/Level01-HS4741/README.md)<br>
+  面向 RL、MCTS 与 Beam Search 提供零表现开销的无头模式与 `Send + Sync` 写时复制（CoW）内存检查点——HS01 单次保存仅 8.5 μs、就地恢复 6.1 μs、保留型快照低至 54.5 KiB/份，8 线程并行推演达 58 万+ 帧/秒；基于该引擎已探索并验证产出 HS01 4741 路线（最新 `25184` 纪录较原 4740 提前 187 帧）。
 
 - 高性能现代图形管线原生客户端 · [客户端文档](ballance-client/README.md)<br>
-  基于 Bevy 与 egui 提供独立游戏客户端 `ballance-player` 与 TAS 回放/逐帧编辑器 `ballance-tas-gui`，采用单视图融合渲染通道与自定义 WGSL 着色器还原原版画面与音频，并可选开启现代渲染增强：支持 `4:3` / `16:9` / 铺满多比例 Hor+ 宽屏与全屏切换、线性 Mipmap 与 `16x` 各向异性过滤，以及基于 Metal / Vulkan 原生硬件光线追踪（`Ray Query` + 统一静态 BLAS/TLAS）的逐像素光照、实时硬件阴影、金属表面反射与粒子动态发光效果。支持 Metal / Vulkan 图形后端，全面覆盖 Windows、Linux、macOS 三大操作系统及 x86-64 / ARM64 双架构，在 Windows 桌面端开启原生 x87 编译后可达 1,100+ FPS，Apple Silicon Metal 离屏绘制吞吐同样超过 1,130 FPS。
+  基于 Bevy 与 egui 提供独立游戏客户端 `ballance-player` 与 TAS 回放/逐帧编辑器 `ballance-tas-studio`，采用单视图融合渲染通道与自定义 WGSL 着色器还原原版画面与音频，并可选开启现代渲染增强：支持 `4:3` / `16:9` / 铺满多比例 Hor+ 宽屏与全屏切换、线性 Mipmap 与 `16x` 各向异性过滤，以及基于 Metal / Vulkan 原生硬件光线追踪（`Ray Query` + 统一静态 BLAS/TLAS）的逐像素光照、实时硬件阴影、金属表面反射与粒子动态发光效果。支持 Metal / Vulkan 图形后端，全面覆盖 Windows、Linux、macOS 三大操作系统及 x86-64 / ARM64 双架构，在 Windows 桌面端开启原生 x87 编译后可达 1,100+ FPS，Apple Silicon Metal 离屏绘制吞吐同样超过 1,130 FPS。
 
 ---
 
@@ -62,15 +62,15 @@ cargo run --release --offline -p ballance-player --features virtools
 ### 2. 启动 TAS Studio（回放与逐帧编辑）
 
 ```sh
-# 默认使用原生 ballance-runtime 与 Vulkan
-cargo run --release --offline -p ballance-tas --features gui --bin ballance-tas-gui
+# 默认使用原生 ballance-runtime（macOS 使用 Metal，Windows/Linux 使用 Vulkan）
+cargo run --release --offline -p ballance-tas --features gui --bin ballance-tas-studio
 
-# macOS 使用 Metal 直接播放指定录制
-cargo run --release --offline -p ballance-tas --features gui --bin ballance-tas-gui -- \
-  --renderer metal --tas fixtures/tas/SR01_e51759cef1e6.tas --play
+# 直接加载并播放指定录制
+cargo run --release --offline -p ballance-tas --features gui --bin ballance-tas-studio -- \
+  --tas fixtures/tas/SR01_e51759cef1e6.tas --play
 ```
 
-快捷键、逐帧编辑与截屏/剖析参数见 [TAS Studio 与 CLI](ballance-tas/README.md)，图形后端与 macOS MoltenVK 配置见 [Ballance Client](ballance-client/README.md)。
+快捷键、逐帧编辑与截屏/剖析参数见 [TAS Studio 与 CLI](ballance-tas/README.md)，图形后端与桌面客户端架构见 [Ballance Client](ballance-client/README.md)。
 
 ### 3. 无 UI 回放、并行搜索与 SDK 接入
 
@@ -81,7 +81,7 @@ cargo run --release --offline -p ballance-tas -- \
 
 # 构建 PGO + Fat LTO + native CPU 搜索二进制，并以 8 线程评估 HS01 分支
 tools/build_pgo.sh
-target/perf/examples/branch_probe fixtures/tas/HS01_6f53e941c213.tas 4390 --threads 8
+target/perf/branch_probe fixtures/tas/HS01_6f53e941c213.tas 4390 --threads 8
 ```
 
 将 `ballance-core` 嵌入自研 RL 环境、MCTS 或优化器，见 [Core API 接入指南](docs/core-api.md)。
@@ -93,8 +93,8 @@ target/perf/examples/branch_probe fixtures/tas/HS01_6f53e941c213.tas 4390 --thre
 cargo test --workspace --offline
 
 # 使用 ballance-runtime 对照原版参考包至通关
-cargo run --release --offline -p ballance-tas --features virtools --example reference_replay -- \
-  assets fixtures/reference/SR01_e51759cef1e6-env-A.reference.tar.gz --ballance-runtime
+cargo run --release --offline -p ballance-tas -- \
+  reference-replay assets fixtures/reference/SR01_e51759cef1e6-env-A.reference.tar.gz --ballance-runtime
 
 # 流式比对原版 BTASWRL2 全场物理世界与实体矩阵
 cargo run --release --offline -p ballance-tas -- \
@@ -114,7 +114,7 @@ flowchart LR
     Core --> Physics["ballance-physics (x87 / QBVH / LCP)"]
     Core --> Client["ballance-client (Bevy + egui)"]
     Client --> Player["ballance-player"]
-    Client --> Studio["ballance-tas-gui (TAS Studio)"]
+    Client --> Studio["ballance-tas-studio"]
     Core --> Search["ballance-tas CLI / 并行搜索 / RL"]
 ```
 
@@ -126,7 +126,8 @@ flowchart LR
 | `virtools-runtime/` | NMO/CMO 解码器与原版 Virtools 行为图执行器（`virtools` feature 可选启用） | [crate 文档](virtools-runtime/README.md) |
 | `ballance-client/` | Player 与 TAS Studio 共用的 Bevy/egui 桌面渲染、输入、音频与快照交接库 | [客户端文档](ballance-client/README.md) |
 | `ballance-player/` | 独立桌面游戏播放器入口（主菜单、选关、设置与多语言） | [播放器文档](ballance-player/README.md) |
-| `ballance-tas/` | `.tas` 编解码、命令行验证工具、`ballance-tas-gui`（TAS Studio）及搜索/基准示例 | [Studio 与 CLI](ballance-tas/README.md) |
+| `ballance-tas/` | `.tas` 编解码、命令行验证工具、`ballance-tas-studio`（TAS Studio）及性能基准（`benchmark/`） | [Studio 与 CLI](ballance-tas/README.md) |
+| `tools/search/` | 高吞吐路线搜索工作进程（`search_replay`、`branch_probe`） | [性能基准](docs/benchmark.md) |
 | `tools/transfer/` | 离线转换器：从原版 NMO/CMO 提取几何、碰撞表面与玩法参数，导出原生关卡包 | [原生关卡包](assets/runtime/README.md) |
 | `assets/` · `fixtures/` · `results/` | 原版游戏资产与原生包、35 份公开 TAS 与 31 份原版参考包、路线搜索成果 | [资源](assets/README.md) · [测试数据](fixtures/README.md) |
 
@@ -136,7 +137,7 @@ flowchart LR
 
 - 使用与客户端：[Ballance Player](ballance-player/README.md) · [TAS Studio 与 CLI](ballance-tas/README.md) · [共享桌面客户端](ballance-client/README.md)
 - 架构与开发接入：[Core API 接入指南](docs/core-api.md) · [ballance-runtime 架构](docs/ballance-runtime.md) · [物理模拟](docs/physics.md) · [virtools-runtime](virtools-runtime/README.md)
-- 验证、性能与成果：[与原版的一致性](docs/consistency.md) · [性能基准与检查点内存](docs/benchmark.md) · [HS01 4741 路线报告](results/Level01-HS4741/README.md)
+- 验证、性能与成果：[与原版的一致性](docs/consistency.md) · [性能基准与检查点内存](docs/benchmark.md) · [HS01 4741 路线报告（25276）](results/Level01-HS4741/README.md) · [HS01 4741 提速报告（25184）](results/level01-HS4741-25184/README.md)
 - 资产、语料与逆向归档：[游戏资产](assets/README.md) · [原生关卡包](assets/runtime/README.md) · [公开 TAS 集](fixtures/tas/README.md) · [原版参考包](fixtures/reference/README.md) · [NMO 合成样本](fixtures/assets/README.md) · [Physics_RT 汇编分析](docs/physics-rt-analysis.md)
 
 ---

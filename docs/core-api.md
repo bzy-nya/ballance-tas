@@ -245,4 +245,4 @@ fn minimal_step() -> Result<(), Box<dyn std::error::Error>> {
 - [物理模拟原理与实现](physics.md)
 - [性能基准与检查点内存基线](benchmark.md)
 - [原版一致性验证](consistency.md)
-- 实战示例：[branch_probe.rs](../ballance-tas/examples/branch_probe.rs)（Rayon 并行检查点搜索）、[search_replay.rs](../ballance-tas/examples/search_replay.rs)（常驻无头回放器）
+- 实战示例：[branch_probe.rs](../tools/search/src/bin/branch_probe.rs)（Rayon 并行检查点搜索）、[search_replay.rs](../tools/search/src/bin/search_replay.rs)（常驻无头回放器）

@@ -15,15 +15,15 @@
 每份回放从新的 `Simulation` 实例启动。默认 Virtools 回放按包内环境标识选择原版显示模式，并应用 Player 0.3.3 的屏幕同步补丁。起播前使用实际帧间隔。原版 Env_A 的菜单会初始化并移除 51 个临时球碎片，31 份参考包在 TAS 起播时的物理运动检查计数均为 4。另用两次原版短采样直接读取了 HS01 和 SR04 的随机状态，均为 3,560,118,427。Core 在首次 `OnPreLoadLevel` 交接时恢复这对状态，复现菜单预热的结果。随后按原版时序重置物理时钟，并以 `LegacyHeldOnly` 键盘语义执行 TAS 记录的逐帧输入。
 
 ```sh
-cargo run --release --offline -p ballance-tas --features virtools --example reference_replay -- \
-  assets fixtures/reference/HS04_994dbbab450e-env-A.reference.tar.gz
+cargo run --release --offline -p ballance-tas --features virtools -- \
+  reference-replay assets fixtures/reference/HS04_994dbbab450e-env-A.reference.tar.gz
 ```
 
 给 `reference_replay` 加上 `--ballance-runtime`，可用原生关卡规则和场景包重放同一份 TAS，逐帧核对玩家球状态和通关条件。完整匹配至通关时，报告状态为 `matched_to_level_finish`，原版结束于输入耗尽时为 `matched_to_input_exhaustion`。
 
 ```sh
-cargo run --release --offline -p ballance-tas --features virtools --example reference_replay -- \
-  assets fixtures/reference/SR01_e51759cef1e6-env-A.reference.tar.gz \
+cargo run --release --offline -p ballance-tas -- \
+  reference-replay assets fixtures/reference/SR01_e51759cef1e6-env-A.reference.tar.gz \
   --ballance-runtime
 ```
 
@@ -84,7 +84,7 @@ cargo run --release --offline -p ballance-tas -- compare-world \
 
 ### 无原版参考包的通关测试
 
-以下录制的原始环境可能与当前测试环境不同。使用仓库现有资产和默认 Virtools 回放运行 `rust_replay`，启用 `skip-opening until-finish`，以收到 `OnLevelFinish` 为通关。这 4 份录制亦已纳入 `native_and_virtools_match_archived_recordings`，`ballance-runtime` 与 Virtools 在全场物理刚体、事件和终止帧上逐帧一致。录制环境见 [TAS 清单](../fixtures/tas/README.md)。
+以下录制的原始环境可能与当前测试环境不同。使用仓库现有资产和默认 Virtools 回放运行 `ballance-tas replay-level`，启用 `--skip-opening --until-finish`，以收到 `OnLevelFinish` 为通关。录制环境见 [TAS 清单](../fixtures/tas/README.md)。
 
 | TAS 回放 | 录制环境 | 通关结果 |
 | --- | --- | --- |
