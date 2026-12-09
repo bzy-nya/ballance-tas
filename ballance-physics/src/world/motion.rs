@@ -153,6 +153,7 @@ impl Motion {
             && self.inverse_duration.to_bits() == other.inverse_duration.to_bits()
             && self.rotation.same_bits(&other.rotation)
             && self.published_angular.map(f32::to_bits) == other.published_angular.map(f32::to_bits)
+            && self.angular_publish_pending == other.angular_publish_pending
             && self.core_position.map(f64::to_bits) == other.core_position.map(f64::to_bits)
             && self.impact_velocity_change.map(f32::to_bits)
                 == other.impact_velocity_change.map(f32::to_bits)
@@ -189,6 +190,19 @@ impl Motion {
             object_cache: self.object_cache.value.get(),
             sampled_pose: self.sampled_pose.0.get(),
         }
+    }
+
+    #[inline]
+    pub(super) fn restore_caches_from(
+        &mut self,
+        clock: &Arc<AtomicU64>,
+        cached: MotionCacheSnapshot,
+    ) {
+        if !Arc::ptr_eq(&self.object_cache.clock, clock) {
+            self.object_cache.clock = Arc::clone(clock);
+        }
+        self.object_cache.value.set(cached.object_cache);
+        self.sampled_pose.0.set(cached.sampled_pose);
     }
 
     pub(super) fn restore_from(

@@ -61,6 +61,20 @@ impl TrackedMap {
     pub(super) fn values_mut(&mut self) -> std::collections::hash_map::ValuesMut<'_, u32, Tracked> {
         Arc::make_mut(&mut self.0).values_mut()
     }
+
+    #[inline]
+    fn restore_from(&mut self, src: &Self) {
+        if Arc::ptr_eq(&self.0, &src.0) {
+            return;
+        }
+        if src.0.len() <= 16
+            && let Some(dst) = Arc::get_mut(&mut self.0)
+        {
+            dst.clone_from(&src.0);
+        } else {
+            self.0 = Arc::clone(&src.0);
+        }
+    }
 }
 
 impl std::ops::Index<&u32> for TrackedMap {
@@ -129,6 +143,24 @@ impl HullFeatureMap {
             Arc::make_mut(map).retain(f);
         }
     }
+
+    #[inline]
+    fn restore_from(&mut self, src: &Self) {
+        match (&mut self.0, &src.0) {
+            (None, None) => {}
+            (Some(d), Some(s)) if Arc::ptr_eq(d, s) => {}
+            (Some(d), Some(s)) => {
+                if s.len() <= 16
+                    && let Some(dst) = Arc::get_mut(d)
+                {
+                    dst.clone_from(s);
+                } else {
+                    *d = Arc::clone(s);
+                }
+            }
+            _ => self.0 = src.0.clone(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -153,6 +185,27 @@ pub(super) struct Queries {
 }
 
 impl Queries {
+    pub(super) fn restore_from(&mut self, src: &Self) {
+        if self.stamp != src.stamp {
+            self.stamp.clone_from(&src.stamp);
+        }
+        self.lifecycle.restore_from(&src.lifecycle);
+        self.revival = src.revival;
+        if !self.exact.is_empty() || !src.exact.is_empty() {
+            self.exact.clone_from(&src.exact);
+        }
+        self.tracked.restore_from(&src.tracked);
+        self.hull_features.restore_from(&src.hull_features);
+        self.sweep_cache.invalidate();
+        self.convex_lifecycle.restore_from(&src.convex_lifecycle);
+        self.convex_handles = src.convex_handles;
+        self.convex_event_base = src.convex_event_base;
+        self.convex_recheck = src.convex_recheck;
+        if !self.dirty.is_empty() || !src.dirty.is_empty() {
+            self.dirty.clone_from(&src.dirty);
+        }
+    }
+
     pub(super) fn rebase_clock(&mut self, old_time: f64) {
         self.stamp = None;
         self.revival = self.revival.map(|t| (t - old_time).min(0.));

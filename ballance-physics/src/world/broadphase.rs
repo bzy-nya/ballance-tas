@@ -1,20 +1,35 @@
 //! Persistent object spheres used by the long-range collision delegator.
-use super::{Body, BodyMap, FastMap, math::*, mindist::HullClock};
+use super::{Body, BodyMap, CowFastMap, FastMap, math::*, mindist::HullClock};
 use crate::numerics::{add as wide_add, load, mul, store_double, store_single, sub as wide_sub};
 use std::collections::BTreeMap;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 
+#[derive(Clone)]
 struct Proxy {
     clock: HullClock,
-    hull_event: AtomicBool,
     stamp: Option<ProxyStamp>,
     sleeping: bool,
     center: V,
     radius: f32,
     key: f32,
+}
+
+impl Proxy {
+    fn restore_from(&mut self, src: &Self) {
+        if !self.clock.same_bits(&src.clock) {
+            self.clock.copy_from(&src.clock);
+        }
+        if self.stamp != src.stamp {
+            self.stamp.clone_from(&src.stamp);
+        }
+        self.sleeping = src.sleeping;
+        self.center = src.center;
+        self.radius = src.radius;
+        self.key = src.key;
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -28,7 +43,7 @@ struct ProxyStamp {
 }
 #[derive(Default)]
 pub(super) struct Broadphase {
-    proxies: FastMap<u32, Proxy>,
+    proxies: CowFastMap<u32, Proxy>,
     next_clock_id: u32,
     pairs: Arc<BTreeMap<(u32, u32), Pair>>,
     revived_pairs_count: usize,
@@ -38,6 +53,7 @@ pub(super) struct Broadphase {
     active_pairs_gen: u64,
     pairs_changed: bool,
     hull_events: AtomicBool,
+    hull_event_ids: Mutex<Vec<u32>>,
     pending_enable: Vec<u32>,
     revivals: Vec<u32>,
     removed_overlaps: Vec<(u32, u32)>,
@@ -88,49 +104,53 @@ fn range(body: &Body, psi: f64, speed: f64) -> f64 {
 }
 impl Broadphase {
     pub(super) fn restore_from(&mut self, source: &Self) {
-        let same_len = self.proxies.len() == source.proxies.len();
-        let mut matched = 0usize;
-        if !same_len {
-            self.proxies.retain(|id, _| source.proxies.contains_key(id));
-        }
-        for (&id, src) in &source.proxies {
-            if let Some(dst) = self.proxies.get_mut(&id) {
-                matched += 1;
-                let src_hull = src.hull_event.load(Ordering::Relaxed);
-                let dst_hull = dst.hull_event.get_mut();
-                dst.clock = src.clock.clone();
-                *dst_hull = src_hull;
-                if dst.stamp != src.stamp {
-                    dst.stamp = src.stamp.clone();
-                }
-                dst.sleeping = src.sleeping;
-                dst.center = src.center;
-                dst.radius = src.radius;
-                dst.key = src.key;
-            } else {
-                self.proxies.insert(id, src.clone());
-            }
-        }
-        if same_len && matched != source.proxies.len() {
-            self.proxies.retain(|id, _| source.proxies.contains_key(id));
-        }
+        self.proxies
+            .restore_from_with(&source.proxies, Proxy::restore_from);
         self.next_clock_id = source.next_clock_id;
         if !Arc::ptr_eq(&self.pairs, &source.pairs) {
-            self.pairs = Arc::clone(&source.pairs);
+            if source.pairs.len() <= 64
+                && let Some(dst) = Arc::get_mut(&mut self.pairs)
+            {
+                dst.clone_from(&source.pairs);
+            } else {
+                self.pairs = Arc::clone(&source.pairs);
+            }
         }
         self.revived_pairs_count = source.revived_pairs_count;
         if !Arc::ptr_eq(&self.neighbors, &source.neighbors) {
-            self.neighbors = Arc::clone(&source.neighbors);
+            if source.neighbors.len() <= 64
+                && let Some(dst) = Arc::get_mut(&mut self.neighbors)
+            {
+                dst.clone_from(&source.neighbors);
+            } else {
+                self.neighbors = Arc::clone(&source.neighbors);
+            }
         }
         if !Arc::ptr_eq(&self.spheres, &source.spheres) {
-            self.spheres = Arc::clone(&source.spheres);
+            if let Some(dst) = Arc::get_mut(&mut self.spheres) {
+                dst.clone_from(&source.spheres);
+            } else {
+                self.spheres = Arc::clone(&source.spheres);
+            }
         }
         if !Arc::ptr_eq(&self.active_pairs, &source.active_pairs) {
-            self.active_pairs = Arc::clone(&source.active_pairs);
+            if let Some(dst) = Arc::get_mut(&mut self.active_pairs) {
+                dst.clone_from(&source.active_pairs);
+            } else {
+                self.active_pairs = Arc::clone(&source.active_pairs);
+            }
         }
         self.active_pairs_gen = source.active_pairs_gen;
         self.pairs_changed = source.pairs_changed;
-        *self.hull_events.get_mut() = source.hull_events.load(Ordering::Relaxed);
+        let src_has_events = source.hull_events.load(Ordering::Relaxed);
+        *self.hull_events.get_mut() = src_has_events;
+        let dst_ids = self.hull_event_ids.get_mut().unwrap();
+        if src_has_events {
+            let src_ids = source.hull_event_ids.lock().unwrap();
+            dst_ids.clone_from(&src_ids);
+        } else if !dst_ids.is_empty() {
+            dst_ids.clear();
+        }
         if !self.pending_enable.is_empty() || !source.pending_enable.is_empty() {
             self.pending_enable.clone_from(&source.pending_enable);
         }
@@ -193,8 +213,11 @@ impl Broadphase {
         Some([&self.proxies.get(&a)?.clock, &self.proxies.get(&b)?.clock])
     }
     pub fn note_hull_event(&self, id: u32) {
-        if let Some(proxy) = self.proxies.get(&id) {
-            proxy.hull_event.store(true, Ordering::Relaxed);
+        if self.proxies.contains_key(&id) {
+            let mut ids = self.hull_event_ids.lock().unwrap();
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
             self.hull_events.store(true, Ordering::Relaxed);
         }
     }
@@ -218,6 +241,9 @@ impl Broadphase {
             Arc::make_mut(&mut self.spheres).remove(idx);
         }
         self.proxies.remove(&id);
+        if *self.hull_events.get_mut() {
+            self.hull_event_ids.get_mut().unwrap().retain(|&x| x != id);
+        }
         if self.neighbors.contains_key(&id)
             && let Some(neighbors) = Arc::make_mut(&mut self.neighbors).remove(&id)
         {
@@ -288,7 +314,7 @@ impl Broadphase {
         let mut overlaps = std::mem::take(&mut self.overlaps_scratch);
         overlaps.clear();
         const PAD: f64 = 16. * f64::EPSILON;
-        for (&other, p) in &self.proxies {
+        for (&other, p) in self.proxies.iter() {
             if other == id || !(moving || (!bodies[&other].fixed && !p.sleeping)) {
                 continue;
             }
@@ -408,7 +434,6 @@ impl Broadphase {
                     id,
                     Proxy {
                         clock: HullClock::with_id(self.next_clock_id),
-                        hull_event: AtomicBool::new(false),
                         stamp: None,
                         sleeping,
                         center: b.position,
@@ -472,7 +497,10 @@ impl Broadphase {
             // dormant pair, so the next revival can create a new mindist.
             let overlap_due = p.key < p.clock.next();
             if overlap_due && !b.sleeping {
-                *p.hull_event.get_mut() = true;
+                let ids = this.hull_event_ids.get_mut().unwrap();
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
                 *this.hull_events.get_mut() = true;
             }
             if mobility_changed || overlap_due {
@@ -484,7 +512,9 @@ impl Broadphase {
                 // changing time_of_next_reset (0x1000ce74–0x1000ce98).
                 let p = this.proxies.get_mut(&id).unwrap();
                 p.key += p.clock.clear_progress();
-                *p.hull_event.get_mut() = false;
+                if *this.hull_events.get_mut() {
+                    this.hull_event_ids.get_mut().unwrap().retain(|&x| x != id);
+                }
             }
         };
         if revivals.is_empty() {
@@ -524,11 +554,12 @@ impl Broadphase {
         if !std::mem::take(self.hull_events.get_mut()) {
             return;
         }
-        for (&id, p) in &mut self.proxies {
+        let ids = std::mem::take(self.hull_event_ids.get_mut().unwrap());
+        for id in ids {
             // calc_next_PSI_matrix registers the manager only when a hull
             // listener is due (0x1001e6d7). The commit checks it for reset
             // after delivering the due listeners (0x1001eb10).
-            if std::mem::take(p.hull_event.get_mut())
+            if let Some(p) = self.proxies.get_mut(&id)
                 && let Some(delta) = p.clock.reset(now)
             {
                 p.key += delta;
@@ -596,7 +627,6 @@ mod tests {
             1,
             Proxy {
                 clock,
-                hull_event: AtomicBool::new(false),
                 stamp: None,
                 sleeping: false,
                 center: [0.; 3],
@@ -616,22 +646,14 @@ mod tests {
     }
 }
 
-impl Clone for Proxy {
-    fn clone(&self) -> Self {
-        Self {
-            clock: self.clock.clone(),
-            hull_event: AtomicBool::new(self.hull_event.load(Ordering::Relaxed)),
-            stamp: self.stamp.clone(),
-            sleeping: self.sleeping,
-            center: self.center,
-            radius: self.radius,
-            key: self.key,
-        }
-    }
-}
-
 impl Clone for Broadphase {
     fn clone(&self) -> Self {
+        let has_events = self.hull_events.load(Ordering::Relaxed);
+        let event_ids = if has_events {
+            self.hull_event_ids.lock().unwrap().clone()
+        } else {
+            Vec::new()
+        };
         Self {
             proxies: self.proxies.clone(),
             next_clock_id: self.next_clock_id,
@@ -642,7 +664,8 @@ impl Clone for Broadphase {
             active_pairs: self.active_pairs.clone(),
             active_pairs_gen: self.active_pairs_gen,
             pairs_changed: self.pairs_changed,
-            hull_events: AtomicBool::new(self.hull_events.load(Ordering::Relaxed)),
+            hull_events: AtomicBool::new(has_events),
+            hull_event_ids: Mutex::new(event_ids),
             pending_enable: self.pending_enable.clone(),
             revivals: self.revivals.clone(),
             removed_overlaps: self.removed_overlaps.clone(),

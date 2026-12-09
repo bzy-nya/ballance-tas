@@ -2,7 +2,7 @@
 use super::motion::CollisionSpeeds;
 use super::poly_query::{QueryFailure, TopologyView};
 use super::{
-    Body, ContactKey, ContactRegion, CowFastMap, CowFlatMap, FastMap, PhysicsWorld, QueryCaches,
+    Body, ContactKey, ContactRegion, CowFastMap, FastMap, PhysicsWorld, QueryCaches,
     QueryContext, ScheduledEvent, Shape,
     collision::{CollisionMesh, Triangle},
     math::*,
@@ -92,7 +92,7 @@ pub(super) struct Queue {
 }
 #[derive(Clone)]
 enum LedgeLifecycle {
-    Surface(Box<super::mindist::Lifecycle>),
+    Surface(super::mindist::Lifecycle),
     Terminal(super::mindist::Lifecycle<()>),
 }
 impl Queue {
@@ -106,6 +106,27 @@ impl Queue {
             failed_timed_recheck: false,
             events: Vec::new(),
             rechecks: Vec::new(),
+        }
+    }
+
+    fn restore_from(&mut self, src: &Self) {
+        if self.stamp != src.stamp {
+            self.stamp.clone_from(&src.stamp);
+        }
+        self.revival = src.revival;
+        match (&mut self.lifecycle, &src.lifecycle) {
+            (LedgeLifecycle::Surface(dst), LedgeLifecycle::Surface(s)) => dst.restore_from(s),
+            (LedgeLifecycle::Terminal(dst), LedgeLifecycle::Terminal(s)) => dst.restore_from(s),
+            _ => self.lifecycle.clone_from(&src.lifecycle),
+        }
+        self.terminal_exact_order = src.terminal_exact_order;
+        self.invalid_terminal = src.invalid_terminal;
+        self.failed_timed_recheck = src.failed_timed_recheck;
+        if !self.events.is_empty() || !src.events.is_empty() {
+            self.events.clone_from(&src.events);
+        }
+        if !self.rechecks.is_empty() || !src.rechecks.is_empty() {
+            self.rechecks.clone_from(&src.rechecks);
         }
     }
 
@@ -212,9 +233,16 @@ impl PolyQueueMap {
     }
 
     pub(super) fn restore_from(&mut self, src: &Self) {
-        self.entries.restore_from(&src.entries);
+        self.entries
+            .restore_from_with(&src.entries, Queue::restore_from);
         if !std::sync::Arc::ptr_eq(&self.by_bodies, &src.by_bodies) {
-            self.by_bodies = std::sync::Arc::clone(&src.by_bodies);
+            if src.by_bodies.len() <= 32
+                && let Some(dst) = std::sync::Arc::get_mut(&mut self.by_bodies)
+            {
+                dst.clone_from(&src.by_bodies);
+            } else {
+                self.by_bodies = std::sync::Arc::clone(&src.by_bodies);
+            }
         }
     }
 }
@@ -228,42 +256,122 @@ impl std::ops::Index<&LedgePair> for PolyQueueMap {
     }
 }
 
-/// Secondary-indexed `(LedgePair, u32) -> Tracked` map enabling O(degree)
-/// cleanup when a broadphase overlap ends.
+#[derive(Clone, Default)]
+enum PolyPairFeatures {
+    #[default]
+    Empty,
+    Single(u32, Tracked),
+    Many(FastMap<u32, Tracked>),
+}
+
+impl PolyPairFeatures {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Single(_, _) => false,
+            Self::Many(map) => map.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, feat: &u32) -> Option<&Tracked> {
+        match self {
+            Self::Empty => None,
+            Self::Single(k, v) => (k == feat).then_some(v),
+            Self::Many(map) => map.get(feat),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, feat: u32, value: Tracked) -> Option<Tracked> {
+        match self {
+            Self::Empty => {
+                *self = Self::Single(feat, value);
+                None
+            }
+            Self::Single(k, v) => {
+                if *k == feat {
+                    Some(std::mem::replace(v, value))
+                } else {
+                    let (ok, ov) = (*k, *v);
+                    let mut map = FastMap::default();
+                    map.reserve(4);
+                    map.insert(ok, ov);
+                    map.insert(feat, value);
+                    *self = Self::Many(map);
+                    None
+                }
+            }
+            Self::Many(map) => map.insert(feat, value),
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, feat: &u32) -> Option<Tracked> {
+        match self {
+            Self::Empty => None,
+            Self::Single(k, _) if k == feat => {
+                let Self::Single(_, v) = std::mem::take(self) else {
+                    unreachable!()
+                };
+                Some(v)
+            }
+            Self::Single(_, _) => None,
+            Self::Many(map) => map.remove(feat),
+        }
+    }
+
+    fn restore_from(&mut self, src: &Self) {
+        match (self, src) {
+            (Self::Many(dst), Self::Many(s)) => dst.clone_from(s),
+            (dst, s) => dst.clone_from(s),
+        }
+    }
+}
+
+/// Two-level per-`LedgePair` tracked feature map with secondary `(body_a, body_b)`
+/// index for O(degree) cleanup and fine-grained CoW sharing across checkpoints.
 #[derive(Clone, Default)]
 pub(super) struct PolyFeatureMap {
-    entries: CowFlatMap<(LedgePair, u32), Tracked>,
-    by_bodies: std::sync::Arc<FastMap<(u32, u32), Vec<(LedgePair, u32)>>>,
+    entries: CowFastMap<LedgePair, PolyPairFeatures>,
+    by_bodies: std::sync::Arc<FastMap<(u32, u32), Vec<LedgePair>>>,
 }
 
 impl PolyFeatureMap {
     #[inline]
     pub(super) fn get(&self, key: &(LedgePair, u32)) -> Option<&Tracked> {
-        self.entries.get(key)
+        self.entries.get(&key.0)?.get(&key.1)
     }
 
     #[inline]
     pub(super) fn insert(&mut self, key: (LedgePair, u32), value: Tracked) -> Option<Tracked> {
-        let prev = self.entries.insert(key, value);
-        if prev.is_none() {
+        if !self.entries.contains_key(&key.0) {
             std::sync::Arc::make_mut(&mut self.by_bodies)
                 .entry((key.0.bodies[0], key.0.bodies[1]))
                 .or_default()
-                .push(key);
+                .push(key.0);
         }
-        prev
+        self.entries.entry_or_default(key.0).insert(key.1, value)
     }
 
     #[inline]
     pub(super) fn remove(&mut self, key: &(LedgePair, u32)) -> Option<Tracked> {
-        let removed = self.entries.remove(key)?;
-        let by_bodies = std::sync::Arc::make_mut(&mut self.by_bodies);
-        if let Some(list) = by_bodies.get_mut(&(key.0.bodies[0], key.0.bodies[1])) {
-            if let Some(pos) = list.iter().position(|k| k == key) {
-                list.swap_remove(pos);
-            }
-            if list.is_empty() {
-                by_bodies.remove(&(key.0.bodies[0], key.0.bodies[1]));
+        if self.get(key).is_none() {
+            return None;
+        }
+        let pair_map = self.entries.get_mut(&key.0)?;
+        let removed = pair_map.remove(&key.1)?;
+        if pair_map.is_empty() {
+            self.entries.remove(&key.0);
+            let by_bodies = std::sync::Arc::make_mut(&mut self.by_bodies);
+            if let Some(list) = by_bodies.get_mut(&(key.0.bodies[0], key.0.bodies[1])) {
+                if let Some(pos) = list.iter().position(|p| p == &key.0) {
+                    list.swap_remove(pos);
+                }
+                if list.is_empty() {
+                    by_bodies.remove(&(key.0.bodies[0], key.0.bodies[1]));
+                }
             }
         }
         Some(removed)
@@ -274,24 +382,31 @@ impl PolyFeatureMap {
         if !self.by_bodies.contains_key(&(a, b)) {
             return;
         }
-        if let Some(keys) = std::sync::Arc::make_mut(&mut self.by_bodies).remove(&(a, b)) {
-            for key in keys {
-                self.entries.remove(&key);
+        if let Some(pairs) = std::sync::Arc::make_mut(&mut self.by_bodies).remove(&(a, b)) {
+            for pair in pairs {
+                self.entries.remove(&pair);
             }
         }
     }
 
     pub(super) fn retain_body_not(&mut self, id: u32) {
-        self.entries.retain(|(pair, _), _| !pair.contains(id));
+        self.entries.retain(|pair, _| !pair.contains(id));
         if !self.by_bodies.is_empty() && self.by_bodies.keys().any(|&(a, b)| a == id || b == id) {
             std::sync::Arc::make_mut(&mut self.by_bodies).retain(|&(a, b), _| a != id && b != id);
         }
     }
 
     pub(super) fn restore_from(&mut self, src: &Self) {
-        self.entries.restore_from(&src.entries);
+        self.entries
+            .restore_from_with(&src.entries, PolyPairFeatures::restore_from);
         if !std::sync::Arc::ptr_eq(&self.by_bodies, &src.by_bodies) {
-            self.by_bodies = std::sync::Arc::clone(&src.by_bodies);
+            if src.by_bodies.len() <= 32
+                && let Some(dst) = std::sync::Arc::get_mut(&mut self.by_bodies)
+            {
+                dst.clone_from(&src.by_bodies);
+            } else {
+                self.by_bodies = std::sync::Arc::clone(&src.by_bodies);
+            }
         }
     }
 }
@@ -301,7 +416,7 @@ impl std::ops::Index<&(LedgePair, u32)> for PolyFeatureMap {
 
     #[inline]
     fn index(&self, key: &(LedgePair, u32)) -> &Self::Output {
-        &self.entries[key]
+        self.get(key).expect("missing PolyFeatureMap entry")
     }
 }
 #[derive(Clone, Copy)]
@@ -2303,7 +2418,7 @@ pub(super) fn sweep(
     let queue = if poly_queue.contains_key(&pair) {
         poly_queue.get_mut(&pair).unwrap()
     } else {
-        poly_queue.get_or_insert_with(pair, || Queue::new(LedgeLifecycle::Surface(Box::default())))
+        poly_queue.get_or_insert_with(pair, || Queue::new(LedgeLifecycle::Surface(Default::default())))
     };
     let LedgeLifecycle::Surface(lifecycle) = &mut queue.lifecycle else {
         unreachable!()
@@ -2311,7 +2426,7 @@ pub(super) fn sweep(
     if revival.is_some() && queue.revival != revival {
         queue.revival = revival;
         queue.stamp = None;
-        **lifecycle = super::mindist::Lifecycle::reviving();
+        *lifecycle = super::mindist::Lifecycle::reviving();
     }
     if queue.stamp.as_ref() != Some(&stamp) {
         queue.stamp = Some(stamp);
@@ -2746,7 +2861,6 @@ fn predict_one<'a>(
     }
     None
 }
-#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
 #[inline]
 fn projected_speed_fast(
     a_vel: [f32; 3],
@@ -2755,7 +2869,7 @@ fn projected_speed_fast(
     sa: (f32, f32, f32, [f32; 3]),
     sb: (f32, f32, f32, [f32; 3]),
 ) -> Option<f64> {
-    use crate::numerics::{certify_double_sum, two_sum};
+    use crate::numerics::{certify_double_sum, two_prod_err, two_sum};
 
     #[inline(always)]
     fn dd_add(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
@@ -2765,7 +2879,7 @@ fn projected_speed_fast(
     #[inline(always)]
     fn dd_mul(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
         let ph = ah * bh;
-        let pe = ah.mul_add(bh, -ph) + (ah * bl + al * bh);
+        let pe = two_prod_err(ah, bh, ph) + (ah * bl + al * bh);
         two_sum(ph, pe)
     }
     #[inline(always)]
@@ -2783,9 +2897,9 @@ fn projected_speed_fast(
         if !abs.is_finite() || abs > 1e100 {
             return None;
         }
-        let e2 = n[2].mul_add(v2, -p2);
-        let e1 = n[1].mul_add(v1, -p1);
-        let e0 = n[0].mul_add(v0, -p0);
+        let e2 = two_prod_err(n[2], v2, p2);
+        let e1 = two_prod_err(n[1], v1, p1);
+        let e0 = two_prod_err(n[0], v0, p0);
         let (s21, et1) = two_sum(p2, p1);
         let (sh, et2) = two_sum(s21, p0);
         let sl = (et1 + et2) + ((e2 + e1) + e0);
@@ -2884,7 +2998,6 @@ pub(super) fn projected_speed(
     sa: (f32, f32, f32, [f32; 3]),
     sb: (f32, f32, f32, [f32; 3]),
 ) -> f64 {
-    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
     if let Some(speed) = projected_speed_fast(a.velocity, b.velocity, normal, sa, sb) {
         return speed;
     }

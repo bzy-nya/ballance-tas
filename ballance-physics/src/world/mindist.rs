@@ -17,6 +17,7 @@ use std::{
 
 thread_local! {
     static FEATURE_SCRATCH: Cell<FastSet<u32>> = Cell::new(FastSet::default());
+    static EXACT_REFRESH_SCRATCH: Cell<Vec<ExactRefresh>> = const { Cell::new(Vec::new()) };
 }
 
 fn with_feature_scratch<R>(f: impl FnOnce(&mut FastSet<u32>) -> R) -> R {
@@ -26,6 +27,17 @@ fn with_feature_scratch<R>(f: impl FnOnce(&mut FastSet<u32>) -> R) -> R {
         let out = f(&mut set);
         set.clear();
         cell.set(set);
+        out
+    })
+}
+
+fn with_exact_refresh_scratch<R>(f: impl FnOnce(&mut Vec<ExactRefresh>) -> R) -> R {
+    EXACT_REFRESH_SCRATCH.with(|cell| {
+        let mut buf = cell.take();
+        buf.clear();
+        let out = f(&mut buf);
+        buf.clear();
+        cell.set(buf);
         out
     })
 }
@@ -239,6 +251,27 @@ impl<T> EntryMap<T> {
             Self::Many(map) => EntryValues::Many(map.values()),
         }
     }
+
+    fn restore_from(&mut self, src: &Self)
+    where
+        T: Clone,
+    {
+        match (self, src) {
+            (Self::Many(dst), Self::Many(s)) => {
+                if Arc::ptr_eq(dst, s) {
+                    return;
+                }
+                if s.len() <= 8
+                    && let Some(dst_map) = Arc::get_mut(dst)
+                {
+                    dst_map.clone_from(s);
+                } else {
+                    *dst = Arc::clone(s);
+                }
+            }
+            (dst, s) => dst.clone_from(s),
+        }
+    }
 }
 
 enum EntryValues<'a, T> {
@@ -298,7 +331,7 @@ impl HullClock {
     }
 
     #[inline]
-    fn same_bits(&self, other: &Self) -> bool {
+    pub(super) fn same_bits(&self, other: &Self) -> bool {
         if self.clock_id != 0 && self.clock_id == other.clock_id && self.rev == other.rev {
             return true;
         }
@@ -327,7 +360,7 @@ impl HullClock {
     }
 
     #[inline]
-    fn copy_from(&mut self, src: &Self) {
+    pub(super) fn copy_from(&mut self, src: &Self) {
         self.clock_id = src.clock_id;
         self.rev = src.rev;
         self.time = src.time;
@@ -340,6 +373,13 @@ impl HullClock {
         match (&mut self.resets, &src.resets) {
             (None, None) => {}
             (Some(dst), Some(src_arc)) if Arc::ptr_eq(dst, src_arc) => {}
+            (Some(dst), Some(src_arc)) => {
+                if let Some(dst_vec) = Arc::get_mut(dst) {
+                    dst_vec.clone_from(src_arc);
+                } else {
+                    *dst = Arc::clone(src_arc);
+                }
+            }
             _ => self.resets = src.resets.clone(),
         }
     }
@@ -557,7 +597,7 @@ impl HullClock {
         if !exact_mul_ok(dt_a, gd, prod) {
             return None;
         }
-        let e_prod = dt_a.mul_add(gd, -prod) + dt_a * e_gd + e_dt_a * gd;
+        let e_prod = crate::numerics::two_prod_err(dt_a, gd, prod) + dt_a * e_gd + e_dt_a * gd;
         let (ang, e_s) = two_sum(prod, pd);
         if !ang.is_finite() {
             return None;
@@ -651,7 +691,6 @@ pub(super) struct Lifecycle<T = Triangle> {
     serial: u64,
     entries: EntryMap<T>,
     exact_features: Vec<u32>,
-    exact_refresh: Vec<ExactRefresh>,
     external: bool,
     earliest_hull: Option<[f32; 2]>,
     listeners: [Option<Arc<BinaryHeap<HullListener>>>; 2],
@@ -667,7 +706,6 @@ impl<T> Default for Lifecycle<T> {
             serial: 0,
             entries: EntryMap::Empty,
             exact_features: Vec::new(),
-            exact_refresh: Vec::new(),
             external: false,
             earliest_hull: None,
             listeners: [None, None],
@@ -675,6 +713,44 @@ impl<T> Default for Lifecycle<T> {
             started: false,
             reviving: false,
         }
+    }
+}
+
+impl<T: Clone> Lifecycle<T> {
+    pub(super) fn restore_from(&mut self, src: &Self) {
+        if !self.clocks[0].same_bits(&src.clocks[0]) {
+            self.clocks[0].copy_from(&src.clocks[0]);
+        }
+        if !self.clocks[1].same_bits(&src.clocks[1]) {
+            self.clocks[1].copy_from(&src.clocks[1]);
+        }
+        self.parent = src.parent;
+        self.serial = src.serial;
+        self.entries.restore_from(&src.entries);
+        if !self.exact_features.is_empty() || !src.exact_features.is_empty() {
+            self.exact_features.clone_from(&src.exact_features);
+        }
+        self.external = src.external;
+        self.earliest_hull = src.earliest_hull;
+        for (dst_l, src_l) in self.listeners.iter_mut().zip(src.listeners.iter()) {
+            match (dst_l, src_l) {
+                (None, None) => {}
+                (Some(da), Some(sa)) if Arc::ptr_eq(da, sa) => {}
+                (Some(da), Some(sa)) => {
+                    if sa.len() <= 16
+                        && let Some(d_heap) = Arc::get_mut(da)
+                    {
+                        d_heap.clone_from(sa);
+                    } else {
+                        *da = Arc::clone(sa);
+                    }
+                }
+                (dst, src) => *dst = src.clone(),
+            }
+        }
+        self.min_hull_key = src.min_hull_key;
+        self.started = src.started;
+        self.reviving = src.reviving;
     }
 }
 #[derive(Clone)]
@@ -1760,11 +1836,11 @@ pub(super) fn exact_threshold(psi: f64, sa: CollisionSpeeds, sb: CollisionSpeeds
     if let Some(speed) = certify_double_sum(s, speed_tail, speed_unc) {
         let p1 = psi * speed;
         if exact_mul_ok(psi, speed, p1) {
-            let e_p1 = psi.mul_add(speed, -p1);
+            let e_p1 = crate::numerics::two_prod_err(psi, speed, p1);
             let c21 = f64::from(2.1_f32);
             let p2 = p1 * c21;
             if exact_mul_ok(p1, c21, p2) {
-                let e_p2 = p1.mul_add(c21, -p2) + e_p1 * c21;
+                let e_p2 = crate::numerics::two_prod_err(p1, c21, p2) + e_p1 * c21;
                 let (sum, e_sum) = two_sum(f64::from(0.01_f32), p2);
                 let tail = e_sum + e_p2;
                 let unc = (sum.abs() + p2.abs()) * 2.0_f64.powi(-60);
@@ -2175,88 +2251,89 @@ impl Lifecycle<Triangle> {
         }
         let first = first_hull_synapse(a, b, broadphase);
         let mut halfspace_origin = HalfspaceOrigin::new([&a.position, &b.position], now, first);
-        let mut pending = std::mem::take(&mut self.exact_refresh);
-        if let Some(feature) = only {
-            if let Ok(feature) = u32::try_from(feature) {
-                pending.extend(
-                    self.entries
-                        .get(&feature)
-                        .and_then(ExactRefresh::from_entry),
-                );
-            }
-        } else if !self.exact_features.is_empty() {
-            pending.reserve(self.exact_features.len());
-            for &feature in &self.exact_features {
-                if let Some(row) = self.entries.get(&feature).and_then(ExactRefresh::from_entry) {
-                    pending.push(row);
+        with_exact_refresh_scratch(|pending| {
+            if let Some(feature) = only {
+                if let Ok(feature) = u32::try_from(feature) {
+                    pending.extend(
+                        self.entries
+                            .get(&feature)
+                            .and_then(ExactRefresh::from_entry),
+                    );
                 }
-            }
-            if pending.len() > 1 {
-                pending.sort_unstable_by_key(|row| {
-                    (
-                        std::cmp::Reverse((row.invalid_at.is_some(), row.order)),
-                        row.triangle.feature,
-                    )
-                });
-            }
-        }
-        out.reserve(pending.len());
-        for ExactRefresh {
-            triangle,
-            order,
-            invalid_at,
-            held_for_revival,
-        } in pending.drain(..)
-        {
-            let feature = triangle.feature;
-            if invalid_at.is_some() && (!bulk_psi || invalid_at == Some(now)) {
-                continue;
-            }
-            let origin = if invalid_at.is_some() {
-                QueryOrigin::Invalid
-            } else {
-                QueryOrigin::Retained
-            };
-            match query(&triangle, origin) {
-                QueryUpdate::StayExact => {
-                    if bulk_psi && only.is_none() && held_for_revival {
-                        self.entries.get_mut(&feature).unwrap().held_for_revival = false;
+            } else if !self.exact_features.is_empty() {
+                pending.reserve(self.exact_features.len());
+                for &feature in &self.exact_features {
+                    if let Some(row) = self.entries.get(&feature).and_then(ExactRefresh::from_entry)
+                    {
+                        pending.push(row);
                     }
-                    out.push((triangle, order));
                 }
-                QueryUpdate::Closest(distance, normal, ()) => {
-                    let outside_hull = f64::from(distance as f32) > threshold;
-                    if invalid_at.is_some() || (bulk_psi && only.is_none() && outside_hull) {
-                        if let Some(new_order) = self.remember_and_admit(
-                            feature,
-                            distance,
-                            normal,
-                            threshold,
-                            a,
-                            b,
-                            &halfspace_origin,
-                            bulk_psi && only.is_none(),
-                        ) {
-                            out.push((triangle, new_order));
-                        }
-                    } else {
-                        let clear_held = bulk_psi && only.is_none() && held_for_revival;
-                        if clear_held {
+                if pending.len() > 1 {
+                    pending.sort_unstable_by_key(|row| {
+                        (
+                            std::cmp::Reverse((row.invalid_at.is_some(), row.order)),
+                            row.triangle.feature,
+                        )
+                    });
+                }
+            }
+            out.reserve(pending.len());
+            for ExactRefresh {
+                triangle,
+                order,
+                invalid_at,
+                held_for_revival,
+            } in pending.drain(..)
+            {
+                let feature = triangle.feature;
+                if invalid_at.is_some() && (!bulk_psi || invalid_at == Some(now)) {
+                    continue;
+                }
+                let origin = if invalid_at.is_some() {
+                    QueryOrigin::Invalid
+                } else {
+                    QueryOrigin::Retained
+                };
+                match query(&triangle, origin) {
+                    QueryUpdate::StayExact => {
+                        if bulk_psi && only.is_none() && held_for_revival {
                             self.entries.get_mut(&feature).unwrap().held_for_revival = false;
                         }
-                        let held = held_for_revival && !clear_held;
-                        if !outside_hull || held {
-                            out.push((triangle, order));
+                        out.push((triangle, order));
+                    }
+                    QueryUpdate::Closest(distance, normal, ()) => {
+                        let outside_hull = f64::from(distance as f32) > threshold;
+                        if invalid_at.is_some() || (bulk_psi && only.is_none() && outside_hull) {
+                            if let Some(new_order) = self.remember_and_admit(
+                                feature,
+                                distance,
+                                normal,
+                                threshold,
+                                a,
+                                b,
+                                &halfspace_origin,
+                                bulk_psi && only.is_none(),
+                            ) {
+                                out.push((triangle, new_order));
+                            }
+                        } else {
+                            let clear_held = bulk_psi && only.is_none() && held_for_revival;
+                            if clear_held {
+                                self.entries.get_mut(&feature).unwrap().held_for_revival = false;
+                            }
+                            let held = held_for_revival && !clear_held;
+                            if !outside_hull || held {
+                                out.push((triangle, order));
+                            }
                         }
                     }
+                    QueryUpdate::Intrusion => {
+                        self.mark_invalid(triangle, now);
+                    }
+                    QueryUpdate::Unavailable => {}
                 }
-                QueryUpdate::Intrusion => {
-                    self.mark_invalid(triangle, now);
-                }
-                QueryUpdate::Unavailable => {}
             }
-        }
-        self.exact_refresh = pending;
+        });
         if only.is_none() {
             let sides = hull_callback_sides(a, b, bulk_psi);
             for side in sides {
@@ -2407,85 +2484,87 @@ impl Lifecycle<Triangle> {
         }
         let first = first_hull_synapse(a, b, broadphase);
         let mut halfspace_origin = HalfspaceOrigin::new([&a.position, &b.position], now, first);
-        let mut pending = std::mem::take(&mut self.exact_refresh);
-        if let Some(feature) = only {
-            // simulate_time_event rechecks its own mindist at 0x100181c4.
-            if let Ok(feature) = u32::try_from(feature) {
-                pending.extend(
-                    self.entries
-                        .get(&feature)
-                        .and_then(ExactRefresh::from_entry),
-                );
-            }
-        } else if !self.exact_features.is_empty() {
-            pending.reserve(self.exact_features.len());
-            for &feature in &self.exact_features {
-                if let Some(row) = self.entries.get(&feature).and_then(ExactRefresh::from_entry) {
-                    pending.push(row);
+        let mut active = with_exact_refresh_scratch(|pending| {
+            if let Some(feature) = only {
+                // simulate_time_event rechecks its own mindist at 0x100181c4.
+                if let Ok(feature) = u32::try_from(feature) {
+                    pending.extend(
+                        self.entries
+                            .get(&feature)
+                            .and_then(ExactRefresh::from_entry),
+                    );
+                }
+            } else if !self.exact_features.is_empty() {
+                pending.reserve(self.exact_features.len());
+                for &feature in &self.exact_features {
+                    if let Some(row) = self.entries.get(&feature).and_then(ExactRefresh::from_entry)
+                    {
+                        pending.push(row);
+                    }
+                }
+                // The native exact and invalid lists prepend new members.
+                if pending.len() > 1 {
+                    pending.sort_unstable_by_key(|row| {
+                        (
+                            std::cmp::Reverse((row.invalid_at.is_some(), row.order)),
+                            row.triangle.feature,
+                        )
+                    });
                 }
             }
-            // The native exact and invalid lists prepend new members.
-            if pending.len() > 1 {
-                pending.sort_unstable_by_key(|row| {
-                    (
-                        std::cmp::Reverse((row.invalid_at.is_some(), row.order)),
-                        row.triangle.feature,
-                    )
-                });
-            }
-        }
-        let mut active = Vec::with_capacity(pending.len());
-        for ExactRefresh {
-            triangle,
-            invalid_at,
-            ..
-        } in pending.drain(..)
-        {
-            let feature = triangle.feature;
-            // Invalid synapses recheck during the unit's next PSI
-            // (0x1001242d, 0x100099a0). Each mindist stamps its recalc
-            // time before entering the minimizer (0x1001998f).
-            if invalid_at.is_some() && (!bulk_psi || invalid_at == Some(now)) {
-                continue;
-            }
-            let origin = if invalid_at.is_some() {
-                QueryOrigin::Invalid
-            } else {
-                QueryOrigin::Retained
-            };
-            match query(&triangle, origin) {
-                QueryUpdate::Closest(distance, normal, value) => {
-                    let entry = self.entries.get_mut(&feature).unwrap();
-                    entry.halfspace = normal.map(|normal| Halfspace {
-                        normal,
-                        projection: 0.,
-                        angular: 0.,
-                        length: distance as f32,
-                    });
-                    if bulk_psi && only.is_none() {
-                        entry.held_for_revival = false;
-                    }
-                    let held = entry.held_for_revival;
-                    let outside_hull = f64::from(distance as f32) > threshold;
-                    if invalid_at.is_some() || (bulk_psi && only.is_none() && outside_hull) {
-                        if self.admit(feature, distance, threshold, a, b, &halfspace_origin) {
+            let mut active = Vec::with_capacity(pending.len());
+            for ExactRefresh {
+                triangle,
+                invalid_at,
+                ..
+            } in pending.drain(..)
+            {
+                let feature = triangle.feature;
+                // Invalid synapses recheck during the unit's next PSI
+                // (0x1001242d, 0x100099a0). Each mindist stamps its recalc
+                // time before entering the minimizer (0x1001998f).
+                if invalid_at.is_some() && (!bulk_psi || invalid_at == Some(now)) {
+                    continue;
+                }
+                let origin = if invalid_at.is_some() {
+                    QueryOrigin::Invalid
+                } else {
+                    QueryOrigin::Retained
+                };
+                match query(&triangle, origin) {
+                    QueryUpdate::Closest(distance, normal, value) => {
+                        let entry = self.entries.get_mut(&feature).unwrap();
+                        entry.halfspace = normal.map(|normal| Halfspace {
+                            normal,
+                            projection: 0.,
+                            angular: 0.,
+                            length: distance as f32,
+                        });
+                        if bulk_psi && only.is_none() {
+                            entry.held_for_revival = false;
+                        }
+                        let held = entry.held_for_revival;
+                        let outside_hull = f64::from(distance as f32) > threshold;
+                        if invalid_at.is_some() || (bulk_psi && only.is_none() && outside_hull) {
+                            if self.admit(feature, distance, threshold, a, b, &halfspace_origin) {
+                                active.push((feature, distance, value));
+                            }
+                        } else if outside_hull && !held {
+                            // Sector and post-impact updates drop the scheduled
+                            // event but keep the exact synapse (0x1001794d).
+                            continue;
+                        } else {
                             active.push((feature, distance, value));
                         }
-                    } else if outside_hull && !held {
-                        // Sector and post-impact updates drop the scheduled
-                        // event but keep the exact synapse (0x1001794d).
-                        continue;
-                    } else {
-                        active.push((feature, distance, value));
                     }
+                    QueryUpdate::Intrusion => {
+                        self.mark_invalid(triangle, now);
+                    }
+                    QueryUpdate::StayExact | QueryUpdate::Unavailable => {}
                 }
-                QueryUpdate::Intrusion => {
-                    self.mark_invalid(triangle, now);
-                }
-                QueryUpdate::StayExact | QueryUpdate::Unavailable => {}
             }
-        }
-        self.exact_refresh = pending;
+            active
+        });
         if only.is_none() {
             // Each object owns a queue and a prediction limit. Combining both
             // gradients with just one side's distance can repeatedly fire a

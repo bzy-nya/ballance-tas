@@ -54,7 +54,7 @@ use std::sync::{Arc, OnceLock};
 use types::{
     BodyMap, BoundsPose, COLLISION_DISTANCE, ContactMap, ContactResponseScratch, CowFastMap,
     PsiScratch,
-    CowFlatMap, FastMap, FastSet, body_pair_mut, bounds_pose, next_body_epoch,
+    FastMap, FastSet, body_pair_mut, bounds_pose, next_body_epoch,
     stored_gravity_length, with_triangle_scratch,
 };
 
@@ -81,7 +81,6 @@ pub struct PhysicsWorld {
     pending_friction_disconnects: BTreeSet<(u32, u32)>,
     transferred_friction_rows: BTreeMap<(u32, u32), Vec<ContactKey>>,
     friction_energy: FastMap<(u32, u32), friction::PairEnergy>,
-    friction_refresh_rows: Vec<ContactKey>,
     friction_gap_energy: Vec<((u32, u32), f32)>,
     friction_geometry: Vec<(ContactKey, friction::ContactGeometry)>,
     pressure_scratch: friction::PressureScratch,
@@ -173,7 +172,6 @@ impl PhysicsWorld {
             pending_friction_disconnects: BTreeSet::new(),
             transferred_friction_rows: BTreeMap::new(),
             friction_energy: FastMap::default(),
-            friction_refresh_rows: Vec::new(),
             friction_gap_energy: Vec::new(),
             friction_geometry: Vec::new(),
             collisions: Vec::new(),

@@ -201,6 +201,12 @@ fn restore_body_in_place(
     if same_unchanged_fixed_body(dst, src) {
         return;
     }
+    if dst.sleeping && src.sleeping && same_unchanged_body(dst, src) {
+        if let Some(caches) = cached {
+            dst.motion.restore_caches_from(pose_time_code, caches);
+        }
+        return;
+    }
     if dst.creation_epoch == src.creation_epoch {
         dst.entity_address = src.entity_address;
         dst.query_stamp = src.query_stamp.clone();
@@ -405,12 +411,8 @@ impl PhysicsWorld {
                 }
             }
         }
-        *self.body_snap_cache.get_mut().unwrap() = checkpoint.bodies.clone();
-        self.contacts.clone_from(&src.contacts);
+        self.contacts.restore_from(&src.contacts);
         self.contact_partners.take();
-        restore_vec(&mut self.contact_rows, &src.contact_rows);
-        restore_vec(&mut self.contact_pairs, &src.contact_pairs);
-        restore_vec(&mut self.contact_members, &src.contact_members);
         restore_fast_map(&mut self.friction_easing, &src.friction_easing);
         self.unit_components.take();
         self.friction_systems.take();
@@ -428,9 +430,6 @@ impl PhysicsWorld {
             &src.transferred_friction_rows,
         );
         restore_fast_map(&mut self.friction_energy, &src.friction_energy);
-        restore_vec(&mut self.friction_refresh_rows, &src.friction_refresh_rows);
-        restore_vec(&mut self.friction_gap_energy, &src.friction_gap_energy);
-        restore_vec(&mut self.friction_geometry, &src.friction_geometry);
         restore_vec(&mut self.collisions, &src.collisions);
         restore_btree_map(&mut self.joints, &src.joints);
         restore_btree_map(&mut self.springs, &src.springs);
@@ -470,7 +469,8 @@ impl PhysicsWorld {
         self.fixed_query_stamps_dirty = src.fixed_query_stamps_dirty;
         self.any_deferred_orientation = false;
         self.any_rebuild_force_order = src.any_rebuild_force_order;
-        self.sphere_queries.restore_from(&src.sphere_queries);
+        self.sphere_queries
+            .restore_from_with(&src.sphere_queries, super::proximity::Queries::restore_from);
         let dst_roots = self.convex_face_roots.get_mut().unwrap();
         if !dst_roots.is_empty() || !checkpoint.convex_face_roots.is_empty() {
             dst_roots.clear();
@@ -482,7 +482,9 @@ impl PhysicsWorld {
         self.caches
             .convex_compounds
             .restore_from(&src.caches.convex_compounds);
-        self.caches.convex_walks.clear();
+        if body_layout_changed {
+            self.caches.convex_walks.clear();
+        }
         self.broadphase.restore_from(&src.broadphase);
         self.proximity_serial = src.proximity_serial;
         self.caches.poly_queue.restore_from(&src.caches.poly_queue);
@@ -510,9 +512,9 @@ impl PhysicsWorld {
             bodies: self.bodies.clone_index_only(),
             contacts: self.contacts.clone(),
             contact_partners: OnceLock::new(),
-            contact_rows: self.contact_rows.clone(),
-            contact_pairs: self.contact_pairs.clone(),
-            contact_members: self.contact_members.clone(),
+            contact_rows: Vec::new(),
+            contact_pairs: Vec::new(),
+            contact_members: Vec::new(),
             friction_easing: self.friction_easing.clone(),
             unit_components: OnceLock::new(),
             friction_systems: OnceLock::new(),
@@ -525,9 +527,8 @@ impl PhysicsWorld {
             pending_friction_disconnects: self.pending_friction_disconnects.clone(),
             transferred_friction_rows: self.transferred_friction_rows.clone(),
             friction_energy: self.friction_energy.clone(),
-            friction_refresh_rows: self.friction_refresh_rows.clone(),
-            friction_gap_energy: self.friction_gap_energy.clone(),
-            friction_geometry: self.friction_geometry.clone(),
+            friction_gap_energy: Vec::new(),
+            friction_geometry: Vec::new(),
             pressure_scratch: Default::default(),
             contact_response_scratch: Default::default(),
             psi_scratch: Default::default(),

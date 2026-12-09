@@ -42,45 +42,141 @@ pub(super) type FastSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
 
 /// Two-level Copy-on-Write hash map (`Arc<FastMap<K, Arc<V>>>`) for heavy cache
 /// entries: O(1) snapshot clone & restore, cloning only entries mutated after a checkpoint.
-pub(super) struct CowFastMap<K, V>(Arc<FastMap<K, Arc<V>>>);
+static NEXT_COW_MAP_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_cow_map_id() -> u64 {
+    NEXT_COW_MAP_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+const COW_FAST_DIRTY_CAP: usize = 64;
+
+struct CowFastInner<K, V> {
+    id: u64,
+    map: FastMap<K, Arc<V>>,
+}
+
+impl<K, V> Default for CowFastInner<K, V> {
+    fn default() -> Self {
+        Self {
+            id: next_cow_map_id(),
+            map: FastMap::default(),
+        }
+    }
+}
+
+impl<K: Clone, V> Clone for CowFastInner<K, V> {
+    fn clone(&self) -> Self {
+        Self {
+            id: next_cow_map_id(),
+            map: self.map.clone(),
+        }
+    }
+}
+
+/// Two-level Copy-on-Write hash map (`Arc<FastMap<K, Arc<V>>>`) with
+/// deduplicated per-key dirty logging for O(dirty_keys) zero-contention in-place restore.
+pub(super) struct CowFastMap<K, V> {
+    inner: Arc<CowFastInner<K, V>>,
+    dirty_origin: u64,
+    dirty_keys: Vec<K>,
+    dirty_set: FastSet<K>,
+    dirty_overflow: bool,
+}
 
 impl<K, V> Default for CowFastMap<K, V> {
     fn default() -> Self {
-        Self(Arc::new(FastMap::default()))
+        Self {
+            inner: Arc::new(CowFastInner::default()),
+            dirty_origin: 0,
+            dirty_keys: Vec::new(),
+            dirty_set: FastSet::default(),
+            dirty_overflow: false,
+        }
     }
 }
 
 impl<K, V> Clone for CowFastMap<K, V> {
     #[inline]
     fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
+        Self {
+            inner: Arc::clone(&self.inner),
+            dirty_origin: 0,
+            dirty_keys: Vec::new(),
+            dirty_set: FastSet::default(),
+            dirty_overflow: false,
+        }
     }
 }
 
 impl<K: Eq + std::hash::Hash + Clone, V: Clone> CowFastMap<K, V> {
     #[inline]
+    fn note_key_and_make_mut(&mut self, key: &K) -> &mut FastMap<K, Arc<V>> {
+        if Arc::get_mut(&mut self.inner).is_none() {
+            let origin_id = self.inner.id;
+            self.inner = Arc::new((*self.inner).clone());
+            self.dirty_origin = origin_id;
+            self.dirty_keys.clear();
+            self.dirty_set.clear();
+            self.dirty_keys.push(key.clone());
+            self.dirty_overflow = false;
+        } else if !self.dirty_overflow && self.dirty_origin != 0 {
+            if self.dirty_set.is_empty() {
+                if !self.dirty_keys.contains(key) {
+                    if self.dirty_keys.len() < 16 {
+                        self.dirty_keys.push(key.clone());
+                    } else {
+                        self.dirty_set.extend(self.dirty_keys.iter().cloned());
+                        self.dirty_set.insert(key.clone());
+                        self.dirty_keys.push(key.clone());
+                    }
+                }
+            } else if self.dirty_set.insert(key.clone()) {
+                if self.dirty_keys.len() < COW_FAST_DIRTY_CAP {
+                    self.dirty_keys.push(key.clone());
+                } else {
+                    self.dirty_overflow = true;
+                    self.dirty_keys.clear();
+                    self.dirty_set.clear();
+                }
+            }
+        }
+        &mut Arc::get_mut(&mut self.inner).expect("uniquely owned map").map
+    }
+
+    #[inline]
+    fn invalidate_and_make_mut(&mut self) -> &mut FastMap<K, Arc<V>> {
+        self.dirty_origin = 0;
+        self.dirty_keys.clear();
+        self.dirty_set.clear();
+        self.dirty_overflow = true;
+        &mut Arc::make_mut(&mut self.inner).map
+    }
+
+    #[inline]
     pub(super) fn contains_key(&self, key: &K) -> bool {
-        self.0.contains_key(key)
+        self.inner.map.contains_key(key)
     }
 
     #[inline]
     pub(super) fn get(&self, key: &K) -> Option<&V> {
-        self.0.get(key).map(Arc::as_ref)
+        self.inner.map.get(key).map(Arc::as_ref)
     }
 
     #[inline]
     pub(super) fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-        if !self.0.contains_key(key) {
+        if !self.inner.map.contains_key(key) {
             return None;
         }
-        Arc::make_mut(&mut self.0).get_mut(key).map(Arc::make_mut)
+        self.note_key_and_make_mut(key)
+            .get_mut(key)
+            .map(Arc::make_mut)
     }
 
     #[inline]
     pub(super) fn get_or_insert_with(&mut self, key: K, make: impl FnOnce() -> V) -> &mut V {
-        let entry = Arc::make_mut(&mut self.0)
-            .entry(key)
-            .or_insert_with(|| Arc::new(make()));
+        let map = self.note_key_and_make_mut(&key);
+        let entry = map.entry(key).or_insert_with(|| Arc::new(make()));
         Arc::make_mut(entry)
     }
 
@@ -94,31 +190,116 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> CowFastMap<K, V> {
 
     #[inline]
     pub(super) fn remove(&mut self, key: &K) -> Option<V> {
-        if !self.0.contains_key(key) {
+        if !self.inner.map.contains_key(key) {
             return None;
         }
-        Arc::make_mut(&mut self.0)
+        self.note_key_and_make_mut(key)
             .remove(key)
             .map(|arc| Arc::unwrap_or_clone(arc))
     }
 
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&K, &V) -> bool) {
-        if self.0.iter().all(|(k, v)| keep(k, v)) {
+        if self.inner.map.iter().all(|(k, v)| keep(k, v)) {
             return;
         }
-        Arc::make_mut(&mut self.0).retain(|k, v| keep(k, v));
+        self.invalidate_and_make_mut().retain(|k, v| keep(k, v));
+    }
+
+    #[inline]
+    pub(super) fn insert(&mut self, key: K, value: V) -> Option<V> {
+        self.note_key_and_make_mut(&key)
+            .insert(key, Arc::new(value))
+            .map(|arc| Arc::unwrap_or_clone(arc))
+    }
+
+    #[inline]
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.inner.map.iter().map(|(k, v)| (k, v.as_ref()))
     }
 
     #[inline]
     pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
-        Arc::make_mut(&mut self.0).values_mut().map(Arc::make_mut)
+        self.invalidate_and_make_mut()
+            .values_mut()
+            .map(Arc::make_mut)
     }
 
     #[inline]
     pub(super) fn restore_from(&mut self, src: &Self) {
-        if !Arc::ptr_eq(&self.0, &src.0) {
-            self.0 = Arc::clone(&src.0);
+        self.restore_from_with(src, Clone::clone_from);
+    }
+
+    /// Replace live entries in place from `src`: O(dirty_keys) when `self` was
+    /// derived from `src`, skipping all untouched entries with zero atomic ops.
+    pub(super) fn restore_from_with(&mut self, src: &Self, mut restore_val: impl FnMut(&mut V, &V)) {
+        if Arc::ptr_eq(&self.inner, &src.inner) {
+            return;
         }
+        if let Some(dst_inner) = Arc::get_mut(&mut self.inner) {
+            if !self.dirty_overflow
+                && self.dirty_origin == src.inner.id
+                && self.dirty_origin != 0
+            {
+                let dst_map = &mut dst_inner.map;
+                let src_map = &src.inner.map;
+                self.dirty_set.clear();
+                for k in self.dirty_keys.drain(..) {
+                    match src_map.get(&k) {
+                        Some(src_arc) => {
+                            if let Some(dst_arc) = dst_map.get_mut(&k) {
+                                if Arc::ptr_eq(dst_arc, src_arc) {
+                                    continue;
+                                }
+                                if let Some(dst_val) = Arc::get_mut(dst_arc) {
+                                    restore_val(dst_val, src_arc);
+                                } else {
+                                    *dst_arc = Arc::clone(src_arc);
+                                }
+                            } else {
+                                dst_map.insert(k, Arc::clone(src_arc));
+                            }
+                        }
+                        None => {
+                            dst_map.remove(&k);
+                        }
+                    }
+                }
+                return;
+            }
+            if src.inner.map.len() <= 64 {
+                let dst_map = &mut dst_inner.map;
+                let src_map = &src.inner.map;
+                if src_map.is_empty() {
+                    dst_map.clear();
+                } else {
+                    dst_map.retain(|k, _| src_map.contains_key(k));
+                    for (k, src_arc) in src_map.iter() {
+                        if let Some(dst_arc) = dst_map.get_mut(k) {
+                            if Arc::ptr_eq(dst_arc, src_arc) {
+                                continue;
+                            }
+                            if let Some(dst_val) = Arc::get_mut(dst_arc) {
+                                restore_val(dst_val, src_arc);
+                            } else {
+                                *dst_arc = Arc::clone(src_arc);
+                            }
+                        } else {
+                            dst_map.insert(k.clone(), Arc::clone(src_arc));
+                        }
+                    }
+                }
+                self.dirty_origin = src.inner.id;
+                self.dirty_keys.clear();
+                self.dirty_set.clear();
+                self.dirty_overflow = false;
+                return;
+            }
+        }
+        self.inner = Arc::clone(&src.inner);
+        self.dirty_origin = 0;
+        self.dirty_keys.clear();
+        self.dirty_set.clear();
+        self.dirty_overflow = false;
     }
 }
 
@@ -128,89 +309,6 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> std::ops::Index<&K> for CowFastM
     #[inline]
     fn index(&self, key: &K) -> &Self::Output {
         self.get(key).expect("missing CowFastMap entry")
-    }
-}
-
-/// Single-level Copy-on-Write hash map (`Arc<FastMap<K, V>>`) for small/Copy values.
-pub(super) struct CowFlatMap<K, V>(Arc<FastMap<K, V>>);
-
-impl<K, V> Default for CowFlatMap<K, V> {
-    fn default() -> Self {
-        Self(Arc::new(FastMap::default()))
-    }
-}
-
-impl<K, V> Clone for CowFlatMap<K, V> {
-    #[inline]
-    fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
-    }
-}
-
-#[allow(dead_code)]
-impl<K: Eq + std::hash::Hash + Clone, V: Clone> CowFlatMap<K, V> {
-    #[inline]
-    pub(super) fn contains_key(&self, key: &K) -> bool {
-        self.0.contains_key(key)
-    }
-
-    #[inline]
-    pub(super) fn get(&self, key: &K) -> Option<&V> {
-        self.0.get(key)
-    }
-
-    #[inline]
-    pub(super) fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-        if !self.0.contains_key(key) {
-            return None;
-        }
-        Arc::make_mut(&mut self.0).get_mut(key)
-    }
-
-    #[inline]
-    pub(super) fn get_or_insert_with(&mut self, key: K, make: impl FnOnce() -> V) -> &mut V {
-        Arc::make_mut(&mut self.0).entry(key).or_insert_with(make)
-    }
-
-    #[inline]
-    pub(super) fn insert(&mut self, key: K, value: V) -> Option<V> {
-        Arc::make_mut(&mut self.0).insert(key, value)
-    }
-
-    #[inline]
-    pub(super) fn remove(&mut self, key: &K) -> Option<V> {
-        if !self.0.contains_key(key) {
-            return None;
-        }
-        Arc::make_mut(&mut self.0).remove(key)
-    }
-
-    pub(super) fn retain(&mut self, mut keep: impl FnMut(&K, &V) -> bool) {
-        if self.0.iter().all(|(k, v)| keep(k, v)) {
-            return;
-        }
-        Arc::make_mut(&mut self.0).retain(|k, v| keep(k, v));
-    }
-
-    #[inline]
-    pub(super) fn values_mut(&mut self) -> std::collections::hash_map::ValuesMut<'_, K, V> {
-        Arc::make_mut(&mut self.0).values_mut()
-    }
-
-    #[inline]
-    pub(super) fn restore_from(&mut self, src: &Self) {
-        if !Arc::ptr_eq(&self.0, &src.0) {
-            self.0 = Arc::clone(&src.0);
-        }
-    }
-}
-
-impl<K: Eq + std::hash::Hash + Clone, V: Clone> std::ops::Index<&K> for CowFlatMap<K, V> {
-    type Output = V;
-
-    #[inline]
-    fn index(&self, key: &K) -> &Self::Output {
-        self.get(key).expect("missing CowFlatMap entry")
     }
 }
 
@@ -790,15 +888,17 @@ pub struct PhysicsProgress {
 /// Compact key-sorted contact storage (`contacts_max` is typically <= 98),
 /// using Structure-of-Arrays plus a reusable sorted body-pair span index so
 /// lookups never allocate or hash and never binary-search over 40-byte keys.
+/// Wrapped in `Arc` for O(1) CoW checkpoints with in-place `Arc::get_mut`
+/// restore to avoid cross-thread refcount bouncing and heap reallocation.
 #[derive(Debug, Default)]
-pub(super) struct ContactMap {
+struct ContactMapInner {
     keys: Vec<ContactKey>,
     values: Vec<Contact>,
     pair_spans: Vec<(u64, u32, u32)>,
     non_friction_count: usize,
 }
 
-impl Clone for ContactMap {
+impl Clone for ContactMapInner {
     fn clone(&self) -> Self {
         Self {
             keys: self.keys.clone(),
@@ -816,39 +916,71 @@ impl Clone for ContactMap {
     }
 }
 
+#[derive(Debug, Default)]
+pub(super) struct ContactMap(Arc<ContactMapInner>);
+
+impl Clone for ContactMap {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+
+    #[inline]
+    fn clone_from(&mut self, source: &Self) {
+        self.restore_from(source);
+    }
+}
+
 impl ContactMap {
     #[inline]
+    pub(super) fn restore_from(&mut self, source: &Self) {
+        if Arc::ptr_eq(&self.0, &source.0) {
+            return;
+        }
+        if let Some(dst) = Arc::get_mut(&mut self.0) {
+            dst.clone_from(&source.0);
+        } else {
+            self.0 = Arc::clone(&source.0);
+        }
+    }
+
+    #[inline]
     pub(super) fn len(&self) -> usize {
-        self.keys.len()
+        self.0.keys.len()
     }
 
     #[inline]
     pub(super) fn pair_count(&self) -> usize {
-        self.pair_spans.len()
+        self.0.pair_spans.len()
     }
 
     #[inline]
     pub(super) fn pair_spans(&self) -> &[(u64, u32, u32)] {
-        &self.pair_spans
+        &self.0.pair_spans
     }
 
     #[inline]
     pub(super) fn all_have_friction(&self) -> bool {
         debug_assert_eq!(
-            self.non_friction_count,
-            self.values.iter().filter(|c| c.friction.is_none()).count()
+            self.0.non_friction_count,
+            self.0
+                .values
+                .iter()
+                .filter(|c| c.friction.is_none())
+                .count()
         );
-        self.non_friction_count == 0
+        self.0.non_friction_count == 0
     }
 
     #[inline]
     pub(super) fn values_slice(&self) -> &[Contact] {
-        &self.values
+        &self.0.values
     }
 
     #[inline]
     pub(super) fn keys_and_values_mut(&mut self) -> (&[ContactKey], &mut [Contact]) {
-        (&self.keys, &mut self.values)
+        let inner = Arc::make_mut(&mut self.0);
+        (&inner.keys, &mut inner.values)
     }
 
     #[inline]
@@ -861,31 +993,37 @@ impl ContactMap {
         ((packed >> 32) as u32, packed as u32)
     }
 
-    fn rebuild_pair_spans(&mut self) {
-        self.pair_spans.clear();
+    fn rebuild_pair_spans(inner: &mut ContactMapInner) {
+        inner.pair_spans.clear();
         let mut i = 0usize;
-        let len = self.keys.len();
+        let len = inner.keys.len();
         while i < len {
-            let pa = self.keys[i].a;
-            let pb = self.keys[i].b;
+            let pa = inner.keys[i].a;
+            let pb = inner.keys[i].b;
             let start = i as u32;
             i += 1;
-            while i < len && self.keys[i].a == pa && self.keys[i].b == pb {
+            while i < len && inner.keys[i].a == pa && inner.keys[i].b == pb {
                 i += 1;
             }
-            self.pair_spans.push((Self::pack_pair(pa, pb), start, i as u32));
+            inner
+                .pair_spans
+                .push((Self::pack_pair(pa, pb), start, i as u32));
         }
     }
 
     #[inline]
     fn pair_bounds(&self, (a, b): (u32, u32)) -> (usize, usize) {
-        if self.pair_spans.is_empty() {
+        if self.0.pair_spans.is_empty() {
             return (0, 0);
         }
         let packed = Self::pack_pair(a, b);
-        match self.pair_spans.binary_search_by_key(&packed, |&(p, _, _)| p) {
+        match self
+            .0
+            .pair_spans
+            .binary_search_by_key(&packed, |&(p, _, _)| p)
+        {
             Ok(i) => {
-                let (_, s, e) = self.pair_spans[i];
+                let (_, s, e) = self.0.pair_spans[i];
                 (s as usize, e as usize)
             }
             Err(_) => (0, 0),
@@ -896,7 +1034,7 @@ impl ContactMap {
     fn index_of(&self, key: &ContactKey) -> Option<usize> {
         let (start, end) = self.pair_bounds((key.a, key.b));
         for i in start..end {
-            let k = &self.keys[i];
+            let k = &self.0.keys[i];
             if k.feature == key.feature && k.region == key.region {
                 return Some(i);
             }
@@ -907,7 +1045,7 @@ impl ContactMap {
     #[inline]
     pub(super) fn pair_slice(&self, pair: (u32, u32)) -> (&[ContactKey], &[Contact]) {
         let (start, end) = self.pair_bounds(pair);
-        (&self.keys[start..end], &self.values[start..end])
+        (&self.0.keys[start..end], &self.0.values[start..end])
     }
 
     #[inline]
@@ -928,32 +1066,33 @@ impl ContactMap {
     /// (keeping the last entry if any duplicate key occurs), in O(n) with zero
     /// binary searches, shifts, or allocations.
     pub(super) fn replace_from_sorted(&mut self, incoming: &mut Vec<Contact>) {
-        self.keys.clear();
-        self.values.clear();
-        self.pair_spans.clear();
-        self.non_friction_count = 0;
+        let inner = Arc::make_mut(&mut self.0);
+        inner.keys.clear();
+        inner.values.clear();
+        inner.pair_spans.clear();
+        inner.non_friction_count = 0;
         for contact in incoming.drain(..) {
             let key = contact.key;
-            debug_assert!(self.keys.last().is_none_or(|&prev| prev <= key));
+            debug_assert!(inner.keys.last().is_none_or(|&prev| prev <= key));
             let is_none = usize::from(contact.friction.is_none());
-            if self.keys.last() == Some(&key) {
-                let last = self.values.last_mut().unwrap();
-                self.non_friction_count -= usize::from(last.friction.is_none());
-                self.non_friction_count += is_none;
+            if inner.keys.last() == Some(&key) {
+                let last = inner.values.last_mut().unwrap();
+                inner.non_friction_count -= usize::from(last.friction.is_none());
+                inner.non_friction_count += is_none;
                 *last = contact;
             } else {
-                let idx = self.keys.len() as u32;
+                let idx = inner.keys.len() as u32;
                 let packed = Self::pack_pair(key.a, key.b);
-                if let Some(last_span) = self.pair_spans.last_mut()
+                if let Some(last_span) = inner.pair_spans.last_mut()
                     && last_span.0 == packed
                 {
                     last_span.2 = idx + 1;
                 } else {
-                    self.pair_spans.push((packed, idx, idx + 1));
+                    inner.pair_spans.push((packed, idx, idx + 1));
                 }
-                self.non_friction_count += is_none;
-                self.keys.push(key);
-                self.values.push(contact);
+                inner.non_friction_count += is_none;
+                inner.keys.push(key);
+                inner.values.push(contact);
             }
         }
     }
@@ -970,12 +1109,13 @@ impl ContactMap {
         incoming: &mut Vec<Contact>,
         mut on_change: impl FnMut(ContactKey, Option<&Contact>),
     ) {
+        let inner = Arc::make_mut(&mut self.0);
         let packed = Self::pack_pair(pair.0, pair.1);
-        let span_idx = self
+        let span_idx = inner
             .pair_spans
             .binary_search_by_key(&packed, |&(p, _, _)| p)
             .expect("single active pair must exist in pair_spans");
-        let (_, start_u32, end_u32) = self.pair_spans[span_idx];
+        let (_, start_u32, end_u32) = inner.pair_spans[span_idx];
         let start = start_u32 as usize;
         let end = end_u32 as usize;
         let old_len = end - start;
@@ -985,11 +1125,11 @@ impl ContactMap {
         let mut oi = start;
         let mut ni = 0usize;
         while oi < end && ni < new_len {
-            let ok = self.keys[oi];
+            let ok = inner.keys[oi];
             let nk = incoming[ni].key;
             match ok.cmp(&nk) {
                 std::cmp::Ordering::Less => {
-                    on_change(ok, Some(&self.values[oi]));
+                    on_change(ok, Some(&inner.values[oi]));
                     oi += 1;
                 }
                 std::cmp::Ordering::Greater => {
@@ -999,7 +1139,7 @@ impl ContactMap {
                     ni += 1;
                 }
                 std::cmp::Ordering::Equal => {
-                    if self.values[oi].friction.is_none() && incoming[ni].friction.is_some() {
+                    if inner.values[oi].friction.is_none() && incoming[ni].friction.is_some() {
                         on_change(nk, None);
                     }
                     oi += 1;
@@ -1008,7 +1148,7 @@ impl ContactMap {
             }
         }
         while oi < end {
-            on_change(self.keys[oi], Some(&self.values[oi]));
+            on_change(inner.keys[oi], Some(&inner.values[oi]));
             oi += 1;
         }
         while ni < new_len {
@@ -1018,7 +1158,7 @@ impl ContactMap {
             ni += 1;
         }
 
-        let old_non_friction: usize = self.values[start..end]
+        let old_non_friction: usize = inner.values[start..end]
             .iter()
             .filter(|c| c.friction.is_none())
             .count();
@@ -1026,28 +1166,29 @@ impl ContactMap {
             .iter()
             .filter(|c| c.friction.is_none())
             .count();
-        self.non_friction_count = self.non_friction_count - old_non_friction + new_non_friction;
+        inner.non_friction_count = inner.non_friction_count - old_non_friction + new_non_friction;
 
         if new_len == old_len {
             for (offset, contact) in incoming.drain(..).enumerate() {
-                self.keys[start + offset] = contact.key;
-                self.values[start + offset] = contact;
+                inner.keys[start + offset] = contact.key;
+                inner.values[start + offset] = contact;
             }
         } else {
-            self.keys
+            inner
+                .keys
                 .splice(start..end, incoming.iter().map(|c| c.key));
-            self.values.splice(start..end, incoming.drain(..));
+            inner.values.splice(start..end, incoming.drain(..));
             if new_len == 0 {
-                self.pair_spans.remove(span_idx);
+                inner.pair_spans.remove(span_idx);
                 let delta = old_len as u32;
-                for span in &mut self.pair_spans[span_idx..] {
+                for span in &mut inner.pair_spans[span_idx..] {
                     span.1 -= delta;
                     span.2 -= delta;
                 }
             } else {
                 let diff = new_len as isize - old_len as isize;
-                self.pair_spans[span_idx].2 = (end as isize + diff) as u32;
-                for span in &mut self.pair_spans[span_idx + 1..] {
+                inner.pair_spans[span_idx].2 = (end as isize + diff) as u32;
+                for span in &mut inner.pair_spans[span_idx + 1..] {
                     span.1 = (span.1 as isize + diff) as u32;
                     span.2 = (span.2 as isize + diff) as u32;
                 }
@@ -1057,24 +1198,24 @@ impl ContactMap {
 
     #[inline]
     pub(super) fn keys_slice(&self) -> &[ContactKey] {
-        &self.keys
+        &self.0.keys
     }
 
     #[inline]
     pub(super) fn get(&self, key: &ContactKey) -> Option<&Contact> {
         let idx = self.index_of(key)?;
-        Some(&self.values[idx])
+        Some(&self.0.values[idx])
     }
 
     #[inline]
     pub(super) fn get_mut(&mut self, key: &ContactKey) -> Option<&mut Contact> {
         let idx = self.index_of(key)?;
-        Some(&mut self.values[idx])
+        Some(&mut Arc::make_mut(&mut self.0).values[idx])
     }
 
     #[inline]
     pub(super) fn values_mut(&mut self) -> std::slice::IterMut<'_, Contact> {
-        self.values.iter_mut()
+        Arc::make_mut(&mut self.0).values.iter_mut()
     }
 
     #[inline]
@@ -1084,33 +1225,34 @@ impl ContactMap {
 
     #[inline]
     pub(super) fn insert(&mut self, key: ContactKey, value: Contact) {
+        let inner = Arc::make_mut(&mut self.0);
         let is_none = usize::from(value.friction.is_none());
-        if self.keys.last().is_none_or(|&last_key| key > last_key) {
-            let idx = self.keys.len() as u32;
+        if inner.keys.last().is_none_or(|&last_key| key > last_key) {
+            let idx = inner.keys.len() as u32;
             let packed = Self::pack_pair(key.a, key.b);
-            if let Some(last_span) = self.pair_spans.last_mut()
+            if let Some(last_span) = inner.pair_spans.last_mut()
                 && last_span.0 == packed
             {
                 last_span.2 = idx + 1;
             } else {
-                self.pair_spans.push((packed, idx, idx + 1));
+                inner.pair_spans.push((packed, idx, idx + 1));
             }
-            self.keys.push(key);
-            self.values.push(value);
-            self.non_friction_count += is_none;
+            inner.keys.push(key);
+            inner.values.push(value);
+            inner.non_friction_count += is_none;
             return;
         }
-        match self.keys.binary_search(&key) {
+        match inner.keys.binary_search(&key) {
             Ok(idx) => {
-                self.non_friction_count -= usize::from(self.values[idx].friction.is_none());
-                self.non_friction_count += is_none;
-                self.values[idx] = value;
+                inner.non_friction_count -= usize::from(inner.values[idx].friction.is_none());
+                inner.non_friction_count += is_none;
+                inner.values[idx] = value;
             }
             Err(idx) => {
-                self.keys.insert(idx, key);
-                self.values.insert(idx, value);
-                self.non_friction_count += is_none;
-                self.rebuild_pair_spans();
+                inner.keys.insert(idx, key);
+                inner.values.insert(idx, value);
+                inner.non_friction_count += is_none;
+                Self::rebuild_pair_spans(inner);
             }
         }
     }
@@ -1118,47 +1260,52 @@ impl ContactMap {
     #[cfg(test)]
     pub(super) fn remove(&mut self, key: &ContactKey) -> Option<Contact> {
         let idx = self.index_of(key)?;
-        self.keys.remove(idx);
-        let removed = self.values.remove(idx);
-        self.non_friction_count -= usize::from(removed.friction.is_none());
-        self.rebuild_pair_spans();
+        let inner = Arc::make_mut(&mut self.0);
+        inner.keys.remove(idx);
+        let removed = inner.values.remove(idx);
+        inner.non_friction_count -= usize::from(removed.friction.is_none());
+        Self::rebuild_pair_spans(inner);
         Some(removed)
     }
 
     #[inline]
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&ContactKey, &mut Contact) -> bool) {
-        let orig_len = self.keys.len();
+        if self.0.keys.is_empty() {
+            return;
+        }
+        let inner = Arc::make_mut(&mut self.0);
+        let orig_len = inner.keys.len();
         let mut write = 0;
         let mut non_friction = 0usize;
         for read in 0..orig_len {
-            let k = self.keys[read];
-            if keep(&k, &mut self.values[read]) {
-                if self.values[read].friction.is_none() {
+            let k = inner.keys[read];
+            if keep(&k, &mut inner.values[read]) {
+                if inner.values[read].friction.is_none() {
                     non_friction += 1;
                 }
                 if write != read {
-                    self.keys[write] = k;
-                    self.values.swap(write, read);
+                    inner.keys[write] = k;
+                    inner.values.swap(write, read);
                 }
                 write += 1;
             }
         }
-        self.non_friction_count = non_friction;
+        inner.non_friction_count = non_friction;
         if write < orig_len {
-            self.keys.truncate(write);
-            self.values.truncate(write);
-            self.rebuild_pair_spans();
+            inner.keys.truncate(write);
+            inner.values.truncate(write);
+            Self::rebuild_pair_spans(inner);
         }
     }
 
     #[inline]
     pub(super) fn keys(&self) -> std::slice::Iter<'_, ContactKey> {
-        self.keys.iter()
+        self.0.keys.iter()
     }
 
     #[inline]
     pub(super) fn values(&self) -> std::slice::Iter<'_, Contact> {
-        self.values.iter()
+        self.0.values.iter()
     }
 
     #[inline]
@@ -1169,7 +1316,8 @@ impl ContactMap {
     #[inline]
     pub(super) fn range_pair_mut(&mut self, pair: (u32, u32)) -> (&[ContactKey], &mut [Contact]) {
         let (start, end) = self.pair_bounds(pair);
-        (&self.keys[start..end], &mut self.values[start..end])
+        let inner = Arc::make_mut(&mut self.0);
+        (&inner.keys[start..end], &mut inner.values[start..end])
     }
 }
 
