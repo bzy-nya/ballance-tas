@@ -6,14 +6,30 @@ type Player = crate::player::Player<Recording>;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, time::Instant};
 
+fn benchmark_runtime(virtools_env: &str) -> ballance_core::runtime::GameplayRuntime {
+    use ballance_core::runtime::GameplayRuntime;
+    if std::env::var_os(virtools_env).is_some()
+        || std::env::var_os("BALLANCE_GUI_BENCH_VIRTOOLS").is_some()
+    {
+        GameplayRuntime::Virtools
+    } else {
+        GameplayRuntime::Rules
+    }
+}
+
 #[test]
 #[ignore = "run with --release --ignored --nocapture to profile spawn stalls"]
 fn profile_startup() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
-    let (pack, config) = ballance_core::resources::load(&root, b"..").unwrap();
+    let level = 1;
+    let runtime = benchmark_runtime("BALLANCE_GUI_BENCH_VIRTOOLS");
+    let (pack, config) =
+        ballance_core::resources::load_for_runtime(&root, b"..", level, runtime).unwrap();
     let mut player = Player::new(pack, config)
+        .with_gameplay_runtime(runtime)
         .with_replay_skip_opening()
         .unwrap();
+    player.level = level;
     player.movie = Some(
         Recording::decode(
             &std::fs::read(root.join("../fixtures/tas/HS01_37c3b04d633b.tas")).unwrap(),
@@ -58,8 +74,15 @@ fn profile_presentation() {
     let movie = std::env::var_os("BALLANCE_GUI_BENCH_TAS")
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("../fixtures/tas/HS01_37c3b04d633b.tas"));
-    let (pack, config) = ballance_core::resources::load(&root, b"..").unwrap();
+    let level: u8 = std::env::var("BALLANCE_GUI_BENCH_LEVEL")
+        .ok()
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(1);
+    let runtime = benchmark_runtime("BALLANCE_GUI_BENCH_VIRTOOLS");
+    let (pack, config) =
+        ballance_core::resources::load_for_runtime(&root, b"..", level, runtime).unwrap();
     let mut p = Player::new(pack, config)
+        .with_gameplay_runtime(runtime)
         .with_replay_skip_opening()
         .unwrap();
     let game = std::env::var_os("BALLANCE_GUI_BENCH_GAME").is_some();
@@ -76,10 +99,7 @@ fn profile_presentation() {
     if std::env::var_os("BALLANCE_GUI_BENCH_MOVE").is_some() {
         manual.keyboard.set(0xc8, true, false);
     }
-    p.level = std::env::var("BALLANCE_GUI_BENCH_LEVEL")
-        .ok()
-        .map(|s| s.parse().unwrap())
-        .unwrap_or(1);
+    p.level = level;
     let start_frame = std::env::var("BALLANCE_GUI_BENCH_START")
         .ok()
         .map(|s| s.parse().unwrap())
@@ -318,14 +338,18 @@ fn profile_presentation() {
 #[ignore = "run with --release --ignored --nocapture to profile lifecycle stalls"]
 fn profile_lifecycle() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
-    let (pack, config) = ballance_core::resources::load(&root, b"..").unwrap();
-    let mut player = Player::new(pack, config)
-        .with_replay_skip_opening()
-        .unwrap();
-    player.level = std::env::var("BALLANCE_LIFECYCLE_LEVEL")
+    let level: u8 = std::env::var("BALLANCE_LIFECYCLE_LEVEL")
         .ok()
         .map(|s| s.parse().unwrap())
         .unwrap_or(1);
+    let runtime = benchmark_runtime("BALLANCE_LIFECYCLE_VIRTOOLS");
+    let (pack, config) =
+        ballance_core::resources::load_for_runtime(&root, b"..", level, runtime).unwrap();
+    let mut player = Player::new(pack, config)
+        .with_gameplay_runtime(runtime)
+        .with_replay_skip_opening()
+        .unwrap();
+    player.level = level;
     let movie = std::env::var_os("BALLANCE_LIFECYCLE_TAS")
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("../fixtures/tas/HS01_37c3b04d633b.tas"));
@@ -481,7 +505,6 @@ fn profile_lifecycle() {
 #[test]
 #[ignore = "requires a GPU; run with --release --ignored --nocapture"]
 fn profile_gpu_lifecycle() {
-    use ballance_core::runtime::GameplayRuntime;
     use bevy::window::ExitCondition;
     let scale = std::env::var("BALLANCE_GPU_BENCH_SCALE")
         .map(|value| value.parse::<u32>().unwrap())
@@ -504,11 +527,7 @@ fn profile_gpu_lifecycle() {
     let movie = custom_movie
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("../fixtures/tas/HS01_37c3b04d633b.tas"));
-    let runtime = if std::env::var_os("BALLANCE_GPU_BENCH_NATIVE").is_some() {
-        GameplayRuntime::Rules
-    } else {
-        GameplayRuntime::Virtools
-    };
+    let runtime = benchmark_runtime("BALLANCE_GPU_BENCH_VIRTOOLS");
     let (pack, config) =
         ballance_core::resources::load_for_runtime(&root, b"..", level, runtime).unwrap();
     let mut player = Player::new(pack, config)

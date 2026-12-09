@@ -7,7 +7,7 @@
 - 硬件与系统：Apple M4 Pro（macOS 15.7.7，120 Hz 显示器，ARM64）
 - 工具链：Rust 1.100.0
 - 构建配置：
-  - 常规测量使用 `--release`（Thin LTO，热 crate `codegen-units = 1`）。
+  - 常规测量使用 `--release`（Thin LTO，热点 crate `codegen-units = 1`）。
   - 最高吞吐无头搜索使用 `--profile perf`（Fat LTO + `codegen-units = 1` + `panic = "abort"`）配合 [PGO 构建脚本](../tools/build_pgo.sh)（`-C target-cpu=native` + `llvm-profdata`）。
   - 在 `x86_64` 主机上，`ballance-physics` 默认启用 `x87-native` 硬件 PC64 路径；ARM64 等非 `x86_64` 目标自动使用可移植软模拟。
 - 测量口径：
@@ -42,22 +42,20 @@
 
 #### 物理组件分项耗时（`physics-profile`）
 
-HS01 窗口（1,600 输入，重复 3 次，各计时点存在包含关系；世界推进约占物理管理器总耗时的 93.2%）：
+HS01 窗口（1,600 输入）与 HS12 窗口（3,500 输入）各重复 3 次，下表为同构建下的调用次数与中位累计耗时（各计时点存在包含关系；世界推进分别占物理管理器总耗时的 92.8% 与 98.7%）：
 
-| 物理组件 | 调用次数 | 中位累计耗时（ms） |
-| --- | ---: | ---: |
-| 物理管理器合计 | 1,600 | 10.24 |
-| 世界推进 | 1,600 | 9.54 |
-| 碰撞与持续接触通知 | 1,600 | 0.31 |
-| 场景姿态同步 | 1,600 | 0.30 |
-| PSI 阶段 | 880 | 2.81 |
-| 更新最近距离查询 | 962 | 2.94 |
-| 筛选下一次碰撞事件 | 2,562 | 1.98 |
-| 接触求解合计 | 948 | 2.37 |
-| 接触检测 | 948 | 0.87 |
-| 接触检测后处理（含响应） | 948 | 1.44 |
-
-HS12 窗口（3,500 输入）开启 `physics-profile` 后，物理管理器中位总耗时为 881.29 ms，其中接触检测 123.28 ms、检测后处理与接触响应 330.53 ms、最早碰撞事件查询 226.60 ms。
+| 物理组件 | HS01 调用次数 | HS01 中位耗时（ms） | HS12 调用次数 | HS12 中位耗时（ms） |
+| --- | ---: | ---: | ---: | ---: |
+| 物理管理器合计 | 1,600 | 11.53 | 3,500 | 922.13 |
+| 世界推进 | 1,600 | 10.70 | 3,500 | 910.59 |
+| 碰撞与持续接触通知 | 1,600 | 0.35 | 3,500 | 3.65 |
+| 场景姿态同步 | 1,600 | 0.35 | 3,500 | 7.58 |
+| PSI 阶段 | 880 | 3.15 | 1,925 | 451.56 |
+| 更新最近距离查询 | 962 | 3.36 | 4,904 | 29.03 |
+| 筛选下一次碰撞事件 | 2,562 | 2.12 | 8,400 | 252.24 |
+| 接触求解合计 | 948 | 2.82 | 4,123 | 463.73 |
+| 接触检测 | 948 | 1.02 | 4,123 | 125.67 |
+| 接触检测后处理（含响应） | 948 | 1.73 | 4,123 | 335.13 |
 
 ---
 
@@ -166,23 +164,23 @@ HS12 窗口（3,500 输入）开启 `physics-profile` 后，物理管理器中�
 
 #### 画面准备 CPU 耗时与起播（`profile_presentation` / `profile_startup`）
 
-HS01 输入 900 起以 60 Hz 驱动默认回放（约 4 输入/显示帧），预热 30 帧后统计 300 帧稳态（静态合批后场景网格实体 218 个，平均每帧 2.0 次变换写回）：
+HS01 输入 900 起以 60 Hz 驱动默认 `ballance-runtime` 回放（约 4 输入/显示帧），预热 30 帧后统计 300 帧稳态（静态合批后场景网格实体 218 个，平均每帧 2.0 次变换写回）：
 
 | 组件 | P50（ms） | P95（ms） |
 | --- | ---: | ---: |
-| 场景与网格同步 | 0.016 | 0.023 |
-| Sprite | 0.013 | 0.017 |
-| 粒子 | 0.011 | 0.015 |
-| UI（egui） | 0.008 | 0.016 |
-| 天空 | 0.004 | 0.008 |
-| 灯光 | 0.001 | 0.002 |
-| 音频状态同步 | 0.001 | 0.004 |
-| 相机 | 0.001 | 0.002 |
-| **绘图准备合计（不含模拟）** | **0.056** | **0.085** |
-| 回放模拟（默认 Virtools，约 4 输入/帧） | 2.582 | 3.035 |
-| **含模拟总计** | **2.649** | **3.134** |
+| 场景与网格同步 | 0.012 | 0.014 |
+| Sprite | 0.010 | 0.011 |
+| 粒子 | 0.007 | 0.009 |
+| UI（egui） | 0.002 | 0.002 |
+| 天空 | 0.001 | 0.001 |
+| 灯光 | 0.001 | 0.001 |
+| 音频状态同步 | 0.001 | 0.001 |
+| 相机 | <0.001 | <0.001 |
+| **绘图准备合计（不含模拟）** | **0.034** | **0.039** |
+| 回放模拟（`ballance-runtime`，约 4 输入/帧） | 0.072 | 0.115 |
+| **含模拟总计** | **0.107** | **0.150** |
 
-`profile_startup`（7 ms/帧预算）：HS01 重建实例 10.67 ms，起播阶段单次更新峰值 24.96 ms，起播后前 30 个输入单次更新峰值 25.53 ms。
+`profile_startup`（7 ms/帧预算）：HS01 重建实例 1.02 ms，起播阶段单次更新峰值 11.23 ms，起播后前 30 个输入单次更新峰值 12.33 ms。
 
 #### 离屏 Metal GPU 绘制（`profile_gpu_lifecycle`）
 
@@ -234,6 +232,9 @@ cargo bench --offline -p ballance-tas --features virtools --bench physics_benchm
 cargo bench --offline -p ballance-tas --features "virtools,physics-profile" \
   --bench physics_benchmark -- \
   Level_01 fixtures/tas/HS01_37c3b04d633b.tas 900 1600 3 env-a
+cargo bench --offline -p ballance-tas --features "virtools,physics-profile" \
+  --bench physics_benchmark -- \
+  Level_12 fixtures/tas/HS12_02b04d02b259.tas 33000 3500 3 env-a
 ```
 
 ### 关卡回放、运行时剖析与 PGO 并行搜索
@@ -273,14 +274,13 @@ cargo bench --offline -p ballance-tas --bench checkpoint_benchmark -- \
 ### GUI 与渲染
 
 ```sh
-# CPU 画面准备与起播剖析
+# CPU 画面准备与起播剖析（默认 ballance-runtime；设 BALLANCE_GUI_BENCH_VIRTOOLS=1 测 Virtools）
 cargo test --release --offline -p ballance-client --features gui --lib \
   gui::benchmark::profile_presentation -- --ignored --nocapture
 cargo test --release --offline -p ballance-client --features gui --lib \
   gui::benchmark::profile_startup -- --ignored --nocapture
 
-# 离屏 Metal GPU 绘制（支持 BALLANCE_GPU_BENCH_SCALE=2 / BALLANCE_GPU_BENCH_LEVEL / BALLANCE_GPU_BENCH_TAS）
-BALLANCE_GPU_BENCH_NATIVE=1 \
+# 离屏 Metal GPU 绘制（默认 ballance-runtime；支持 BALLANCE_GPU_BENCH_SCALE=2 / BALLANCE_GPU_BENCH_LEVEL / BALLANCE_GPU_BENCH_TAS）
 BALLANCE_GPU_BENCH_DIAGNOSTICS=1 \
 BALLANCE_GPU_BENCH_OUT=/tmp/ballance-gpu-native-1x.json \
   cargo test --release --offline -p ballance-client --features gui --lib \
