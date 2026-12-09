@@ -22,7 +22,7 @@
 
 | 原版对齐 | 物理阶段 | 原生运行时 | 检查点与搜索 | 原生渲染 |
 | :---: | :---: | :---: | :---: | :---: |
-| 与 Env_A 逐位一致<br><sub>31/31 份 tas 97 万+ 帧</sub> | 深入 x87 指令集极致优化 <br><sub>155k 帧/秒</sub> | Virtools 不使用<br><sub>27× 提速</sub> | 583k 帧/s 8线程搜索<br><sub>中间状态仅 54.5 KiB</sub> | Win/Linux/MacOS 现代管线三端支持<br><sub>1,100+ FPS</sub> |
+| 与 Env_A 逐位一致<br><sub>31/31 份 tas 97 万+ 帧</sub> | 深入 x87 指令集极致优化 <br><sub>200k 帧/秒</sub> | Virtools 不使用<br><sub>27× 提速</sub> | 880k 帧/s 8线程搜索<br><sub>中间状态仅 57.4 KiB</sub> | Win/Linux/MacOS 现代管线三端支持<br><sub>1,100+ FPS</sub> |
 
 ## 核心特性
 
@@ -30,16 +30,28 @@
   独立实现刚体物理求解器与完整行为运行时，覆盖 Level 1–13 全部关卡。31 份 Env_A 原版参考包全关通过玩家球与全场物理世界逐位对照，片头、菜单、机关、碎球与第 12 关飞碟结局均与原版一致。
 
 - 对原版物理引擎的极致优化 · [物理模拟](docs/physics.md)<br>
-  严格保留原版 x87 PC64 舍入语义，引入 4 路保守 QBVH 零分配遍历、`x86_64` 硬件 x87 指令、`ARM64` 误差界认证 `f64` 快路径与连续内存 `FlatMatrix` 接触求解。球与三角网格合成负载达 126 万+ 帧/秒（0.79 μs/帧），HS01 实际关卡物理阶段单线程达 15.5 万+ 帧/秒（单帧 P95 仅 0.021 ms）。
+  严格保留原版 x87 PC64 舍入语义，引入 4 路保守 QBVH 零分配遍历、`x86_64` 硬件 x87 指令、`ARM64` 误差界认证 `f64` / NEON 快路径与连续内存 `FlatMatrix` 接触求解。球与三角网格合成负载达 171 万+ 帧/秒（0.58 μs/帧），HS01 实际关卡物理阶段单线程达 20 万+ 帧/秒（单帧 P95 仅 0.017 ms），HS12 重度多刚体场景达 5,500+ 帧/秒。
 
 - 兼容原版 Virtools 的高性能原生运行时与关卡包 · [ballance-runtime](docs/ballance-runtime.md) · [原生关卡包](assets/runtime/README.md)<br>
   提供覆盖全 13 关的纯 Rust 原生运行时与预编译关卡包，同时支持通过可选 `virtools` feature 直接解释执行原版 Virtools `.nmo`/`.cmo` 行为图。脚本与机关执行阶段相比 Virtools 实现约 27× 提速，默认构建不依赖 `virtools-runtime`，以极简依赖树嵌入外部工具与训练环境。
 
-- 高吞吐并行搜索与写时复制检查点 · [Core API 接入指南](docs/core-api.md) · [HS01 4741 (25184) 路线](results/level01-HS4741-25184/README.md) · [4740→4741 报告](results/Level01-HS4741/README.md)<br>
-  面向 RL、MCTS 与 Beam Search 提供零表现开销的无头模式与 `Send + Sync` 写时复制（CoW）内存检查点——HS01 单次保存仅 8.5 μs、就地恢复 6.1 μs、保留型快照低至 54.5 KiB/份，8 线程并行推演达 58 万+ 帧/秒；基于该引擎已探索并验证产出 HS01 4741 路线（最新 `25184` 纪录较原 4740 提前 187 帧）。
+- 高吞吐并行搜索与写时复制检查点 · [Core API 接入指南](docs/core-api.md) · [基准测试](docs/benchmark.md)
+  面向 RL、MCTS 与 Beam Search 提供零表现开销的无头模式与 `Send + Sync` 写时复制（CoW）内存检查点——HS01 单次保存仅 8.5 μs、就地恢复 5.9 μs、保留型快照低至 57.4 KiB/份，8 线程并行推演达 88 万+ 帧/秒。
 
 - 高性能现代图形管线原生客户端 · [客户端文档](ballance-client/README.md)<br>
   基于 Bevy 与 egui 提供独立游戏客户端 `ballance-player` 与 TAS 回放/逐帧编辑器 `ballance-tas-studio`，采用单视图融合渲染通道与自定义 WGSL 着色器还原原版画面与音频，并可选开启现代渲染增强：支持 `4:3` / `16:9` / 铺满多比例 Hor+ 宽屏与全屏切换、线性 Mipmap 与 `16x` 各向异性过滤，以及基于 Metal / Vulkan 原生硬件光线追踪（`Ray Query` + 统一静态 BLAS/TLAS）的逐像素光照、实时硬件阴影、金属表面反射与粒子动态发光效果。支持 Metal / Vulkan 图形后端，全面覆盖 Windows、Linux、macOS 三大操作系统及 x86-64 / ARM64 双架构，在 Windows 桌面端开启原生 x87 编译后可达 1,100+ FPS，Apple Silicon Metal 离屏绘制吞吐同样超过 1,130 FPS。
+
+## 取得进展
+
+基于本仓库的确定性无头模拟内核、CoW 检查点与并行搜索工具链（PPO、132 Hz 束搜索与多维状态拼接），已在 Level 01 高分（HS）与速通（SR）路线上取得可复现的实质性提速成果：
+
+| 关卡与类别 | 参照基准（264 FPS） | 当前进展 | 相比基准提升 | 验证状态与报告 |
+| --- | --- | --- | --- | --- |
+| Level 01 · HS01（首次突破 4741） | 4740 分 · 输入 `25371`（SR 90.345 s） | 4741 分 · 输入 `25276`（SR 89.985 s） | +1 分，提前 95 帧（≈ 0.360 s） | Windows 原版实测确认 4741 · [路线报告](results/Level01-HS4741/README.md) |
+| Level 01 · HS01（进一步提速） | 4741 分 · 输入 `25276`（SR 89.985 s） | 4741 分 · 输入 `25184`（SR 89.621 s） | 净省 92 输入帧 / 96 有效帧（较 4740 累计提前 187 帧） | 双后端逐比特校验通过 · [路线报告](results/level01-HS4741-25184/README.md) |
+| Level 01 · SR01（速通） | 输入 `20586`（SR 74.457 s） | 输入 `20575`（SR 74.416 s） | 提前 11 帧（0.042 s） | `ballance-runtime` 复核通过 · [复核说明](results/Level01-SR/README.md) |
+
+所有成果录像、逐路标对照图与验证记录均归档在 `results/` 目录下，可使用 `ballance-search` 或 `ballance-tas` 直接从输入 0 完整复核。
 
 ---
 
@@ -150,5 +162,5 @@ flowchart LR
 - [doyaGu/CKBuildingBlocks](https://github.com/doyaGu/CKBuildingBlocks/tree/6876da735ece8e7953b1c57df8002fcc7d9dce85)：基础行为节点和脚本控制语义。
 - [doyaGu/physics_RT](https://github.com/doyaGu/physics_RT/tree/81fe77d86609e7436424642c838e81ec6b58e5f4)：物理行为节点和施力控制器。
 - [doyaGu/ivp](https://github.com/doyaGu/ivp/tree/c13d9697c7d7b7800c3c1e9bcb7057d2e53c8bd2)：刚体数值运算、软件浮点实现及独立物理对照。
-- [BallanceModLoaderPlus](https://github.com/doyaGu/BallanceModLoaderPlus/tree/a63000843f07b3812971b1b1e6c4150d770f0fc8)：BML 回调拓扑与 SR 计时。
+- [doyaGu/BallanceModLoaderPlus](https://github.com/doyaGu/BallanceModLoaderPlus/tree/a63000843f07b3812971b1b1e6c4150d770f0fc8)：BML 回调拓扑与 SR 计时。
 - [Guillem（agrofubris）/ballance-3d](https://github.com/agrofubris/ballance-3d/tree/426fbbc4259b1f27dfc75cfab1ab1950229f3e31)：行为排序算法、参数转换与对象查询研究，以及本地诊断工具使用的图解释器。
