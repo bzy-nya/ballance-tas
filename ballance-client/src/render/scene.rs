@@ -1,6 +1,6 @@
 use super::fixed::{DrawState, FixedMaterial};
 use super::movie::Movie;
-use ballance_core::{Error, Result};
+use ballance_core::Result;
 use ballance_host::assets::scene::SceneResource;
 use ballance_host::scene::SceneContext;
 use bevy::{
@@ -360,7 +360,7 @@ pub struct SceneView {
     images: HashMap<(PathBuf, Option<[u8; 3]>, u8, bool), Handle<Image>>,
     predecoded: HashMap<(PathBuf, Option<[u8; 3]>, u8, bool), ([u32; 2], Vec<u8>)>,
     movies: HashMap<u32, MovieImage>,
-    files: HashMap<String, PathBuf>,
+    media_pack: Option<ballance_core::resources::media_pack::MediaPack>,
     objects: HashMap<u32, DrawObject>,
     batched_objects: HashMap<u32, BatchedObject>,
     static_batches: HashMap<BatchKey, StaticBatch>,
@@ -470,8 +470,8 @@ impl SceneView {
     /// into a newly loaded view so level/menu switches avoid re-decoding and
     /// re-uploading shared assets.
     pub fn carry_caches_from(&mut self, previous: &mut Self) {
-        if self.files.is_empty() && !previous.files.is_empty() {
-            self.files = previous.files.clone();
+        if self.media_pack.is_none() && previous.media_pack.is_some() {
+            self.media_pack = previous.media_pack.clone();
         }
         for (key, handle) in previous.images.drain() {
             self.images.entry(key).or_insert(handle);
@@ -503,6 +503,35 @@ impl SceneView {
         }
     }
 
+    fn resolve_image_source(&self, name: &[u8]) -> Option<PathBuf> {
+        let normalized = String::from_utf8_lossy(name)
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        let key = normalized.trim_start_matches("../");
+        let pack = self.media_pack.as_ref()?;
+        pack.get(key).map(|entry| PathBuf::from(&entry.path))
+    }
+
+    fn decode_image_rgba(&self, path: &Path) -> std::result::Result<image::RgbaImage, String> {
+        let pack = self
+            .media_pack
+            .as_ref()
+            .ok_or_else(|| format!("resource.pack not loaded for {}", path.display()))?;
+        let entry = pack
+            .get(&path.to_string_lossy())
+            .ok_or_else(|| format!("missing entry in resource.pack: {}", path.display()))?;
+        let img = if let Some(slice) = pack.read_slice(entry) {
+            image::load_from_memory(slice)
+        } else {
+            let bytes = pack
+                .read_bytes(entry)
+                .map_err(|e| format!("{}: {e}", entry.path))?;
+            image::load_from_memory(&bytes)
+        }
+        .map_err(|e| format!("{}: {e}", entry.path))?;
+        Ok(img.into_rgba8())
+    }
+
     /// Pre-decode image files referenced by `pack` on a background thread so the
     /// first rendered frame of a level does not stall on synchronous disk decode.
     pub fn predecode_pack_textures(
@@ -517,18 +546,7 @@ impl SceneView {
                 let Some(name) = texture.files.first() else {
                     continue;
                 };
-                let normalized = String::from_utf8_lossy(name)
-                    .replace('\\', "/")
-                    .to_ascii_lowercase();
-                let key = normalized.trim_start_matches("../");
-                let key = if self.files.contains_key(key) {
-                    key
-                } else if let Some(base) = key.rsplit('/').next() {
-                    base
-                } else {
-                    continue;
-                };
-                let Some(path) = self.files.get(key).cloned() else {
+                let Some(path) = self.resolve_image_source(name) else {
                     continue;
                 };
                 let cache_key = (
@@ -548,10 +566,9 @@ impl SceneView {
         }
         for cache_key in to_decode {
             let (ref path, transparent, _, _) = cache_key;
-            let Ok(img) = image::open(path) else {
+            let Ok(mut pixels) = self.decode_image_rgba(path) else {
                 continue;
             };
-            let mut pixels = img.into_rgba8();
             if let Some(color) = transparent {
                 for p in pixels.pixels_mut() {
                     if p.0[..3] == color {
@@ -564,34 +581,8 @@ impl SceneView {
         }
     }
     pub fn new(root: &Path) -> Result<Self> {
-        fn collect(root: &Path, dir: &Path, files: &mut HashMap<String, PathBuf>) -> Result<()> {
-            let mut entries = std::fs::read_dir(dir)
-                .map_err(|e| Error(e.to_string()))?
-                .collect::<std::io::Result<Vec<_>>>()
-                .map_err(|e| Error(e.to_string()))?;
-            entries.sort_by_key(|e| e.file_name());
-            for file in entries {
-                if file.file_type().map_err(|e| Error(e.to_string()))?.is_dir() {
-                    collect(root, &file.path(), files)?;
-                } else {
-                    files.insert(
-                        file.path()
-                            .strip_prefix(root)
-                            .unwrap()
-                            .to_string_lossy()
-                            .replace('\\', "/")
-                            .to_ascii_lowercase(),
-                        file.path(),
-                    );
-                    files
-                        .entry(file.file_name().to_string_lossy().to_ascii_lowercase())
-                        .or_insert(file.path());
-                }
-            }
-            Ok(())
-        }
         let mut s = Self::default();
-        collect(root, root, &mut s.files)?;
+        s.media_pack = Some(ballance_core::resources::media_pack::MediaPack::open_required(root)?);
         Ok(s)
     }
     pub(super) fn warn(&mut self, why: String) {
@@ -720,16 +711,11 @@ impl SceneView {
         address: ImageAddressMode,
         premultiplied: bool,
     ) -> Option<Handle<Image>> {
-        let normalized = String::from_utf8_lossy(name)
-            .replace('\\', "/")
-            .to_ascii_lowercase();
-        let key = normalized.trim_start_matches("../");
-        let key = if self.files.contains_key(key) {
-            key
-        } else {
-            key.rsplit('/').next()?
-        };
-        let Some(path) = self.files.get(key).cloned() else {
+        let Some(path) = self.resolve_image_source(name) else {
+            let normalized = String::from_utf8_lossy(name)
+                .replace('\\', "/")
+                .to_ascii_lowercase();
+            let key = normalized.trim_start_matches("../");
             self.warn(format!("Missing texture: {key}"));
             return None;
         };
@@ -747,10 +733,10 @@ impl SceneView {
             self.images.insert(key, h.clone());
             return Some(h);
         }
-        let mut pixels = match image::open(&path) {
-            Ok(i) => i.into_rgba8(),
-            Err(e) => {
-                self.warn(format!("{}: {e}", path.display()));
+        let mut pixels = match self.decode_image_rgba(&path) {
+            Ok(pixels) => pixels,
+            Err(error) => {
+                self.warn(error);
                 return None;
             }
         };

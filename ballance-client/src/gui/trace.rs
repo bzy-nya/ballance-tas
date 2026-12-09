@@ -278,7 +278,7 @@ fn install_mode<R: ReplaySource>(
             detector: HitchDetector::default(),
             post_start: None,
         })
-        .add_systems(First, begin::<R>)
+        .add_systems(First, begin::<R>.after(frame_rates::pace::<R>))
         .add_systems(
             PostUpdate,
             begin_post.before(bevy::transform::TransformSystems::Propagate),

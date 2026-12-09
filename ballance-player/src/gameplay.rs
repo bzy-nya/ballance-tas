@@ -89,14 +89,23 @@ impl Gameplay {
         Ok(())
     }
 
-    pub fn set_language(&mut self, language: Language) -> Result<()> {
+    pub fn set_language(
+        &mut self,
+        language: Language,
+        assets: Option<&std::path::Path>,
+    ) -> Result<()> {
         language.apply_in_menu(self.simulation.runtime_state_mut())?;
-        language.apply_at_startup(&mut self.config);
+        language.apply_at_startup(&mut self.config, assets);
         Ok(())
     }
 
-    pub fn set_guest_file(&mut self, name: &[u8], bytes: std::sync::Arc<[u8]>) {
-        self.config.system.files.insert(name, bytes);
+    pub fn set_database_tables(
+        &mut self,
+        tables: std::sync::Arc<
+            std::collections::BTreeMap<Vec<u8>, ballance_host::assets::table::Table>,
+        >,
+    ) {
+        self.config.system.database_tables = Some(tables);
     }
 
     pub fn timer_millis(&self) -> Option<f64> {

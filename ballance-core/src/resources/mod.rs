@@ -62,7 +62,7 @@ pub fn load_for_runtime(
     {
         let (pack, system) = rayon::join(
             || ResourcePack::load_native_level(root, level),
-            || ResourcePack::guest_system(root, guest_directory),
+            || ResourcePack::native_guest_system(root, guest_directory),
         );
         Ok((
             pack?,
@@ -71,6 +71,39 @@ pub fn load_for_runtime(
                 ..Default::default()
             },
         ))
+    }
+}
+
+/// Load assets for headless TAS replay and search.
+///
+/// For the native `Rules` runtime, this loads only the level pack (`shared.pack`
+/// + `Level_XX.pack`) and populates in-memory default database tables without
+/// loading `resource.pack` or any media/text/database files from disk.
+pub fn load_for_headless_runtime(
+    root: &Path,
+    guest_directory: &[u8],
+    level: u8,
+    runtime: GameplayRuntime,
+) -> Result<(ResourcePack, SimulationConfig)> {
+    if runtime != GameplayRuntime::Rules {
+        return load(root, guest_directory);
+    }
+    #[cfg(not(feature = "ballance-runtime"))]
+    {
+        let _ = level;
+        Err(Error(
+            "native assets require the ballance-runtime feature".into(),
+        ))
+    }
+    #[cfg(feature = "ballance-runtime")]
+    {
+        let pack = ResourcePack::load_native_level(root, level)?;
+        let config = SimulationConfig {
+            system: ResourcePack::headless_system(),
+            ..Default::default()
+        }
+        .with_headless_search();
+        Ok((pack, config))
     }
 }
 
@@ -99,7 +132,7 @@ pub fn load_custom_level_for_runtime(
             {
                 let (pack, system) = rayon::join(
                     || ResourcePack::load_native_pack_file(root, level_path),
-                    || ResourcePack::guest_system(root, guest_directory),
+                    || ResourcePack::native_guest_system(root, guest_directory),
                 );
                 let (pack, slot) = pack?;
                 Ok((
@@ -330,6 +363,12 @@ impl ResourcePack {
                 let kind = entry.file_type().map_err(|e| Error(e.to_string()))?;
                 let file = entry.path();
                 if kind.is_dir() {
+                    // `assets/player/` holds desktop player assets (menu archive,
+                    // layout manifest, and locale resources) rather than original
+                    // guest files; keep it out of the guest virtual filesystem.
+                    if directory == root && entry.file_name() == "player" {
+                        continue;
+                    }
                     collect(root, &file, guest, system)?;
                 } else if kind.is_file()
                     && file.extension().is_some_and(|ext| {
@@ -368,6 +407,26 @@ impl ResourcePack {
             Ok(())
         }
         collect(root, root, guest_directory, &mut system)?;
+        Ok(system)
+    }
+
+    /// Build a zero-file `VirtualSystem` for headless native simulations.
+    ///
+    /// Supplies only the default in-memory database tables required by startup
+    /// without reading `resource.pack` or scanning any asset directories.
+    pub fn headless_system() -> VirtualSystem {
+        let mut system = VirtualSystem::default();
+        system.database_tables = Some(media_pack::default_database_tables());
+        system
+    }
+
+    /// Build a `VirtualSystem` for the native runtime exclusively from
+    /// `runtime/resource.pack` (PNG + Ogg Vorbis + Deflate) and in-memory
+    /// default database tables, with no loose-file fallback.
+    pub fn native_guest_system(root: &Path, guest_directory: &[u8]) -> Result<VirtualSystem> {
+        let pack = media_pack::MediaPack::open_required(root)?;
+        let mut system = Self::headless_system();
+        pack.mount_guest_files(guest_directory, &mut system)?;
         Ok(system)
     }
     #[cfg(not(feature = "virtools"))]
@@ -535,6 +594,7 @@ impl ResourcePack {
     }
 }
 
+pub mod media_pack;
 #[cfg(feature = "ballance-runtime")]
 #[doc(hidden)]
 pub mod native;

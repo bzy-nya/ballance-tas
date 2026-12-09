@@ -3,6 +3,7 @@ use crate::{
     gameplay::{Entry, Gameplay},
     player_language::{self, Language},
     player_menu::PlayerMenu,
+    player_scores::{self, HighScores},
     player_settings::{self, Control, Preferences},
 };
 use ballance_client::{
@@ -14,9 +15,10 @@ use ballance_core::{
 };
 #[cfg(any(feature = "ballance-runtime", test))]
 use ballance_core::{SimulationConfig, resources::ResourcePack};
+use ballance_host::assets::table::Table;
 use std::{
-    fs,
-    path::{Path, PathBuf},
+    collections::BTreeMap,
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -34,9 +36,9 @@ pub(crate) struct PlayerApp {
     pub(super) game: Option<Gameplay>,
     pub(super) menu: Option<Box<dyn PlayerMenu>>,
     pub(super) preferences: Preferences,
+    pub(super) highscores: HighScores,
     preference_path: Option<PathBuf>,
-    saved_database: Option<Arc<[u8]>>,
-    seen_database: Option<Arc<[u8]>>,
+    seen_database_tables: Option<Arc<BTreeMap<Vec<u8>, Table>>>,
     pub(super) general_open: bool,
     settings_pointer: bool,
     pub(super) settings_hover: Option<Control>,
@@ -78,14 +80,17 @@ impl PlayerApp {
             .as_deref()
             .map(Preferences::load)
             .unwrap_or_default();
-        let saved_database = preference_path.as_deref().and_then(load_saved_database);
+        let highscores = preference_path
+            .as_deref()
+            .map(HighScores::load)
+            .unwrap_or_default();
         Self {
             game: None,
             menu,
             preferences,
+            highscores,
             preference_path,
-            saved_database,
-            seen_database: None,
+            seen_database_tables: None,
             general_open: false,
             settings_pointer: false,
             settings_hover: None,
@@ -133,7 +138,7 @@ impl PlayerApp {
         };
         if !keep_scene {
             self.game = None;
-            self.seen_database = None;
+            self.seen_database_tables = None;
             self.hovered = None;
             self.was_playing = false;
         }
@@ -142,7 +147,8 @@ impl PlayerApp {
         let level = self.level;
         let runtime = self.runtime;
         let language = self.preferences.language;
-        let saved_database = self.saved_database.clone();
+        let database_tables =
+            player_scores::build_database_tables(&self.preferences, &self.highscores);
         g.load_assets_with(keep_scene, move || {
             let load = || {
                 #[cfg(feature = "ballance-runtime")]
@@ -150,7 +156,17 @@ impl PlayerApp {
                     return Ok((
                         ResourcePack::load_menu_assets(&root)?,
                         SimulationConfig {
-                            system: ResourcePack::guest_system(&root, b"..")?,
+                            system: ResourcePack::native_guest_system(&root, b"..")?,
+                            ..Default::default()
+                        },
+                    ));
+                }
+                #[cfg(feature = "ballance-runtime")]
+                if runtime == GameplayRuntime::Rules {
+                    return Ok((
+                        ResourcePack::load_native_level(&root, level)?,
+                        SimulationConfig {
+                            system: ResourcePack::native_guest_system(&root, b"..")?,
                             ..Default::default()
                         },
                     ));
@@ -162,7 +178,7 @@ impl PlayerApp {
                 player_hotfix::skip_opening(&mut pack)?;
             }
             if let Some(mut guest) = guest {
-                // Preserve live guest settings and database values while
+                // Preserve live guest settings and structured tables while
                 // mounting newly available files for the next scene.
                 for (name, _) in config.system.files.entries() {
                     if guest.files.get(name).is_none()
@@ -171,12 +187,13 @@ impl PlayerApp {
                         guest.files.insert(name, bytes);
                     }
                 }
+                guest.database_tables.get_or_insert(database_tables);
                 config.system = guest;
-            } else if let Some(database) = saved_database {
-                config.system.files.insert(b"../Database.tdb", database);
+            } else {
+                config.system.database_tables = Some(database_tables);
             }
-            player_language::prepare_locales(&mut pack)?;
-            language.apply_at_startup(&mut config);
+            player_language::prepare_locales(&mut pack, Some(&root))?;
+            language.apply_at_startup(&mut config, Some(&root));
             Ok((pack, config))
         });
     }
@@ -185,7 +202,7 @@ impl PlayerApp {
         if let Some(game) = self.game.as_ref().filter(|game| game.error.is_none()) {
             return player_settings::Menu::layout(
                 &game.simulation.runtime_state().scene().borrow(),
-                self.preferences,
+                &self.preferences,
                 self.general_open,
             );
         }
@@ -248,7 +265,7 @@ impl PlayerApp {
             }
             Action::Language(language) => {
                 if let Some(game) = &mut self.game {
-                    game.set_language(language)?;
+                    game.set_language(language, Some(&g.options.assets))?;
                     self.preferences.language = language;
                     self.save_preferences()?;
                 }
@@ -295,7 +312,7 @@ impl PlayerApp {
                         menu.reopen();
                     }
                     game.restart()?;
-                    self.seen_database = None;
+                    self.seen_database_tables = None;
                     self.hovered = None;
                     self.general_open = false;
                     self.unavailable_level = None;
@@ -330,13 +347,7 @@ impl Frontend<NoReplay> for PlayerApp {
         g.fullscreen = self.preferences.fullscreen;
         g.anisotropic_filtering = self.preferences.anisotropic_filtering;
         g.per_pixel_raytrace = self.preferences.per_pixel_raytrace;
-        if let Some(synced) = self
-            .saved_database
-            .as_deref()
-            .and_then(database_sync_to_screen)
-        {
-            g.sync_to_screen = synced;
-        }
+        g.sync_to_screen = self.preferences.sync_to_screen;
         if let Some(menu) = &mut self.menu {
             menu.reopen();
             self.open_menu(g, false);
@@ -355,7 +366,7 @@ impl Frontend<NoReplay> for PlayerApp {
         )?;
         g.install_assets(assets, self.level);
         self.game = Some(game);
-        self.seen_database = None;
+        self.seen_database_tables = None;
         self.hovered = None;
         self.publish(g, true);
         Ok(())
@@ -422,25 +433,23 @@ impl Frontend<NoReplay> for PlayerApp {
         }
         self.update_player_menu(g);
         if let Some(game) = &mut self.game {
-            let mut updated_database: Option<(Vec<u8>, Arc<[u8]>)> = None;
+            let mut updated_tables: Option<Arc<BTreeMap<Vec<u8>, Table>>> = None;
             {
                 let scene = game.simulation.runtime_state().scene().borrow();
                 g.exit_requested = scene.exit_requested();
                 // Menu_Opt_Graphics commits the choice through Time Settings
-                // on OK. Wait until Database.tdb has loaded so startup doesn't
-                // flip the window present mode before saved options apply.
+                // on OK. Wait until the startup tables have loaded so startup
+                // doesn't flip the window present mode before saved options apply.
                 if !scene.database.registered.is_empty() {
                     g.sync_to_screen = scene.timing.frame_rate
                         == ballance_host::scene::timing::FrameRate::Synchronized;
                 }
-                if let Some(filename) = scene.database.filename.as_deref()
-                    && let Some(bytes) = scene.system.files.get(filename)
-                {
-                    match &self.seen_database {
-                        None => self.seen_database = Some(bytes),
-                        Some(seen) if !Arc::ptr_eq(seen, &bytes) => {
-                            self.seen_database = Some(bytes.clone());
-                            updated_database = Some((filename.to_vec(), bytes));
+                if let Some(tables) = &scene.system.database_tables {
+                    match &self.seen_database_tables {
+                        None => self.seen_database_tables = Some(tables.clone()),
+                        Some(seen) if !Arc::ptr_eq(seen, tables) => {
+                            self.seen_database_tables = Some(tables.clone());
+                            updated_tables = Some(tables.clone());
                         }
                         _ => {}
                     }
@@ -457,19 +466,28 @@ impl Frontend<NoReplay> for PlayerApp {
                     || self.general_open
                     || game.error.is_some();
             }
-            if let Some((filename, bytes)) = updated_database {
-                game.set_guest_file(&filename, bytes.clone());
-                if self.saved_database.as_deref() != Some(bytes.as_ref()) {
-                    self.saved_database = Some(bytes.clone());
-                    if let Some(path) = self.preference_path.as_deref() {
-                        save_database_file(path, &bytes)?;
-                    }
+            if let Some(tables) = updated_tables {
+                game.set_database_tables(tables.clone());
+                let (prefs_changed, scores_changed) = player_scores::sync_from_database_tables(
+                    &tables,
+                    &mut self.preferences,
+                    &mut self.highscores,
+                );
+                if prefs_changed
+                    && let Some(path) = &self.preference_path
+                {
+                    self.preferences.save(path)?;
+                }
+                if scores_changed
+                    && let Some(path) = &self.preference_path
+                {
+                    self.highscores.save(path)?;
                 }
             }
             let settings = if game.error.is_none() {
                 player_settings::Menu::layout(
                     &game.simulation.runtime_state().scene().borrow(),
-                    self.preferences,
+                    &self.preferences,
                     self.general_open,
                 )
             } else {
@@ -557,38 +575,6 @@ fn hovered_button(
         .eq_ignore_ascii_case(b"M_Button_Over");
     (highlighted || player_settings::graphics_choice_hover_material(scene, button).is_some())
         .then_some(button)
-}
-
-fn database_sync_to_screen(bytes: &[u8]) -> Option<bool> {
-    let table = ballance_host::scene::database::decode_array(bytes, true, b"DB_Options")
-        .ok()
-        .flatten()?;
-    match table.rows.first()?.get(1)? {
-        ballance_host::assets::table::Cell::Integer(value) => Some(*value != 0),
-        _ => None,
-    }
-}
-
-fn load_saved_database(legacy: &Path) -> Option<Arc<[u8]>> {
-    let bytes = fs::read(legacy.with_file_name("Database.tdb")).ok()?;
-    database_sync_to_screen(&bytes)?;
-    Some(Arc::from(bytes))
-}
-
-fn save_database_file(legacy: &Path, bytes: &[u8]) -> Result<()> {
-    let path = legacy.with_file_name("Database.tdb");
-    let temporary = legacy.with_file_name(format!("Database-{}.tmp", std::process::id()));
-    let write = || -> std::result::Result<(), Box<dyn std::error::Error>> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&temporary, bytes)?;
-        fs::rename(&temporary, &path)?;
-        Ok(())
-    };
-    write().map_err(|error| {
-        ballance_core::Error(format!("Could not save {}: {error}", path.display()))
-    })
 }
 
 pub(crate) fn run(options: Options, runtime: GameplayRuntime, menu: Option<Box<dyn PlayerMenu>>) {

@@ -488,4 +488,25 @@ mod tests {
             "restart must clear old voices"
         );
     }
+
+    #[test]
+    fn ogg_vorbis_from_resource_pack_decodes_to_audible_samples() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
+        let pack = ballance_core::resources::media_pack::MediaPack::open(&root)
+            .unwrap()
+            .expect("assets/runtime/resource.pack must exist");
+        for name in ["Sounds/Hit_Wood_Stone.wav", "Sounds/Music_Theme_1_1.wav"] {
+            let entry = pack.get(name).unwrap();
+            let bytes: std::sync::Arc<[u8]> = pack.read_bytes(entry).unwrap().into();
+            assert_eq!(&bytes[..4], b"OggS", "{name} should be encoded as Ogg Vorbis");
+            let mut sound = Sound::default();
+            assert!(sound.load_wave(name.as_bytes().to_vec(), &bytes));
+            assert!(sound.duration_ms > 0.0, "{name} should report positive duration");
+            let source = AudioSource { bytes };
+            assert!(
+                source.decoder().take(8192).any(|sample| sample.abs() > 0.001),
+                "{name} must decode into audible PCM samples via Bevy/rodio"
+            );
+        }
+    }
 }

@@ -15,4 +15,6 @@ ballance-core = { workspace = true, features = ["virtools", "ballance-runtime"] 
 ballance-runtime.workspace = true
 virtools-runtime.workspace = true
 flate2.workspace = true
+image = { version = "0.25", default-features = false, features = ["bmp", "tga", "png", "jpeg"] }
+rayon.workspace = true
 serde_json.workspace = true

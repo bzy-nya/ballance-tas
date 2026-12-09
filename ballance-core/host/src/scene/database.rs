@@ -5,6 +5,7 @@ use crate::{
     Error, Result,
     assets::table::{Cell, Column, ColumnType, Table},
 };
+use std::sync::Arc;
 
 impl super::SceneContext {
     pub fn load_database_array(
@@ -14,6 +15,25 @@ impl super::SceneContext {
         name: &[u8],
         register: bool,
     ) -> Result<bool> {
+        if let Some(tables) = &self.system.database_tables {
+            if let Some(table) = tables.get(name).cloned() {
+                let id = match self.find_global(name, 52) {
+                    Some(id) => id,
+                    None => self.create(52, name.to_vec(), resource, true)?,
+                };
+                self.tables.insert(id, table);
+                if register {
+                    self.database.register(name);
+                }
+                return Ok(true);
+            }
+            self.diagnostics.push((
+                resource.into(),
+                origin,
+                b"TT_LoadDatabase: requested array does not exist".to_vec(),
+            ));
+            return Ok(false);
+        }
         let file = self
             .database
             .filename
@@ -40,6 +60,37 @@ impl super::SceneContext {
     }
 
     pub fn save_database(&mut self, resource: &str, origin: u32) -> bool {
+        if self.system.database_tables.is_some() {
+            let arrays: Option<Vec<_>> = self
+                .database
+                .registered
+                .iter()
+                .map(|name| {
+                    self.find_global(name, 52)
+                        .and_then(|id| self.tables.get(&id))
+                        .map(|t| (name.clone(), t.clone()))
+                })
+                .collect();
+            if let Some(arrays) = arrays.filter(|v| !v.is_empty()) {
+                let mut next = self
+                    .system
+                    .database_tables
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_default();
+                for (name, table) in arrays {
+                    next.insert(name, table);
+                }
+                self.system.database_tables = Some(Arc::new(next));
+                return true;
+            }
+            self.diagnostics.push((
+                resource.into(),
+                origin,
+                b"TT_SaveDatabase: missing registered array".to_vec(),
+            ));
+            return false;
+        }
         let arrays: Option<Vec<_>> = self
             .database
             .registered

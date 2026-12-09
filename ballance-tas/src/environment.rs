@@ -1,9 +1,10 @@
 //! Reference environment and headless replay configuration.
-use ballance_core::{Result, SimulationConfig, resources::ResourcePack, runtime::GameplayRuntime};
+use ballance_core::{Result, SimulationConfig, resources::ResourcePack};
 use ballance_host::scene::system::{DisplayDriver, DisplayMode};
-use std::path::Path;
 
-pub use ballance_core::resources::{load, load_custom_level_for_runtime, load_for_runtime};
+pub use ballance_core::resources::{
+    load, load_custom_level_for_runtime, load_for_headless_runtime, load_for_runtime,
+};
 
 /// Restore the startup inputs of the original Env_A Player.
 pub fn apply_reference_environment(
@@ -78,18 +79,4 @@ pub fn apply_reference_environment(
         texture_formats,
     }];
     Ok(())
-}
-
-/// Native no-GUI playback skips presentation scripts, particles, HUD bindings and optional audio work.
-pub fn load_for_headless_runtime(
-    root: &Path,
-    guest_directory: &[u8],
-    level: u8,
-    runtime: GameplayRuntime,
-) -> Result<(ResourcePack, SimulationConfig)> {
-    let (pack, mut config) = load_for_runtime(root, guest_directory, level, runtime)?;
-    if runtime == GameplayRuntime::Rules {
-        config = config.with_headless_search();
-    }
-    Ok((pack, config))
 }

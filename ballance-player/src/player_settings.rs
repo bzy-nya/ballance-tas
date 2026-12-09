@@ -46,9 +46,57 @@ const GRAPHICS_ROWS: [&[&[u8]]; 3] = [&[RESOLUTION_FIELD], &SYNC, &CLOUDS];
 const GRAPHICS_TOTAL_ROWS: usize = 4;
 const COLUMN_GAP_RATIO: f32 = 0.14;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub(super) struct Preferences {
+pub(crate) struct KeyBindings {
+    pub forward: i32,
+    pub backward: i32,
+    pub left: i32,
+    pub right: i32,
+    pub rotate_camera: i32,
+    pub lift_camera: i32,
+}
+
+impl Default for KeyBindings {
+    fn default() -> Self {
+        Self {
+            forward: 68,
+            backward: 69,
+            left: 70,
+            right: 71,
+            rotate_camera: 39,
+            lift_camera: 53,
+        }
+    }
+}
+
+impl KeyBindings {
+    pub(crate) fn as_array(self) -> [i32; 6] {
+        [
+            self.forward,
+            self.backward,
+            self.left,
+            self.right,
+            self.rotate_camera,
+            self.lift_camera,
+        ]
+    }
+
+    pub(crate) fn from_array(keys: [i32; 6]) -> Self {
+        Self {
+            forward: keys[0],
+            backward: keys[1],
+            left: keys[2],
+            right: keys[3],
+            rotate_camera: keys[4],
+            lift_camera: keys[5],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Preferences {
     pub language: Language,
     pub show_fps: bool,
     pub show_timer: bool,
@@ -57,6 +105,35 @@ pub(super) struct Preferences {
     pub fullscreen: bool,
     pub anisotropic_filtering: bool,
     pub per_pixel_raytrace: bool,
+    pub sync_to_screen: bool,
+    pub clouds: bool,
+    pub volume: f32,
+    pub invert_camera: bool,
+    pub keys: KeyBindings,
+    pub last_player: String,
+    pub unlocked_levels: Vec<u8>,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            language: Language::default(),
+            show_fps: false,
+            show_timer: false,
+            frame_limit: 0,
+            aspect_ratio: AspectRatio::default(),
+            fullscreen: false,
+            anisotropic_filtering: false,
+            per_pixel_raytrace: false,
+            sync_to_screen: false,
+            clouds: true,
+            volume: 1.0,
+            invert_camera: false,
+            keys: KeyBindings::default(),
+            last_player: "name".into(),
+            unlocked_levels: vec![1],
+        }
+    }
 }
 
 impl Preferences {
@@ -71,24 +148,40 @@ impl Preferences {
         if !FRAME_LIMITS.contains(&preferences.frame_limit) {
             preferences.frame_limit = 0;
         }
+        if !preferences.volume.is_finite() {
+            preferences.volume = 1.0;
+        } else {
+            preferences.volume = preferences.volume.clamp(0.0, 1.0);
+        }
+        preferences
+            .unlocked_levels
+            .retain(|&level| (1..=12).contains(&level));
+        preferences.unlocked_levels.sort_unstable();
+        preferences.unlocked_levels.dedup();
+        if preferences.unlocked_levels.is_empty() {
+            preferences.unlocked_levels.push(1);
+        }
+        preferences
+            .last_player
+            .retain(|c| !matches!(c, '\0' | '\r' | '\n'));
         preferences
     }
 
-    pub(super) fn save(self, legacy: &Path) -> Result<()> {
+    pub(super) fn save(&self, legacy: &Path) -> Result<()> {
         let path = legacy.with_file_name("settings.json");
         let temporary = legacy.with_file_name(format!("settings-{}.tmp", std::process::id()));
         let write = || -> std::result::Result<(), Box<dyn std::error::Error>> {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::write(&temporary, serde_json::to_vec_pretty(&self)?)?;
+            fs::write(&temporary, serde_json::to_vec_pretty(self)?)?;
             fs::rename(&temporary, &path)?;
             Ok(())
         };
         write().map_err(|error| Error(format!("Could not save {}: {error}", path.display())))
     }
 
-    pub(super) fn unavailable_level_label(self, level: u8) -> String {
+    pub(super) fn unavailable_level_label(&self, level: u8) -> String {
         let name = if level == 13 {
             "Twilight Zone".into()
         } else {
@@ -105,7 +198,7 @@ impl Preferences {
         format!("{name}  ·  {message}")
     }
 
-    pub(super) fn next_frame_limit(self) -> u32 {
+    pub(super) fn next_frame_limit(&self) -> u32 {
         FRAME_LIMITS
             .iter()
             .copied()
@@ -113,7 +206,7 @@ impl Preferences {
             .unwrap_or_default()
     }
 
-    fn terms(self) -> &'static Terms {
+    fn terms(&self) -> &'static Terms {
         &TERMS[self.language as usize]
     }
 }
@@ -263,7 +356,7 @@ pub(super) enum Control {
 }
 
 impl Control {
-    pub(super) fn action(self, preferences: Preferences) -> Action {
+    pub(super) fn action(self, preferences: &Preferences) -> Action {
         match self {
             Self::General => Action::General(true),
             Self::Language => Action::Language(preferences.language.adjacent(1)),
@@ -589,7 +682,7 @@ fn move_to(scene: &mut SceneContext, id: u32, target: egui::Pos2) {
 }
 
 impl Menu {
-    pub(super) fn layout(scene: &SceneContext, preferences: Preferences, general: bool) -> Self {
+    pub(super) fn layout(scene: &SceneContext, preferences: &Preferences, general: bool) -> Self {
         let mut menu = Self::default();
         let entity = |name| scene.find_global(name, 27);
         let bounds = |id| rect(scene, id);
@@ -989,7 +1082,7 @@ mod tests {
         };
         {
             let scene = shared.borrow();
-            let options = Menu::layout(&scene, Preferences::default(), false);
+            let options = Menu::layout(&scene, &Preferences::default(), false);
             assert_eq!(
                 options
                     .controls()
@@ -1022,7 +1115,7 @@ mod tests {
                 show_fps: true,
                 ..Default::default()
             };
-            let general = Menu::layout(&scene, preferences, true);
+            let general = Menu::layout(&scene, &preferences, true);
             assert_value_position(&scene, &general.entries[0]);
             for entry in &general.entries {
                 match entry.appearance {
@@ -1067,11 +1160,11 @@ mod tests {
             assert!(controls[3].1.right() < controls[4].1.left());
             assert!(controls[2].1.bottom() < controls[3].1.top());
             assert!(matches!(
-                Control::Fps(true).action(preferences),
+                Control::Fps(true).action(&preferences),
                 Action::ShowFps(true)
             ));
             assert!(matches!(
-                Control::Timer(false).action(preferences),
+                Control::Timer(false).action(&preferences),
                 Action::ShowTimer(false)
             ));
             let selected: Vec<_> = general
@@ -1132,7 +1225,7 @@ mod tests {
         let shared = simulation.runtime_state().scene();
         arrange_menu_options(&mut shared.borrow_mut());
         let scene = shared.borrow();
-        let graphics = Menu::layout(&scene, Preferences::default(), false);
+        let graphics = Menu::layout(&scene, &Preferences::default(), false);
         let controls: Vec<_> = graphics.controls().collect();
         assert_eq!(
             controls.iter().map(|&(c, _)| c).collect::<Vec<_>>(),
@@ -1220,12 +1313,26 @@ mod tests {
         assert!(!legacy.fullscreen);
         assert!(!legacy.anisotropic_filtering);
         assert!(!legacy.per_pixel_raytrace);
+        assert!(!legacy.sync_to_screen);
+        assert!(legacy.clouds);
+        assert_eq!(legacy.volume, 1.0);
+        assert!(!legacy.invert_camera);
+        assert_eq!(legacy.keys, KeyBindings::default());
+        assert_eq!(legacy.last_player, "name");
+        assert_eq!(legacy.unlocked_levels, vec![1]);
 
         let custom = Preferences {
             aspect_ratio: AspectRatio::Wide16x9,
             fullscreen: true,
             anisotropic_filtering: true,
             per_pixel_raytrace: true,
+            sync_to_screen: true,
+            clouds: false,
+            volume: 0.7,
+            invert_camera: true,
+            keys: KeyBindings::from_array([17, 31, 30, 32, 42, 57]),
+            last_player: "Tester".into(),
+            unlocked_levels: vec![1, 2, 3],
             ..legacy
         };
         let encoded = serde_json::to_string(&custom).unwrap();

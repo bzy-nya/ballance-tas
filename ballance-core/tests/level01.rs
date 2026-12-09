@@ -38,10 +38,10 @@ struct Asset {
 fn all_bundled_resources_match_the_manifest_and_have_valid_scene_references() {
     let manifest: Manifest =
         serde_json::from_slice(&std::fs::read(root().join("source.json")).unwrap()).unwrap();
-    assert_eq!(manifest.records.len(), 426);
+    assert_eq!(manifest.records.len(), 262);
     assert_eq!(
         manifest.records.iter().map(|r| r.bytes).sum::<usize>(),
-        152_479_076
+        132_362_700
     );
     let mut scene_count = 0;
     for asset in manifest.records {

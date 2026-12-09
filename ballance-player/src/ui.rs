@@ -17,7 +17,7 @@ use ballance_client::{
 impl PlayerApp {
     pub(super) fn draw_status(&mut self, root: &mut egui::Ui, g: &mut Gui) {
         if !self.fonts_installed {
-            install_player_fonts(root.ctx());
+            install_player_fonts(root.ctx(), &g.options.assets);
             root.ctx().request_repaint();
             self.fonts_installed = true;
         }
@@ -91,7 +91,7 @@ impl PlayerApp {
             )
             .intersect(overlay_viewport);
             if control_clicked(root, control, rect) {
-                actions.push(control.action(self.preferences));
+                actions.push(control.action(&self.preferences));
             }
         }
         if let Some(message) = self.unavailable_level_notice() {
@@ -168,12 +168,17 @@ fn level_timer_overlays(
     )
 }
 
-fn install_player_fonts(ctx: &egui::Context) {
+const BUNDLED_CJK_FONT: &[u8] =
+    include_bytes!("../../assets/player/player_locales/player-cjk.otf");
+
+fn install_player_fonts(ctx: &egui::Context, assets: &std::path::Path) {
     let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        "Ballance Player CJK".into(),
-        egui::FontData::from_static(include_bytes!("player_locales/player-cjk.otf")).into(),
-    );
+    let font_data = std::fs::read(assets.join("player/player_locales/player-cjk.otf"))
+        .map(egui::FontData::from_owned)
+        .unwrap_or_else(|_| egui::FontData::from_static(BUNDLED_CJK_FONT));
+    fonts
+        .font_data
+        .insert("Ballance Player CJK".into(), font_data.into());
     fonts
         .families
         .entry(egui::FontFamily::Proportional)
@@ -270,7 +275,8 @@ mod tests {
     #[test]
     fn chinese_glyphs_are_available_to_the_player() {
         let ctx = egui::Context::default();
-        install_player_fonts(&ctx);
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
+        install_player_fonts(&ctx, &assets);
         ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.fonts_mut(|fonts| {
                 let font = egui::FontId::proportional(16.);
@@ -284,7 +290,8 @@ mod tests {
     #[test]
     fn chinese_labels_fit_their_ink_inside_the_authored_bounds() {
         let ctx = egui::Context::default();
-        install_player_fonts(&ctx);
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
+        install_player_fonts(&ctx, &assets);
         ctx.run_ui(egui::RawInput::default(), |ui| {
             let color = egui::Color32::WHITE;
             let bounds = egui::Rect::from_min_size(egui::pos2(20., 20.), egui::vec2(47., 16.));
@@ -333,7 +340,7 @@ mod tests {
                     use player_settings::Control;
                     if control_clicked(ui, Control::Language, row)
                         && let Action::Language(language) =
-                            Control::Language.action(player_settings::Preferences::default())
+                            Control::Language.action(&player_settings::Preferences::default())
                     {
                         selected = Some(language);
                     }

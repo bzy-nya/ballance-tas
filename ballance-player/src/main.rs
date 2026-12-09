@@ -10,6 +10,7 @@ mod gameplay;
 mod menu;
 mod player_language;
 mod player_menu;
+mod player_scores;
 mod player_settings;
 mod ui;
 
@@ -33,12 +34,25 @@ fn main() {
             assets.join("base.cmo").is_file()
         } else {
             assets.join("player/Menu.scene.json.gz").is_file()
+                && assets.join("runtime/resource.pack").is_file()
         }
     };
-    if let Some(installation) = std::env::current_exe()
+    let exe_dir = std::env::current_exe()
         .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("assets")))
+        .and_then(|exe| exe.parent().map(PathBuf::from));
+    if let Some(installation) = exe_dir
+        .as_ref()
+        .map(|dir| dir.join("assets"))
         .filter(installation)
+        .or_else(|| {
+            // macOS `.app` bundle layout: `Ballance.app/Contents/MacOS/ballance-player`
+            // -> `Ballance.app/Contents/Resources/assets`
+            exe_dir
+                .as_ref()
+                .and_then(|dir| dir.parent())
+                .map(|contents| contents.join("Resources/assets"))
+                .filter(installation)
+        })
         .or_else(|| {
             let assets = PathBuf::from("assets");
             installation(&assets).then_some(assets)

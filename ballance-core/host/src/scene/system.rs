@@ -1,4 +1,5 @@
 //! Explicit virtual guest state. Queries never consult the machine running Rust.
+use crate::assets::table::Table;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -88,6 +89,9 @@ pub struct VirtualSystem {
     pub current_driver: i32,
     pub current_mode: i32,
     pub files: VirtualFiles,
+    /// Optional structured in-memory table store used by the native desktop player
+    /// to bypass binary `Database.tdb` files while keeping TAS runs bit-exact.
+    pub database_tables: Option<Arc<BTreeMap<Vec<u8>, Table>>>,
     /// Ordered guest search paths used by authored file loaders.
     pub search_paths: Vec<Vec<u8>>,
     /// Explicit MSVC CRT state; seed selection belongs to the caller.
@@ -126,6 +130,7 @@ impl Default for VirtualSystem {
             current_driver: 0,
             current_mode: 1,
             files: VirtualFiles::default(),
+            database_tables: None,
             search_paths: Vec::new(),
             random_state: 1,
             memory: MemoryStatus {
@@ -151,6 +156,10 @@ impl VirtualSystem {
         self.current_mode = source.current_mode;
         if !Arc::ptr_eq(&self.files.0, &source.files.0) {
             self.files.0 = source.files.0.clone();
+        }
+        match (&mut self.database_tables, &source.database_tables) {
+            (Some(dst), Some(src)) if Arc::ptr_eq(dst, src) => {}
+            (dst, src) => *dst = src.clone(),
         }
         if self.search_paths != source.search_paths {
             self.search_paths.clone_from(&source.search_paths);

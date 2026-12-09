@@ -5,6 +5,8 @@ use std::{collections::VecDeque, time::Instant};
 #[derive(Default)]
 pub(super) struct FramePacer {
     next: Option<(u32, Instant)>,
+    #[cfg(target_os = "macos")]
+    mac_vsync: mac_display_link::MacVsyncPacer,
 }
 
 impl FramePacer {
@@ -44,12 +46,312 @@ pub(super) fn effective_frame_limit(
     limit
 }
 
-pub(super) fn pace<R: ReplaySource>(g: NonSend<Gui<R>>, mut pacer: Local<FramePacer>) {
+#[cfg(target_os = "macos")]
+mod mac_display_link {
+    use std::{
+        ffi::c_void,
+        sync::{Arc, Condvar, Mutex},
+        time::Duration,
+    };
+
+    type CVReturn = i32;
+    type CVOptionFlags = u64;
+    type CGDirectDisplayID = u32;
+    type CVDisplayLinkRef = *mut c_void;
+    type CVDisplayLinkOutputCallback = unsafe extern "C" fn(
+        display_link: CVDisplayLinkRef,
+        in_now: *const c_void,
+        in_output_time: *const c_void,
+        flags_in: CVOptionFlags,
+        flags_out: *mut CVOptionFlags,
+        display_link_context: *mut c_void,
+    ) -> CVReturn;
+
+    #[link(name = "CoreVideo", kind = "framework")]
+    unsafe extern "C" {
+        fn CVDisplayLinkCreateWithCGDisplay(
+            display_id: CGDirectDisplayID,
+            display_link_out: *mut CVDisplayLinkRef,
+        ) -> CVReturn;
+        fn CVDisplayLinkCreateWithActiveCGDisplays(
+            display_link_out: *mut CVDisplayLinkRef,
+        ) -> CVReturn;
+        fn CVDisplayLinkSetCurrentCGDisplay(
+            display_link: CVDisplayLinkRef,
+            display_id: CGDirectDisplayID,
+        ) -> CVReturn;
+        fn CVDisplayLinkSetOutputCallback(
+            display_link: CVDisplayLinkRef,
+            callback: CVDisplayLinkOutputCallback,
+            user_info: *mut c_void,
+        ) -> CVReturn;
+        fn CVDisplayLinkStart(display_link: CVDisplayLinkRef) -> CVReturn;
+        fn CVDisplayLinkStop(display_link: CVDisplayLinkRef) -> CVReturn;
+        fn CVDisplayLinkRelease(display_link: CVDisplayLinkRef);
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGMainDisplayID() -> CGDirectDisplayID;
+    }
+
+    struct VBlankSignal {
+        seq: Mutex<u64>,
+        condvar: Condvar,
+    }
+
+    unsafe extern "C" fn vblank_callback(
+        _display_link: CVDisplayLinkRef,
+        _in_now: *const c_void,
+        _in_output_time: *const c_void,
+        _flags_in: CVOptionFlags,
+        _flags_out: *mut CVOptionFlags,
+        ctx: *mut c_void,
+    ) -> CVReturn {
+        if !ctx.is_null() {
+            // SAFETY: `ctx` is an `Arc<VBlankSignal>` raw pointer kept alive until
+            // after `CVDisplayLinkStop` returns in `MacDisplayLink::drop`.
+            let signal = unsafe { &*(ctx as *const VBlankSignal) };
+            let mut seq = signal.seq.lock().unwrap_or_else(|e| e.into_inner());
+            *seq = seq.wrapping_add(1);
+            signal.condvar.notify_all();
+        }
+        0
+    }
+
+    pub(super) struct MacDisplayLink {
+        link: CVDisplayLinkRef,
+        signal: Arc<VBlankSignal>,
+        callback_ctx: *const VBlankSignal,
+        running: bool,
+        display_id: CGDirectDisplayID,
+        last_seq: u64,
+    }
+
+    // SAFETY: CoreVideo's `CVDisplayLinkRef` APIs are thread-safe, and `signal`
+    // is synchronized via `Arc<Mutex<u64>>` + `Condvar`.
+    unsafe impl Send for MacDisplayLink {}
+
+    impl MacDisplayLink {
+        pub(super) fn create(display_id: CGDirectDisplayID) -> Option<Self> {
+            let mut link: CVDisplayLinkRef = std::ptr::null_mut();
+            let status = unsafe {
+                if display_id != 0 {
+                    CVDisplayLinkCreateWithCGDisplay(display_id, &mut link)
+                } else {
+                    CVDisplayLinkCreateWithActiveCGDisplays(&mut link)
+                }
+            };
+            if status != 0 || link.is_null() {
+                return None;
+            }
+            let signal = Arc::new(VBlankSignal {
+                seq: Mutex::new(0),
+                condvar: Condvar::new(),
+            });
+            let callback_ctx = Arc::into_raw(Arc::clone(&signal));
+            let cb_status = unsafe {
+                CVDisplayLinkSetOutputCallback(link, vblank_callback, callback_ctx as *mut c_void)
+            };
+            if cb_status != 0 {
+                unsafe {
+                    CVDisplayLinkRelease(link);
+                    drop(Arc::from_raw(callback_ctx));
+                }
+                return None;
+            }
+            Some(Self {
+                link,
+                signal,
+                callback_ctx,
+                running: false,
+                display_id,
+                last_seq: 0,
+            })
+        }
+
+        pub(super) fn wait_next(&mut self, display_id: CGDirectDisplayID) {
+            if display_id != 0 && display_id != self.display_id {
+                unsafe {
+                    CVDisplayLinkSetCurrentCGDisplay(self.link, display_id);
+                }
+                self.display_id = display_id;
+            }
+            if !self.running {
+                let current = *self.signal.seq.lock().unwrap_or_else(|e| e.into_inner());
+                self.last_seq = current;
+                if unsafe { CVDisplayLinkStart(self.link) } == 0 {
+                    self.running = true;
+                } else {
+                    return;
+                }
+            }
+            let start_seq = self.last_seq;
+            let mut guard = self.signal.seq.lock().unwrap_or_else(|e| e.into_inner());
+            if *guard == start_seq {
+                let (next_guard, _) = self
+                    .signal
+                    .condvar
+                    .wait_timeout_while(guard, Duration::from_millis(50), |seq| *seq == start_seq)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next_guard;
+            }
+            self.last_seq = *guard;
+        }
+
+        pub(super) fn stop(&mut self) {
+            if self.running {
+                unsafe {
+                    CVDisplayLinkStop(self.link);
+                }
+                self.running = false;
+            }
+        }
+    }
+
+    impl Drop for MacDisplayLink {
+        fn drop(&mut self) {
+            self.stop();
+            unsafe {
+                CVDisplayLinkRelease(self.link);
+                drop(Arc::from_raw(self.callback_ctx));
+            }
+        }
+    }
+
+    fn window_display_id(handle: &bevy::window::RawHandleWrapper) -> CGDirectDisplayID {
+        use objc2::{
+            MainThreadMarker, msg_send,
+            rc::Retained,
+            runtime::{AnyClass, AnyObject},
+        };
+        let fallback = || unsafe { CGMainDisplayID() };
+        let Some(_mtm) = MainThreadMarker::new() else {
+            return fallback();
+        };
+        let wgpu::rwh::RawWindowHandle::AppKit(appkit) = handle.get_window_handle() else {
+            return fallback();
+        };
+        let Some(ns_string_cls) = AnyClass::get(c"NSString") else {
+            return fallback();
+        };
+        unsafe {
+            let ns_view: &AnyObject = appkit.ns_view.cast().as_ref();
+            let Some(ns_window): Option<Retained<AnyObject>> = msg_send![ns_view, window] else {
+                return fallback();
+            };
+            let Some(ns_screen): Option<Retained<AnyObject>> = msg_send![&*ns_window, screen]
+            else {
+                return fallback();
+            };
+            let Some(desc): Option<Retained<AnyObject>> = msg_send![&*ns_screen, deviceDescription]
+            else {
+                return fallback();
+            };
+            let Some(key): Option<Retained<AnyObject>> =
+                msg_send![ns_string_cls, stringWithUTF8String: c"NSScreenNumber".as_ptr()]
+            else {
+                return fallback();
+            };
+            let Some(num): Option<Retained<AnyObject>> = msg_send![&*desc, objectForKey: &*key]
+            else {
+                return fallback();
+            };
+            let id: u32 = msg_send![&*num, unsignedIntValue];
+            if id != 0 { id } else { fallback() }
+        }
+    }
+
+    fn display_link_enabled() -> bool {
+        !std::env::var("BALLANCE_MAC_DISPLAY_LINK")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| {
+                v.eq_ignore_ascii_case("0")
+                    || v.eq_ignore_ascii_case("false")
+                    || v.eq_ignore_ascii_case("off")
+            })
+    }
+
+    /// Paces VSync-enabled macOS frames to one submission per hardware VBlank
+    /// via `CVDisplayLink` so `CAMetalLayer`'s 3-drawable pool stays at 1–2 in
+    /// flight instead of saturating and triggering ProMotion `nextDrawable`
+    /// VBlank skips in fullscreen.
+    #[derive(Default)]
+    pub(super) struct MacVsyncPacer {
+        link: Option<MacDisplayLink>,
+        disabled: bool,
+        display_id: CGDirectDisplayID,
+        recheck_countdown: u8,
+    }
+
+    impl MacVsyncPacer {
+        pub(super) fn wait_vblank(&mut self, handle: Option<&bevy::window::RawHandleWrapper>) {
+            if self.disabled {
+                return;
+            }
+            if !display_link_enabled() {
+                self.disabled = true;
+                return;
+            }
+            let Some(handle) = handle else {
+                return;
+            };
+            if self.recheck_countdown == 0 || self.display_id == 0 {
+                self.display_id = window_display_id(handle);
+                self.recheck_countdown = 30;
+            } else {
+                self.recheck_countdown -= 1;
+            }
+            let display_id = self.display_id;
+            if self.link.is_none() {
+                self.link = MacDisplayLink::create(display_id);
+                if self.link.is_none() {
+                    self.disabled = true;
+                    return;
+                }
+            }
+            if let Some(link) = &mut self.link {
+                link.wait_next(display_id);
+            }
+        }
+
+        pub(super) fn stop(&mut self) {
+            if let Some(link) = &mut self.link {
+                link.stop();
+            }
+        }
+    }
+}
+
+pub(super) fn pace<R: ReplaySource>(
+    g: NonSend<Gui<R>>,
+    mut pacer: Local<FramePacer>,
+    #[cfg(target_os = "macos")] primary_window: Query<
+        &bevy::window::RawHandleWrapper,
+        With<PrimaryWindow>,
+    >,
+) {
     let limit = effective_frame_limit(g.frame_limit, g.sync_to_screen, g.frame_rates.refresh_rate);
-    if limit == 0 || !g.is_active() {
+    if !g.is_active() {
         pacer.next = None;
+        #[cfg(target_os = "macos")]
+        pacer.mac_vsync.stop();
         return;
     }
+    if limit == 0 {
+        pacer.next = None;
+        #[cfg(target_os = "macos")]
+        if g.sync_to_screen {
+            pacer.mac_vsync.wait_vblank(primary_window.single().ok());
+        } else {
+            pacer.mac_vsync.stop();
+        }
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    pacer.mac_vsync.stop();
     let now = Instant::now();
     let deadline = pacer.deadline(limit, now);
     let remaining = deadline.saturating_duration_since(now);
@@ -427,5 +729,38 @@ mod tests {
             app.world().non_send::<Gui>().frame_rates.label(),
             "fps: 60(0)"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_display_link_paces_to_hardware_vblank_and_recovers_after_long_frame() {
+        let Some(mut link) = mac_display_link::MacDisplayLink::create(0) else {
+            // Headless macOS CI without an active display may not provide a display link.
+            return;
+        };
+        // Prime the display link and measure 12 consecutive VBlank intervals.
+        link.wait_next(0);
+        let start = Instant::now();
+        for _ in 0..12 {
+            link.wait_next(0);
+        }
+        let elapsed = start.elapsed();
+        // Should pace at the display's hardware VBlank (~100ms at 120Hz or ~200ms at 60Hz),
+        // neither spinning freely (< 20ms) nor hitting the 50ms timeout on every frame (> 450ms).
+        assert!(
+            elapsed >= Duration::from_millis(20) && elapsed <= Duration::from_millis(450),
+            "unexpected 12-vblank elapsed time: {elapsed:?}"
+        );
+        // After a frame that spans >1 VBlank, the next wait_next must return immediately
+        // without double-waiting for another full VBlank period.
+        std::thread::sleep(Duration::from_millis(25));
+        let recovery = Instant::now();
+        link.wait_next(0);
+        assert!(
+            recovery.elapsed() < Duration::from_millis(2),
+            "wait_next after an overrun frame should return immediately, took {:?}",
+            recovery.elapsed()
+        );
+        link.stop();
     }
 }

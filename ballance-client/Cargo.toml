@@ -16,9 +16,12 @@ ballance-core.workspace = true
 ballance-host.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-bevy = { version = "0.19.1", optional = true, default-features = false, features = ["std", "async_executor", "multi_threaded", "bevy_asset", "bevy_log", "bevy_winit", "bevy_render", "bevy_core_pipeline", "bevy_pbr", "bevy_light", "bevy_mesh", "bevy_image", "bevy_camera", "bevy_shader", "bevy_color", "bevy_window", "bevy_audio", "wav", "x11", "wayland"] }
+bevy = { version = "0.19.1", optional = true, default-features = false, features = ["std", "async_executor", "multi_threaded", "bevy_asset", "bevy_log", "bevy_winit", "bevy_render", "bevy_core_pipeline", "bevy_pbr", "bevy_light", "bevy_mesh", "bevy_image", "bevy_camera", "bevy_shader", "bevy_color", "bevy_window", "bevy_audio", "wav", "symphonia-vorbis", "x11", "wayland"] }
 bevy_egui = { version = "0.42", optional = true, default-features = false, features = ["render", "default_fonts"] }
-image = { version = "0.25", optional = true, default-features = false, features = ["bmp", "tga", "png"] }
+image = { version = "0.25", optional = true, default-features = false, features = ["bmp", "tga", "png", "jpeg"] }
+wgpu = { version = "29", optional = true, default-features = false }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
 wgpu = { version = "29", optional = true, default-features = false, features = ["vulkan", "vulkan-portability"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

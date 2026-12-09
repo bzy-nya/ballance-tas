@@ -106,7 +106,7 @@ fn trace_shadow(origin: vec3<f32>, dir: vec3<f32>, max_t: f32) -> f32 {
     rayQueryInitialize(&rq, scene_tlas, ray);
     rayQueryProceed(&rq);
     let hit = rayQueryGetCommittedIntersection(&rq);
-    return select(1.0, 0.26, hit.kind == RAY_QUERY_INTERSECTION_TRIANGLE);
+    return select(1.0, 0.34, hit.kind == RAY_QUERY_INTERSECTION_TRIANGLE);
 }
 
 #ifdef RT_REFLECTIVE
@@ -140,7 +140,7 @@ fn trace_reflection(origin: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
         hit_n = -hit_n;
     }
     let hemi = mix(0.85, 1.10, clamp(hit_n.y * 0.5 + 0.5, 0.0, 1.0));
-    var lit = hit_inst.emissive.rgb + hit_inst.albedo.rgb * (lighting.ambient.rgb * hemi + vec3<f32>(0.08));
+    var lit = hit_inst.emissive.rgb + hit_inst.albedo.rgb * (lighting.ambient.rgb * hemi + vec3<f32>(0.12));
     // Shade hit with primary key light only (avoids nested loop register pressure).
     if lighting.counts.x > 0u {
         let lamp = lighting.lamps[0];
@@ -248,7 +248,8 @@ fn fragment(in: Output) -> @location(0) vec4<f32> {
             }
         }
 
-        var diffuse = surface.emissive.rgb + surface.ambient.rgb * lighting.ambient.rgb * ao * hemi;
+        let bounce = mix(vec3<f32>(0.06, 0.06, 0.07), vec3<f32>(0.14, 0.15, 0.17), clamp(n.y * 0.5 + 0.5, 0.0, 1.0)) * ao;
+        var diffuse = surface.emissive.rgb + surface.ambient.rgb * lighting.ambient.rgb * ao * hemi + surface.diffuse.rgb * bounce;
         var specular = vec3<f32>(0.);
         var glass_spec = vec3<f32>(0.);
         for (var i = 0u; i < lighting.counts.x; i += 1u) {
@@ -269,12 +270,18 @@ fn fragment(in: Output) -> @location(0) vec4<f32> {
                 let win = max(1.0 - d2 / max(r2, 0.00001), 0.0);
                 att = (win * win) / max(dot(lamp.attenuation.xyz, vec3<f32>(1., lamp_dist, d2)), 0.00001);
             }
-            let ndotl = max(dot(n, l), 0.);
+            let raw_ndotl = dot(n, l);
+            if raw_ndotl <= -0.10 {
+                continue;
+            }
+            let ndotl = max(raw_ndotl, 0.);
+            let wrap = max((raw_ndotl + 0.10) / 1.10, 0.0);
+            let ndotl_diff = select(ndotl, mix(ndotl, wrap, 0.30), i == 0u);
+            let vis = select(1.0, vis0, i == 0u);
+            diffuse += surface.diffuse.rgb * lamp.color.rgb * ndotl_diff * 1.08 * att * vis;
             if ndotl <= 0. {
                 continue;
             }
-            let vis = select(1.0, vis0, i == 0u);
-            diffuse += surface.diffuse.rgb * lamp.color.rgb * ndotl * att * vis;
             let h_sum = l + v;
             let h_len = length(h_sum);
             let h = select(n, h_sum / h_len, h_len > 0.00001);
@@ -348,7 +355,7 @@ fn fragment(in: Output) -> @location(0) vec4<f32> {
             }
             let f0 = mix(vec3<f32>(0.04), clamp(bytes * 1.12 + vec3<f32>(0.14), vec3<f32>(0.38), vec3<f32>(0.96)), metal);
             let metal_fresnel = f0 + (vec3<f32>(1.0) - f0) * f4;
-            diffuse *= mix(1.0, 0.56, metal);
+            diffuse *= mix(1.0, 0.72, metal);
             specular += refl_color * metal_fresnel * (0.30 + 0.62 * metal) * ao;
         }
 #else

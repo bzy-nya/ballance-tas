@@ -210,7 +210,8 @@ fn fragment(in: Output) -> @location(0) vec4<f32> {
         }
         let hemi = mix(0.88, 1.08, clamp(n.y * 0.5 + 0.5, 0., 1.));
         let refl_dir = reflect(-v, n);
-        var diffuse = surface.emissive.rgb + surface.ambient.rgb * lighting.ambient.rgb * ao * hemi;
+        let bounce = mix(vec3<f32>(0.06, 0.06, 0.07), vec3<f32>(0.14, 0.15, 0.17), clamp(n.y * 0.5 + 0.5, 0.0, 1.0)) * ao;
+        var diffuse = surface.emissive.rgb + surface.ambient.rgb * lighting.ambient.rgb * ao * hemi + surface.diffuse.rgb * bounce;
         var specular = vec3<f32>(0.);
         var glass_spec = vec3<f32>(0.);
         let can_cast_shadow = !is_lantern_glass && external_to_ball && dist2 < 1600.0;
@@ -231,15 +232,21 @@ fn fragment(in: Output) -> @location(0) vec4<f32> {
                 let win = max(1.0 - d2 / max(r2, 0.00001), 0.0);
                 att = (win * win) / max(dot(lamp.attenuation.xyz, vec3<f32>(1., d, d2)), 0.00001);
             }
-            let ndotl = max(dot(n, l), 0.);
+            let raw_ndotl = dot(n, l);
+            if raw_ndotl <= -0.10 {
+                continue;
+            }
+            let ndotl = max(raw_ndotl, 0.);
+            let wrap = max((raw_ndotl + 0.10) / 1.10, 0.0);
+            let ndotl_diff = select(ndotl, mix(ndotl, wrap, 0.30), i == 0u);
+            var vis = 1.0;
+            if can_cast_shadow {
+                vis = mix(0.36, 1., sphere_shadow(p_off, l, lighting.ball_sphere, 0.06));
+            }
+            diffuse += surface.diffuse.rgb * lamp.color.rgb * ndotl_diff * 1.08 * att * vis;
             if ndotl <= 0. {
                 continue;
             }
-            var vis = 1.0;
-            if can_cast_shadow {
-                vis = mix(0.32, 1., sphere_shadow(p_off, l, lighting.ball_sphere, 0.06));
-            }
-            diffuse += surface.diffuse.rgb * lamp.color.rgb * ndotl * att * vis;
             let h_sum = l + v;
             let h_len = length(h_sum);
             let h = select(n, h_sum / h_len, h_len > 0.00001);
@@ -315,7 +322,7 @@ fn fragment(in: Output) -> @location(0) vec4<f32> {
             let f0 = mix(vec3<f32>(0.04), clamp(bytes * 1.12 + vec3<f32>(0.14), vec3<f32>(0.38), vec3<f32>(0.96)), metal);
             let metal_fresnel = f0 + (vec3<f32>(1.0) - f0) * f4;
             // Metals reflect the environment strongly and attenuate diffuse albedo.
-            diffuse *= mix(1.0, 0.56, metal);
+            diffuse *= mix(1.0, 0.72, metal);
             specular += refl_color * metal_fresnel * (0.28 + 0.58 * metal) * ao;
         } else {
             specular += refl_color * dielectric_fresnel * ao;

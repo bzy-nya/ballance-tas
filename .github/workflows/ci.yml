@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux audio/window dev dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libudev-dev libx11-dev libxkbcommon-dev libwayland-dev pkg-config
+      - name: Run core, host, physics, and headless tests
+        run: |
+          cargo test --locked -p ballance-host
+          cargo test --locked -p ballance-physics
+          cargo test --locked -p ballance-core
+          cargo test --locked -p ballance-tas --lib
+      - name: Run client & player tests
+        if: runner.os != 'Linux'
+        run: |
+          cargo test --locked -p ballance-client --features "gui ballance-runtime"
+          cargo test --locked -p ballance-player
+      - name: Check Linux GUI build
+        if: runner.os == 'Linux'
+        run: |
+          cargo check --locked -p ballance-player --bin ballance-player
+          cargo check --locked -p ballance-tas --features gui --bin ballance-tas-gui

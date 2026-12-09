@@ -55,3 +55,22 @@ inherits = "release"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+
+# Size-optimized distribution profile for packaged desktop releases while keeping
+# core simulation and physics kernels at full O3 speed.
+[profile.dist]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[profile.dist.package.ballance-physics]
+opt-level = 3
+
+[profile.dist.package.ballance-core]
+opt-level = 3
+
+[profile.dist.package.ballance-runtime]
+opt-level = 3

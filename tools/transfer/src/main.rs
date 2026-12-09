@@ -1,5 +1,6 @@
 //! Offline conversion from a Ballance installation to the current runtime assets.
 mod level_values;
+mod media;
 use ballance_core::{
     Error, Result, Simulation, SimulationConfig,
     input::InputFrame,
@@ -23,6 +24,11 @@ use virtools_runtime::assets::scene::SceneResource;
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [root, flag, directory] = args.as_slice()
+        && flag == "--resources"
+    {
+        return media::pack_resources(Path::new(root), Path::new(directory));
+    }
     let (root, level, destination) = match args.as_slice() {
         [root, menu] if menu == "--menu" => (Path::new(root), 0, None),
         [root, number, flag, directory] if flag == "--pack" => {
@@ -30,7 +36,7 @@ fn main() -> Result<()> {
                 .ok_or_else(|| Error(format!("invalid level: {number}")))?;
             (Path::new(root), level, Some(Path::new(directory)))
         }
-        _ => return Err(Error("usage: transfer SOURCE_ASSETS LEVEL --pack OUTPUT_DIR | SOURCE_ASSETS --menu > Menu.scene.json.gz".into())),
+        _ => return Err(Error("usage: transfer SOURCE_ASSETS LEVEL --pack OUTPUT_DIR | SOURCE_ASSETS --menu > Menu.scene.json.gz | SOURCE_ASSETS --resources OUTPUT_DIR".into())),
     };
     let source = ResourcePack::load(root)?;
     let mut archive = transfer(&source, level)?;

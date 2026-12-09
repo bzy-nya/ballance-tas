@@ -12,9 +12,9 @@ cargo run -p ballance-player --release --offline
 
 打开菜单后，选择 **开始** 进入选关，默认用方向键控制球。播放器依次查找可执行文件旁、当前工作目录和工作区中的 `assets`。资源加载失败时，可以在窗口里重新选择资产目录。
 
-开场、主菜单和选关界面由独立的 `assets/player/Menu.scene.json.gz` 加载。压缩 JSON 保存原版布局和显示数据，菜单清单将原版对象绑定到桌面状态机。菜单纹理、音效和数据库仍从资产目录加载。 [菜单清单](../assets/player/menu.json)
+开场、主菜单和选关界面由独立的 `assets/player/Menu.scene.json.gz` 加载。压缩 JSON 保存原版布局和显示数据，菜单清单将原版对象绑定到桌面状态机，中文菜单/教程与 CJK 字体存放在 `assets/player/player_locales/`。原生播放器的全部设置保存在用户配置目录的 `settings.json`，各关卡高分以纯文本保存在同目录的 `highscores.txt`，不再读写 `Database.tdb`。 [菜单清单](../assets/player/menu.json)
 
-菜单可以在没有关卡包时启动。确认选关后，播放器在后台加载 `runtime/Level_XX.pack` 和同目录的 `shared.pack`。仓库附带全部 13 关，它们共用这一份资源。 [原生关卡资产](../assets/runtime/README.md)
+菜单可以在没有关卡包时启动。确认选关后，播放器在后台加载 `runtime/Level_XX.pack` 和同目录的 `shared.pack`；贴图、音乐、音效与教程优先直接从 `runtime/resource.pack`（PNG + Ogg Vorbis）按需读取，无需散落的原版目录。仓库附带全部 13 关，它们共用这一份资源。 [原生关卡资产](../assets/runtime/README.md)
 
 ## 使用原版 Virtools 行为图
 

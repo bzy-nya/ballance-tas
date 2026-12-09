@@ -421,7 +421,11 @@ mod tests {
                 update(&mut app);
             }
             assert_eq!(app.world().non_send::<Gui>().sync_to_screen, expected);
-            assert!(dir.path().join("Database.tdb").is_file());
+            assert!(!dir.path().join("Database.tdb").exists());
+            let saved: serde_json::Value =
+                serde_json::from_slice(&fs::read(dir.path().join("settings.json")).unwrap())
+                    .unwrap();
+            assert_eq!(saved["sync_to_screen"], serde_json::json!(expected));
             drop(app);
 
             // Cold restart must start with the saved VSync choice and show it selected in Graphics.
@@ -467,6 +471,74 @@ mod tests {
             assert_eq!(material(selected), b"M_Button_Up");
             assert_eq!(material(other), b"M_Button_Inactive");
         }
+    }
+
+    #[cfg(feature = "ballance-runtime")]
+    #[test]
+    fn plain_text_highscores_load_and_persist_without_database_tdb() {
+        let workspace = Options::default().assets;
+        let installation = tempfile::tempdir().unwrap();
+        let root = installation.path();
+        fs::create_dir(root.join("player")).unwrap();
+        fs::create_dir(root.join("runtime")).unwrap();
+        fs::copy(
+            workspace.join("player/Menu.scene.json.gz"),
+            root.join("player/Menu.scene.json.gz"),
+        )
+        .unwrap();
+        fs::copy(
+            workspace.join("runtime/resource.pack"),
+            root.join("runtime/resource.pack"),
+        )
+        .unwrap();
+
+        let prefs_dir = tempfile::tempdir().unwrap();
+        let pref_path = prefs_dir.path().join("language");
+        fs::write(
+            prefs_dir.path().join("highscores.txt"),
+            "[Level 01]\nRunner\t9999\n",
+        )
+        .unwrap();
+
+        let (mut app, frontend) = desktop_app_with_preferences(
+            Options {
+                assets: root.to_path_buf(),
+                ..Default::default()
+            },
+            GameplayRuntime::Rules,
+            Some(Box::new(crate::menu::Menu::new(root))),
+            Some(pref_path.clone()),
+        );
+        until(&mut app, "main menu loaded without Database.tdb", |g| {
+            pickable(g, b"M_Main_But_1").is_some()
+        });
+
+        {
+            let state = frontend.borrow();
+            let game = state.game.as_ref().unwrap();
+            let shared = game.simulation.runtime_state().scene();
+            let mut scene = shared.borrow_mut();
+            let id = scene.find_global(b"DB_Highscore_Lv01", 52).unwrap();
+            let top = &scene.tables[&id].rows[0];
+            assert_eq!(
+                top,
+                &[
+                    ballance_host::assets::table::Cell::String(b"Runner".to_vec()),
+                    ballance_host::assets::table::Cell::Integer(9999),
+                ]
+            );
+            scene.tables.get_mut(&id).unwrap().rows[0] = vec![
+                ballance_host::assets::table::Cell::String(b"Champion".to_vec()),
+                ballance_host::assets::table::Cell::Integer(12345),
+            ];
+            assert!(scene.save_database("base", 0));
+        }
+
+        update(&mut app);
+        let text = fs::read_to_string(prefs_dir.path().join("highscores.txt")).unwrap();
+        assert!(text.contains("[Level 01]"));
+        assert!(text.contains("Champion\t12345"));
+        assert!(!prefs_dir.path().join("Database.tdb").exists());
     }
 
     fn check_graphics_sync(runtime: GameplayRuntime, menu: Option<Box<dyn PlayerMenu>>) {
@@ -654,17 +726,100 @@ mod tests {
 
     #[cfg(feature = "ballance-runtime")]
     #[test]
-    fn authored_menu_opens_without_any_level_package_and_loads_level_one_only_after_selection() {
+    fn native_player_runs_menu_and_level_from_only_player_and_runtime_packs() {
         let workspace = Options::default().assets;
         let installation = tempfile::tempdir().unwrap();
         let root = installation.path();
         fs::create_dir(root.join("player")).unwrap();
+        fs::create_dir(root.join("runtime")).unwrap();
         fs::copy(
             workspace.join("player/Menu.scene.json.gz"),
             root.join("player/Menu.scene.json.gz"),
         )
         .unwrap();
-        fs::copy(workspace.join("Database.tdb"), root.join("Database.tdb")).unwrap();
+        for file in ["resource.pack", "shared.pack", "Level_01.pack"] {
+            fs::copy(
+                workspace.join("runtime").join(file),
+                root.join("runtime").join(file),
+            )
+            .unwrap();
+        }
+        let status = Rc::new(Cell::new("opening"));
+        let (mut app, frontend) = desktop_app(
+            Options {
+                assets: root.to_path_buf(),
+                ..Default::default()
+            },
+            GameplayRuntime::Rules,
+            Some(Box::new(TestMenu(status.clone()))),
+        );
+        until(&mut app, "packed main menu", |g| {
+            status.get() == "main" && pickable(g, b"M_Main_But_1").is_some()
+        });
+        {
+            let state = frontend.borrow();
+            let game = state.game.as_ref().unwrap();
+            let shared = game.simulation.runtime_state().scene();
+            let scene = shared.borrow();
+            let click_wav = scene.system.file(b"Menu_click.wav").unwrap();
+            assert_eq!(&click_wav[..4], b"OggS");
+            assert!(scene.system.file(b"..\\Textures\\sky\\Sky_A_Back.bmp").is_some());
+            assert!(scene.system.file(b"../Text/Tutorial1.txt").is_some());
+        }
+        // Verify PNG texture decode from resource.pack works with zero loose Textures/.
+        {
+            let mut images = Assets::<Image>::default();
+            let mut view = ballance_client::render::scene::SceneView::new(root).unwrap();
+            let mut gui = app.world_mut().non_send_mut::<Gui>();
+            let scene_ref = gui
+                .player
+                .as_ref()
+                .unwrap()
+                .presentation_scene()
+                .unwrap();
+            let scene = scene_ref.borrow();
+            let sky_tex = scene
+                .resources
+                .get("MenuLevel")
+                .and_then(|r| r.source.presentation.textures.values().next())
+                .and_then(|t| t.files.first())
+                .cloned();
+            assert!(sky_tex.is_some());
+            view.predecode_pack_textures(
+                &frontend.borrow().game.as_ref().unwrap().pack,
+                &std::collections::HashSet::new(),
+            );
+            assert!(view.warnings.is_empty(), "warnings: {:?}", view.warnings);
+            let _ = (&mut images, &mut gui);
+        }
+
+        click_window(&mut app, b"M_Main_But_1");
+        until(&mut app, "packed level picker", |g| {
+            pickable(g, b"M_Start_But_01").is_some()
+        });
+        click_window(&mut app, b"M_Start_But_01");
+        until(&mut app, "packed level gameplay", |_| status.get() == "game");
+        assert_live_keyboard(&mut app);
+    }
+
+    #[cfg(feature = "ballance-runtime")]
+    #[test]
+    fn authored_menu_opens_without_any_level_package_and_loads_level_one_only_after_selection() {
+        let workspace = Options::default().assets;
+        let installation = tempfile::tempdir().unwrap();
+        let root = installation.path();
+        fs::create_dir(root.join("player")).unwrap();
+        fs::create_dir(root.join("runtime")).unwrap();
+        fs::copy(
+            workspace.join("player/Menu.scene.json.gz"),
+            root.join("player/Menu.scene.json.gz"),
+        )
+        .unwrap();
+        fs::copy(
+            workspace.join("runtime/resource.pack"),
+            root.join("runtime/resource.pack"),
+        )
+        .unwrap();
         let status = Rc::new(Cell::new("opening"));
         let (mut app, frontend) = desktop_app(
             Options {
@@ -719,7 +874,6 @@ mod tests {
                 && pickable(g, b"M_Start_But_01").is_some()
         });
 
-        fs::create_dir(root.join("runtime")).unwrap();
         for name in ["Level_01.pack", "shared.pack"] {
             fs::copy(
                 workspace.join("runtime").join(name),

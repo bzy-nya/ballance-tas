@@ -12,6 +12,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const BUNDLED_ZH_MENU: &str = include_str!("../../assets/player/player_locales/zh-menu.tsv");
+const BUNDLED_ZH_TUTORIAL: &[u8] =
+    include_bytes!("../../assets/player/player_locales/zh-tutorial.txt");
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Language {
     #[serde(rename = "de")]
@@ -59,12 +63,12 @@ impl Language {
     pub(crate) fn adjacent(self, step: i32) -> Self {
         Self::ALL[(self as i32 + step).rem_euclid(Self::ALL.len() as i32) as usize]
     }
-    pub(crate) fn apply_at_startup(self, config: &mut SimulationConfig) {
+    pub(crate) fn apply_at_startup(self, config: &mut SimulationConfig, assets: Option<&Path>) {
         self.set_registry(&mut config.system);
-        config.system.files.insert(
-            b"../Text/Tutorial6.txt",
-            &include_bytes!("player_locales/zh-tutorial.txt")[..],
-        );
+        let tutorial = assets
+            .and_then(|root| fs::read(root.join("player/player_locales/zh-tutorial.txt")).ok())
+            .unwrap_or_else(|| BUNDLED_ZH_TUTORIAL.to_vec());
+        config.system.files.insert(b"../Text/Tutorial6.txt", tutorial);
     }
     fn set_registry(self, system: &mut VirtualSystem) {
         system.set_registry(
@@ -197,8 +201,11 @@ impl Language {
     }
 }
 
-pub(crate) fn prepare_locales(pack: &mut ResourcePack) -> Result<()> {
-    let labels: std::collections::BTreeMap<_, _> = include_str!("player_locales/zh-menu.tsv")
+pub(crate) fn prepare_locales(pack: &mut ResourcePack, assets: Option<&Path>) -> Result<()> {
+    let menu_tsv = assets
+        .and_then(|root| fs::read_to_string(root.join("player/player_locales/zh-menu.tsv")).ok());
+    let menu_source = menu_tsv.as_deref().unwrap_or(BUNDLED_ZH_MENU);
+    let labels: std::collections::BTreeMap<_, _> = menu_source
         .lines()
         .filter_map(|line| line.split_once('\t'))
         .map(|(name, text)| (name.as_bytes(), text.as_bytes()))
@@ -311,10 +318,10 @@ mod tests {
         for &runtime in RUNTIMES {
             let (mut pack, config) =
                 resources::load_for_runtime(&assets, b"..", 1, runtime).unwrap();
-            prepare_locales(&mut pack).unwrap();
+            prepare_locales(&mut pack, Some(&assets)).unwrap();
             for language in Language::ALL {
                 let mut config = config.clone();
-                language.apply_at_startup(&mut config);
+                language.apply_at_startup(&mut config, Some(&assets));
                 let mut simulation = Simulation::with_hooks(
                     pack.clone(),
                     config,
@@ -383,8 +390,8 @@ mod tests {
         for &runtime in RUNTIMES {
             let (mut pack, mut config) =
                 resources::load_for_runtime(&assets, b"..", 1, runtime).unwrap();
-            prepare_locales(&mut pack).unwrap();
-            Language::default().apply_at_startup(&mut config);
+            prepare_locales(&mut pack, Some(&assets)).unwrap();
+            Language::default().apply_at_startup(&mut config, Some(&assets));
             let mut simulation = Simulation::with_hooks(
                 pack,
                 config,
