@@ -153,10 +153,26 @@ fn rejects_missing_frames_truncated_payloads_and_unfinished_streams() {
     reader.next_frame().unwrap();
     assert!(reader.next_frame().is_err());
 }
+fn optional_reference_pack(pack: &str) -> Option<std::path::PathBuf> {
+    let default_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/reference");
+    let path = super::reference_pack_path(&default_dir, pack);
+    if path.is_file() {
+        return Some(path);
+    }
+    if std::env::var_os("BALLANCE_REQUIRE_REFERENCE_PACKS")
+        .is_some_and(|v| !v.is_empty() && v != "0")
+    {
+        panic!("missing required reference pack: {}", path.display());
+    }
+    eprintln!("skipping test: missing reference pack {}", path.display());
+    None
+}
+
 #[test]
 fn archived_world_includes_sleeping_obstacles_before_player_birth() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../fixtures/reference/HS01_37c3b04d633b-env-A.reference.tar.gz");
+    let Some(path) = optional_reference_pack("HS01_37c3b04d633b-env-A.reference.tar.gz") else {
+        return;
+    };
     let mut reader = WorldReader::new(
         super::archive::Member::open(&path, "raw/original-world.bin").unwrap(),
         -1,
@@ -359,11 +375,10 @@ fn decoded_fields_match_the_pinned_mapping_catalog() {
 
 #[test]
 fn world_player_fields_agree_with_the_separately_captured_player_stream() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../fixtures/reference/SR04_315944aed766-env-A.reference.tar.gz");
-    let cores: serde_json::Value =
-        serde_json::from_reader(super::archive::Member::open(&path, "cores.json").unwrap())
-            .unwrap();
+    let Some(path) = optional_reference_pack("SR04_315944aed766-env-A.reference.tar.gz") else {
+        return;
+    };
+    let cores = super::read_json_member(&path, "cores.json").unwrap();
     let original = cores["frames"]
         .as_array()
         .unwrap()
@@ -417,8 +432,9 @@ fn world_player_fields_agree_with_the_separately_captured_player_stream() {
 #[test]
 #[ignore = "stream the complete archived SR04 world, including respawns and footer"]
 fn complete_archived_world_stream_has_no_gaps_and_reaches_its_footer() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../fixtures/reference/SR04_315944aed766-env-A.reference.tar.gz");
+    let Some(path) = optional_reference_pack("SR04_315944aed766-env-A.reference.tar.gz") else {
+        return;
+    };
     let mut reader = WorldReader::new(
         super::archive::Member::open(&path, "raw/original-world.bin").unwrap(),
         -1,

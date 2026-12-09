@@ -11,12 +11,30 @@ pub use archive::Error;
 use ballance_core::Simulation;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{path::Path, time::Instant};
+use std::{
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 pub const RETAIL_SHA256: &str = "e72e4afcfa5c33a7d3d27776137f8c997b3c52d89d8a8a4745f1ca21e45893ec";
 
-fn metadata(path: &Path, name: &str) -> Result<Value, Error> {
+/// Resolve a `.reference.tar.gz` pack path using `BALLANCE_REFERENCE_DIR` when
+/// set, falling back to `default_dir`.
+pub fn reference_pack_path(default_dir: &Path, pack: &str) -> PathBuf {
+    match std::env::var_os("BALLANCE_REFERENCE_DIR") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir).join(pack),
+        _ => default_dir.join(pack),
+    }
+}
+
+/// Read and parse a JSON member (for example `manifest.json`, `trajectory.json`,
+/// or `cores.json`) directly from a `.reference.tar.gz` archive.
+pub fn read_json_member(path: &Path, name: &str) -> Result<Value, Error> {
     Ok(serde_json::from_reader(archive::Member::open(path, name)?)?)
+}
+
+fn metadata(path: &Path, name: &str) -> Result<Value, Error> {
+    read_json_member(path, name)
 }
 pub fn compare_pack(
     assets: &Path,
@@ -211,17 +229,20 @@ fn compare_pack_with_addresses(
 
 /// CLI also accepts a directory for a serial corpus run; each failure is kept.
 pub fn command(args: &[String]) -> Result<bool, Error> {
-    if args.len() < 2 {
-        return Err("usage: ballance-tas compare-world ASSETS REFERENCE.tar.gz|DIRECTORY [--frames N] [--matrices] [--native-sphere-addresses] [--keep-going] [--out REPORT.json]".into());
-    }
+    const USAGE: &str = "usage: ballance-tas compare-world ASSETS REFERENCE.tar.gz|DIRECTORY [--frames N] [--matrices] [--native-sphere-addresses] [--keep-going] [--out REPORT.json]";
     let mut limit = usize::MAX;
     let mut native_addresses = false;
     let mut matrices = false;
     let mut keep_going = false;
-    let mut output = None;
-    let mut i = 2;
+    let mut output: Option<&String> = None;
+    let mut positionals: Vec<&String> = Vec::new();
+    let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return Ok(true);
+            }
             "--frames" => {
                 i += 1;
                 limit = args.get(i).ok_or("missing --frames value")?.parse()?;
@@ -236,11 +257,18 @@ pub fn command(args: &[String]) -> Result<bool, Error> {
                 i += 1;
                 output = Some(args.get(i).ok_or("missing --out value")?);
             }
-            _ => return Err(format!("unknown compare-world argument {}", args[i]).into()),
+            flag if flag.starts_with("--") => {
+                return Err(format!("unknown compare-world argument {flag}").into());
+            }
+            _ => positionals.push(&args[i]),
         }
         i += 1;
     }
-    let path = Path::new(&args[1]);
+    if positionals.len() != 2 {
+        return Err(USAGE.into());
+    }
+    let assets_arg = positionals[0];
+    let path = Path::new(positionals[1]);
     let mut report = if path.is_dir() {
         let mut files = std::fs::read_dir(path)?
             .filter_map(Result::ok)
@@ -259,7 +287,7 @@ pub fn command(args: &[String]) -> Result<bool, Error> {
             eprintln!("comparing {}", file.display());
             reports.push(
                 match compare_pack_with_addresses(
-                    Path::new(&args[0]),
+                    Path::new(assets_arg),
                     &file,
                     limit,
                     matrices,
@@ -276,7 +304,7 @@ pub fn command(args: &[String]) -> Result<bool, Error> {
         json!({"schema":"ballance-world-corpus-comparison-v1","reports":reports})
     } else {
         compare_pack_with_addresses(
-            Path::new(&args[0]),
+            Path::new(assets_arg),
             path,
             limit,
             matrices,

@@ -1,9 +1,30 @@
 //! Exercise the GUI's actual Player transport against an original-game oracle.
-use ballance_tas::{player::Player, tas::Recording};
+use ballance_tas::{
+    player::Player,
+    tas::Recording,
+    world_reference::{read_json_member, reference_pack_path},
+};
 use serde_json::Value;
-use std::{collections::BTreeMap, path::Path, time::Duration};
-#[allow(dead_code)]
-mod support;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+fn reference_pack(pack: &str) -> Option<PathBuf> {
+    let default_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/reference");
+    let path = reference_pack_path(&default_dir, pack);
+    if path.is_file() {
+        return Some(path);
+    }
+    if std::env::var_os("BALLANCE_REQUIRE_REFERENCE_PACKS")
+        .is_some_and(|v| !v.is_empty() && v != "0")
+    {
+        panic!("missing required reference pack: {}", path.display());
+    }
+    eprintln!("skipping test: missing reference pack {}", path.display());
+    None
+}
 
 fn assert_bits(actual: &Value, expected: &Value, context: &str) {
     match actual {
@@ -79,8 +100,11 @@ fn finish_seek(player: &mut Player) {
 #[test]
 fn player_matches_original_hs01_with_variable_startup_timing_and_reconstructs_seeks() {
     const PACK: &str = "HS01_37c3b04d633b-env-A.reference.tar.gz";
-    let gui = support::reference_json_in(PACK, "trajectory.json");
-    let core_data = support::reference_json_in(PACK, "cores.json");
+    let Some(pack_path) = reference_pack(PACK) else {
+        return;
+    };
+    let gui = read_json_member(&pack_path, "trajectory.json").unwrap();
+    let core_data = read_json_member(&pack_path, "cores.json").unwrap();
     let cores = core_data["frames"]
         .as_array()
         .unwrap()
@@ -236,8 +260,12 @@ fn sr04_and_sr10_start_only_the_placed_flame_emitters() {
 
 #[test]
 fn gui_player_matches_original_sr04_through_input_8652() {
+    const PACK: &str = "SR04_315944aed766-env-A.reference.tar.gz";
+    let Some(pack_path) = reference_pack(PACK) else {
+        return;
+    };
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let reference = support::reference_json("trajectory.json");
+    let reference = read_json_member(&pack_path, "trajectory.json").unwrap();
     let (pack, config) = ballance_tas::environment::load(&root.join("assets"), b"..").unwrap();
     let original_base = pack.original_resource("base").unwrap();
     let mut player = Player::new(pack, config)

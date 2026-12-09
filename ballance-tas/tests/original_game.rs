@@ -9,12 +9,31 @@ use ballance_core::{
 use ballance_tas::{
     compat::player_hotfix,
     tas::{KeyBindings, Recording},
+    world_reference::{read_json_member, reference_pack_path},
 };
-use std::path::Path;
-mod support;
+use std::path::{Path, PathBuf};
 
-fn reference() -> serde_json::Value {
-    support::reference_json("trajectory.json")
+fn reference_pack(pack: &str) -> Option<PathBuf> {
+    let default_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/reference");
+    let path = reference_pack_path(&default_dir, pack);
+    if path.is_file() {
+        return Some(path);
+    }
+    if std::env::var_os("BALLANCE_REQUIRE_REFERENCE_PACKS")
+        .is_some_and(|v| !v.is_empty() && v != "0")
+    {
+        panic!("missing required reference pack: {}", path.display());
+    }
+    eprintln!("skipping test: missing reference pack {}", path.display());
+    None
+}
+
+fn reference_json(pack: &str, name: &str) -> Option<serde_json::Value> {
+    let path = reference_pack(pack)?;
+    Some(
+        read_json_member(&path, name)
+            .unwrap_or_else(|e| panic!("failed reading {name} from {}: {e}", path.display())),
+    )
 }
 
 fn assert_numeric_bits(actual: &serde_json::Value, expected: &serde_json::Value, context: &str) {
@@ -35,7 +54,11 @@ fn assert_numeric_bits(actual: &serde_json::Value, expected: &serde_json::Value,
 
 #[test]
 fn original_reference_pack_covers_the_complete_world_run() {
-    let manifest = support::reference_json("manifest.json");
+    let Some(manifest) =
+        reference_json("SR04_315944aed766-env-A.reference.tar.gz", "manifest.json")
+    else {
+        return;
+    };
     assert_eq!(manifest["schema"], "ballance-original-reference-pack-v1");
     assert_eq!(manifest["complete_world"], true);
     assert_eq!(manifest["same_gui_trajectory_as_prior_full_run"], true);
@@ -56,7 +79,7 @@ fn assert_original_prefix(
     recording: &[u8],
     level: u8,
     last_input: usize,
-) -> (Vec<usize>, Option<usize>) {
+) -> Option<(Vec<usize>, Option<usize>)> {
     assert_original_prefix_with_runtime(
         pack,
         recording,
@@ -80,9 +103,10 @@ fn assert_original_prefix_with_runtime(
     (runtime, particle_mode, extra_rewards): (GameplayRuntime, ParticleMode, ExtraRewardMode),
     startup_inputs: impl IntoIterator<Item = InputFrame>,
     mut sample: impl FnMut(&Simulation<BmlCompatibility>),
-) -> (Vec<usize>, Option<usize>) {
+) -> Option<(Vec<usize>, Option<usize>)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let reference = support::reference_json_in(pack, "trajectory.json");
+    let pack_path = reference_pack(pack)?;
+    let reference = read_json_member(&pack_path, "trajectory.json").unwrap();
     use sha2::{Digest, Sha256};
     assert_eq!(
         reference["recording"]["sha256"],
@@ -99,7 +123,7 @@ fn assert_original_prefix_with_runtime(
     let native_archive = runtime == GameplayRuntime::Rules;
     assert_eq!(resources.native_sha256().is_some(), native_archive);
     if runtime == GameplayRuntime::Virtools {
-        let manifest = support::reference_json_in(pack, "manifest.json");
+        let manifest = read_json_member(&pack_path, "manifest.json").unwrap();
         ballance_tas::environment::apply_reference_environment(
             &mut resources,
             &mut config,
@@ -136,7 +160,7 @@ fn assert_original_prefix_with_runtime(
     ballance_tas::compat::advance_to_tas_start(&mut simulation, startup_inputs, |_| {})
         .unwrap_or_else(|error| panic!("{runtime:?} / {particle_mode:?}: {error}"));
     let movie = Recording::decode(recording).unwrap();
-    let cores = support::reference_json_in(pack, "cores.json");
+    let cores = read_json_member(&pack_path, "cores.json").unwrap();
     let cores: std::collections::BTreeMap<_, _> = cores["frames"]
         .as_array()
         .unwrap()
@@ -299,17 +323,19 @@ fn assert_original_prefix_with_runtime(
             assert!(stats.bound_key_polls > 0);
         }
     }
-    (checkpoint_frames, finish_frame)
+    Some((checkpoint_frames, finish_frame))
 }
 
 #[test]
 fn rust_sr04_matches_original_prefix_and_reaches_the_first_checkpoint() {
-    let (checkpoints, _) = assert_original_prefix(
+    let Some((checkpoints, _)) = assert_original_prefix(
         "SR04_315944aed766-env-A.reference.tar.gz",
         include_bytes!("../../fixtures/tas/SR04_315944aed766.tas"),
         4,
         12046,
-    );
+    ) else {
+        return;
+    };
     assert_eq!(checkpoints, [10217]);
 }
 
@@ -325,25 +351,29 @@ fn rust_hs01_matches_original_static_edges_and_collision_retries() {
             include_bytes!("../../fixtures/tas/HS01_fabfcbf78bb8.tas").as_slice(),
         ),
     ] {
-        assert_original_prefix(pack, recording, 1, 2999);
+        let _ = assert_original_prefix(pack, recording, 1, 2999);
     }
 }
 
 #[test]
 fn rust_hs01_matches_original_impacts_pause_resume_and_rail_feature_walks() {
-    let (checkpoints, _) = assert_original_prefix(
+    let Some((checkpoints, _)) = assert_original_prefix(
         "HS01_37c3b04d633b-env-A.reference.tar.gz",
         include_bytes!("../../fixtures/tas/HS01_37c3b04d633b.tas"),
         1,
         14861,
-    );
+    ) else {
+        return;
+    };
     assert_eq!(checkpoints, [8579, 13902]);
 }
 
 #[test]
 fn rust_hs04_matches_the_complete_original_replay() {
     let pack = "HS04_994dbbab450e-env-A.reference.tar.gz";
-    let manifest = support::reference_json_in(pack, "manifest.json");
+    let Some(manifest) = reference_json(pack, "manifest.json") else {
+        return;
+    };
     let callback = manifest["audit"]["events"]
         .as_array()
         .unwrap()
@@ -353,19 +383,21 @@ fn rust_hs04_matches_the_complete_original_replay() {
     let cursor = callback["display_frame"].as_u64().unwrap() as usize;
     assert_eq!(cursor, 39792);
     assert_eq!(manifest["audit"]["tas_max_cursor"], cursor);
-    let (checkpoints, finish) = assert_original_prefix(
+    let Some((checkpoints, finish)) = assert_original_prefix(
         pack,
         include_bytes!("../../fixtures/tas/HS04_994dbbab450e.tas"),
         4,
         cursor,
-    );
+    ) else {
+        return;
+    };
     assert_eq!(checkpoints, [10840, 17483, 24976, 33177]);
     assert_eq!(finish, Some(cursor));
 }
 
 #[test]
 fn rust_hs11_matches_original_through_the_bridge_and_pusher_contacts() {
-    assert_original_prefix(
+    let _ = assert_original_prefix(
         "HS11_bb8a8b4452b4-env-A.reference.tar.gz",
         include_bytes!("../../fixtures/tas/HS11_bb8a8b4452b4.tas"),
         11,
@@ -375,7 +407,7 @@ fn rust_hs11_matches_original_through_the_bridge_and_pusher_contacts() {
 
 #[test]
 fn rust_sr10_matches_original_through_the_pusher_and_rail_contacts() {
-    assert_original_prefix(
+    let _ = assert_original_prefix(
         "SR10_911644d21ff8-env-A.reference.tar.gz",
         include_bytes!("../../fixtures/tas/SR10_911644d21ff8.tas"),
         10,
@@ -385,7 +417,7 @@ fn rust_sr10_matches_original_through_the_pusher_and_rail_contacts() {
 
 #[test]
 fn rust_sr03_matches_original_through_the_stone_contact_reentry_and_fall() {
-    assert_original_prefix(
+    let _ = assert_original_prefix(
         "SR03_b5a3100f60ef-env-A.reference.tar.gz",
         include_bytes!("../../fixtures/tas/SR03_b5a3100f60ef.tas"),
         3,
@@ -395,7 +427,7 @@ fn rust_sr03_matches_original_through_the_stone_contact_reentry_and_fall() {
 
 #[test]
 fn rust_hs12_matches_original_through_the_bridge_contacts() {
-    assert_original_prefix(
+    let _ = assert_original_prefix(
         "HS12_02b04d02b259-env-A.reference.tar.gz",
         include_bytes!("../../fixtures/tas/HS12_02b04d02b259.tas"),
         12,
@@ -405,7 +437,7 @@ fn rust_hs12_matches_original_through_the_bridge_contacts() {
 
 #[test]
 fn rust_sr01_matches_original_through_the_box_impact_system() {
-    assert_original_prefix(
+    let _ = assert_original_prefix(
         "SR01_e95c0bdd1044-env-A.reference.tar.gz",
         include_bytes!("../../fixtures/tas/SR01_e95c0bdd1044.tas"),
         1,
@@ -435,7 +467,7 @@ fn rust_hs01_and_hs10_match_original_through_convex_edge_impacts() {
             2853,
         ),
     ] {
-        assert_original_prefix(pack, recording, level, last_input);
+        let _ = assert_original_prefix(pack, recording, level, last_input);
     }
 }
 
@@ -501,7 +533,9 @@ fn rust_sr01_matches_the_complete_original_replay() {
     let mut reference_hud = Vec::new();
     let mut reference_build = Vec::new();
     let pack = "SR01_e51759cef1e6-env-A.reference.tar.gz";
-    let manifest = support::reference_json_in(pack, "manifest.json");
+    let Some(manifest) = reference_json(pack, "manifest.json") else {
+        return;
+    };
     let reference_counter: Vec<_> = manifest["audit"]["events"]
         .as_array()
         .unwrap()
@@ -543,15 +577,14 @@ fn rust_sr01_matches_the_complete_original_replay() {
             ballance_core::tas_support::startup_input(std::time::Duration::from_millis(1))
         })
         .take(20_000);
-        let (checkpoints, finish) =
-            assert_original_prefix_with_runtime(
-                pack,
-                include_bytes!("../../fixtures/tas/SR01_e51759cef1e6.tas"),
-                1,
-                20586,
-                (runtime, particle_mode, ExtraRewardMode::Simulate),
-                inputs,
-                |simulation| {
+        let Some((checkpoints, finish)) = assert_original_prefix_with_runtime(
+            pack,
+            include_bytes!("../../fixtures/tas/SR01_e51759cef1e6.tas"),
+            1,
+            20586,
+            (runtime, particle_mode, ExtraRewardMode::Simulate),
+            inputs,
+            |simulation| {
                     let world = simulation.physics_world();
                     digest.update(world.progress().time_seconds.to_bits().to_le_bytes());
                     digest.update(world.progress().psi_steps.to_le_bytes());
@@ -711,7 +744,9 @@ fn rust_sr01_matches_the_complete_original_replay() {
                         }
                     }
                 },
-            );
+            ) else {
+                return;
+            };
         assert_eq!(checkpoints, [7826, 11765, 14239], "{runtime:?}");
         assert_eq!(finish, Some(20586), "{runtime:?}");
         if runtime == GameplayRuntime::Virtools {
@@ -854,7 +889,7 @@ fn rust_sr01_extra_points_match_the_original_script_per_frame() {
             ballance_core::tas_support::startup_input(std::time::Duration::from_millis(1))
         })
         .take(20_000);
-        assert_original_prefix_with_runtime(
+        let _ = assert_original_prefix_with_runtime(
             "SR01_59dda22bfd52-env-A.reference.tar.gz",
             include_bytes!("../../fixtures/tas/SR01_59dda22bfd52.tas"),
             1,
@@ -1010,7 +1045,7 @@ fn rust_sr01_instant_extra_rewards_award_all_pieces_once() {
     let mut last_score = 0;
     let mut gains = Vec::new();
     let mut frame = 0;
-    let (checkpoints, finish) = assert_original_prefix_with_runtime(
+    let Some((checkpoints, finish)) = assert_original_prefix_with_runtime(
         "SR01_59dda22bfd52-env-A.reference.tar.gz",
         include_bytes!("../../fixtures/tas/SR01_59dda22bfd52.tas"),
         1,
@@ -1043,7 +1078,9 @@ fn rust_sr01_instant_extra_rewards_award_all_pieces_once() {
             }
             frame += 1;
         },
-    );
+    ) else {
+        return;
+    };
     assert_eq!(checkpoints, [7559, 11240, 13550]);
     assert_eq!(finish, Some(19440));
     assert_eq!(
@@ -1206,56 +1243,68 @@ fn rust_sr01_energy_life_gain_and_loss_follow_the_original_graph() {
 
 #[test]
 fn rust_sr06_matches_the_complete_original_replay() {
-    let (checkpoints, finish) = assert_original_prefix(
+    let Some((checkpoints, finish)) = assert_original_prefix(
         "SR06_4fea61c62138-env-A.reference.tar.gz",
         include_bytes!("../../fixtures/tas/SR06_4fea61c62138.tas"),
         6,
         13204,
-    );
+    ) else {
+        return;
+    };
     assert_eq!(checkpoints, [3229, 7768, 10026, 10710]);
     assert_eq!(finish, Some(13204));
 }
 
 #[test]
 fn rust_sr06_matches_original_through_finish_after_platform_retries() {
-    let (checkpoints, finish) = assert_original_prefix(
+    let Some((checkpoints, finish)) = assert_original_prefix(
         "SR06_39a90b80d6f0-env-A.reference.tar.gz",
         include_bytes!("../../fixtures/tas/SR06_39a90b80d6f0.tas"),
         6,
         24621,
-    );
+    ) else {
+        return;
+    };
     assert_eq!(checkpoints, [6170, 14785, 18859, 20041]);
     assert_eq!(finish, Some(24621));
 }
 
 #[test]
 fn rust_sr06_matches_original_through_finish_after_the_box_unit_merge() {
-    let (checkpoints, finish) = assert_original_prefix(
+    let Some((checkpoints, finish)) = assert_original_prefix(
         "SR06_64bd42d6f6c8-env-A.reference.tar.gz",
         include_bytes!("../../fixtures/tas/SR06_64bd42d6f6c8.tas"),
         6,
         13262,
-    );
+    ) else {
+        return;
+    };
     assert_eq!(checkpoints, [3229, 7768, 10010, 10859]);
     assert_eq!(finish, Some(13262));
 }
 
 #[test]
 fn rust_hs06_matches_original_through_finish_after_the_box_impacts() {
-    let (checkpoints, finish) = assert_original_prefix(
+    let Some((checkpoints, finish)) = assert_original_prefix(
         "HS06_b91636fd0040-env-A.reference.tar.gz",
         include_bytes!("../../fixtures/tas/HS06_b91636fd0040.tas"),
         6,
         41491,
-    );
+    ) else {
+        return;
+    };
     assert_eq!(checkpoints, [9379, 20566, 27310, 36157]);
     assert_eq!(finish, Some(41491));
 }
 
 #[test]
 fn original_core_capture_agrees_with_the_independent_gui_capture() {
-    let gui = reference();
-    let core = support::reference_json("cores.json");
+    const PACK: &str = "SR04_315944aed766-env-A.reference.tar.gz";
+    let Some(pack_path) = reference_pack(PACK) else {
+        return;
+    };
+    let gui = read_json_member(&pack_path, "trajectory.json").unwrap();
+    let core = read_json_member(&pack_path, "cores.json").unwrap();
     assert_eq!(core["schema"], "original-ivp-core-v1");
     assert_eq!(core["resources"], gui["resources"]);
     assert_eq!(core["recording"], gui["recording"]);
