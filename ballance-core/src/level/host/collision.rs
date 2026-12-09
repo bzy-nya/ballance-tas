@@ -23,20 +23,48 @@ pub(super) struct Listener {
     pub collision_id: i32,
     pub time: f64,
 }
-fn contact_attr_params(
-    cache: &mut (
-        u64,
-        std::collections::HashMap<u32, (Option<u32>, Option<u32>)>,
-    ),
-    scene: &SceneContext,
-    other: u32,
-) -> Result<(Option<u32>, Option<u32>)> {
+#[derive(Default)]
+pub(super) struct U32Hasher(u64);
+
+impl std::hash::Hasher for U32Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+pub(super) type ContactAttrMap = std::collections::HashMap<
+    u32,
+    (Option<u32>, Option<u32>),
+    std::hash::BuildHasherDefault<U32Hasher>,
+>;
+
+#[inline]
+fn sync_contact_attr_rev(cache: &mut (u64, ContactAttrMap), scene: &SceneContext) {
     let rev = scene.activation_layout_revision();
     if cache.0 != rev {
         cache.0 = rev;
         cache.1.clear();
     }
-    if let Some(&entry) = cache.1.get(&other) {
+}
+
+#[inline]
+fn contact_attr_params_synced(
+    cache: &mut ContactAttrMap,
+    scene: &SceneContext,
+    other: u32,
+) -> Result<(Option<u32>, Option<u32>)> {
+    if let Some(&entry) = cache.get(&other) {
         return Ok(entry);
     }
     let attrs = &scene.object(other)?.attributes;
@@ -52,7 +80,7 @@ fn contact_attr_params(
                 .and_then(|id| *id),
         )
     };
-    cache.1.insert(other, entry);
+    cache.insert(other, entry);
     Ok(entry)
 }
 
@@ -65,15 +93,8 @@ impl LevelHost {
         if self.listeners.is_empty() || self.world.collisions().is_empty() {
             return Ok(());
         }
-        if !self.world.collisions().iter().any(|event| {
-            self.listeners
-                .values()
-                .any(|listener| listener.target == event.a || listener.target == event.b)
-        }) {
-            return Ok(());
-        }
-        let scene = scene.borrow();
-        let mut fired = std::collections::BTreeSet::new();
+        let mut scene_borrow = None;
+        let mut fired: Vec<u32> = Vec::new();
         for event in self.world.collisions() {
             for (&id, listener) in self.listeners.iter_mut() {
                 let (other, sign) = if listener.target == event.a {
@@ -89,16 +110,21 @@ impl LevelHost {
                     continue;
                 }
                 let filter_material = match &listener.receiver {
-                    Receiver::Script(block) => block.local(p, 1)?.boolean()?,
+                    Receiver::Script(block) => block.local_with(p, 1, Value::boolean)?,
                     Receiver::Sound {
                         filter_material, ..
                     } => *filter_material,
                 };
                 if filter_material {
+                    let scene_ref = scene_borrow.get_or_insert_with(|| {
+                        let s = scene.borrow();
+                        sync_contact_attr_rev(&mut self.contact_attrs, &s);
+                        s
+                    });
                     let (coll_param, _) =
-                        contact_attr_params(&mut self.contact_attrs, &scene, other)?;
+                        contact_attr_params_synced(&mut self.contact_attrs.1, scene_ref, other)?;
                     let collision_id = coll_param
-                        .map(|id| p.read(id)?.as_int())
+                        .map(|id| p.read_with(id, Value::as_int))
                         .transpose()?
                         .unwrap_or(-1);
                     if listener.collision_id != collision_id {
@@ -118,7 +144,7 @@ impl LevelHost {
                 };
                 listener.time = event.time_seconds;
                 let order = fired.len();
-                fired.insert(id);
+                fired.push(id);
                 let block = match &mut listener.receiver {
                     Receiver::Script(block) => block,
                     Receiver::Sound { hit, .. } => {
@@ -159,6 +185,7 @@ pub(super) struct Continuous {
     pub groups: Vec<ContactGroup>,
     pub counts: Vec<usize>,
     pub sound_changes: Option<Vec<(usize, bool)>>,
+    pub any_group_busy: bool,
 }
 impl LevelHost {
     pub(super) fn notify_continuous(
@@ -169,22 +196,48 @@ impl LevelHost {
         if self.continuous.is_empty() {
             return Ok(());
         }
-        let scene = scene.borrow();
+        let mut scene_borrow = None;
         let now = self.world.progress().time_seconds;
         for (&behavior, listener) in self.continuous.iter_mut() {
             let counts = &mut listener.counts;
+            let partners = self.world.contact_partners(listener.target);
+            if partners.is_empty() && !listener.any_group_busy {
+                continue;
+            }
             counts.fill(0);
-            for &other in self.world.contact_partners(listener.target) {
-                let (_, cont_param) = contact_attr_params(&mut self.contact_attrs, &scene, other)?;
-                let index = cont_param
-                    .map(|id| p.read(id)?.as_int())
-                    .transpose()?
-                    .unwrap_or(-1)
-                    - 1;
-                if let Some(count) = usize::try_from(index).ok().and_then(|i| counts.get_mut(i)) {
-                    *count += 1;
+            if !partners.is_empty() {
+                let scene_ref = scene_borrow.get_or_insert_with(|| {
+                    let s = scene.borrow();
+                    sync_contact_attr_rev(&mut self.contact_attrs, &s);
+                    s
+                });
+                let mut last_partner: Option<(u32, Option<usize>)> = None;
+                for &other in partners {
+                    let group_idx = if let Some((prev, idx)) = last_partner
+                        && prev == other
+                    {
+                        idx
+                    } else {
+                        let (_, cont_param) = contact_attr_params_synced(
+                            &mut self.contact_attrs.1,
+                            scene_ref,
+                            other,
+                        )?;
+                        let index = cont_param
+                            .map(|id| p.read_with(id, Value::as_int))
+                            .transpose()?
+                            .unwrap_or(-1)
+                            - 1;
+                        let idx = usize::try_from(index).ok().filter(|&i| i < counts.len());
+                        last_partner = Some((other, idx));
+                        idx
+                    };
+                    if let Some(i) = group_idx {
+                        counts[i] += 1;
+                    }
                 }
             }
+            let mut any_busy = false;
             for (index, (group, count)) in listener
                 .groups
                 .iter_mut()
@@ -234,7 +287,9 @@ impl LevelHost {
                         }
                     }
                 }
+                any_busy |= group.count > 0 || group.since.is_some();
             }
+            listener.any_group_busy = any_busy;
         }
         Ok(())
     }

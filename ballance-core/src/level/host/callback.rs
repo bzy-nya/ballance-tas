@@ -33,7 +33,7 @@ impl CallbackBinding {
     }
     pub fn target(&self, p: &ParameterGraph) -> Result<Option<u32>> {
         self.target
-            .map_or(Ok(Some(self.owner)), |id| p.read(id)?.object_id())
+            .map_or(Ok(Some(self.owner)), |id| p.read_with(id, Value::object_id))
     }
     pub fn input(&self, p: &ParameterGraph, slot: usize) -> Result<Value> {
         p.read(
@@ -49,6 +49,20 @@ impl CallbackBinding {
                 .locals
                 .get(slot)
                 .ok_or_else(|| Error("physics callback local slot outside block".into()))?,
+        )
+    }
+    pub fn local_with<T>(
+        &self,
+        p: &ParameterGraph,
+        slot: usize,
+        convert: impl FnOnce(&Value) -> Result<T>,
+    ) -> Result<T> {
+        p.read_with(
+            *self
+                .locals
+                .get(slot)
+                .ok_or_else(|| Error("physics callback local slot outside block".into()))?,
+            convert,
         )
     }
 }

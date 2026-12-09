@@ -86,10 +86,7 @@ pub(crate) struct LevelHost {
     pub(crate) surface_cache: Option<std::sync::Arc<SurfaceCache>>,
     listeners: ballance_host::scene::CowMap<u32, collision::Listener>,
     continuous: ballance_host::scene::CowMap<u32, collision::Continuous>,
-    contact_attrs: (
-        u64,
-        std::collections::HashMap<u32, (Option<u32>, Option<u32>)>,
-    ),
+    contact_attrs: (u64, collision::ContactAttrMap),
     commands: Vec<ballance_host::host::Command>,
     profiler: PhysicsProfiler,
 }
@@ -122,7 +119,7 @@ impl LevelHostSnapshot {
             surface_cache: self.surface_cache,
             listeners: self.listeners,
             continuous: self.continuous,
-            contact_attrs: (u64::MAX, std::collections::HashMap::new()),
+            contact_attrs: (u64::MAX, collision::ContactAttrMap::default()),
             commands: self.commands,
             profiler: self.profiler,
         }
@@ -138,7 +135,7 @@ impl LevelHostSnapshot {
             surface_cache: self.surface_cache.clone(),
             listeners: self.listeners.clone(),
             continuous: self.continuous.clone(),
-            contact_attrs: (u64::MAX, std::collections::HashMap::new()),
+            contact_attrs: (u64::MAX, collision::ContactAttrMap::default()),
             commands: self.commands.clone(),
             profiler: self.profiler.clone(),
         })
@@ -218,7 +215,7 @@ impl LevelHost {
             surface_cache: None,
             listeners: ballance_host::scene::CowMap::new(),
             continuous: ballance_host::scene::CowMap::new(),
-            contact_attrs: (u64::MAX, std::collections::HashMap::new()),
+            contact_attrs: (u64::MAX, collision::ContactAttrMap::default()),
             commands: Vec::new(),
             profiler: PhysicsProfiler::default(),
         })
@@ -233,7 +230,7 @@ impl LevelHost {
             surface_cache: None,
             listeners: ballance_host::scene::CowMap::new(),
             continuous: ballance_host::scene::CowMap::new(),
-            contact_attrs: (u64::MAX, std::collections::HashMap::new()),
+            contact_attrs: (u64::MAX, collision::ContactAttrMap::default()),
             commands: vec![],
             profiler: PhysicsProfiler::default(),
         }
@@ -323,6 +320,7 @@ impl LevelHost {
                         groups: (0..count).map(|_| Default::default()).collect(),
                         counts: vec![0; count],
                         sound_changes: None,
+                        any_group_busy: false,
                     },
                 );
                 self.handles.insert(b.id, Handle::Contact);
@@ -565,6 +563,7 @@ impl ballance_host::host::Services for LevelHost {
                     groups: vec![Default::default(); 3],
                     counts: vec![0; 3],
                     sound_changes: Some(Vec::new()),
+                    any_group_busy: false,
                 },
             );
             self.handles.insert(handle, Handle::Contact);
@@ -735,21 +734,23 @@ impl ballance_host::host::Services for LevelHost {
         let _span = profiling::span(profiling::Component::Manager);
         // PhysicsCallbackContainer processes pending type-2 callbacks backwards;
         // retaining failures at the front preserves that order on later ticks.
-        let mut pending = std::mem::take(&mut self.pending);
-        while let Some(callback) = pending.pop() {
-            let done = match &callback {
-                Pending::Impact {
-                    handle,
-                    body,
-                    filter,
-                } => self.arm_impacts(*handle, *body, *filter),
-                Pending::Script(callback) => self.process(callback, &scene.borrow(), p)?,
-                Pending::Movement(command) => {
-                    self.process_movement(*command, &scene.borrow(), p)?
+        if !self.pending.is_empty() {
+            let mut pending = std::mem::take(&mut self.pending);
+            while let Some(callback) = pending.pop() {
+                let done = match &callback {
+                    Pending::Impact {
+                        handle,
+                        body,
+                        filter,
+                    } => self.arm_impacts(*handle, *body, *filter),
+                    Pending::Script(callback) => self.process(callback, &scene.borrow(), p)?,
+                    Pending::Movement(command) => {
+                        self.process_movement(*command, &scene.borrow(), p)?
+                    }
+                };
+                if !done {
+                    self.pending.insert(0, callback);
                 }
-            };
-            if !done {
-                self.pending.insert(0, callback);
             }
         }
         if !self.sphere_addresses.is_empty() {
