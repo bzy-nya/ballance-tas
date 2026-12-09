@@ -10,8 +10,8 @@
 在仓库根目录复核：
 
 ```sh
-cargo build --offline --release -p ballance-tas --example search_replay
-target/release/examples/search_replay rules <<'MOVIES'
+cargo build --offline --release -p ballance-search --bin search_replay
+target/release/search_replay rules <<'MOVIES'
 {"movie":"fixtures/tas/SR01_e51759cef1e6.tas"}
 {"movie":"results/Level01-SR/SR01.tas"}
 MOVIES

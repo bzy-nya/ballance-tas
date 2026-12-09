@@ -1,13 +1,6 @@
 # Level_01 · HS01 从 4740 到 4741
 
-> **后续提速更新（2026-12-09）：** 在 `4741` 纪录基础上，基于 PPO + 132 Hz 束搜索与 9D 状态拼接进一步将 264 FPS 完赛输入推进至 **25184**（`counter_stop = 25187`，`sr_ms = 89.621133 s`，`score = 4741`，`7` 命 / `3241` 能量 / 15 道具全齐）。相比下方 `25276` 版总输入提前 **92 帧**（扣除 CP1 处多出的 4 帧暂停，纯行进有效帧提前 **96 帧 / -363.75 ms**），相比原 4740 纪录提前 **187 帧**；已在 `ballance-runtime` 与 `virtools-runtime` 双后端逐比特通过验证。[新 4741 录像（25184）](HS01-4741-25184.tas) · [验证记录](HS01-25184-verification.json)
->
-> | 从起点到 | 25276 版输入 | 25184 版输入 | 本段净省（输入帧） | 累计领先（输入帧） |
-> | --- | ---: | ---: | ---: | ---: |
-> | 第一检查点 | 9270 | 9229 | 41（有效 45） | 41（有效 45） |
-> | 第二检查点 | 14982 | 14917 | 24 | 65（有效 69） |
-> | 第三检查点 | 18620 | 18534 | 21 | 86（有效 90） |
-> | 飞船终点 | 25276 | 25184 | 6 | **92（有效 96）** |
+> 后续提速至 **25184**（有效帧再提前 96 帧）的完整图文报告、录像与双后端验证已独立归档至 [Level_01 · HS01 从 25276 到 25184](../level01-HS4741-25184/README.md)。
 
 **HS01 在 Windows 原版录制中已确认得到 4741 分。** 两份 TAS 都固定为 264 FPS。口语大赛、onlyforyou 的 4740 纪录在输入 **25371** 触发终点，新纪录在 **25276** 触发，共提前 **95 个输入帧**，约 0.36 秒。两条路线都收齐奖励，以 7 条命完赛。[原 4740 录像](../../fixtures/tas/HS01_fabfcbf78bb8.tas) · [4741 录像](HS01-4741.tas) · [SR01 成果](../Level01-SR/README.md)
 
@@ -102,18 +95,17 @@
 
 ## 回放与数据口径
 
-三份录像的路线、检查点、碰撞和奖励都由 ballance-runtime 从输入 0 完整回放取得。输入编号从 0 开始。得分球取能量实际增加 100 的输入，命球取命数增加的输入，坐标路标取球心在该段首次按行进方向越过截线的输入，终点取首次 `OnLevelFinish`。底图取自 Level_01 原始关卡的地面、轨道和木板网格。[回放程序](../../ballance-tas/examples/search_replay.rs) · [原始关卡](../../assets/3D%20Entities/Level/Level_01.NMO)
+三份录像的路线、检查点、碰撞和奖励都由 ballance-runtime 从输入 0 完整回放取得。输入编号从 0 开始。得分球取能量实际增加 100 的输入，命球取命数增加的输入，坐标路标取球心在该段首次按行进方向越过截线的输入，终点取首次 `OnLevelFinish`。底图取自 Level_01 原始关卡的地面、轨道和木板网格。[回放程序](../../tools/search/src/bin/search_replay.rs) · [原始关卡](../../assets/3D%20Entities/Level/Level_01.NMO)
 
 两条主对照录像的三次检查点暂停均持续 256、170、166 个输入。ballance-runtime 按正常流程发完奖励后，旧线为 3240 能量、7 条命，新线为 3241 能量、7 条命。SR 停表读数分别为 90.344844 秒和 89.984883 秒。Windows 原版的 4741 分来自玩家录制确认。CrossOver 下同一最终录像实测为 4740，终点后的实际帧间隔会影响这一分。
 
 在仓库根目录可复核两份完整录像。
 
 ```sh
-cargo build --offline --release -p ballance-tas --example search_replay
-target/release/examples/search_replay rules <<'MOVIES'
+cargo build --offline --release -p ballance-search --bin search_replay
+target/release/search_replay rules <<'MOVIES'
 {"movie":"fixtures/tas/HS01_fabfcbf78bb8.tas"}
 {"movie":"results/Level01-HS4741/HS01-4741.tas"}
-{"movie":"results/Level01-HS4741/HS01-4741-25184.tas"}
 MOVIES
 ```
 
