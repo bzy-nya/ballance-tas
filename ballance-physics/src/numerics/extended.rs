@@ -232,6 +232,40 @@ impl Div for Extended {
 
 #[inline]
 fn divide_significands(lhs_sig: u64, shift: u32, divisor: u64) -> (u64, u64) {
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(feature = "x87-native"),
+        not(all(
+            target_feature = "avx2",
+            target_feature = "fma",
+            target_feature = "bmi2",
+            target_feature = "lzcnt"
+        ))
+    ))]
+    if super::has_x86_v3() {
+        // SAFETY: Runtime check confirmed AVX2 + FMA + BMI2 + LZCNT availability.
+        return unsafe { divide_significands_v3(lhs_sig, shift, divisor) };
+    }
+    divide_significands_impl(lhs_sig, shift, divisor)
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    not(feature = "x87-native"),
+    not(all(
+        target_feature = "avx2",
+        target_feature = "fma",
+        target_feature = "bmi2",
+        target_feature = "lzcnt"
+    ))
+))]
+#[target_feature(enable = "avx2,fma,bmi2,lzcnt")]
+unsafe fn divide_significands_v3(lhs_sig: u64, shift: u32, divisor: u64) -> (u64, u64) {
+    divide_significands_impl(lhs_sig, shift, divisor)
+}
+
+#[inline(always)]
+fn divide_significands_impl(lhs_sig: u64, shift: u32, divisor: u64) -> (u64, u64) {
     // `divisor` has bit 63 set and `numerator / divisor` lies in [2^63, 2^64).
     // Hardware u64->f64 division supplies ~53 accurate top bits without calling
     // software u128->f64 (`__floatuntidf`); one 128-bit multiply-subtract

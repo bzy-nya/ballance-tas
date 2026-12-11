@@ -508,7 +508,41 @@ fn vertex_sector_root(
 
 #[inline]
 fn plane_sample_certified(position: V, plane: V, normal: V) -> f64 {
-    use crate::numerics::{certify_double_sum, safe_f64_for_mul, sub_to_double, two_sum};
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(
+            target_feature = "avx2",
+            target_feature = "fma",
+            target_feature = "bmi2",
+            target_feature = "lzcnt"
+        ))
+    ))]
+    if crate::numerics::has_x86_v3() {
+        // SAFETY: Runtime check confirmed AVX2 + FMA + BMI2 + LZCNT availability.
+        return unsafe { plane_sample_certified_v3(position, plane, normal) };
+    }
+    plane_sample_certified_impl::<false>(position, plane, normal)
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    not(all(
+        target_feature = "avx2",
+        target_feature = "fma",
+        target_feature = "bmi2",
+        target_feature = "lzcnt"
+    ))
+))]
+#[target_feature(enable = "avx2,fma,bmi2,lzcnt")]
+unsafe fn plane_sample_certified_v3(position: V, plane: V, normal: V) -> f64 {
+    plane_sample_certified_impl::<true>(position, plane, normal)
+}
+
+#[inline(always)]
+fn plane_sample_certified_impl<const HW_FMA: bool>(position: V, plane: V, normal: V) -> f64 {
+    use crate::numerics::{
+        certify_double_sum, safe_f64_for_mul, sub_to_double, two_prod_err_opt, two_sum,
+    };
 
     let d0 = sub_to_double(position[0], plane[0]);
     let d1 = sub_to_double(position[1], plane[1]);
@@ -525,9 +559,9 @@ fn plane_sample_certified(position: V, plane: V, normal: V) -> f64 {
             let p2 = d2 * normal[2];
             let p1 = d1 * normal[1];
             let p0 = d0 * normal[0];
-            let e2 = crate::numerics::two_prod_err(d2, normal[2], p2) + ed2 * normal[2];
-            let e1 = crate::numerics::two_prod_err(d1, normal[1], p1);
-            let e0 = crate::numerics::two_prod_err(d0, normal[0], p0);
+            let e2 = two_prod_err_opt::<HW_FMA>(d2, normal[2], p2) + ed2 * normal[2];
+            let e1 = two_prod_err_opt::<HW_FMA>(d1, normal[1], p1);
+            let e0 = two_prod_err_opt::<HW_FMA>(d0, normal[0], p0);
             let (s21, t21) = two_sum(p2, p1);
             let (sum, t0) = two_sum(s21, p0);
             let tail = (t21 + t0) + ((e2 + e1) + e0);
@@ -1714,7 +1748,39 @@ fn squared(v: V) -> E {
 }
 #[inline]
 fn normalized_4_fast(v: V) -> Option<V> {
-    use crate::numerics::{certify_double_sum, safe_f64_for_mul, two_prod_err, two_sum};
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(
+            target_feature = "avx2",
+            target_feature = "fma",
+            target_feature = "bmi2",
+            target_feature = "lzcnt"
+        ))
+    ))]
+    if crate::numerics::has_x86_v3() {
+        // SAFETY: Runtime check confirmed AVX2 + FMA + BMI2 + LZCNT availability.
+        return unsafe { normalized_4_fast_v3(v) };
+    }
+    normalized_4_fast_impl::<false>(v)
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    not(all(
+        target_feature = "avx2",
+        target_feature = "fma",
+        target_feature = "bmi2",
+        target_feature = "lzcnt"
+    ))
+))]
+#[target_feature(enable = "avx2,fma,bmi2,lzcnt")]
+unsafe fn normalized_4_fast_v3(v: V) -> Option<V> {
+    normalized_4_fast_impl::<true>(v)
+}
+
+#[inline(always)]
+fn normalized_4_fast_impl<const HW_FMA: bool>(v: V) -> Option<V> {
+    use crate::numerics::{certify_double_sum, safe_f64_for_mul, two_prod_err_opt, two_sum};
 
     if !(safe_f64_for_mul(v[0]) & safe_f64_for_mul(v[1]) & safe_f64_for_mul(v[2])) {
         return None;
@@ -1722,9 +1788,9 @@ fn normalized_4_fast(v: V) -> Option<V> {
     let p0 = v[0] * v[0];
     let p1 = v[1] * v[1];
     let p2 = v[2] * v[2];
-    let e0 = two_prod_err(v[0], v[0], p0);
-    let e1 = two_prod_err(v[1], v[1], p1);
-    let e2 = two_prod_err(v[2], v[2], p2);
+    let e0 = two_prod_err_opt::<HW_FMA>(v[0], v[0], p0);
+    let e1 = two_prod_err_opt::<HW_FMA>(v[1], v[1], p1);
+    let e2 = two_prod_err_opt::<HW_FMA>(v[2], v[2], p2);
     let (s01, t01) = two_sum(p0, p1);
     let (sq_hi, t2) = two_sum(s01, p2);
     let sq_lo = (t01 + t2) + ((e0 + e1) + e2);
@@ -1735,9 +1801,9 @@ fn normalized_4_fast(v: V) -> Option<V> {
     // so inverse_sqrt(squared(v), 4) matches exact 1/sqrt(v·v) to within ~4 PC64 ULPs.
     let inv_hi = 1.0 / sq_hi.sqrt();
     let r2_hi = inv_hi * inv_hi;
-    let r2_lo = two_prod_err(inv_hi, inv_hi, r2_hi);
+    let r2_lo = two_prod_err_opt::<HW_FMA>(inv_hi, inv_hi, r2_hi);
     let prod_hi = sq_hi * r2_hi;
-    let prod_lo = two_prod_err(sq_hi, r2_hi, prod_hi) + sq_hi * r2_lo + sq_lo * r2_hi;
+    let prod_lo = two_prod_err_opt::<HW_FMA>(sq_hi, r2_hi, prod_hi) + sq_hi * r2_lo + sq_lo * r2_hi;
     let rem = (1.0 - prod_hi) - prod_lo;
     let inv_lo = 0.5 * inv_hi * rem;
 
@@ -1749,7 +1815,7 @@ fn normalized_4_fast(v: V) -> Option<V> {
             continue;
         }
         let p = a * inv_hi;
-        let tail = two_prod_err(a, inv_hi, p) + a * inv_lo;
+        let tail = two_prod_err_opt::<HW_FMA>(a, inv_hi, p) + a * inv_lo;
         let uncertainty = p.abs() * 2.0_f64.powi(-59);
         out[i] = certify_double_sum(p, tail, uncertainty)?;
     }

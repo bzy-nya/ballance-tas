@@ -113,28 +113,62 @@ pub(super) fn square_root(value: Extended) -> Extended {
     }
     #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
     {
-        if value.is_zero() || value.is_infinite() && !value.is_negative() {
-            return value;
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(
+                target_feature = "avx2",
+                target_feature = "fma",
+                target_feature = "bmi2",
+                target_feature = "lzcnt"
+            ))
+        ))]
+        if has_x86_v3() {
+            // SAFETY: Runtime check confirmed AVX2 + FMA + BMI2 + LZCNT availability.
+            return unsafe { square_root_v3(value) };
         }
-        if value.is_nan() || value.is_negative() {
-            return Extended::NAN;
-        }
-        let bits = value.to_bits();
-        let significand = bits as u64;
-        let biased = ((bits >> 64) & 0x7fff) as i32;
-        let shift = significand.leading_zeros();
-        let significand = significand << shift;
-        let exponent = biased.max(1) - 16383 - shift as i32;
-        let radicand = u128::from(significand) << (63 + exponent.rem_euclid(2));
-        let (floor, remainder) = sqrt_floor(radicand);
-        let mut rounded = floor + u128::from(remainder > floor);
-        let mut result_exponent = exponent.div_euclid(2) + 16383;
-        if rounded == 1_u128 << 64 {
-            rounded >>= 1;
-            result_exponent += 1;
-        }
-        Extended::from_bits((result_exponent as u128) << 64 | rounded)
+        square_root_impl(value)
     }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    not(feature = "x87-native"),
+    not(all(
+        target_feature = "avx2",
+        target_feature = "fma",
+        target_feature = "bmi2",
+        target_feature = "lzcnt"
+    ))
+))]
+#[target_feature(enable = "avx2,fma,bmi2,lzcnt")]
+unsafe fn square_root_v3(value: Extended) -> Extended {
+    square_root_impl(value)
+}
+
+#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+#[inline(always)]
+fn square_root_impl(value: Extended) -> Extended {
+    if value.is_zero() || value.is_infinite() && !value.is_negative() {
+        return value;
+    }
+    if value.is_nan() || value.is_negative() {
+        return Extended::NAN;
+    }
+    let bits = value.to_bits();
+    let significand = bits as u64;
+    let biased = ((bits >> 64) & 0x7fff) as i32;
+    let shift = significand.leading_zeros();
+    let significand = significand << shift;
+    let exponent = biased.max(1) - 16383 - shift as i32;
+    let radicand = u128::from(significand) << (63 + exponent.rem_euclid(2));
+    let (floor, remainder) = sqrt_floor(radicand);
+    let mut rounded = floor + u128::from(remainder > floor);
+    let mut result_exponent = exponent.div_euclid(2) + 16383;
+    if rounded == 1_u128 << 64 {
+        rounded >>= 1;
+        result_exponent += 1;
+    }
+    Extended::from_bits((result_exponent as u128) << 64 | rounded)
 }
 
 #[cfg_attr(all(target_arch = "x86_64", feature = "x87-native"), allow(dead_code))]
@@ -179,6 +213,71 @@ pub(super) fn angular_damping_scale(factors: [f32; 3], delta: f64) -> [f32; 3] {
             exp(-v)
         })
     })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn has_x86_avx2_fma() -> bool {
+    #[cfg(all(target_feature = "avx2", target_feature = "fma"))]
+    {
+        true
+    }
+    #[cfg(not(all(target_feature = "avx2", target_feature = "fma")))]
+    {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    not(all(
+        target_feature = "avx2",
+        target_feature = "fma",
+        target_feature = "bmi2",
+        target_feature = "lzcnt"
+    ))
+))]
+#[inline(always)]
+pub(crate) fn has_x86_v3() -> bool {
+    std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma")
+        && std::arch::is_x86_feature_detected!("bmi2")
+        && std::arch::is_x86_feature_detected!("lzcnt")
+}
+
+/// Exact error-free product residual `a * b - p` where `p = a * b`.
+/// When `HW_FMA` is true (either compile-time FMA/AArch64 or inside an
+/// `#[target_feature(enable = "avx2,fma,...")]` kernel), emits a single hardware
+/// FMA instruction; otherwise uses pure SSE2 Veltkamp-Dekker splitting.
+#[inline(always)]
+pub(crate) fn two_prod_err_opt<const HW_FMA: bool>(a: f64, b: f64, p: f64) -> f64 {
+    if HW_FMA {
+        a.mul_add(b, -p)
+    } else {
+        two_prod_err(a, b, p)
+    }
+}
+
+/// Exact remainder `a - q * b` with compile-time `HW_FMA` selection for
+/// runtime-dispatched `#[target_feature(enable = "avx2,fma,...")]` kernels.
+#[inline(always)]
+pub(crate) fn div_rem_exact_opt<const HW_FMA: bool>(a: f64, q: f64, b: f64) -> f64 {
+    if HW_FMA {
+        (-q).mul_add(b, a)
+    } else {
+        div_rem_exact(a, q, b)
+    }
+}
+
+/// Fused multiply-add with compile-time `HW_FMA` selection for
+/// runtime-dispatched `#[target_feature(enable = "avx2,fma,...")]` kernels.
+#[inline(always)]
+pub(crate) fn fma_or_mul_add_opt<const HW_FMA: bool>(a: f64, b: f64, c: f64) -> f64 {
+    if HW_FMA {
+        a.mul_add(b, c)
+    } else {
+        fma_or_mul_add(a, b, c)
+    }
 }
 
 /// Exact error-free product residual `a * b - p` where `p = a * b`.
@@ -845,35 +944,69 @@ pub(super) fn dot3_to_double(a: [f64; 3], b: [f64; 3]) -> Option<f64> {
     }
     #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
     {
-        let p0 = a[0] * b[0];
-        let p1 = a[1] * b[1];
-        let p2 = a[2] * b[2];
-        let fast_ok = safe_f64_for_mul(a[0])
-            & safe_f64_for_mul(b[0])
-            & safe_f64_for_mul(a[1])
-            & safe_f64_for_mul(b[1])
-            & safe_f64_for_mul(a[2])
-            & safe_f64_for_mul(b[2]);
-        if !fast_ok
-            && (!exact_mul_ok(a[0], b[0], p0)
-                || !exact_mul_ok(a[1], b[1], p1)
-                || !exact_mul_ok(a[2], b[2], p2))
-        {
-            return None;
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(
+                target_feature = "avx2",
+                target_feature = "fma",
+                target_feature = "bmi2",
+                target_feature = "lzcnt"
+            ))
+        ))]
+        if has_x86_v3() {
+            // SAFETY: Runtime check confirmed AVX2 + FMA + BMI2 + LZCNT availability.
+            return unsafe { dot3_to_double_v3(a, b) };
         }
-        let e0 = two_prod_err(a[0], b[0], p0);
-        let e1 = two_prod_err(a[1], b[1], p1);
-        let e2 = two_prod_err(a[2], b[2], p2);
-        let (s01, t01) = two_sum(p0, p1);
-        if !fast_ok && !s01.is_finite() {
-            return None;
-        }
-        let (sum, t2) = two_sum(s01, p2);
-        let tail = (t01 + t2) + ((e0 + e1) + e2);
-        let uncertainty =
-            (p0.abs() + p1.abs() + p2.abs() + s01.abs() + sum.abs()) * 2.0_f64.powi(-61);
-        certify_double_sum(sum, tail, uncertainty)
+        dot3_to_double_impl::<false>(a, b)
     }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    not(feature = "x87-native"),
+    not(all(
+        target_feature = "avx2",
+        target_feature = "fma",
+        target_feature = "bmi2",
+        target_feature = "lzcnt"
+    ))
+))]
+#[target_feature(enable = "avx2,fma,bmi2,lzcnt")]
+unsafe fn dot3_to_double_v3(a: [f64; 3], b: [f64; 3]) -> Option<f64> {
+    dot3_to_double_impl::<true>(a, b)
+}
+
+#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+#[inline(always)]
+fn dot3_to_double_impl<const HW_FMA: bool>(a: [f64; 3], b: [f64; 3]) -> Option<f64> {
+    let p0 = a[0] * b[0];
+    let p1 = a[1] * b[1];
+    let p2 = a[2] * b[2];
+    let fast_ok = safe_f64_for_mul(a[0])
+        & safe_f64_for_mul(b[0])
+        & safe_f64_for_mul(a[1])
+        & safe_f64_for_mul(b[1])
+        & safe_f64_for_mul(a[2])
+        & safe_f64_for_mul(b[2]);
+    if !fast_ok
+        && (!exact_mul_ok(a[0], b[0], p0)
+            || !exact_mul_ok(a[1], b[1], p1)
+            || !exact_mul_ok(a[2], b[2], p2))
+    {
+        return None;
+    }
+    let e0 = two_prod_err_opt::<HW_FMA>(a[0], b[0], p0);
+    let e1 = two_prod_err_opt::<HW_FMA>(a[1], b[1], p1);
+    let e2 = two_prod_err_opt::<HW_FMA>(a[2], b[2], p2);
+    let (s01, t01) = two_sum(p0, p1);
+    if !fast_ok && !s01.is_finite() {
+        return None;
+    }
+    let (sum, t2) = two_sum(s01, p2);
+    let tail = (t01 + t2) + ((e0 + e1) + e2);
+    let uncertainty =
+        (p0.abs() + p1.abs() + p2.abs() + s01.abs() + sum.abs()) * 2.0_f64.powi(-61);
+    certify_double_sum(sum, tail, uncertainty)
 }
 
 #[inline]
@@ -1001,41 +1134,75 @@ pub(super) fn dot3_add_to_double(a: [f64; 3], b: [f64; 3], c: f64) -> Option<f64
     }
     #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
     {
-        let p0 = a[0] * b[0];
-        let p1 = a[1] * b[1];
-        let p2 = a[2] * b[2];
-        let fast_ok = safe_f64_for_mul(a[0])
-            & safe_f64_for_mul(b[0])
-            & safe_f64_for_mul(a[1])
-            & safe_f64_for_mul(b[1])
-            & safe_f64_for_mul(a[2])
-            & safe_f64_for_mul(b[2])
-            & c.is_finite();
-        if !fast_ok
-            && (!c.is_finite()
-                || !exact_mul_ok(a[0], b[0], p0)
-                || !exact_mul_ok(a[1], b[1], p1)
-                || !exact_mul_ok(a[2], b[2], p2))
-        {
-            return None;
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(
+                target_feature = "avx2",
+                target_feature = "fma",
+                target_feature = "bmi2",
+                target_feature = "lzcnt"
+            ))
+        ))]
+        if has_x86_v3() {
+            // SAFETY: Runtime check confirmed AVX2 + FMA + BMI2 + LZCNT availability.
+            return unsafe { dot3_add_to_double_v3(a, b, c) };
         }
-        let e0 = two_prod_err(a[0], b[0], p0);
-        let e1 = two_prod_err(a[1], b[1], p1);
-        let e2 = two_prod_err(a[2], b[2], p2);
-        let (s01, t01) = two_sum(p0, p1);
-        if !fast_ok && !s01.is_finite() {
-            return None;
-        }
-        let (s012, t2) = two_sum(s01, p2);
-        if !fast_ok && !s012.is_finite() {
-            return None;
-        }
-        let (sum, t3) = two_sum(s012, c);
-        let tail = ((t01 + t2) + t3) + ((e0 + e1) + e2);
-        let uncertainty = (p0.abs() + p1.abs() + p2.abs() + s01.abs() + s012.abs() + sum.abs())
-            * 2.0_f64.powi(-60);
-        certify_double_sum(sum, tail, uncertainty)
+        dot3_add_to_double_impl::<false>(a, b, c)
     }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    not(feature = "x87-native"),
+    not(all(
+        target_feature = "avx2",
+        target_feature = "fma",
+        target_feature = "bmi2",
+        target_feature = "lzcnt"
+    ))
+))]
+#[target_feature(enable = "avx2,fma,bmi2,lzcnt")]
+unsafe fn dot3_add_to_double_v3(a: [f64; 3], b: [f64; 3], c: f64) -> Option<f64> {
+    dot3_add_to_double_impl::<true>(a, b, c)
+}
+
+#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+#[inline(always)]
+fn dot3_add_to_double_impl<const HW_FMA: bool>(a: [f64; 3], b: [f64; 3], c: f64) -> Option<f64> {
+    let p0 = a[0] * b[0];
+    let p1 = a[1] * b[1];
+    let p2 = a[2] * b[2];
+    let fast_ok = safe_f64_for_mul(a[0])
+        & safe_f64_for_mul(b[0])
+        & safe_f64_for_mul(a[1])
+        & safe_f64_for_mul(b[1])
+        & safe_f64_for_mul(a[2])
+        & safe_f64_for_mul(b[2])
+        & c.is_finite();
+    if !fast_ok
+        && (!c.is_finite()
+            || !exact_mul_ok(a[0], b[0], p0)
+            || !exact_mul_ok(a[1], b[1], p1)
+            || !exact_mul_ok(a[2], b[2], p2))
+    {
+        return None;
+    }
+    let e0 = two_prod_err_opt::<HW_FMA>(a[0], b[0], p0);
+    let e1 = two_prod_err_opt::<HW_FMA>(a[1], b[1], p1);
+    let e2 = two_prod_err_opt::<HW_FMA>(a[2], b[2], p2);
+    let (s01, t01) = two_sum(p0, p1);
+    if !fast_ok && !s01.is_finite() {
+        return None;
+    }
+    let (s012, t2) = two_sum(s01, p2);
+    if !fast_ok && !s012.is_finite() {
+        return None;
+    }
+    let (sum, t3) = two_sum(s012, c);
+    let tail = ((t01 + t2) + t3) + ((e0 + e1) + e2);
+    let uncertainty = (p0.abs() + p1.abs() + p2.abs() + s01.abs() + s012.abs() + sum.abs())
+        * 2.0_f64.powi(-60);
+    certify_double_sum(sum, tail, uncertainty)
 }
 
 /// Certified hardware binary64 evaluation of `Frame::native_local`:
@@ -1052,55 +1219,97 @@ pub(super) fn transform_diff_to_double(
     }
     #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
     {
-        let mut d = [0.0; 3];
-        let mut ed = [0.0; 3];
-        let mut d_safe = true;
-        for k in 0..3 {
-            if !p[k].is_finite() || !origin[k].is_finite() {
-                return None;
-            }
-            let (s, e) = two_sum(p[k], -origin[k]);
-            if !s.is_finite() {
-                return None;
-            }
-            d[k] = s;
-            ed[k] = e;
-            d_safe &= safe_f64_for_mul(s);
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(
+                target_feature = "avx2",
+                target_feature = "fma",
+                target_feature = "bmi2",
+                target_feature = "lzcnt"
+            ))
+        ))]
+        if has_x86_v3() {
+            // SAFETY: Runtime check confirmed AVX2 + FMA + BMI2 + LZCNT availability.
+            return unsafe { transform_diff_to_double_v3(p, origin, matrix) };
         }
-        let mut out = [0.0; 3];
-        for i in 0..3 {
-            let r2 = matrix[2][i];
-            let r1 = matrix[1][i];
-            let r0 = matrix[0][i];
-            let p2 = d[2] * r2;
-            let p1 = d[1] * r1;
-            let p0 = d[0] * r0;
-            let fast_ok = d_safe & safe_f64_for_mul(r2) & safe_f64_for_mul(r1) & safe_f64_for_mul(r0);
-            if !fast_ok
-                && (!exact_mul_ok(d[2], r2, p2)
-                    || !exact_mul_ok(d[1], r1, p1)
-                    || !exact_mul_ok(d[0], r0, p0))
-            {
-                return None;
-            }
-            let e2 = two_prod_err(d[2], r2, p2) + ed[2] * r2;
-            let e1 = two_prod_err(d[1], r1, p1) + ed[1] * r1;
-            let e0 = two_prod_err(d[0], r0, p0) + ed[0] * r0;
-            let (s21, t21) = two_sum(p2, p1);
-            if !fast_ok && !s21.is_finite() {
-                return None;
-            }
-            let (sum, t0) = two_sum(s21, p0);
-            let tail = (t21 + t0) + ((e2 + e1) + e0);
-            let d_err = (ed[2].abs() * r2.abs() + ed[1].abs() * r1.abs() + ed[0].abs() * r0.abs())
-                * 2.0_f64.powi(-51);
-            let uncertainty = (p2.abs() + p1.abs() + p0.abs() + s21.abs() + sum.abs())
-                * 2.0_f64.powi(-60)
-                + d_err;
-            out[i] = certify_double_sum(sum, tail, uncertainty)?;
-        }
-        Some(out)
+        transform_diff_to_double_impl::<false>(p, origin, matrix)
     }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    not(feature = "x87-native"),
+    not(all(
+        target_feature = "avx2",
+        target_feature = "fma",
+        target_feature = "bmi2",
+        target_feature = "lzcnt"
+    ))
+))]
+#[target_feature(enable = "avx2,fma,bmi2,lzcnt")]
+unsafe fn transform_diff_to_double_v3(
+    p: [f64; 3],
+    origin: [f64; 3],
+    matrix: [[f64; 3]; 3],
+) -> Option<[f64; 3]> {
+    transform_diff_to_double_impl::<true>(p, origin, matrix)
+}
+
+#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+#[inline(always)]
+fn transform_diff_to_double_impl<const HW_FMA: bool>(
+    p: [f64; 3],
+    origin: [f64; 3],
+    matrix: [[f64; 3]; 3],
+) -> Option<[f64; 3]> {
+    let mut d = [0.0; 3];
+    let mut ed = [0.0; 3];
+    let mut d_safe = true;
+    for k in 0..3 {
+        if !p[k].is_finite() || !origin[k].is_finite() {
+            return None;
+        }
+        let (s, e) = two_sum(p[k], -origin[k]);
+        if !s.is_finite() {
+            return None;
+        }
+        d[k] = s;
+        ed[k] = e;
+        d_safe &= safe_f64_for_mul(s);
+    }
+    let mut out = [0.0; 3];
+    for i in 0..3 {
+        let r2 = matrix[2][i];
+        let r1 = matrix[1][i];
+        let r0 = matrix[0][i];
+        let p2 = d[2] * r2;
+        let p1 = d[1] * r1;
+        let p0 = d[0] * r0;
+        let fast_ok = d_safe & safe_f64_for_mul(r2) & safe_f64_for_mul(r1) & safe_f64_for_mul(r0);
+        if !fast_ok
+            && (!exact_mul_ok(d[2], r2, p2)
+                || !exact_mul_ok(d[1], r1, p1)
+                || !exact_mul_ok(d[0], r0, p0))
+        {
+            return None;
+        }
+        let e2 = two_prod_err_opt::<HW_FMA>(d[2], r2, p2) + ed[2] * r2;
+        let e1 = two_prod_err_opt::<HW_FMA>(d[1], r1, p1) + ed[1] * r1;
+        let e0 = two_prod_err_opt::<HW_FMA>(d[0], r0, p0) + ed[0] * r0;
+        let (s21, t21) = two_sum(p2, p1);
+        if !fast_ok && !s21.is_finite() {
+            return None;
+        }
+        let (sum, t0) = two_sum(s21, p0);
+        let tail = (t21 + t0) + ((e2 + e1) + e0);
+        let d_err = (ed[2].abs() * r2.abs() + ed[1].abs() * r1.abs() + ed[0].abs() * r0.abs())
+            * 2.0_f64.powi(-51);
+        let uncertainty = (p2.abs() + p1.abs() + p0.abs() + s21.abs() + sum.abs())
+            * 2.0_f64.powi(-60)
+            + d_err;
+        out[i] = certify_double_sum(sum, tail, uncertainty)?;
+    }
+    Some(out)
 }
 
 /// Certified hardware binary64 evaluation of
@@ -1115,35 +1324,69 @@ pub(super) fn length_to_double(v: [f64; 3]) -> Option<f64> {
     }
     #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
     {
-        if !(safe_f64_for_mul(v[0]) & safe_f64_for_mul(v[1]) & safe_f64_for_mul(v[2])) {
-            return None;
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(
+                target_feature = "avx2",
+                target_feature = "fma",
+                target_feature = "bmi2",
+                target_feature = "lzcnt"
+            ))
+        ))]
+        if has_x86_v3() {
+            // SAFETY: Runtime check confirmed AVX2 + FMA + BMI2 + LZCNT availability.
+            return unsafe { length_to_double_v3(v) };
         }
-        let p0 = v[0] * v[0];
-        let p1 = v[1] * v[1];
-        let p2 = v[2] * v[2];
-        let e0 = two_prod_err(v[0], v[0], p0);
-        let e1 = two_prod_err(v[1], v[1], p1);
-        let e2 = two_prod_err(v[2], v[2], p2);
-        let (s01, t01) = two_sum(p0, p1);
-        let (sq_hi, t2) = two_sum(s01, p2);
-        if sq_hi == 0.0 {
-            return Some(0.0);
-        }
-        let sq_lo = (t01 + t2) + ((e0 + e1) + e2);
-        let r = sq_hi.sqrt();
-        // (-r)*r + sq_hi is exact in FMA (or Sterbenz + Dekker); |sq_pc64 - r^2| <= |rem| + sq_hi * 2^-60.
-        let rem = div_rem_exact(sq_hi, r, r) + sq_lo;
-        let unc = sq_hi * 2.0_f64.powi(-60);
-        let total = rem.abs() + unc;
-        // For any normal r (including powers of 2), nearest midpoint h >= r * 2^-54,
-        // so 2*r*h*(1 - 2^-7) >= r^2 * 2^-53 * (1 - 2^-7) > sq_hi * 1.09e-16.
-        if total < sq_hi * 1.09e-16 {
-            return Some(r);
-        }
-        // One Newton correction handles cases where `sq_lo` shifts `sqrt(sq)` by 1 ulp.
-        let dr = rem / (2.0 * r);
-        certify_double_sum(r, dr, r * 2.0_f64.powi(-59))
+        length_to_double_impl::<false>(v)
     }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    not(feature = "x87-native"),
+    not(all(
+        target_feature = "avx2",
+        target_feature = "fma",
+        target_feature = "bmi2",
+        target_feature = "lzcnt"
+    ))
+))]
+#[target_feature(enable = "avx2,fma,bmi2,lzcnt")]
+unsafe fn length_to_double_v3(v: [f64; 3]) -> Option<f64> {
+    length_to_double_impl::<true>(v)
+}
+
+#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+#[inline(always)]
+fn length_to_double_impl<const HW_FMA: bool>(v: [f64; 3]) -> Option<f64> {
+    if !(safe_f64_for_mul(v[0]) & safe_f64_for_mul(v[1]) & safe_f64_for_mul(v[2])) {
+        return None;
+    }
+    let p0 = v[0] * v[0];
+    let p1 = v[1] * v[1];
+    let p2 = v[2] * v[2];
+    let e0 = two_prod_err_opt::<HW_FMA>(v[0], v[0], p0);
+    let e1 = two_prod_err_opt::<HW_FMA>(v[1], v[1], p1);
+    let e2 = two_prod_err_opt::<HW_FMA>(v[2], v[2], p2);
+    let (s01, t01) = two_sum(p0, p1);
+    let (sq_hi, t2) = two_sum(s01, p2);
+    if sq_hi == 0.0 {
+        return Some(0.0);
+    }
+    let sq_lo = (t01 + t2) + ((e0 + e1) + e2);
+    let r = sq_hi.sqrt();
+    // (-r)*r + sq_hi is exact in FMA (or Sterbenz + Dekker); |sq_pc64 - r^2| <= |rem| + sq_hi * 2^-60.
+    let rem = div_rem_exact_opt::<HW_FMA>(sq_hi, r, r) + sq_lo;
+    let unc = sq_hi * 2.0_f64.powi(-60);
+    let total = rem.abs() + unc;
+    // For any normal r (including powers of 2), nearest midpoint h >= r * 2^-54,
+    // so 2*r*h*(1 - 2^-7) >= r^2 * 2^-53 * (1 - 2^-7) > sq_hi * 1.09e-16.
+    if total < sq_hi * 1.09e-16 {
+        return Some(r);
+    }
+    // One Newton correction handles cases where `sq_lo` shifts `sqrt(sq)` by 1 ulp.
+    let dr = rem / (2.0 * r);
+    certify_double_sum(r, dr, r * 2.0_f64.powi(-59))
 }
 
 #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]

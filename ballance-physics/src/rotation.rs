@@ -2,9 +2,9 @@
 //! stores follow the pinned IVP reference, including its approximate integrator.
 
 use super::numerics::{
-    CertifiedDot, Extended, add, add_single, certify_double_sum, div_rem_exact, finite,
-    fma_or_mul_add, load, load_single, mul, mul_single, sine, square_root, store_double,
-    store_single, sub, two_prod_err, two_sum,
+    CertifiedDot, Extended, add, add_single, certify_double_sum, div_rem_exact_opt, finite,
+    fma_or_mul_add_opt, load, load_single, mul, mul_single, sine, square_root, store_double,
+    store_single, sub, two_prod_err, two_prod_err_opt, two_sum,
 };
 use crate::{Error, Result};
 
@@ -590,18 +590,18 @@ const CERT_SCALE: f64 = 1.0 + (1.0 / 512.0);
 const MATRIX_MIN_NONZERO: f64 = f64::from_bits((1023_u64 - 450) << 52);
 
 #[inline(always)]
-fn cert_exact_fp(val: f64, err_abs: f64) -> bool {
+fn cert_exact_fp<const HW_FMA: bool>(val: f64, err_abs: f64) -> bool {
     let ap = val.abs();
-    fma_or_mul_add(-err_abs, CERT_SCALE, ap) == ap
+    fma_or_mul_add_opt::<HW_FMA>(-err_abs, CERT_SCALE, ap) == ap
 }
 
 #[inline(always)]
-fn cert_signed_fp(val: f64, err: f64) -> bool {
-    fma_or_mul_add(err, CERT_SCALE, val) == val
+fn cert_signed_fp<const HW_FMA: bool>(val: f64, err: f64) -> bool {
+    fma_or_mul_add_opt::<HW_FMA>(err, CERT_SCALE, val) == val
 }
 
 #[inline(always)]
-fn add_unit_fp(a: f64, b: f64) -> (f64, bool) {
+fn add_unit_fp<const HW_FMA: bool>(a: f64, b: f64) -> (f64, bool) {
     let s = a + b;
     let aa = a.abs();
     let ab = b.abs();
@@ -612,11 +612,11 @@ fn add_unit_fp(a: f64, b: f64) -> (f64, bool) {
     }
     let v = s - a;
     let err = (a - (s - v)) + (b - v);
-    (s, cert_signed_fp(s, err))
+    (s, cert_signed_fp::<HW_FMA>(s, err))
 }
 
 #[inline(always)]
-fn one_minus_sum_fp(a: f64, b: f64) -> (f64, bool) {
+fn one_minus_sum_fp<const HW_FMA: bool>(a: f64, b: f64) -> (f64, bool) {
     let (ab_s, ab_e) = two_sum(a, b);
     let (s, s_e) = two_sum(1.0, -ab_s);
     let tail = s_e - ab_e;
@@ -637,25 +637,25 @@ fn one_minus_sum_fp(a: f64, b: f64) -> (f64, bool) {
     }
     let (sum, rem) = two_sum(s, tail);
     let unc = (a.abs() + b.abs() + ab_s.abs() + s.abs()) * 2.0_f64.powi(-62);
-    let ok = cert_exact_fp(sum, rem.abs() + unc)
+    let ok = cert_exact_fp::<HW_FMA>(sum, rem.abs() + unc)
         || (s == 0.0 && s_e == 0.0 && ab_e == 0.0);
     (if tail == 0.0 { s } else { sum }, ok)
 }
 
 #[inline(always)]
-fn add_prod_fp(base: f64, p: f64, pe: f64) -> (f64, bool) {
+fn add_prod_fp<const HW_FMA: bool>(base: f64, p: f64, pe: f64) -> (f64, bool) {
     let (s, se) = two_sum(base, p);
     let tail = se + pe;
     let (sum, rem) = two_sum(s, tail);
     let unc = (p.abs() + s.abs()) * 2.0_f64.powi(-62);
-    let ok = cert_exact_fp(sum, rem.abs() + unc)
+    let ok = cert_exact_fp::<HW_FMA>(sum, rem.abs() + unc)
         || (s == 0.0 && se == 0.0 && pe == 0.0);
     (if tail == 0.0 { s } else { sum }, ok)
 }
 
 #[inline(always)]
 fn fast_add_unit_fallback(a: f64, b: f64) -> f64 {
-    let (s, ok) = add_unit_fp(a, b);
+    let (s, ok) = add_unit_fp::<false>(a, b);
     if ok {
         s
     } else {
@@ -665,7 +665,7 @@ fn fast_add_unit_fallback(a: f64, b: f64) -> f64 {
 
 #[inline(always)]
 fn fast_one_minus_sum_fallback(a: f64, b: f64) -> f64 {
-    let (sum, ok) = one_minus_sum_fp(a, b);
+    let (sum, ok) = one_minus_sum_fp::<false>(a, b);
     if ok {
         return sum;
     }
@@ -674,7 +674,7 @@ fn fast_one_minus_sum_fallback(a: f64, b: f64) -> f64 {
 
 #[inline(always)]
 fn fast_add_prod_fallback<const SUB: bool>(base: f64, p: f64, pe: f64, a: f64, b: f64) -> f64 {
-    let (sum, ok) = add_prod_fp(base, p, pe);
+    let (sum, ok) = add_prod_fp::<false>(base, p, pe);
     if ok {
         return sum;
     }
@@ -686,7 +686,7 @@ fn fast_add_prod_fallback<const SUB: bool>(base: f64, p: f64, pe: f64, a: f64, b
 }
 
 #[inline(always)]
-fn matrix_fast_try(q: Quaternion) -> Option<[[f64; 3]; 3]> {
+fn matrix_fast_try<const HW_FMA: bool>(q: Quaternion) -> Option<[[f64; 3]; 3]> {
     let [x, y, z, w] = q;
     let ax = x.abs();
     let ay = y.abs();
@@ -718,25 +718,25 @@ fn matrix_fast_try(q: Quaternion) -> Option<[[f64; 3]; 3]> {
     let wz_e = if z2 == 0.0 || w == 0.0 {
         0.0
     } else {
-        two_prod_err(z2, w, wz_p)
+        two_prod_err_opt::<HW_FMA>(z2, w, wz_p)
     };
-    let (m00, ok00) = one_minus_sum_fp(zz, yy);
-    let (m01, ok01) = add_prod_fp(xy, -wz_p, -wz_e);
-    let (m02, ok02) = add_unit_fp(wy, xz);
-    let (m10, ok10) = add_prod_fp(xy, wz_p, wz_e);
-    let (m11, ok11) = one_minus_sum_fp(zz, xx);
-    let (m12, ok12) = add_unit_fp(yz, -wx);
-    let (m20, ok20) = add_unit_fp(xz, -wy);
-    let (m21, ok21) = add_unit_fp(wx, yz);
-    let (m22, ok22) = one_minus_sum_fp(yy, xx);
-    let all_ok = cert_signed_fp(xx, two_prod_err(x2, x, xx))
-        & cert_signed_fp(xy, two_prod_err(y2, x, xy))
-        & cert_signed_fp(xz, two_prod_err(z2, x, xz))
-        & cert_signed_fp(yy, two_prod_err(y2, y, yy))
-        & cert_signed_fp(yz, two_prod_err(z2, y, yz))
-        & cert_signed_fp(zz, two_prod_err(z2, z, zz))
-        & cert_signed_fp(wx, two_prod_err(x2, w, wx))
-        & cert_signed_fp(wy, two_prod_err(y2, w, wy))
+    let (m00, ok00) = one_minus_sum_fp::<HW_FMA>(zz, yy);
+    let (m01, ok01) = add_prod_fp::<HW_FMA>(xy, -wz_p, -wz_e);
+    let (m02, ok02) = add_unit_fp::<HW_FMA>(wy, xz);
+    let (m10, ok10) = add_prod_fp::<HW_FMA>(xy, wz_p, wz_e);
+    let (m11, ok11) = one_minus_sum_fp::<HW_FMA>(zz, xx);
+    let (m12, ok12) = add_unit_fp::<HW_FMA>(yz, -wx);
+    let (m20, ok20) = add_unit_fp::<HW_FMA>(xz, -wy);
+    let (m21, ok21) = add_unit_fp::<HW_FMA>(wx, yz);
+    let (m22, ok22) = one_minus_sum_fp::<HW_FMA>(yy, xx);
+    let all_ok = cert_signed_fp::<HW_FMA>(xx, two_prod_err_opt::<HW_FMA>(x2, x, xx))
+        & cert_signed_fp::<HW_FMA>(xy, two_prod_err_opt::<HW_FMA>(y2, x, xy))
+        & cert_signed_fp::<HW_FMA>(xz, two_prod_err_opt::<HW_FMA>(z2, x, xz))
+        & cert_signed_fp::<HW_FMA>(yy, two_prod_err_opt::<HW_FMA>(y2, y, yy))
+        & cert_signed_fp::<HW_FMA>(yz, two_prod_err_opt::<HW_FMA>(z2, y, yz))
+        & cert_signed_fp::<HW_FMA>(zz, two_prod_err_opt::<HW_FMA>(z2, z, zz))
+        & cert_signed_fp::<HW_FMA>(wx, two_prod_err_opt::<HW_FMA>(x2, w, wx))
+        & cert_signed_fp::<HW_FMA>(wy, two_prod_err_opt::<HW_FMA>(y2, w, wy))
         & ok00
         & ok01
         & ok02
@@ -749,8 +749,47 @@ fn matrix_fast_try(q: Quaternion) -> Option<[[f64; 3]; 3]> {
     all_ok.then_some([[m00, m01, m02], [m10, m11, m12], [m20, m21, m22]])
 }
 
+#[cfg(all(
+    target_arch = "x86_64",
+    not(all(
+        target_feature = "avx2",
+        target_feature = "fma",
+        target_feature = "bmi2",
+        target_feature = "lzcnt"
+    ))
+))]
+#[target_feature(enable = "avx2,fma,bmi2,lzcnt")]
+unsafe fn matrix_fast_try_v3(q: Quaternion) -> Option<[[f64; 3]; 3]> {
+    matrix_fast_try::<true>(q)
+}
+
 pub(super) fn matrix(q: Quaternion) -> [[f64; 3]; 3] {
-    if let Some(m) = matrix_fast_try(q) {
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(
+            target_feature = "avx2",
+            target_feature = "fma",
+            target_feature = "bmi2",
+            target_feature = "lzcnt"
+        ))
+    ))]
+    let fast = if super::numerics::has_x86_v3() {
+        // SAFETY: Runtime check confirmed AVX2 + FMA + BMI2 + LZCNT availability.
+        unsafe { matrix_fast_try_v3(q) }
+    } else {
+        matrix_fast_try::<false>(q)
+    };
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        not(all(
+            target_feature = "avx2",
+            target_feature = "fma",
+            target_feature = "bmi2",
+            target_feature = "lzcnt"
+        ))
+    )))]
+    let fast = matrix_fast_try::<false>(q);
+    if let Some(m) = fast {
         return m;
     }
     let [x, y, z, w] = q;
@@ -781,7 +820,7 @@ fn matrix_fallback(q: Quaternion) -> [[f64; 3]; 3] {
     let z2 = z + z;
     let mul = |a: f64, b: f64| {
         let p = a * b;
-        if cert_signed_fp(p, two_prod_err(a, b, p)) {
+        if cert_signed_fp::<false>(p, two_prod_err(a, b, p)) {
             p
         } else {
             super::numerics::multiply_to_double(a, b)
@@ -980,16 +1019,16 @@ fn gyroscopic_substeps(angular: [f32; 3], delta: f64) -> (usize, f64) {
 }
 
 #[inline(always)]
-fn dd_mul(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
+fn dd_mul<const HW_FMA: bool>(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
     let ph = ah * bh;
-    let pl = two_prod_err(ah, bh, ph) + (ah * bl + al * bh);
+    let pl = two_prod_err_opt::<HW_FMA>(ah, bh, ph) + (ah * bl + al * bh);
     (ph, pl)
 }
 
 /// 70+ bit double-double evaluation of `sin(xh + xl)` for `|xh| <= 0.85`
 /// (covering the full `AngularSpeedLimit` half-angle range up to `pi / 4`).
-#[inline]
-fn fast_sin_dd(xh: f64, xl: f64) -> Option<(f64, f64)> {
+#[inline(always)]
+fn fast_sin_dd<const HW_FMA: bool>(xh: f64, xl: f64) -> Option<(f64, f64)> {
     let ax = xh.abs();
     if ax > 0.85 || !xh.is_finite() || !xl.is_finite() {
         return None;
@@ -1018,34 +1057,38 @@ fn fast_sin_dd(xh: f64, xl: f64) -> Option<(f64, f64)> {
     const C19: f64 = -1.0 / 121_645_100_408_832_000.0;
     const C21: f64 = 1.0 / 51_090_942_171_709_440_000.0;
     let x2h = xh * xh;
-    let x2l = two_prod_err(xh, xh, x2h) + (2.0 * xh) * xl;
+    let x2l = two_prod_err_opt::<HW_FMA>(xh, xh, x2h) + (2.0 * xh) * xl;
     let x3h = xh * x2h;
-    let x3l = two_prod_err(xh, x2h, x3h) + (xh * x2l + xl * x2h);
+    let x3l = two_prod_err_opt::<HW_FMA>(xh, x2h, x3h) + (xh * x2l + xl * x2h);
     let t3h = x3h * C3_HI;
-    let t3l = two_prod_err(x3h, C3_HI, t3h) + (x3h * C3_LO + x3l * C3_HI);
-    let (x5h, x5l) = dd_mul(x3h, x3l, x2h, x2l);
-    let (t5h, t5l) = dd_mul(x5h, x5l, C5_HI, C5_LO);
+    let t3l = two_prod_err_opt::<HW_FMA>(x3h, C3_HI, t3h) + (x3h * C3_LO + x3l * C3_HI);
+    let (x5h, x5l) = dd_mul::<HW_FMA>(x3h, x3l, x2h, x2l);
+    let (t5h, t5l) = dd_mul::<HW_FMA>(x5h, x5l, C5_HI, C5_LO);
     // Split Horner into even/odd powers of `x^2` (Estrin) to halve FMA latency.
     let x4 = x2h * x2h;
-    let p_even = fma_or_mul_add(
+    let p_even = fma_or_mul_add_opt::<HW_FMA>(
         x4,
-        fma_or_mul_add(x4, fma_or_mul_add(x4, C19, C15), C11),
+        fma_or_mul_add_opt::<HW_FMA>(x4, fma_or_mul_add_opt::<HW_FMA>(x4, C19, C15), C11),
         C7,
     );
-    let p_odd = fma_or_mul_add(
+    let p_odd = fma_or_mul_add_opt::<HW_FMA>(
         x4,
-        fma_or_mul_add(x4, fma_or_mul_add(x4, C21, C17), C13),
+        fma_or_mul_add_opt::<HW_FMA>(x4, fma_or_mul_add_opt::<HW_FMA>(x4, C21, C17), C13),
         C9,
     );
-    let poly = x2h * fma_or_mul_add(x2h, p_odd, p_even);
+    let poly = x2h * fma_or_mul_add_opt::<HW_FMA>(x2h, p_odd, p_even);
     let rem = x5h * poly;
     let (s1h, s1e) = two_sum(xh, t3h);
     let (s2h, s2e) = two_sum(s1h, t5h);
     Some(two_sum(s2h, (s1e + s2e) + (xl + t3l + t5l + rem)))
 }
 
-#[inline]
-fn delta_quaternion_fast(angular: [f32; 3], delta: f64, polynomial: bool) -> Option<Quaternion> {
+#[inline(always)]
+fn delta_quaternion_fast_impl<const HW_FMA: bool>(
+    angular: [f32; 3],
+    delta: f64,
+    polynomial: bool,
+) -> Option<Quaternion> {
     if !delta.is_finite() || delta.abs() < 2.0_f64.powi(-100) || delta.abs() > 1.0 {
         return None;
     }
@@ -1072,30 +1115,30 @@ fn delta_quaternion_fast(angular: [f32; 3], delta: f64, polynomial: bool) -> Opt
         if ax > 0.85 || ax < 2.0_f64.powi(-450) {
             return None;
         }
-        let al = two_prod_err(w, half, ah);
+        let al = two_prod_err_opt::<HW_FMA>(w, half, ah);
         let (sh, sl) = if polynomial {
             if ax < 2.0_f64.powi(-33) {
                 (ah, al)
             } else {
                 let c3 = f64::from(1.0_f32 / 6.0);
                 let x2h = ah * ah;
-                let x2l = two_prod_err(ah, ah, x2h) + (2.0 * ah) * al;
+                let x2l = two_prod_err_opt::<HW_FMA>(ah, ah, x2h) + (2.0 * ah) * al;
                 let x3h = ah * x2h;
-                let x3l = two_prod_err(ah, x2h, x3h) + (ah * x2l + al * x2h);
+                let x3l = two_prod_err_opt::<HW_FMA>(ah, x2h, x3h) + (ah * x2l + al * x2h);
                 let t3h = x3h * c3;
-                let t3l = two_prod_err(x3h, c3, t3h) + x3l * c3;
+                let t3l = two_prod_err_opt::<HW_FMA>(x3h, c3, t3h) + x3l * c3;
                 let (rh, se) = two_sum(ah, -t3h);
                 two_sum(rh, se + (al - t3l))
             }
         } else {
-            fast_sin_dd(ah, al)?
+            fast_sin_dd::<HW_FMA>(ah, al)?
         };
         if i == 2 {
             zh = sh;
             zl = sl;
         }
         let unc = sh.abs() * 2.0_f64.powi(-61);
-        q[i] = if cert_exact_fp(sh, sl.abs() + unc) {
+        q[i] = if cert_exact_fp::<HW_FMA>(sh, sl.abs() + unc) {
             sh
         } else {
             certify_double_sum(sh, sl, unc)?
@@ -1105,19 +1148,19 @@ fn delta_quaternion_fast(angular: [f32; 3], delta: f64, polynomial: bool) -> Opt
     let sq0l = if q[0] == 0.0 {
         0.0
     } else {
-        two_prod_err(q[0], q[0], sq0h)
+        two_prod_err_opt::<HW_FMA>(q[0], q[0], sq0h)
     };
     let sq1h = q[1] * q[1];
     let sq1l = if q[1] == 0.0 {
         0.0
     } else {
-        two_prod_err(q[1], q[1], sq1h)
+        two_prod_err_opt::<HW_FMA>(q[1], q[1], sq1h)
     };
     let sqzh = zh * zh;
     let sqzl = if zh == 0.0 {
         0.0
     } else {
-        two_prod_err(zh, zh, sqzh) + (2.0 * zh) * zl
+        two_prod_err_opt::<HW_FMA>(zh, zh, sqzh) + (2.0 * zh) * zl
     };
     let (s01h, s01e) = two_sum(sq0h, sq1h);
     let (sh, se) = two_sum(s01h, sqzh);
@@ -1132,14 +1175,50 @@ fn delta_quaternion_fast(angular: [f32; 3], delta: f64, polynomial: bool) -> Opt
     let (dh, de) = two_sum(1.0, -sh);
     let dl = de - sl;
     let r = dh.sqrt();
-    let rl = (div_rem_exact(dh, r, r) + dl) / (2.0 * r);
+    let rl = (div_rem_exact_opt::<HW_FMA>(dh, r, r) + dl) / (2.0 * r);
     let r_unc = r.abs() * 2.0_f64.powi(-61);
-    q[3] = if cert_exact_fp(r, rl.abs() + r_unc) {
+    q[3] = if cert_exact_fp::<HW_FMA>(r, rl.abs() + r_unc) {
         r
     } else {
         certify_double_sum(r, rl, r_unc)?
     };
     Some(q)
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    not(all(
+        target_feature = "avx2",
+        target_feature = "fma",
+        target_feature = "bmi2",
+        target_feature = "lzcnt"
+    ))
+))]
+#[target_feature(enable = "avx2,fma,bmi2,lzcnt")]
+unsafe fn delta_quaternion_fast_v3(
+    angular: [f32; 3],
+    delta: f64,
+    polynomial: bool,
+) -> Option<Quaternion> {
+    delta_quaternion_fast_impl::<true>(angular, delta, polynomial)
+}
+
+#[inline]
+fn delta_quaternion_fast(angular: [f32; 3], delta: f64, polynomial: bool) -> Option<Quaternion> {
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(
+            target_feature = "avx2",
+            target_feature = "fma",
+            target_feature = "bmi2",
+            target_feature = "lzcnt"
+        ))
+    ))]
+    if super::numerics::has_x86_v3() {
+        // SAFETY: Runtime check confirmed AVX2 + FMA + BMI2 + LZCNT availability.
+        return unsafe { delta_quaternion_fast_v3(angular, delta, polynomial) };
+    }
+    delta_quaternion_fast_impl::<false>(angular, delta, polynomial)
 }
 
 fn delta_quaternion(angular: [f32; 3], delta: f64, polynomial: bool) -> Quaternion {
@@ -1438,8 +1517,8 @@ impl Interpolation {
         }
     }
 
-    #[inline]
-    fn sample_linear_fast(
+    #[inline(always)]
+    fn sample_linear_fast_impl<const HW_FMA: bool>(
         from: Quaternion,
         diff_hi: [f64; 4],
         diff_lo: [f64; 4],
@@ -1456,7 +1535,7 @@ impl Interpolation {
                 return None;
             }
             let ph = diff_hi[i] * time;
-            let pl = two_prod_err(diff_hi[i], time, ph) + diff_lo[i] * time;
+            let pl = two_prod_err_opt::<HW_FMA>(diff_hi[i], time, ph) + diff_lo[i] * time;
             let (wh, w_se) = two_sum(ph, from[i]);
             let wl = w_se + pl;
             if i == 3 {
@@ -1464,7 +1543,7 @@ impl Interpolation {
                 w3l = wl;
             }
             let unc = (ph.abs() + wh.abs()) * 2.0_f64.powi(-62);
-            if wh.abs() >= MATRIX_MIN_NONZERO && cert_exact_fp(wh, wl.abs() + unc) {
+            if wh.abs() >= MATRIX_MIN_NONZERO && cert_exact_fp::<HW_FMA>(wh, wl.abs() + unc) {
                 q[i] = wh;
             } else if wh == 0.0 {
                 if diff_hi[i] == 0.0
@@ -1481,13 +1560,13 @@ impl Interpolation {
             }
         }
         let sq0h = q[0] * q[0];
-        let sq0l = two_prod_err(q[0], q[0], sq0h);
+        let sq0l = two_prod_err_opt::<HW_FMA>(q[0], q[0], sq0h);
         let sq1h = q[1] * q[1];
-        let sq1l = two_prod_err(q[1], q[1], sq1h);
+        let sq1l = two_prod_err_opt::<HW_FMA>(q[1], q[1], sq1h);
         let sq2h = q[2] * q[2];
-        let sq2l = two_prod_err(q[2], q[2], sq2h);
+        let sq2l = two_prod_err_opt::<HW_FMA>(q[2], q[2], sq2h);
         let sq3h = w3h * w3h;
-        let sq3l = two_prod_err(w3h, w3h, sq3h) + (2.0 * w3h) * w3l;
+        let sq3l = two_prod_err_opt::<HW_FMA>(w3h, w3h, sq3h) + (2.0 * w3h) * w3l;
         let (s01h, s01e) = two_sum(sq0h, sq1h);
         let (s012h, s012e) = two_sum(s01h, sq2h);
         let (uh, ue) = two_sum(s012h, sq3h);
@@ -1500,9 +1579,9 @@ impl Interpolation {
         let mut fl = se - sl;
         for _ in 0..2 {
             let f2h = fh * fh;
-            let f2l = two_prod_err(fh, fh, f2h) + (2.0 * fh) * fl;
+            let f2l = two_prod_err_opt::<HW_FMA>(fh, fh, f2h) + (2.0 * fh) * fl;
             let ph = f2h * sh;
-            let pl = two_prod_err(f2h, sh, ph) + (f2h * sl + f2l * sh);
+            let pl = two_prod_err_opt::<HW_FMA>(f2h, sh, ph) + (f2h * sl + f2l * sh);
             let (ch, ce) = two_sum(0.5, -ph);
             let cl = ce - pl;
             let (nfh, nfe) = two_sum(fh, ch);
@@ -1518,16 +1597,59 @@ impl Interpolation {
                 out[i] = q[i];
             } else {
                 let oh = q[i] * fh;
-                let ol = two_prod_err(q[i], fh, oh) + q[i] * fl;
+                let ol = two_prod_err_opt::<HW_FMA>(q[i], fh, oh) + q[i] * fl;
                 let unc = oh.abs() * 2.0_f64.powi(-59);
-                out[i] = if oh.abs() >= MATRIX_MIN_NONZERO && cert_exact_fp(oh, ol.abs() + unc) {
-                    oh
-                } else {
-                    certify_double_sum(oh, ol, unc)?
-                };
+                out[i] =
+                    if oh.abs() >= MATRIX_MIN_NONZERO && cert_exact_fp::<HW_FMA>(oh, ol.abs() + unc) {
+                        oh
+                    } else {
+                        certify_double_sum(oh, ol, unc)?
+                    };
             }
         }
         Some(out)
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(
+            target_feature = "avx2",
+            target_feature = "fma",
+            target_feature = "bmi2",
+            target_feature = "lzcnt"
+        ))
+    ))]
+    #[target_feature(enable = "avx2,fma,bmi2,lzcnt")]
+    unsafe fn sample_linear_fast_v3(
+        from: Quaternion,
+        diff_hi: [f64; 4],
+        diff_lo: [f64; 4],
+        time: f64,
+    ) -> Option<Quaternion> {
+        Self::sample_linear_fast_impl::<true>(from, diff_hi, diff_lo, time)
+    }
+
+    #[inline]
+    fn sample_linear_fast(
+        from: Quaternion,
+        diff_hi: [f64; 4],
+        diff_lo: [f64; 4],
+        time: f64,
+    ) -> Option<Quaternion> {
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(
+                target_feature = "avx2",
+                target_feature = "fma",
+                target_feature = "bmi2",
+                target_feature = "lzcnt"
+            ))
+        ))]
+        if super::numerics::has_x86_v3() {
+            // SAFETY: Runtime check confirmed AVX2 + FMA + BMI2 + LZCNT availability.
+            return unsafe { Self::sample_linear_fast_v3(from, diff_hi, diff_lo, time) };
+        }
+        Self::sample_linear_fast_impl::<false>(from, diff_hi, diff_lo, time)
     }
 
     #[cold]
@@ -1553,8 +1675,8 @@ impl Interpolation {
         q.map(|v| store_double(mul(factor, load(v))))
     }
 
-    #[inline]
-    fn sample_spherical_fast(
+    #[inline(always)]
+    fn sample_spherical_fast_impl<const HW_FMA: bool>(
         from: Quaternion,
         to: Quaternion,
         omega: f64,
@@ -1572,14 +1694,14 @@ impl Interpolation {
             return None;
         }
         let omt_h = omega * time;
-        let omt_l = two_prod_err(omega, time, omt_h);
+        let omt_l = two_prod_err_opt::<HW_FMA>(omega, time, omt_h);
         let (ot_h, ot_l) = two_sum(1.0, -time);
-        let (a0h, a0l) = dd_mul(ot_h, ot_l, omega, 0.0);
-        let (sn0h, sn0l) = fast_sin_dd(a0h, a0l)?;
-        let (s0h, s0l) = dd_mul(inv_hi, inv_lo, sn0h, sn0l);
-        let (sn1h, sn1l) = fast_sin_dd(omt_h, omt_l)?;
+        let (a0h, a0l) = dd_mul::<HW_FMA>(ot_h, ot_l, omega, 0.0);
+        let (sn0h, sn0l) = fast_sin_dd::<HW_FMA>(a0h, a0l)?;
+        let (s0h, s0l) = dd_mul::<HW_FMA>(inv_hi, inv_lo, sn0h, sn0l);
+        let (sn1h, sn1l) = fast_sin_dd::<HW_FMA>(omt_h, omt_l)?;
         let s1_scale = f64::from(sign) * inv_hi;
-        let (s1h, s1l) = dd_mul(sn1h, sn1l, s1_scale, 0.0);
+        let (s1h, s1l) = dd_mul::<HW_FMA>(sn1h, sn1l, s1_scale, 0.0);
         let mut out = [0.0; 4];
         for axis in 0..4 {
             let fa = from[axis];
@@ -1587,12 +1709,12 @@ impl Interpolation {
             if fa.abs() > 2.0 || ta.abs() > 2.0 {
                 return None;
             }
-            let (p0h, p0l) = dd_mul(s0h, s0l, fa, 0.0);
-            let (p1h, p1l) = dd_mul(s1h, s1l, ta, 0.0);
+            let (p0h, p0l) = dd_mul::<HW_FMA>(s0h, s0l, fa, 0.0);
+            let (p1h, p1l) = dd_mul::<HW_FMA>(s1h, s1l, ta, 0.0);
             let (qh, qe) = two_sum(p0h, p1h);
             let ql = qe + (p0l + p1l);
             let unc = (p0h.abs() + p1h.abs()) * 2.0_f64.powi(-58);
-            if qh.abs() >= MATRIX_MIN_NONZERO && cert_exact_fp(qh, ql.abs() + unc) {
+            if qh.abs() >= MATRIX_MIN_NONZERO && cert_exact_fp::<HW_FMA>(qh, ql.abs() + unc) {
                 out[axis] = qh;
             } else if qh == 0.0 {
                 if fa.to_bits() == 0
@@ -1609,6 +1731,56 @@ impl Interpolation {
             }
         }
         Some(out)
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(
+            target_feature = "avx2",
+            target_feature = "fma",
+            target_feature = "bmi2",
+            target_feature = "lzcnt"
+        ))
+    ))]
+    #[target_feature(enable = "avx2,fma,bmi2,lzcnt")]
+    unsafe fn sample_spherical_fast_v3(
+        from: Quaternion,
+        to: Quaternion,
+        omega: f64,
+        inv_hi: f64,
+        inv_lo: f64,
+        sign: f32,
+        time: f64,
+    ) -> Option<Quaternion> {
+        Self::sample_spherical_fast_impl::<true>(from, to, omega, inv_hi, inv_lo, sign, time)
+    }
+
+    #[inline]
+    fn sample_spherical_fast(
+        from: Quaternion,
+        to: Quaternion,
+        omega: f64,
+        inv_hi: f64,
+        inv_lo: f64,
+        sign: f32,
+        time: f64,
+    ) -> Option<Quaternion> {
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(
+                target_feature = "avx2",
+                target_feature = "fma",
+                target_feature = "bmi2",
+                target_feature = "lzcnt"
+            ))
+        ))]
+        if super::numerics::has_x86_v3() {
+            // SAFETY: Runtime check confirmed AVX2 + FMA + BMI2 + LZCNT availability.
+            return unsafe {
+                Self::sample_spherical_fast_v3(from, to, omega, inv_hi, inv_lo, sign, time)
+            };
+        }
+        Self::sample_spherical_fast_impl::<false>(from, to, omega, inv_hi, inv_lo, sign, time)
     }
 
     #[cold]
@@ -2073,7 +2245,7 @@ mod tests {
         let samples = 20_000usize;
         for _ in 0..samples {
             let q = next_unit_quat(&mut seed);
-            if matrix_fast_try(q).is_some() {
+            if matrix_fast_try::<false>(q).is_some() {
                 fast_hits += 1;
             }
             assert_eq!(

@@ -2869,7 +2869,51 @@ fn projected_speed_fast(
     sa: (f32, f32, f32, [f32; 3]),
     sb: (f32, f32, f32, [f32; 3]),
 ) -> Option<f64> {
-    use crate::numerics::{certify_double_sum, two_prod_err, two_sum};
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(
+            target_feature = "avx2",
+            target_feature = "fma",
+            target_feature = "bmi2",
+            target_feature = "lzcnt"
+        ))
+    ))]
+    if crate::numerics::has_x86_v3() {
+        // SAFETY: Runtime check confirmed AVX2 + FMA + BMI2 + LZCNT availability.
+        return unsafe { projected_speed_fast_v3(a_vel, b_vel, normal, sa, sb) };
+    }
+    projected_speed_fast_impl::<false>(a_vel, b_vel, normal, sa, sb)
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    not(all(
+        target_feature = "avx2",
+        target_feature = "fma",
+        target_feature = "bmi2",
+        target_feature = "lzcnt"
+    ))
+))]
+#[target_feature(enable = "avx2,fma,bmi2,lzcnt")]
+unsafe fn projected_speed_fast_v3(
+    a_vel: [f32; 3],
+    b_vel: [f32; 3],
+    normal: V,
+    sa: (f32, f32, f32, [f32; 3]),
+    sb: (f32, f32, f32, [f32; 3]),
+) -> Option<f64> {
+    projected_speed_fast_impl::<true>(a_vel, b_vel, normal, sa, sb)
+}
+
+#[inline(always)]
+fn projected_speed_fast_impl<const HW_FMA: bool>(
+    a_vel: [f32; 3],
+    b_vel: [f32; 3],
+    normal: V,
+    sa: (f32, f32, f32, [f32; 3]),
+    sb: (f32, f32, f32, [f32; 3]),
+) -> Option<f64> {
+    use crate::numerics::{certify_double_sum, two_prod_err_opt, two_sum};
 
     #[inline(always)]
     fn dd_add(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
@@ -2877,13 +2921,13 @@ fn projected_speed_fast(
         two_sum(sh, se + (al + bl))
     }
     #[inline(always)]
-    fn dd_mul(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
+    fn dd_mul<const HW_FMA: bool>(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
         let ph = ah * bh;
-        let pe = two_prod_err(ah, bh, ph) + (ah * bl + al * bh);
+        let pe = two_prod_err_opt::<HW_FMA>(ah, bh, ph) + (ah * bl + al * bh);
         two_sum(ph, pe)
     }
     #[inline(always)]
-    fn dd_dot(n: V, v: [f32; 3]) -> Option<(f64, f64, f64)> {
+    fn dd_dot<const HW_FMA: bool>(n: V, v: [f32; 3]) -> Option<(f64, f64, f64)> {
         if v.iter().all(|x| x.to_bits() == 0) {
             return Some((0., 0., 0.));
         }
@@ -2897,32 +2941,37 @@ fn projected_speed_fast(
         if !abs.is_finite() || abs > 1e100 {
             return None;
         }
-        let e2 = two_prod_err(n[2], v2, p2);
-        let e1 = two_prod_err(n[1], v1, p1);
-        let e0 = two_prod_err(n[0], v0, p0);
+        let e2 = two_prod_err_opt::<HW_FMA>(n[2], v2, p2);
+        let e1 = two_prod_err_opt::<HW_FMA>(n[1], v1, p1);
+        let e0 = two_prod_err_opt::<HW_FMA>(n[0], v0, p0);
         let (s21, et1) = two_sum(p2, p1);
         let (sh, et2) = two_sum(s21, p0);
         let sl = (et1 + et2) + ((e2 + e1) + e0);
         Some((sh, sl, abs + s21.abs() + sh.abs()))
     }
     #[inline(always)]
-    fn dd_rot(proj_h: f64, proj_l: f64, proj_abs: f64, surf: f32) -> Option<(f64, f64, f64)> {
+    fn dd_rot<const HW_FMA: bool>(
+        proj_h: f64,
+        proj_l: f64,
+        proj_abs: f64,
+        surf: f32,
+    ) -> Option<(f64, f64, f64)> {
         if !surf.is_finite() {
             return None;
         }
         if surf == 0. {
             return (proj_h.abs() < 0.999999).then_some((f64::from(surf), 0., 0.));
         }
-        let (p2h, p2l) = dd_mul(proj_h, proj_l, proj_h, proj_l);
+        let (p2h, p2l) = dd_mul::<HW_FMA>(proj_h, proj_l, proj_h, proj_l);
         let (rad_h, rad_l) = dd_add(f64::from(1.001_f32), 0.0, -p2h, -p2l);
         if !(rad_h >= 1e-4 && rad_h < 1e10) {
             return None;
         }
         let rh = rad_h.sqrt();
-        let (r2h, r2l) = dd_mul(rh, 0.0, rh, 0.0);
+        let (r2h, r2l) = dd_mul::<HW_FMA>(rh, 0.0, rh, 0.0);
         let rl = ((rad_h - r2h) + (rad_l - r2l)) / (2.0 * rh);
         let sf = f64::from(surf);
-        let (oh, ol) = dd_mul(rh, rl, sf, 0.0);
+        let (oh, ol) = dd_mul::<HW_FMA>(rh, rl, sf, 0.0);
         // Error bound propagated from x87 dot + square + sub + sqrt + mul
         let err = ((proj_h.abs() * proj_abs + rad_h) / rh + oh.abs())
             * sf.abs().max(1.0)
@@ -2952,22 +3001,22 @@ fn projected_speed_fast(
         && zero_surf_ok(normal, sa.3)
         && zero_surf_ok(normal, sb.3)
     {
-        let (vah, val, va_abs) = dd_dot(normal, a_vel)?;
+        let (vah, val, va_abs) = dd_dot::<HW_FMA>(normal, a_vel)?;
         if vah == 0. && val == 0. && va_abs == 0. {
             return Some(0.);
         }
         return certify_double_sum(-vah, -val, va_abs * 2.0_f64.powi(-61));
     }
-    let (vah, val, va_abs) = dd_dot(normal, a_vel)?;
-    let (vbh, vbl, vb_abs) = dd_dot(normal, b_vel)?;
+    let (vah, val, va_abs) = dd_dot::<HW_FMA>(normal, a_vel)?;
+    let (vbh, vbl, vb_abs) = dd_dot::<HW_FMA>(normal, b_vel)?;
     let (rah, ral, ra_err) = if sa.2 == 0. {
         if !zero_surf_ok(normal, sa.3) {
             return None;
         }
         (f64::from(sa.2), 0., 0.)
     } else {
-        let (aah, aal, aa_abs) = dd_dot(normal, sa.3)?;
-        dd_rot(aah, aal, aa_abs, sa.2)?
+        let (aah, aal, aa_abs) = dd_dot::<HW_FMA>(normal, sa.3)?;
+        dd_rot::<HW_FMA>(aah, aal, aa_abs, sa.2)?
     };
     let (rbh, rbl, rb_err) = if sb.2 == 0. {
         if !zero_surf_ok(normal, sb.3) {
@@ -2975,8 +3024,8 @@ fn projected_speed_fast(
         }
         (f64::from(sb.2), 0., 0.)
     } else {
-        let (abh, abl, ab_abs) = dd_dot(normal, sb.3)?;
-        dd_rot(abh, abl, ab_abs, sb.2)?
+        let (abh, abl, ab_abs) = dd_dot::<HW_FMA>(normal, sb.3)?;
+        dd_rot::<HW_FMA>(abh, abl, ab_abs, sb.2)?
     };
 
     let (ch, cl) = dd_add(vbh, vbl, -vah, -val);

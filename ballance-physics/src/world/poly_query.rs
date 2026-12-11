@@ -1143,7 +1143,41 @@ fn point_pair_is_separated(a: V, b: V) -> bool {
 
 #[inline]
 fn transform_vec_between_certified(ra: M, rb: M, d: V) -> Option<V> {
-    use crate::numerics::{certify_double_sum, exact_mul_ok, safe_f64_for_mul, two_sum};
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(
+            target_feature = "avx2",
+            target_feature = "fma",
+            target_feature = "bmi2",
+            target_feature = "lzcnt"
+        ))
+    ))]
+    if crate::numerics::has_x86_v3() {
+        // SAFETY: Runtime check confirmed AVX2 + FMA + BMI2 + LZCNT availability.
+        return unsafe { transform_vec_between_certified_v3(ra, rb, d) };
+    }
+    transform_vec_between_certified_impl::<false>(ra, rb, d)
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    not(all(
+        target_feature = "avx2",
+        target_feature = "fma",
+        target_feature = "bmi2",
+        target_feature = "lzcnt"
+    ))
+))]
+#[target_feature(enable = "avx2,fma,bmi2,lzcnt")]
+unsafe fn transform_vec_between_certified_v3(ra: M, rb: M, d: V) -> Option<V> {
+    transform_vec_between_certified_impl::<true>(ra, rb, d)
+}
+
+#[inline(always)]
+fn transform_vec_between_certified_impl<const HW_FMA: bool>(ra: M, rb: M, d: V) -> Option<V> {
+    use crate::numerics::{
+        certify_double_sum, exact_mul_ok, safe_f64_for_mul, two_prod_err_opt, two_sum,
+    };
 
     let d_safe = safe_f64_for_mul(d[2]) & safe_f64_for_mul(d[1]) & safe_f64_for_mul(d[0]);
     let mut w_hi = [0.; 3];
@@ -1164,9 +1198,9 @@ fn transform_vec_between_certified(ra: M, rb: M, d: V) -> Option<V> {
         {
             return None;
         }
-        let e2 = crate::numerics::two_prod_err(row[2], d[2], p2);
-        let e1 = crate::numerics::two_prod_err(row[1], d[1], p1);
-        let e0 = crate::numerics::two_prod_err(row[0], d[0], p0);
+        let e2 = two_prod_err_opt::<HW_FMA>(row[2], d[2], p2);
+        let e1 = two_prod_err_opt::<HW_FMA>(row[1], d[1], p1);
+        let e0 = two_prod_err_opt::<HW_FMA>(row[0], d[0], p0);
         let (s21, t21) = two_sum(p2, p1);
         if !fast_ok && !s21.is_finite() {
             return None;
@@ -1197,9 +1231,9 @@ fn transform_vec_between_certified(ra: M, rb: M, d: V) -> Option<V> {
         {
             return None;
         }
-        let qe2 = crate::numerics::two_prod_err(m2, w_hi[2], q2) + m2 * w_lo[2];
-        let qe1 = crate::numerics::two_prod_err(m1, w_hi[1], q1) + m1 * w_lo[1];
-        let qe0 = crate::numerics::two_prod_err(m0, w_hi[0], q0) + m0 * w_lo[0];
+        let qe2 = two_prod_err_opt::<HW_FMA>(m2, w_hi[2], q2) + m2 * w_lo[2];
+        let qe1 = two_prod_err_opt::<HW_FMA>(m1, w_hi[1], q1) + m1 * w_lo[1];
+        let qe0 = two_prod_err_opt::<HW_FMA>(m0, w_hi[0], q0) + m0 * w_lo[0];
         let (u21, ut21) = two_sum(q2, q1);
         if !fast_ok && !u21.is_finite() {
             return None;
