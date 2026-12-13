@@ -187,6 +187,13 @@ struct ObjectLookup {
 }
 
 impl ObjectLookup {
+    fn find_exact(&self, name: &[u8], class: u32) -> Option<u32> {
+        self.by_name
+            .get(name)?
+            .iter()
+            .find_map(|&(id, kind)| (kind == class).then_some(id))
+    }
+
     fn insert_object(&mut self, id: u32, class: u32, name: &[u8], scripts: &[u32]) {
         if let Some(entries) = self.by_name.get_mut(name) {
             let pos = entries.partition_point(|&(existing, _)| existing < id);
@@ -917,8 +924,6 @@ impl SceneContext {
         }
         self.data_array_binding_revision = self.data_array_binding_revision.wrapping_add(1);
         self.note_visual_full_dirty();
-        self.object_lookup_revision = self.object_lookup_revision.wrapping_add(1);
-        self.object_lookup_epoch = next_layout_epoch();
         self.resources_epoch = next_resources_epoch();
         let message_mapping = resource
             .messages
@@ -935,30 +940,14 @@ impl SceneContext {
                 }
             })
             .collect();
-        // Reused assets are resolved against objects present before this
-        // load. Preserve the first matching identity without scanning the
-        // entire scene separately for every incoming mesh and material.
-        let mut reusable = std::collections::HashMap::new();
-        if policy.reuse_meshes || policy.reuse_materials {
-            for object in self.objects.values() {
-                if (policy.reuse_meshes && object.class == 32)
-                    || (policy.reuse_materials && [30, 31].contains(&object.class))
-                {
-                    reusable
-                        .entry((object.class, object.name.as_slice()))
-                        .or_insert(object.id);
-                }
-            }
-        }
-        let mut mapping = Vec::new();
-        let mut ck_ids = Vec::new();
+        // Resolve reuse before inserting anything. Two equal slots in this
+        // resource can reuse an older object, but never each other.
+        let mut mapping = Vec::with_capacity(resource.objects.len());
+        let mut ck_ids = Vec::with_capacity(resource.objects.len());
         for (index, object) in resource.objects.iter().enumerate() {
             let reuse = (policy.reuse_meshes && object.class == 32)
                 || (policy.reuse_materials && [30, 31].contains(&object.class));
-            if let Some(&id) = reuse
-                .then(|| reusable.get(&(object.class, object.name.as_slice())))
-                .flatten()
-            {
+            if reuse && let Some(id) = self.object_lookup().find_exact(&object.name, object.class) {
                 mapping.push(id);
                 ck_ids.push(self.objects[&id].ck_id);
             } else {
@@ -978,6 +967,11 @@ impl SceneContext {
                 ck_ids.push(ck_id);
             }
         }
+        let prev_lookup_rev = self.object_lookup_revision;
+        self.object_lookup_revision = self.object_lookup_revision.wrapping_add(1);
+        self.object_lookup_epoch = next_layout_epoch();
+        let lookup = self.object_lookup.get_mut();
+        let indexed = lookup.revision == Some(prev_lookup_rev);
         let mut initial_objects = Vec::new();
         for (index, object) in resource.objects.iter().enumerate() {
             let local = index as u32;
@@ -1069,6 +1063,13 @@ impl SceneContext {
                     properties: BTreeMap::new(),
                 }),
             );
+            if indexed {
+                let obj = &self.objects[&id];
+                lookup.insert_object(id, obj.class, &obj.name, &obj.scripts);
+            }
+        }
+        if indexed {
+            lookup.revision = Some(self.object_lookup_revision);
         }
         for (index, table) in &resource.tables {
             let table_id = mapping[*index as usize];
@@ -2669,4 +2670,46 @@ impl SceneContext {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn resource_reuse_only_sees_existing_objects_of_the_same_class() {
+    use crate::assets::scene::ObjectSlot;
+
+    let mut scene = SceneContext::default();
+    let name = b"shared";
+    let material = scene.create(30, name.to_vec(), "old", true).unwrap();
+    let mut source = SceneResource::default();
+    source.objects = [32, 32, 30]
+        .map(|class| ObjectSlot {
+            class,
+            name: name.to_vec(),
+        })
+        .into();
+    Arc::get_mut(&mut source.bindings)
+        .unwrap()
+        .reserved
+        .extend(0..3);
+    let source = Arc::new(source);
+    let policy = LoadPolicy {
+        reuse_meshes: true,
+        reuse_materials: true,
+        dynamic: false,
+    };
+    scene
+        .load_with_policy("first", source.clone(), None, policy)
+        .unwrap();
+    let first = scene.resolve("first", 0).unwrap();
+    let second = scene.resolve("first", 1).unwrap();
+    assert_ne!(first, second);
+    assert_eq!(scene.resolve("first", 2).unwrap(), material);
+    assert_eq!(scene.find_global(name, 32), Some(first));
+    scene.set_name(first, b"renamed".to_vec()).unwrap();
+    scene
+        .load_with_policy("second", source, None, policy)
+        .unwrap();
+    assert_eq!(scene.resolve("second", 0).unwrap(), second);
+    assert_eq!(scene.resolve("second", 1).unwrap(), second);
+    assert_eq!(scene.resolve("second", 2).unwrap(), material);
 }
