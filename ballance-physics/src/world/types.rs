@@ -771,20 +771,12 @@ impl Body {
     pub(super) fn bounds(&self) -> Aabb {
         let basis = self.orientation_basis();
         let origin = self.origin_with_matrix(|| basis);
-        let bounds = self.shape.local_bounds().projected(basis);
-        Aabb {
-            min: add(origin, bounds.min),
-            max: add(origin, bounds.max),
-        }
+        self.shape.local_bounds().transformed((origin, basis))
     }
     pub(super) fn mesh_bounds(&self, mesh: &CollisionMesh) -> Aabb {
         let basis = self.orientation_basis();
         let origin = self.origin_with_matrix(|| basis);
-        let bounds = mesh.bounds.projected(basis);
-        Aabb {
-            min: add(origin, bounds.min),
-            max: add(origin, bounds.max),
-        }
+        mesh.bounds.transformed((origin, basis))
     }
 }
 

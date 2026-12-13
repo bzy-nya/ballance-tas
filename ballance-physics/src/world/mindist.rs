@@ -1913,7 +1913,7 @@ impl Lifecycle<Triangle> {
                     b,
                     surface,
                     triangle,
-                    true,
+                    None,
                     origin == QueryOrigin::Invalid,
                 ) {
                     Err(super::poly_query::QueryFailure::Intrusion(_))
@@ -1935,7 +1935,7 @@ impl Lifecycle<Triangle> {
                         QueryUpdate::Intrusion
                     }
                     Err(_) => QueryUpdate::Unavailable,
-                    Ok(query) => {
+                    Ok((query, _)) => {
                         // mindist_hull_limit_exceeded_event projects onto the
                         // contact plane already stored in mindist+0x68
                         // (0x10017ebf–0x10017ee1).

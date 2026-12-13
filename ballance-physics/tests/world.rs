@@ -395,7 +395,18 @@ fn compound_meshes_keep_separate_ledges_and_support_contacts() {
     world.insert(floor).unwrap();
     world.insert(sphere(2, [-3.0, 3.0, 0.0], [0.0; 3])).unwrap();
     world.insert(sphere(3, [0.0, 3.0, 0.0], [0.0; 3])).unwrap();
-    advance(&mut world, 264);
+    let mut block = sphere(4, [3.0, 1.05, 0.0], [0.0; 3]);
+    block.shape = cube(0.0);
+    world.insert(block).unwrap();
+    advance(&mut world, 60);
+    // The distant first leaf is culled. The second still starts at 12 faces + 1.
+    let right: Vec<_> = world
+        .contacts()
+        .filter(|c| (c.key.a, c.key.b) == (1, 4))
+        .map(|c| c.key.feature)
+        .collect();
+    assert!(!right.is_empty() && right.iter().all(|&feature| feature == 13));
+    advance(&mut world, 204);
     assert!((world.body(2).unwrap().position[1] - 0.5).abs() < 0.025);
     assert!(
         world.body(3).unwrap().position[1] < -5.0,

@@ -296,13 +296,15 @@ impl PhysicsWorld {
         }
         let mut caches = std::mem::take(&mut self.caches);
         let early_return = {
+            let mut aa = Vec::new();
+            let mut bb = Vec::new();
             let mut solve_pair = |(aid, bid): (u32, u32), out: &mut Vec<Contact>| {
                 let a = &self.bodies[&aid];
                 let b = &self.bodies[&bid];
                 match (&a.shape, &b.shape) {
                     (Shape::Compound(_), _) | (_, Shape::Compound(_)) => {
-                        let mut aa = Vec::new();
-                        let mut bb = Vec::new();
+                        aa.clear();
+                        bb.clear();
                         a.shape.leaves(&mut aa);
                         b.shape.leaves(&mut bb);
                         let stride = aa
@@ -316,12 +318,26 @@ impl PhysicsWorld {
                             })
                             .max()
                             .unwrap_or(1);
+                        // Compound bounds include the empty space between leaves.
+                        // Keep the original indices for contact keys and ordering.
+                        let time = self.clock.time_seconds;
+                        let mut poses = None;
                         for (i, sa) in aa.iter().enumerate() {
+                            let mut a_bounds = None;
                             for (j, sb) in bb.iter().enumerate() {
                                 let offset = (i * bb.len() + j) as u64 * stride;
                                 if let (Shape::Convex(ma), Shape::Convex(mb)) = (sa, sb) {
-                                    // Contact probes do not publish an object pose. The
-                                    // compound's core can be borrowed by every leaf.
+                                    let (pa, pb) = *poses.get_or_insert_with(|| {
+                                        (a.query_pose(time, false), b.query_pose(time, false))
+                                    });
+                                    // Allow an extra contact shell for the single-precision
+                                    // feature tests, as in HullTriangleFilter.
+                                    let bounds = a_bounds.get_or_insert_with(|| {
+                                        ma.bounds.transformed(pa).expanded(2. * CONTACT_RANGE)
+                                    });
+                                    if !bounds.overlaps(mb.bounds.transformed(pb)) {
+                                        continue;
+                                    }
                                     let pair =
                                         polyhedron::LedgePair::from_leaves([a.id, b.id], [sa, sb]);
                                     self.convex_pair_contacts(
@@ -531,20 +547,18 @@ impl PhysicsWorld {
         mb.query_each(query, &mut |triangle| {
             // This overlap scan precedes the PSI commit. An unused candidate
             // must not publish its old interpolated pose or feature handles.
-            let filter = filter.get_or_insert_with(|| {
-                HullTriangleFilter::new(
-                    hull.bounds,
-                    a.query_pose(ctx.time_seconds, false),
-                    b.query_pose(ctx.time_seconds, false),
-                    CONTACT_RANGE,
-                )
+            let (filter, poses) = filter.get_or_insert_with(|| {
+                let poses = [a, b].map(|body| body.query_pose(ctx.time_seconds, false));
+                let filter =
+                    HullTriangleFilter::new(hull.bounds, poses[0], poses[1], CONTACT_RANGE);
+                (filter, poses)
             });
-            let mut closest = || polyhedron::closest(ctx, caches, a, hull, b, mb, triangle, false);
+            let mut closest = || polyhedron::closest(ctx, caches, a, hull, b, mb, triangle, poses);
             if filter.separates(triangle) {
-                debug_assert!(closest().is_none_or(|q| q.distance > CONTACT_RANGE));
+                debug_assert!(closest().is_none_or(|(q, _)| q.distance > CONTACT_RANGE));
                 return;
             }
-            let Some(query) = closest() else {
+            let Some((query, [ha, hb])) = closest() else {
                 return;
             };
             if query.distance <= CONTACT_RANGE {
@@ -552,7 +566,10 @@ impl PhysicsWorld {
                     a: pair_ab.0,
                     b: pair_ab.1,
                     feature: u64::from(triangle.feature) + feature_offset,
-                    region: polyhedron::region(&query, hull, triangle),
+                    region: ContactRegion::Polyhedron {
+                        a: ha.hull_region(hull),
+                        b: hb.triangle_region(triangle),
+                    },
                 };
                 let existing = ContactMap::find_in_pair(pair_keys, pair_vals, &key);
                 let triggered = scheduled
@@ -612,8 +629,17 @@ impl PhysicsWorld {
         prepared: &[(ContactKey, friction::ContactGeometry)],
         out: &mut Vec<Contact>,
     ) {
+        // During an impact only the triggering pair may create contacts.
+        // Other convex leaves can only refresh an existing row.
+        let trigger_pair = scheduled.is_some_and(|k| (k.a, k.b) == (a.id, b.id));
+        let (keys, values) = self.contacts.pair_slice((a.id, b.id));
+        if scheduled.is_some() && !trigger_pair && !keys.iter().any(|k| k.feature == feature_offset)
+        {
+            return;
+        }
         let ctx = self.query_context();
-        let Some(query) = polyhedron::closest_convex(ctx, caches, pair, a, ma, b, mb) else {
+        let Some((query, [ha, hb])) = polyhedron::closest_convex(ctx, caches, pair, a, ma, b, mb)
+        else {
             return;
         };
         if query.distance > CONTACT_RANGE {
@@ -623,14 +649,13 @@ impl PhysicsWorld {
             a: a.id,
             b: b.id,
             feature: feature_offset,
-            region: polyhedron::convex_region(&query, ma, mb),
+            region: ContactRegion::Polyhedron {
+                a: ha.hull_region(ma),
+                b: hb.hull_region(mb),
+            },
         };
-        let existing = self.contacts.get(&key);
-        let trigger_pair = scheduled.is_some_and(|k| (k.a, k.b) == (a.id, b.id));
-        if !trigger_pair
-            && existing.is_none()
-            && (scheduled.is_some() || query.distance > 0.)
-        {
+        let existing = ContactMap::find_in_pair(keys, values, &key);
+        if !trigger_pair && existing.is_none() && (scheduled.is_some() || query.distance > 0.) {
             return;
         }
         let mut contact = self.poly_contact(a, b, key, query, prepared, existing);

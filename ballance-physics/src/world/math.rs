@@ -295,6 +295,13 @@ impl Aabb {
         }
         out
     }
+    pub(super) fn transformed(self, (origin, basis): (V, M)) -> Self {
+        let bounds = self.projected(basis);
+        Self {
+            min: add(origin, bounds.min),
+            max: add(origin, bounds.max),
+        }
+    }
     pub fn expanded(self, r: f64) -> Self {
         Self {
             min: self.min.map(|v| v - r),

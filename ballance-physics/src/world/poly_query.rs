@@ -22,6 +22,32 @@ pub(super) struct Handle {
     pub edge: usize,
     pub first: bool,
 }
+
+impl Handle {
+    // Contact keys ignore edge direction but distinguish the two sides of a triangle.
+    fn region(self, edges: &[(usize, usize, usize)], face: impl FnOnce() -> u64) -> u64 {
+        let (a, b, _) = edges[self.edge];
+        match self.kind {
+            0 => a as u64,
+            1 => (1 << 62) | ((a.min(b) as u64) << 16) | a.max(b) as u64,
+            _ => (2 << 62) | face(),
+        }
+    }
+
+    pub(super) fn hull_region(self, hull: &CollisionMesh) -> u64 {
+        let topology = hull.hull_topology();
+        self.region(&topology.edges, || {
+            u64::from(topology.face_features[self.edge / 3])
+        })
+    }
+
+    pub(super) fn triangle_region(self, triangle: &Triangle) -> u64 {
+        self.region(&TERMINAL_EDGES, || {
+            (u64::from(self.edge >= 3) << 61) | u64::from(triangle.feature)
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Edge {
     side: usize,
@@ -91,6 +117,7 @@ pub(super) enum QueryFailure {
 pub(super) struct Topology {
     points: Vec<V>,
     edges: Vec<(usize, usize, usize)>,
+    face_features: Box<[u32]>,
     pierces: Vec<usize>,
     face_checks: Box<[FaceChecks]>,
     edge_cache: Box<[EdgeCache]>,
@@ -248,7 +275,7 @@ impl Topology {
         faces.sort_by_key(|t| t.feature);
         let mut edges = Vec::new();
         let mut directed = BTreeMap::new();
-        for face in faces {
+        for face in &faces {
             for i in 0..3 {
                 let a = mesh
                     .vertices
@@ -300,6 +327,7 @@ impl Topology {
         Self {
             points,
             edges,
+            face_features: faces.iter().map(|face| face.feature).collect(),
             pierces,
             face_checks,
             edge_cache,
@@ -1812,18 +1840,16 @@ fn edge_pair_transition(
 pub(super) fn query(
     a: &Body,
     hull: &CollisionMesh,
-    b: &Body,
     surface: &CollisionMesh,
     triangle: &Triangle,
     previous: Option<[Handle; 2]>,
-    time: f64,
-    cache_result: bool,
+    poses: [(V, M); 2],
     invalid: bool,
 ) -> Result<(Closest, [Handle; 2]), QueryFailure> {
     let geometry = surface.terminal_geometry(triangle);
     query_topologies(
         [hull.topology(), TopologyView::terminal(triangle, geometry)],
-        [a, b].map(|body| body.query_pose(time, cache_result)),
+        poses,
         previous,
         invalid,
         walk_trace_origin(a, triangle.feature),
@@ -2586,6 +2612,37 @@ fn query_topologies(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contact_regions_keep_vertex_indices_face_ids_and_winding() {
+        let vertices = [[0.; 3], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+        // The discarded degenerate triangle leaves a gap in the original face IDs.
+        let faces = [[0, 0, 0], [2, 1, 0], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+        let hull = CollisionMesh::new(&vertices, &faces).unwrap();
+        let handle = |kind, edge| Handle {
+            kind,
+            edge,
+            first: true,
+        };
+        assert_eq!(handle(0, 0).hull_region(&hull), 2);
+        assert_eq!(handle(1, 0).hull_region(&hull), (1 << 62) | (1 << 16) | 2);
+        assert_eq!(
+            handle(1, 6).hull_region(&hull),
+            handle(1, 0).hull_region(&hull)
+        );
+        assert_eq!(handle(2, 2).hull_region(&hull), (2 << 62) | 1);
+        let triangle = Triangle {
+            vertices: [vertices[2], vertices[1], vertices[0]],
+            feature: 17,
+        };
+        assert_eq!(handle(0, 3).triangle_region(&triangle), 1);
+        assert_eq!(handle(1, 3).triangle_region(&triangle), (1 << 62) | 1);
+        assert_eq!(handle(2, 1).triangle_region(&triangle), (2 << 62) | 17);
+        assert_eq!(
+            handle(2, 5).triangle_region(&triangle),
+            (2 << 62) | (1 << 61) | 17
+        );
+    }
 
     #[test]
     fn point_pair_sector_uses_independent_square_stores() {

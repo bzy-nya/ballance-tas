@@ -787,9 +787,12 @@ impl CollisionMesh {
         &self.triangles
     }
     pub(super) fn topology(&self) -> super::poly_query::TopologyView<'_> {
+        self.hull_topology().view()
+    }
+
+    pub(super) fn hull_topology(&self) -> &super::poly_query::Topology {
         self.topology
             .get_or_init(|| super::poly_query::Topology::hull(self))
-            .view()
     }
 
     pub(super) fn terminal_geometry(

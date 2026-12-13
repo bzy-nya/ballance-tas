@@ -988,81 +988,6 @@ pub(super) struct Closest {
     pub first: usize,
     pub plane: Option<V>,
 }
-pub(super) fn region(query: &Closest, hull: &CollisionMesh, triangle: &Triangle) -> ContactRegion {
-    region_between(
-        query,
-        &hull.vertices,
-        hull.triangles(),
-        &triangle.vertices,
-        &[*triangle],
-    )
-}
-pub(super) fn convex_region(
-    query: &Closest,
-    a: &CollisionMesh,
-    b: &CollisionMesh,
-) -> ContactRegion {
-    region_between(
-        query,
-        &a.vertices,
-        a.triangles(),
-        &b.vertices,
-        b.triangles(),
-    )
-}
-fn region_between(
-    query: &Closest,
-    vertices_a: &[V],
-    faces_a: &[Triangle],
-    vertices_b: &[V],
-    faces_b: &[Triangle],
-) -> ContactRegion {
-    fn code(feature: Feature, vertices: &[V], faces: &[Triangle]) -> u64 {
-        let vertex = |p| {
-            vertices
-                .iter()
-                .position(|&v| v == p)
-                .expect("feature vertex belongs to ledge") as u64
-        };
-        match feature {
-            Feature::Point(p) => vertex(p),
-            Feature::Edge([a, b]) => {
-                let (a, b) = (vertex(a), vertex(b));
-                (1 << 62) | (a.min(b) << 16) | a.max(b)
-            }
-            Feature::Face(v) => {
-                let mut reversed_match = None;
-                for t in faces {
-                    let tv = t.vertices;
-                    let idx = if v[0] == tv[0] {
-                        0
-                    } else if v[0] == tv[1] {
-                        1
-                    } else if v[0] == tv[2] {
-                        2
-                    } else {
-                        continue;
-                    };
-                    if v[1] == tv[(idx + 1) % 3] && v[2] == tv[(idx + 2) % 3] {
-                        return (2 << 62) | u64::from(t.feature);
-                    }
-                    if reversed_match.is_none()
-                        && v[1] == tv[(idx + 2) % 3]
-                        && v[2] == tv[(idx + 1) % 3]
-                    {
-                        reversed_match = Some(t.feature);
-                    }
-                }
-                let feature = reversed_match.expect("face belongs to ledge");
-                (2 << 62) | (1 << 61) | u64::from(feature)
-            }
-        }
-    }
-    ContactRegion::Polyhedron {
-        a: code(query.a, vertices_a, faces_a),
-        b: code(query.b, vertices_b, faces_b),
-    }
-}
 pub(super) fn evaluate((pa, ra): (V, M), (pb, rb): (V, M), fa: Feature, fb: Feature) -> Closest {
     let wa = |p| add(pa, transform(ra, p));
     let wb = |p| add(pb, transform(rb, p));
@@ -1439,6 +1364,8 @@ pub(super) fn forget(
         feature,
     ));
 }
+type FeatureWalk = (Closest, [super::poly_query::Handle; 2]);
+
 pub(super) fn closest(
     ctx: QueryContext<'_>,
     caches: &mut QueryCaches,
@@ -1447,8 +1374,8 @@ pub(super) fn closest(
     b: &Body,
     surface: &CollisionMesh,
     triangle: &Triangle,
-    cache_result: bool,
-) -> Option<Closest> {
+    poses: &PosePair,
+) -> Option<FeatureWalk> {
     query_surface(
         ctx,
         &mut caches.poly_features,
@@ -1458,7 +1385,7 @@ pub(super) fn closest(
         b,
         surface,
         triangle,
-        cache_result,
+        Some(poses),
         false,
     )
     .ok()
@@ -1472,32 +1399,27 @@ pub(super) fn query_surface(
     b: &Body,
     surface: &CollisionMesh,
     triangle: &Triangle,
-    cache_result: bool,
+    probe_poses: Option<&PosePair>,
     invalid: bool,
-) -> Result<Closest, super::poly_query::QueryFailure> {
+) -> Result<FeatureWalk, QueryFailure> {
     let key = (
         LedgePair::from_meshes([a.id, b.id], [Some(hull), Some(surface)]),
         triangle.feature,
     );
     let tracked = poly_features.get(&key).copied();
     let previous = tracked.map(|p| p.handles);
-    let result = super::poly_query::query(
-        a,
-        hull,
-        b,
-        surface,
-        triangle,
-        previous,
-        ctx.time_seconds,
-        cache_result,
-        invalid,
-    );
+    // An overlap probe shares one read-only pose pair for the entire mesh.
+    // Only the exact distance update publishes poses and feature handles.
+    let poses = probe_poses
+        .copied()
+        .unwrap_or_else(|| [a, b].map(|body| body.object_pose(ctx.time_seconds)));
+    let result = super::poly_query::query(a, hull, surface, triangle, previous, poses, invalid);
     let handles = match result {
         Ok((_, handles)) => Some(handles),
         Err(super::poly_query::QueryFailure::Intrusion(handles)) => handles,
         Err(_) => None,
     };
-    if let Some(handles) = handles.filter(|_| cache_result) {
+    if let Some(handles) = handles.filter(|_| probe_poses.is_none()) {
         let serial = tracked.map_or_else(
             || {
                 let s = *poly_serial;
@@ -1527,8 +1449,8 @@ pub(super) fn query_surface(
                 .map(|v| v.to_vec())
                 .unwrap_or_default(),
             handles(state),
-            a.query_pose(ctx.time_seconds, false).0,
-            a.query_pose(ctx.time_seconds, false).1,
+            poses[0].0,
+            poses[0].1,
             query.distance
         );
     }
@@ -1541,17 +1463,7 @@ pub(super) fn query_surface(
             ctx.time_seconds,
             a.id,
             b.id,
-            super::poly_query::query(
-                a,
-                hull,
-                b,
-                surface,
-                triangle,
-                None,
-                ctx.time_seconds,
-                false,
-                false
-            )
+            super::poly_query::query(a, hull, surface, triangle, None, poses, false)
         );
         eprintln!(
             "QUERY_POSE a={} position={:?} rotation={:?}",
@@ -1560,7 +1472,7 @@ pub(super) fn query_surface(
             crate::rotation::matrix(a.orientation)
         );
     }
-    Ok(query)
+    Ok((query, state))
 }
 pub(super) fn closest_convex(
     ctx: QueryContext<'_>,
@@ -1570,7 +1482,7 @@ pub(super) fn closest_convex(
     hull_a: &CollisionMesh,
     b: &Body,
     hull_b: &CollisionMesh,
-) -> Option<Closest> {
+) -> Option<FeatureWalk> {
     query_convex(
         ctx,
         &mut caches.poly_features,
@@ -1587,7 +1499,7 @@ pub(super) fn closest_convex(
     .ok()
 }
 
-type ConvexWalkResult = Result<(Closest, [super::poly_query::Handle; 2]), QueryFailure>;
+type ConvexWalkResult = Result<FeatureWalk, QueryFailure>;
 
 #[derive(Clone)]
 struct ConvexWalkInput {
@@ -1723,7 +1635,7 @@ fn query_convex(
     hull_b: &CollisionMesh,
     cache_result: bool,
     invalid: bool,
-) -> Result<Closest, QueryFailure> {
+) -> ConvexWalkResult {
     let key = (pair, 0);
     let tracked = poly_features.get(&key).copied();
     let previous = tracked.map(|entry| entry.handles);
@@ -1823,7 +1735,7 @@ fn query_convex(
             query.plane.unwrap_or([0.; 3])
         );
     }
-    Ok(query)
+    Ok((query, handles))
 }
 
 pub(super) fn exact_convex_order(caches: &QueryCaches, pair: LedgePair) -> Option<u64> {
@@ -2127,7 +2039,7 @@ pub(super) fn recheck_invalid_convex(
         true,
     );
     match result {
-        Ok(closest) => {
+        Ok((closest, _)) => {
             world.caches.invalid_convex.remove(&pair);
             let serial = world.caches.next_serial();
             // The next exact update follows the promoted query's saved
@@ -2190,6 +2102,7 @@ pub(super) fn sweep_convex(
                 true,
                 false,
             )
+            .map(|(query, _)| query)
         },
         |poly_features, features, small| {
             let tracked = poly_features[&(pair, 0)];
