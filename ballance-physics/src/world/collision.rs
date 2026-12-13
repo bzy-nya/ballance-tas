@@ -87,6 +87,71 @@ impl Triangle {
     }
 }
 
+/// A conservative second test for triangles whose mesh-space AABB overlaps
+/// a convex body. Only used for read-only contact probes, never for CCD.
+pub(super) struct HullTriangleFilter {
+    rotation: M,
+    offset: V,
+    half: V,
+}
+
+impl HullTriangleFilter {
+    pub(super) fn new(bounds: Aabb, hull: (V, M), surface: (V, M), range: f64) -> Self {
+        let (origin, basis) = hull;
+        let (other, rotation) = surface;
+        // Project both shapes onto the hull axes. Projecting the box too
+        // avoids assuming the sampled basis is exactly orthonormal.
+        let axes: M = std::array::from_fn(|i| basis.map(|row| row[i]));
+        let project = |m: M| axes.map(|axis| inverse(m, axis));
+        let bounds = bounds.projected(project(basis));
+        let center = scale(add(bounds.min, bounds.max), 0.5);
+        let half = scale(sub(bounds.max, bounds.min), 0.5);
+        Self {
+            rotation: project(rotation),
+            offset: sub(transform(axes, sub(other, origin)), center),
+            // Include the entire contact shell and one extra shell of slack
+            // for rounding in the original single-precision feature tests.
+            half: std::array::from_fn(|i| {
+                half[i] + 2. * range * axes[i].map(f64::abs).iter().sum::<f64>()
+            }),
+        }
+    }
+
+    #[inline]
+    pub(super) fn separates(&self, triangle: &Triangle) -> bool {
+        let [a, b, c] = triangle
+            .vertices
+            .map(|p| add(self.offset, transform(self.rotation, p)));
+        let h = self.half;
+        // Separating axes of the box and the triangle face.
+        for i in 0..3 {
+            if (a[i] > h[i] && b[i] > h[i] && c[i] > h[i])
+                || (a[i] < -h[i] && b[i] < -h[i] && c[i] < -h[i])
+            {
+                return true;
+            }
+        }
+        let normal = cross(sub(b, a), sub(c, a));
+        if dot(normal, a).abs() > dot(normal.map(f64::abs), h) {
+            return true;
+        }
+        // Each edge crossed with a box axis reduces to a 2D projection.
+        // The edge endpoints have the same projection. Keep touching pairs.
+        for (p, q, r) in [(a, b, c), (b, c, a), (c, a, b)] {
+            let edge = sub(q, p);
+            for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+                let radius = h[i] * edge[j].abs() + h[j] * edge[i].abs();
+                let u = p[i] * edge[j] - p[j] * edge[i];
+                let v = r[i] * edge[j] - r[j] * edge[i];
+                if (u > radius && v > radius) || (u < -radius && v < -radius) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
 /// A prepared BVH node with a half-open triangle range and optional child indices.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MeshNodeImage {
@@ -1384,6 +1449,53 @@ pub(super) fn triangle_edge_toi(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hull_filter_keeps_touching_triangles_and_rejects_separated_edges() {
+        let pose = ([0.; 3], rotation([0., 0., 0., 1.]));
+        let bounds = Aabb {
+            min: [-1.; 3],
+            max: [1.; 3],
+        };
+        let filter = HullTriangleFilter::new(bounds, pose, pose, 0.);
+        let diagonal = |d| Triangle {
+            vertices: [[d, 0., 0.], [0., d, 0.], [d, d, 0.]],
+            feature: 0,
+        };
+        // Same plane, overlapping AABBs. Only an edge axis separates them.
+        assert!(!filter.separates(&diagonal(2.)));
+        assert!(filter.separates(&diagonal(2.1)));
+        // All projections on box axes overlap. Only the triangle normal
+        // distinguishes a plane through the corner from a separated one.
+        let plane = |d| Triangle {
+            vertices: [[d, 0., 0.], [0., d, 0.], [0., 0., d]],
+            feature: 0,
+        };
+        assert!(!filter.separates(&plane(3.)));
+        assert!(filter.separates(&plane(3.5)));
+        assert!(!filter.separates(&Triangle {
+            vertices: [[1., 0., 0.]; 3],
+            feature: 0
+        }));
+    }
+
+    #[test]
+    fn hull_filter_uses_relative_poses_and_keeps_the_contact_shell() {
+        let bounds = Aabb {
+            min: [0., -0.1, -0.1],
+            max: [2., 0.1, 0.1],
+        };
+        let turn = [[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]];
+        let hull = ([10., 4., 0.], turn);
+        let surface = ([9., 5., 0.], rotation([0., 0., 0., 1.]));
+        let filter = HullTriangleFilter::new(bounds, hull, surface, 0.045);
+        let triangle = |x| Triangle {
+            vertices: [[x, -1., 0.], [x, 1., 0.], [x, 0., 1.]],
+            feature: 1,
+        };
+        assert!(!filter.separates(&triangle(1.145)));
+        assert!(filter.separates(&triangle(1.25)));
+    }
 
     #[test]
     fn terminal_geometry_reuses_only_the_same_vertex_bits() {

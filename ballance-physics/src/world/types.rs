@@ -1062,39 +1062,31 @@ impl ContactMap {
         None
     }
 
-    /// Replace all entries from a `ContactKey`-sorted slice of incoming contacts
-    /// (keeping the last entry if any duplicate key occurs), in O(n) with zero
-    /// binary searches, shifts, or allocations.
+    /// Reuse the solver's sorted buffer, leaving the old storage for the
+    /// next step. A checkpoint may still own the previous rows.
     pub(super) fn replace_from_sorted(&mut self, incoming: &mut Vec<Contact>) {
-        let inner = Arc::make_mut(&mut self.0);
-        inner.keys.clear();
-        inner.values.clear();
-        inner.pair_spans.clear();
-        inner.non_friction_count = 0;
-        for contact in incoming.drain(..) {
-            let key = contact.key;
-            debug_assert!(inner.keys.last().is_none_or(|&prev| prev <= key));
-            let is_none = usize::from(contact.friction.is_none());
-            if inner.keys.last() == Some(&key) {
-                let last = inner.values.last_mut().unwrap();
-                inner.non_friction_count -= usize::from(last.friction.is_none());
-                inner.non_friction_count += is_none;
-                *last = contact;
-            } else {
-                let idx = inner.keys.len() as u32;
-                let packed = Self::pack_pair(key.a, key.b);
-                if let Some(last_span) = inner.pair_spans.last_mut()
-                    && last_span.0 == packed
-                {
-                    last_span.2 = idx + 1;
-                } else {
-                    inner.pair_spans.push((packed, idx, idx + 1));
-                }
-                inner.non_friction_count += is_none;
-                inner.keys.push(key);
-                inner.values.push(contact);
-            }
+        if Arc::get_mut(&mut self.0).is_none() {
+            self.0 = Arc::default();
         }
+        let inner = Arc::get_mut(&mut self.0).unwrap();
+        // Keep the last contact for equal keys, including runs longer than two.
+        incoming.dedup_by(|later, earlier| {
+            if later.key != earlier.key {
+                return false;
+            }
+            std::mem::swap(later, earlier);
+            true
+        });
+        std::mem::swap(&mut inner.values, incoming);
+        incoming.clear();
+        inner.keys.clear();
+        inner.non_friction_count = 0;
+        for contact in &inner.values {
+            debug_assert!(inner.keys.last().is_none_or(|&prev| prev < contact.key));
+            inner.non_friction_count += usize::from(contact.friction.is_none());
+            inner.keys.push(contact.key);
+        }
+        Self::rebuild_pair_spans(inner);
     }
 
     /// Replace all entries belonging to a single contiguous pair `(pa, pb)` with
@@ -1441,6 +1433,30 @@ mod tests {
             friction: None,
             exact_convex_order: None,
         }
+    }
+
+    #[test]
+    fn replacing_sorted_contacts_keeps_last_duplicate_and_preserves_checkpoint() {
+        let mut map = ContactMap::default();
+        let original = dummy_contact(1, 2, 7);
+        map.insert(original.key, original);
+        let saved = map.clone();
+        let mut rows = vec![dummy_contact(3, 4, 1); 3];
+        rows[2].penetration = 0.25;
+        rows.push(dummy_contact(3, 4, 2));
+        rows.push(dummy_contact(5, 6, 1));
+        map.replace_from_sorted(&mut rows);
+        assert!(rows.is_empty());
+        assert_eq!(saved.pair_slice((1, 2)).1.len(), 1);
+        assert!(map.pair_slice((1, 2)).1.is_empty());
+        assert_eq!(map.len(), 3);
+        assert_eq!(map.pair_count(), 2);
+        assert_eq!(map.pair_slice((3, 4)).1[0].penetration, 0.25);
+        assert!(!map.all_have_friction());
+        map.replace_from_sorted(&mut rows);
+        assert_eq!(map.len(), 0);
+        assert_eq!(map.pair_count(), 0);
+        assert!(map.all_have_friction());
     }
 
     #[test]

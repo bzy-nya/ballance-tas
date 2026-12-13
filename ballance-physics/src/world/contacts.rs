@@ -1,10 +1,12 @@
 //! Contact detection, impact resolution, persistent friction, and normal pressure response.
-use super::collision::CollisionMesh;
+use super::collision::{CollisionMesh, HullTriangleFilter};
 use super::math::*;
 use super::*;
 use crate::Result;
 use crate::numerics::add_single;
 use std::collections::{BTreeMap, BTreeSet};
+
+const CONTACT_RANGE: f64 = 0.045;
 
 #[derive(Clone, Copy)]
 pub(super) enum BodyFilter<'a> {
@@ -175,7 +177,9 @@ impl PhysicsWorld {
                     && b.collision_enabled
                     && (!(a.fixed || a.sleeping) || !(b.fixed || b.sleeping))
                     && (a.group.is_empty() || a.group != b.group)
-                    && bounds_for(a).expanded(0.045).overlaps(bounds_for(b))
+                    && bounds_for(a)
+                        .expanded(CONTACT_RANGE)
+                        .overlaps(bounds_for(b))
             });
         } else {
             let fixed = self.collider_bounds.get_or_init(|| {
@@ -197,12 +201,12 @@ impl PhysicsWorld {
             };
             if moving.next().is_none() {
                 let bounds = bounds_for(one);
-                let expanded = bounds.expanded(0.045);
+                let expanded = bounds.expanded(CONTACT_RANGE);
                 let mut include = |id, other_bounds: Aabb| {
                     let overlaps = if one.id < id {
                         expanded.overlaps(other_bounds)
                     } else {
-                        other_bounds.expanded(0.045).overlaps(bounds)
+                        other_bounds.expanded(CONTACT_RANGE).overlaps(bounds)
                     };
                     if !overlaps {
                         return;
@@ -245,12 +249,12 @@ impl PhysicsWorld {
                         continue;
                     }
                     let a = &self.bodies[&aid];
-                    let a_expanded = a_bounds.expanded(0.045);
+                    let a_expanded = a_bounds.expanded(CONTACT_RANGE);
                     for &(fid, f_bounds) in fixed.iter() {
                         let overlaps = if aid < fid {
                             a_expanded.overlaps(f_bounds)
                         } else {
-                            f_bounds.expanded(0.045).overlaps(a_bounds)
+                            f_bounds.expanded(CONTACT_RANGE).overlaps(a_bounds)
                         };
                         if !overlaps {
                             continue;
@@ -271,7 +275,7 @@ impl PhysicsWorld {
                         let overlaps = if aid < bid {
                             a_expanded.overlaps(b_bounds)
                         } else {
-                            b_bounds.expanded(0.045).overlaps(a_bounds)
+                            b_bounds.expanded(CONTACT_RANGE).overlaps(a_bounds)
                         };
                         if !overlaps {
                             continue;
@@ -523,14 +527,27 @@ impl PhysicsWorld {
             }
             &prepared[start..end]
         };
+        let mut filter = None;
         mb.query_each(query, &mut |triangle| {
             // This overlap scan precedes the PSI commit. An unused candidate
             // must not publish its old interpolated pose or feature handles.
-            let Some(query) = polyhedron::closest(ctx, caches, a, hull, b, mb, triangle, false)
-            else {
+            let filter = filter.get_or_insert_with(|| {
+                HullTriangleFilter::new(
+                    hull.bounds,
+                    a.query_pose(ctx.time_seconds, false),
+                    b.query_pose(ctx.time_seconds, false),
+                    CONTACT_RANGE,
+                )
+            });
+            let mut closest = || polyhedron::closest(ctx, caches, a, hull, b, mb, triangle, false);
+            if filter.separates(triangle) {
+                debug_assert!(closest().is_none_or(|q| q.distance > CONTACT_RANGE));
+                return;
+            }
+            let Some(query) = closest() else {
                 return;
             };
-            if query.distance <= 0.045 {
+            if query.distance <= CONTACT_RANGE {
                 let key = ContactKey {
                     a: pair_ab.0,
                     b: pair_ab.1,
@@ -599,7 +616,7 @@ impl PhysicsWorld {
         let Some(query) = polyhedron::closest_convex(ctx, caches, pair, a, ma, b, mb) else {
             return;
         };
-        if query.distance > 0.045 {
+        if query.distance > CONTACT_RANGE {
             return;
         }
         let key = ContactKey {
@@ -643,7 +660,7 @@ impl PhysicsWorld {
         let (pair_keys, pair_vals) = self.contacts.pair_slice(pair_ab);
         let is_fixed_mesh = mesh_body.fixed && matches!(mesh_body.shape, Shape::TriangleMesh(_));
         let is_convex_leaf = matches!(mesh_shape, Shape::Convex(_));
-        let max_dist = radius + 0.045;
+        let max_dist = radius + CONTACT_RANGE;
         let max_dist_sq_guard = (max_dist + 1e-12) * (max_dist + 1e-12);
         if is_fixed_mesh && !is_convex_leaf {
             let unscheduled = scheduled.is_none();
@@ -2671,25 +2688,29 @@ impl PhysicsWorld {
                 let mut surviving = contacts.iter().peekable();
 
                 self.contact_partners.take();
-                self.contacts.retain(|&key, previous| {
+                // The new buffer replaces the entire map below. Read the old
+                // rows without compacting them or cloning a shared checkpoint.
+                for previous in self.contacts.values() {
+                    let key = previous.key;
                     while surviving.peek().is_some_and(|contact| contact.key < key) {
                         surviving.next();
                     }
-                    let keep = surviving.peek().is_some_and(|contact| contact.key == key);
-                    if !keep && previous.friction.is_some() {
-                        if !self.bodies[&key.a].fixed && !self.bodies[&key.b].fixed {
-                            dynamic_friction_changed = true;
-                        }
-                        for id in [key.a, key.b] {
-                            self.bodies
-                                .get_mut(&id)
-                                .unwrap()
-                                .movement
-                                .reset_reference_times(self.clock.time_seconds);
-                        }
+                    if previous.friction.is_none()
+                        || surviving.peek().is_some_and(|contact| contact.key == key)
+                    {
+                        continue;
                     }
-                    keep
-                });
+                    if !self.bodies[&key.a].fixed && !self.bodies[&key.b].fixed {
+                        dynamic_friction_changed = true;
+                    }
+                    for id in [key.a, key.b] {
+                        self.bodies
+                            .get_mut(&id)
+                            .unwrap()
+                            .movement
+                            .reset_reference_times(self.clock.time_seconds);
+                    }
+                }
                 if dynamic_friction_changed {
                     self.unit_components.take();
                 }

@@ -101,62 +101,48 @@ pub(super) fn norm(a: F) -> F {
 }
 #[cold]
 #[inline(never)]
-fn project_slow(rows: M, p: F) -> F {
-    let [a, b, c] = rows;
-    let [x, y, z] = p.map(load_single);
-    let products = |[a, b, c]: V| (mul(load(a), x), mul(load(b), y), mul(load(c), z));
-    let (ax, ay, az) = products(a);
-    let (bx, by, bz) = products(b);
-    let (cx, cy, cz) = products(c);
-    [
-        store_single(add(add(ay, az), ax)),
-        store_single(add(add(bx, by), bz)),
-        store_single(spill_double(add(add(cx, cy), cz))),
-    ]
+fn project_row_slow(row: V, p: F, index: usize) -> f32 {
+    let [x, y, z] = std::array::from_fn(|i| mul(load(row[i]), load_single(p[i])));
+    let value = if index == 0 {
+        add(add(y, z), x)
+    } else {
+        add(add(x, y), z)
+    };
+    store_single(if index == 2 {
+        spill_double(value)
+    } else {
+        value
+    })
 }
 
 #[inline]
 pub(super) fn project(matrix: M, p: F, inverse: bool) -> F {
-    const MIN_CERT_F32: f64 = 7.52316384526264e-37; // 2^-120, well above f32::MIN_POSITIVE
-    const HALF_ULP_SAFE: f64 = 2.95e-8; // < 0.99 * 2^-25
     let rows = if inverse {
-        [
-            [matrix[0][0], matrix[1][0], matrix[2][0]],
-            [matrix[0][1], matrix[1][1], matrix[2][1]],
-            [matrix[0][2], matrix[1][2], matrix[2][2]],
-        ]
+        std::array::from_fn(|i| matrix.map(|row| row[i]))
     } else {
         matrix
     };
     let [vx, vy, vz] = p.map(f64::from);
-    if vx.is_finite() && vy.is_finite() && vz.is_finite() {
-        let mut rounded = [0.0_f32; 3];
-        let mut ok = true;
-        for idx in 0..3 {
-            let row = rows[idx];
-            let x = row[0] * vx;
-            let y = row[1] * vy;
-            let z = row[2] * vz;
-            let sum = if idx == 0 { (y + z) + x } else { (x + y) + z };
-            let mag = (x.abs() + y.abs()) + z.abs();
-            let r = sum as f32;
-            let r64 = f64::from(r);
-            let error = mag * (16. * f64::EPSILON) + f64::MIN_POSITIVE;
-            if (r64.abs() >= MIN_CERT_F32
-                && (sum - r64).abs() + error < r64.abs() * HALF_ULP_SAFE)
-                || (mag == 0. && row[0].is_finite() && row[1].is_finite() && row[2].is_finite())
-            {
-                rounded[idx] = r;
-            } else {
-                ok = false;
-                break;
-            }
+    std::array::from_fn(|i| {
+        let row = rows[i];
+        let x = row[0] * vx;
+        let y = row[1] * vy;
+        let z = row[2] * vz;
+        let sum = if i == 0 { (y + z) + x } else { (x + y) + z };
+        // The bound covers the three products, two additions and the third
+        // row's double store. Only ambiguous rows need extended arithmetic.
+        // Preserve signed zeros when all products are exactly zero.
+        let mag = (x.abs() + y.abs()) + z.abs();
+        if mag == 0.
+            && (row[0] == 0. || vx == 0.)
+            && (row[1] == 0. || vy == 0.)
+            && (row[2] == 0. || vz == 0.)
+        {
+            return sum as f32;
         }
-        if ok {
-            return rounded;
-        }
-    }
-    project_slow(rows, p)
+        certify_single(sum, mag * (16. * f64::EPSILON) + f64::MIN_POSITIVE)
+            .unwrap_or_else(|| project_row_slow(row, p, i))
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -779,4 +765,29 @@ fn float_vector_projection_preserves_the_third_row_double_write() {
         project(transpose, [1.; 3], true).map(f32::to_bits),
         expected
     );
+}
+
+#[cfg(test)]
+#[test]
+fn projection_matches_extended_rows_in_both_directions() {
+    let mut seed = 0xed51_4b78_0c62_593d_u64;
+    let mut sample = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (seed as i64 as f64) / (1_u64 << 63) as f64
+    };
+    for _ in 0..2048 {
+        let [a, b, c, d, e, f, x, y, z] = std::array::from_fn(|_| sample());
+        let matrix = [[a, b, c], [d, -d, e], [0., f, -0.]];
+        for p in [
+            [x as f32, y as f32, z as f32],
+            [1., 1., 0.],
+            [-0., 0., -0.],
+            [f32::MIN_POSITIVE; 3],
+        ] {
+            let expected = std::array::from_fn(|i| project_row_slow(matrix[i], p, i).to_bits());
+            let transposed = std::array::from_fn(|i| matrix.map(|row| row[i]));
+            assert_eq!(project(matrix, p, false).map(f32::to_bits), expected);
+            assert_eq!(project(transposed, p, true).map(f32::to_bits), expected);
+        }
+    }
 }

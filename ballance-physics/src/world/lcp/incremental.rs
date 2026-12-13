@@ -268,14 +268,13 @@ struct Basis {
     upper: Vec<f64>,
     stride: usize,
     size: usize,
-    l_nz: Vec<(usize, f64)>,
-    l_clean: Vec<bool>,
+    pivot_cols: Vec<usize>,
     rhs_nz: Vec<(usize, f64)>,
     left_finite: bool,
 }
 
 #[inline(always)]
-fn subtract_row_ex<const HANDLE_ZERO: bool>(
+fn subtract_row(
     matrix: &mut [f64],
     stride: usize,
     from: usize,
@@ -294,47 +293,7 @@ fn subtract_row_ex<const HANDLE_ZERO: bool>(
         let (lo, hi) = matrix.split_at_mut(from * stride);
         (&hi[start..n], &mut lo[to * stride + start..to * stride + n])
     };
-    super::scaled_row_update_ex::<true, HANDLE_ZERO>(target, source, factor)
-}
-
-#[inline(always)]
-fn subtract_row(
-    matrix: &mut [f64],
-    stride: usize,
-    from: usize,
-    to: usize,
-    start: usize,
-    n: usize,
-    factor: f64,
-) -> (bool, bool) {
-    subtract_row_ex::<true>(matrix, stride, from, to, start, n, factor)
-}
-
-#[inline]
-fn subtract_row_sparse(
-    matrix: &mut [f64],
-    stride: usize,
-    to: usize,
-    nz: &[(usize, f64)],
-    factor: f64,
-    pivot_finite: bool,
-) -> (bool, bool) {
-    let dst = &mut matrix[to * stride..];
-    let mut clean = true;
-    let mut finite = true;
-    for &(col, source) in nz {
-        let target = &mut dst[col];
-        let t = *target;
-        let next = if t.to_bits() == 0 && pivot_finite {
-            super::multiply_to_double(-source, factor)
-        } else {
-            super::scaled_entry_nonzero::<true>(t, source, factor)
-        };
-        clean &= super::is_clean_f64(next);
-        finite &= next.is_finite();
-        *target = next;
-    }
-    (clean, finite)
+    super::scaled_row_update::<true>(target, source, factor)
 }
 
 fn swap_rows(matrix: &mut [f64], stride: usize, a: usize, b: usize, cols: usize) {
@@ -361,81 +320,120 @@ impl Basis {
 
     fn rebuild(&mut self, matrix: &super::FlatMatrix, active: &[usize]) -> bool {
         self.size = active.len();
-        let stride = self.stride;
-        self.l_clean.clear();
-        self.l_clean.resize(self.size, true);
+        if self.size >= 6
+            && let Some(ok) = self.rebuild_packed(matrix, active)
+        {
+            return ok;
+        }
+        self.rebuild_dense(matrix, active)
+    }
+
+    fn load_upper(&mut self, matrix: &super::FlatMatrix, active: &[usize]) {
         self.left_finite = true;
-        for (i, &row) in active.iter().enumerate() {
-            let src = &matrix[row];
-            let l_row = &mut self.left[i * stride..i * stride + self.size];
-            let u_row = &mut self.upper[i * stride..i * stride + self.size];
-            l_row.fill(0.);
-            l_row[i] = 1.;
-            for (j, &col) in active.iter().enumerate() {
-                u_row[j] = src[col];
+        for (i, &id) in active.iter().enumerate() {
+            let src = &matrix[id];
+            let start = i * self.stride;
+            for (dst, &col) in self.upper[start..start + self.size].iter_mut().zip(active) {
+                *dst = src[col];
             }
         }
-        for pivot in 0..self.size {
-            let row = (pivot + 1..self.size).rev().fold(pivot, |best, row| {
-                if self.upper[row * stride + pivot].abs() > self.upper[best * stride + pivot].abs()
-                {
-                    row
-                } else {
-                    best
-                }
-            });
+    }
+
+    fn select_pivot(&self, pivot: usize) -> usize {
+        let value = |row: usize| self.upper[row * self.stride + pivot].abs();
+        (pivot + 1..self.size).rev().fold(
+            pivot,
+            |best, row| {
+                if value(row) > value(best) { row } else { best }
+            },
+        )
+    }
+
+    // Before pivot k, each remaining row of the left matrix can only
+    // contain the first k pivot columns and its own implicit 1. Store
+    // those k coefficients in the vacated lower triangle of upper.
+    // Once the pivot is chosen, its column holds the new left coefficient
+    // instead, so one contiguous row update advances both matrices.
+    fn rebuild_packed(&mut self, matrix: &super::FlatMatrix, active: &[usize]) -> Option<bool> {
+        self.load_upper(matrix, active);
+        let n = self.size;
+        let stride = self.stride;
+        self.pivot_cols.clear();
+        self.pivot_cols.extend(0..n);
+        for pivot in 0..n {
+            let row = self.select_pivot(pivot);
             if row != pivot {
-                swap_rows(&mut self.upper, stride, pivot, row, self.size);
-                swap_rows(&mut self.left, stride, pivot, row, self.size);
-                self.l_clean.swap(pivot, row);
+                swap_rows(&mut self.upper, stride, pivot, row, n);
+                self.pivot_cols.swap(pivot, row);
+            }
+            let start = pivot * stride;
+            let (top, below) = self.upper[..n * stride].split_at_mut(start + stride);
+            let u = &mut top[start..start + n];
+            let diagonal = u[pivot];
+            if diagonal.abs() < LU_EPS {
+                return Some(false);
+            }
+            if !diagonal.is_finite() {
+                return None;
+            }
+            u[pivot] = 1.;
+            if diagonal != 1. {
+                let reciprocal = SplitExtended::new(load(1.) / load(diagonal));
+                for value in u.iter_mut() {
+                    *value = reciprocal.mul_to_double(*value);
+                    if !value.is_finite() {
+                        return None;
+                    }
+                }
+            }
+            // Restore the original column order before any dot products.
+            // A negative pivot also flips the sign of implicit zeroes.
+            let left = &mut self.left[start..start + n];
+            left.fill(0.0_f64.copysign(diagonal));
+            for (&col, &value) in self.pivot_cols.iter().zip(&u[..=pivot]) {
+                left[col] = value;
+            }
+            for dst in below.chunks_exact_mut(stride).rev() {
+                let factor = dst[pivot];
+                dst[pivot] = 0.;
+                if factor != 0. {
+                    let (_, finite) =
+                        super::scaled_row_update_ex::<true, false>(&mut dst[..n], u, factor);
+                    if !finite {
+                        return None;
+                    }
+                }
+            }
+            u[..pivot].fill(0.);
+            u[pivot] = 1.;
+        }
+        Some(true)
+    }
+
+    // Small systems avoid permutation bookkeeping. Rebuild here as well
+    // if a non-finite value could invalidate an implicit zero (0 * inf).
+    fn rebuild_dense(&mut self, matrix: &super::FlatMatrix, active: &[usize]) -> bool {
+        self.load_upper(matrix, active);
+        let n = self.size;
+        let stride = self.stride;
+        for i in 0..n {
+            let left = &mut self.left[i * stride..i * stride + n];
+            left.fill(0.);
+            left[i] = 1.;
+        }
+        for pivot in 0..n {
+            let row = self.select_pivot(pivot);
+            if row != pivot {
+                swap_rows(&mut self.upper, stride, pivot, row, n);
+                swap_rows(&mut self.left, stride, pivot, row, n);
             }
             if !self.normalize(pivot, false) {
                 return false;
             }
-            // `upper` is ~98% dense in contact islands, so update it with SIMD;
-            // `left` starts as identity (<15% dense at early pivots), so use
-            // sparse updates while sparse and switch to SIMD once >= 1/3 dense.
-            self.l_nz.clear();
-            let l_base = pivot * stride;
-            let mut pivot_finite = true;
-            for col in 0..self.size {
-                let v = self.left[l_base + col];
-                if v != 0. {
-                    self.l_nz.push((col, v));
-                    pivot_finite &= v.is_finite();
-                }
-            }
-            let use_sparse = self.l_nz.len() * 3 < self.size;
-            for row in (pivot + 1..self.size).rev() {
+            for row in (pivot + 1..n).rev() {
                 let factor = self.upper[row * stride + pivot];
                 if factor != 0. {
-                    self.upper[row * stride + pivot] = 0.;
-                    subtract_row_ex::<false>(
-                        &mut self.upper,
-                        stride,
-                        pivot,
-                        row,
-                        pivot + 1,
-                        self.size,
-                        factor,
-                    );
-                    if use_sparse && factor.is_finite() && self.l_clean[row] {
-                        let (clean, finite) = subtract_row_sparse(
-                            &mut self.left,
-                            stride,
-                            row,
-                            &self.l_nz,
-                            factor,
-                            pivot_finite,
-                        );
-                        self.l_clean[row] = clean;
-                        self.left_finite &= finite;
-                    } else {
-                        let (clean, finite) =
-                            subtract_row(&mut self.left, stride, pivot, row, 0, self.size, factor);
-                        self.l_clean[row] &= clean;
-                        self.left_finite &= finite;
-                    }
+                    self.eliminate(pivot, row, factor);
                 }
             }
         }
@@ -488,17 +486,11 @@ impl Basis {
                     *value = scaled;
                 }
             }
-            if row < self.l_clean.len() {
-                self.l_clean[row] = false;
-            }
         } else {
             for value in &mut self.left[base..base + self.size] {
                 let scaled = reciprocal.mul_to_double(*value);
                 l_finite &= scaled.is_finite();
                 *value = scaled;
-            }
-            if row < self.l_clean.len() {
-                self.l_clean[row] = false;
             }
         }
         self.left_finite &= l_finite;
@@ -1114,6 +1106,66 @@ pub(super) fn solve<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_basis_matches_dense_after_pivoting_and_reuse() {
+        let mut packed = Basis::default();
+        let mut dense = Basis::default();
+        for n in [24, 6, 31, 7] {
+            let stride = n + 3;
+            let active: Vec<_> = (1..=n).rev().collect();
+            let mut matrix = super::super::FlatMatrix::default();
+            matrix.resize_zero(stride);
+            // Shift the dominant column to force row swaps. Negative
+            // pivots also test the signs of the implicit identity entries.
+            for (i, &row) in active.iter().enumerate() {
+                for (j, &col) in active.iter().enumerate() {
+                    matrix[row][col] = if j == (i + 1) % n {
+                        if i % 2 == 0 { -4. } else { 4. }
+                    } else if (i + j) % 3 == 0 {
+                        -0.
+                    } else {
+                        (i * 3 + j) as f64 / 1021.
+                    };
+                }
+            }
+            packed.grow(stride);
+            dense.grow(stride);
+            packed.size = n;
+            dense.size = n;
+            assert_eq!(packed.rebuild_packed(&matrix, &active), Some(true));
+            assert!(dense.rebuild_dense(&matrix, &active));
+            for i in 0..n {
+                for j in 0..n {
+                    let k = i * stride + j;
+                    assert_eq!(packed.left[k].to_bits(), dense.left[k].to_bits());
+                    if j >= i {
+                        assert_eq!(packed.upper[k].to_bits(), dense.upper[k].to_bits());
+                    }
+                }
+            }
+            let rhs: Vec<_> = (1..=n).map(|i| 1. / i as f64).collect();
+            let mut a = vec![0.; n];
+            let mut b = vec![0.; n];
+            packed.solve(&rhs, &mut a);
+            dense.solve(&rhs, &mut b);
+            assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()));
+        }
+    }
+
+    #[test]
+    fn packed_basis_distinguishes_a_singular_pivot_from_overflow() {
+        let mut basis = Basis::default();
+        let mut matrix = super::super::FlatMatrix::default();
+        let active = [0, 1, 2, 3, 4, 5];
+        basis.grow(active.len());
+        basis.size = active.len();
+        matrix.resize_zero(active.len());
+        assert_eq!(basis.rebuild_packed(&matrix, &active), Some(false));
+        matrix[0][0] = 0.5;
+        matrix[0][1] = f64::MAX;
+        assert_eq!(basis.rebuild_packed(&matrix, &active), None);
+    }
 
     #[test]
     fn removing_lu_column_skips_original_zero_rows() {

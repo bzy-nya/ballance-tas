@@ -744,49 +744,32 @@ unsafe fn scaled_pair_neon<const HANDLE_ZERO: bool>(
     use std::arch::aarch64::*;
     // SAFETY: Caller guarantees aarch64 NEON availability.
     unsafe {
-        let prod = vmulq_f64(s, f);
-        let sum = vaddq_f64(t, prod);
-        let p_err = vfmaq_f64(vnegq_f64(prod), s, f);
-        let gt = vcagtq_f64(prod, t);
-        let big = vbslq_f64(gt, prod, t);
-        let sml = vbslq_f64(gt, t, prod);
-        let s_err = vaddq_f64(vsubq_f64(big, sum), sml);
-        let tail = vaddq_f64(p_err, s_err);
-        let rounded = vaddq_f64(sum, tail);
-        let residual = vabsq_f64(vaddq_f64(vsubq_f64(sum, rounded), tail));
+        let rounded = vfmaq_f64(t, s, f);
+        // TwoSum(t, -rounded) splits the difference exactly. Cancelling
+        // its high part with the product in a second FMA gives the residual
+        // to O(eps_f64^2) in |t| + |rounded|. The product magnitude is at
+        // most this sum up to binary64 rounding, so 2^-62 covers both
+        // PC64 roundings (multiply and add) plus residual error.
+        let delta = vsubq_f64(t, rounded);
+        let b = vsubq_f64(delta, t);
+        let low = vsubq_f64(vsubq_f64(t, vsubq_f64(delta, b)), vaddq_f64(rounded, b));
+        let residual = vabsq_f64(vaddq_f64(vfmaq_f64(delta, s, f), low));
         let uncertainty = vmulq_f64(
-            vaddq_f64(vabsq_f64(prod), vabsq_f64(sum)),
+            vaddq_f64(vabsq_f64(t), vabsq_f64(rounded)),
             vdupq_n_f64(2.0_f64.powi(-62)),
         );
-
         let exp_mask = vdupq_n_u64(0x7ff0_0000_0000_0000);
-        let one_exp = vdupq_n_u64(1u64 << 52);
-        let max_norm_exp = vdupq_n_u64(0x7fe0_0000_0000_0000);
-        let abs_prod = vreinterpretq_u64_f64(vabsq_f64(prod));
-        let abs_sum = vreinterpretq_u64_f64(vabsq_f64(sum));
         let abs_rnd = vreinterpretq_u64_f64(vabsq_f64(rounded));
-        let prod_exp = vandq_u64(abs_prod, exp_mask);
-        let sum_exp = vandq_u64(abs_sum, exp_mask);
-        let binade = vandq_u64(abs_rnd, exp_mask);
-
-        let prod_norm = vcltq_u64(vsubq_u64(prod_exp, one_exp), max_norm_exp);
-        let sum_norm = vcltq_u64(vsubq_u64(sum_exp, one_exp), max_norm_exp);
-
-        let is_pow2 = vceqq_u64(abs_rnd, binade);
-        let shift = vbslq_u64(is_pow2, vdupq_n_u64(54u64 << 52), vdupq_n_u64(53u64 << 52));
-        let half_ulp_bits = vsubq_u64(binade, shift);
-        // Checks both `binade > shift` (half_ulp_bits >= 1<<52) and `binade < 0x7ff<<52`.
-        let binade_norm = vcltq_u64(
-            vsubq_u64(half_ulp_bits, one_exp),
-            vdupq_n_u64(0x7c80_0000_0000_0000),
+        // The previous representable magnitude gives the smaller spacing
+        // at powers of two. Use the scalar path for tiny or non-finite results.
+        let binade = vandq_u64(vsubq_u64(abs_rnd, vdupq_n_u64(1)), exp_mask);
+        let half_ulp = vreinterpretq_f64_u64(vsubq_u64(binade, vdupq_n_u64(53u64 << 52)));
+        let safe = vcltq_u64(
+            vsubq_u64(abs_rnd, vdupq_n_u64(64u64 << 52)),
+            vdupq_n_u64((0x7ff - 64u64) << 52),
         );
-        let half_ulp = vreinterpretq_f64_u64(half_ulp_bits);
         let certified = vcltq_f64(vaddq_f64(residual, uncertainty), half_ulp);
-        let normal_ok = vandq_u64(
-            vandq_u64(prod_norm, sum_norm),
-            vandq_u64(binade_norm, certified),
-        );
-
+        let normal_ok = vandq_u64(safe, certified);
         if HANDLE_ZERO {
             // Also certify `source == 0 && target is clean` (finite and not -0.0) in SIMD.
             let src_zero = vceqq_f64(s, vdupq_n_f64(0.0));
@@ -1603,6 +1586,24 @@ mod tests {
     }
 
     #[test]
+    fn row_update_rounding_near_powers_of_two_matches_pc64() {
+        for exponent in [-960, -959, -500, 0, 500, 1022] {
+            let p = 2.0_f64.powi(exponent);
+            let half = p * 2.0_f64.powi(-53);
+            for factor in [1., 1. - f64::EPSILON, 1. + f64::EPSILON, -1.] {
+                let src = [p, p, p, p, p, p, half, -half];
+                let initial = [p, p.next_up(), p.next_down(), half, -half, 0., p, p];
+                let mut actual = initial;
+                scaled_row_update_ex::<true, false>(&mut actual, &src, factor);
+                for i in 0..src.len() {
+                    let expected = store_double(load(initial[i]) - load(src[i]) * load(factor));
+                    assert_eq!(actual[i].to_bits(), expected.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn simd_scaled_row_update_matches_pc64_across_lengths_zeros_and_cancellation() {
         let mut seed = 0x51a7_9b23_c0de_f00d_u64;
         let mut next = || {
@@ -1613,7 +1614,7 @@ mod tests {
             f64::from_bits((seed & 0x800f_ffff_ffff_ffff) | ((exponent as u64) << 52))
         };
         let specials = [0.0, -0.0, 1.0, -1.0, 2.0_f64.powi(-60), f64::MIN_POSITIVE];
-        for len in [0, 1, 2, 3, 4, 5, 7, 8, 13, 19] {
+        for len in [0, 1, 2, 3, 4, 5, 7, 8, 13, 19, 24, 31] {
             for trial in 0..50 {
                 let factor = if trial == 0 {
                     0.0
