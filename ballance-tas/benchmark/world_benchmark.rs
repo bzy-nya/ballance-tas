@@ -11,6 +11,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn square(y: f64, r: f64) -> [[f64; 3]; 4] {
+    [[-r, y, -r], [r, y, -r], [-r, y, r], [r, y, r]]
+}
+
+fn hull(points: &[[f64; 3]]) -> Shape {
+    let mesh = CollisionMesh::convex(points).unwrap();
+    assert_eq!(mesh.triangle_count(), 2 * points.len() - 4);
+    Shape::Convex(Arc::new(mesh))
+}
+
 fn body(id: u32, position: [f64; 3], shape: Shape, fixed: bool) -> BodyDefinition {
     BodyDefinition {
         id,
@@ -29,51 +39,50 @@ fn body(id: u32, position: [f64; 3], shape: Shape, fixed: bool) -> BodyDefinitio
         group: String::new(),
     }
 }
-fn world(kind: &str) -> PhysicsWorld {
+fn world(kind: &str) -> (PhysicsWorld, u32) {
     let mut world = PhysicsWorld::new(WorldConfig {
         gravity: [0., -20., 0.],
         ..Default::default()
     })
     .unwrap();
-    let p = [
-        [-500., 0., -500.],
-        [-500., 0., 500.],
-        [500., 0., 500.],
-        [500., 0., -500.],
-    ];
-    let mesh = Arc::new(CollisionMesh::new(&p, &[[0, 1, 2], [0, 2, 3]]).unwrap());
-    world
-        .insert(body(1, [0.; 3], Shape::TriangleMesh(mesh), true))
-        .unwrap();
-    if kind == "sphere" {
+    let target = if kind == "sphere" {
+        let p = [
+            [-500., 0., -500.],
+            [-500., 0., 500.],
+            [500., 0., 500.],
+            [500., 0., -500.],
+        ];
+        let mesh = Arc::new(CollisionMesh::new(&p, &[[0, 1, 2], [0, 2, 3]]).unwrap());
+        world
+            .insert(body(1, [0.; 3], Shape::TriangleMesh(mesh), true))
+            .unwrap();
         world
             .insert(body(2, [0., 0.5, 0.], Shape::Sphere(0.5), false))
             .unwrap();
+        2
     } else {
-        let points = if kind == "convex" {
-            (0..8)
-                .map(|m| std::array::from_fn(|i| if m & (1 << i) == 0 { -1. } else { 1. }))
-                .collect::<Vec<_>>()
-        } else {
-            // Irrational spacing avoids duplicate meridians and planar rings.
-            (0..128)
-                .map(|i| {
-                    let y = 1. - 2. * (i as f64 + 0.5) / 128.;
-                    let r = (1. - y * y).sqrt();
-                    let a = i as f64 * 2.399963229728653;
-                    [r * a.cos(), y, r * a.sin()]
-                })
-                .collect()
+        // Same square footprint and top, with extra vertices only along the sides.
+        let layers = match kind {
+            "convex" => 2,
+            "dense-convex" => 32,
+            _ => panic!("unknown workload: {kind}"),
         };
-        let hull = Arc::new(CollisionMesh::convex(&points).unwrap());
+        let points: Vec<_> = (0..layers)
+            .flat_map(|i| {
+                let y = 2. * f64::from(i) / f64::from(layers - 1) - 1.;
+                square(y, 1. + 0.125 * (1. - y * y))
+            })
+            .collect();
+        // Both hulls start 0.05 above the same platform, clear of its edges.
+        let platform = [square(-1., 20.), square(1., 20.)].concat();
         world
-            .insert(body(2, [0., 1., 0.], Shape::Convex(hull.clone()), true))
+            .insert(body(2, [0., 1., 0.], hull(&platform), true))
             .unwrap();
         world
-            .insert(body(3, [0.4, 2.8, 0.], Shape::Convex(hull), false))
+            .insert(body(3, [0.4, 3.05, 0.], hull(&points), false))
             .unwrap();
-    }
-    let target = if kind == "sphere" { 2 } else { 3 };
+        3
+    };
     world
         .force(
             target,
@@ -84,7 +93,7 @@ fn world(kind: &str) -> PhysicsWorld {
             },
         )
         .unwrap();
-    world
+    (world, target)
 }
 fn main() {
     if cfg!(debug_assertions) {
@@ -99,20 +108,23 @@ fn main() {
         .first()
         .map(|s| s.parse::<usize>().unwrap())
         .unwrap_or(10_000);
+    assert!(count > 0, "frame count must be positive");
     let kinds =
         args.get(1)
             .map(|s| vec![s.as_str()])
             .unwrap_or(vec!["sphere", "convex", "dense-convex"]);
     let mut results = Vec::new();
     for kind in kinds {
-        let mut world = world(kind);
+        let (mut world, target) = world(kind);
         let mut elapsed = Duration::ZERO;
         let mut psi = 0;
         let mut active = 0;
         let mut contacts = 0;
+        let mut collisions = 0;
         let mut hash = Sha256::new();
         let dt = DeltaTime::from_hz(240.).unwrap();
-        let target = if kind == "sphere" { 2 } else { 3 };
+        #[cfg(feature = "physics-profile")]
+        ballance_core::physics::world::profiling::start();
         for _ in 0..count {
             world.wake(target).unwrap();
             let old = world.progress().psi_steps;
@@ -125,6 +137,7 @@ fn main() {
             psi += world.progress().psi_steps - old;
             active += world.bodies().filter(|b| !b.fixed && !b.sleeping).count();
             contacts += world.contacts().count();
+            collisions += world.collisions().len();
             for b in world.bodies() {
                 for x in b.position.into_iter().chain(b.orientation) {
                     hash.update(x.to_bits().to_le_bytes());
@@ -141,7 +154,26 @@ fn main() {
                 hash.update(format!("{c:?}").as_bytes());
             }
         }
-        results.push(serde_json::json!({"workload":kind,"frames":count,"physics_mean_us":elapsed.as_secs_f64()*1e6/count as f64,"physics_frames_per_second":count as f64/elapsed.as_secs_f64(),"psi_steps":psi,"awake_body_frames":active,"contact_frames":contacts,"state_sha256":format!("{:x}",hash.finalize())}));
+        let result = serde_json::json!({
+            "workload": kind,
+            "frames": count,
+            "physics_mean_us": elapsed.as_secs_f64() * 1e6 / count as f64,
+            "physics_frames_per_second": count as f64 / elapsed.as_secs_f64(),
+            "psi_steps": psi,
+            "awake_body_frames": active,
+            "contact_frames": contacts,
+            "mean_contacts_per_frame": contacts as f64 / count as f64,
+            "collisions": collisions,
+            "state_sha256": format!("{:x}", hash.finalize()),
+        });
+        #[cfg(feature = "physics-profile")]
+        let result = {
+            let mut result = result;
+            result["component_timings"] =
+                serde_json::to_value(ballance_core::physics::world::profiling::finish()).unwrap();
+            result
+        };
+        results.push(result);
     }
     println!("{}", serde_json::to_string_pretty(&results).unwrap());
 }
