@@ -131,7 +131,7 @@ fn draw_header(
                                         .color(widgets::REF_BLUE),
                                 )
                                 .on_hover_text(
-                                    "Translucent ghost ball synced by elapsed time to this reference TAS",
+                                    "Ghost and VS REF use elapsed input time, excluding in-game pauses in each TAS",
                                 );
                                 if ui
                                     .add(

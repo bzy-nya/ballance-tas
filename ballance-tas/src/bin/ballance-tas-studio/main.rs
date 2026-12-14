@@ -337,7 +337,7 @@ impl Workspace {
         let p = g.player.as_ref()?;
         let cursor = p.seek_target.unwrap_or(p.cursor);
         let displayed = self.timeline.displayed_frame(cursor);
-        let time_ms = self.timeline.time_ms_at(displayed);
+        let time_ms = self.timeline.active_ms_at(displayed)?;
         self.reference.sample_at_time(time_ms)
     }
 

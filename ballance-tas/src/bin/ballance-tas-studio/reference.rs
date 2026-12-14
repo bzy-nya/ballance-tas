@@ -1,4 +1,5 @@
 //! Background simulation and time-synced ghost sampling for a Reference TAS recording.
+use super::timeline::ActiveClock;
 use ballance_tas::{
     player::{Player, Step},
     replay::startup_inputs,
@@ -182,7 +183,7 @@ impl ReferenceTrack {
                     return;
                 }
                 let mut startup = startup_inputs();
-                let mut elapsed_ms = 0.0_f64;
+                let mut clock = ActiveClock::default();
                 let mut batch = Vec::with_capacity(512);
                 while player.needs_update() && !cancel.load(Ordering::Relaxed) {
                     player.advance(
@@ -190,9 +191,10 @@ impl ReferenceTrack {
                         Duration::from_millis(8),
                         || startup.next().map(|input| input.delta),
                         Some(|step: Step<'_>| {
-                            if step.completed_input.is_some() {
-                                elapsed_ms += f64::from(step.delta_ms);
-                                if let Some(o) = step.simulation.observation()
+                            if step.completed_input.is_some()
+                                && let Some(o) = step.simulation.observation()
+                            {
+                                if let Some(time_ms) = clock.advance(step.delta_ms, &o.events)
                                     && let Some(ball) = &o.ball
                                 {
                                     let level_state =
@@ -226,7 +228,7 @@ impl ReferenceTrack {
                                     let [vx, vy, vz] = ball.velocity;
                                     let speed = (vx * vx + vy * vy + vz * vz).sqrt();
                                     batch.push(RefSample {
-                                        time_ms: elapsed_ms,
+                                        time_ms,
                                         world_matrix,
                                         position: ball.position,
                                         speed,
@@ -283,18 +285,18 @@ impl ReferenceTrack {
     }
 
     pub(super) fn sample_at_time(&self, time_ms: f64) -> Option<RefSample> {
-        if self.samples.is_empty() {
+        if !time_ms.is_finite() || self.samples.is_empty() {
             return None;
         }
         let idx = self.samples.partition_point(|s| s.time_ms < time_ms);
-        if idx == 0 {
-            return Some(self.samples[0]);
-        }
-        if idx >= self.samples.len() {
-            return Some(*self.samples.last().unwrap());
+        let Some(&next) = self.samples.get(idx) else {
+            // A partial scan has no reliable position at this time yet.
+            return (!self.scanning).then(|| self.samples[idx - 1]);
+        };
+        if idx == 0 || time_ms == next.time_ms {
+            return Some(next);
         }
         let prev = self.samples[idx - 1];
-        let next = self.samples[idx];
         let span = next.time_ms - prev.time_ms;
         if span <= 1e-6 {
             return Some(next);
@@ -324,12 +326,50 @@ impl ReferenceTrack {
     }
 
     pub(super) fn speeds_for_times(&self, times_ms: &[f64]) -> Vec<f32> {
-        if self.samples.is_empty() {
-            return Vec::new();
-        }
+        // A partial window would draw missing samples as zero speed.
         times_ms
             .iter()
-            .map(|&t| self.sample_at_time(t).map_or(f32::NAN, |s| s.speed))
-            .collect()
+            .map(|&t| self.sample_at_time(t).map(|s| s.speed))
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reference_skips_its_own_pause_and_holds_during_a_primary_pause() {
+        let mut reference = ReferenceTrack::default();
+        let mut clock = ActiveClock::default();
+        for (ms, event, speed) in [
+            (4., None, 2.),
+            (20., Some("OnPauseLevel"), 0.),
+            (30., None, 0.),
+            (8., Some("OnUnpauseLevel"), 6.),
+        ] {
+            let event = event.map(|name| ballance_core::observation::GameEvent {
+                name: name.into(),
+                data: String::new(),
+            });
+            if let Some(time_ms) = clock.advance(ms, event.as_slice()) {
+                reference.samples.push(RefSample {
+                    time_ms,
+                    world_matrix: [[0.; 4]; 4],
+                    position: [speed, 0., 0.],
+                    speed,
+                    kind_id: 1,
+                });
+            }
+        }
+        assert_eq!(reference.samples.len(), 2);
+        assert_eq!(reference.sample_at_time(8.).unwrap().position, [4., 0., 0.]);
+        assert_eq!(
+            reference.speeds_for_times(&[4., 8., 8., 8., 12.]),
+            [2., 4., 4., 4., 6.]
+        );
+        reference.scanning = true;
+        assert!(reference.sample_at_time(13.).is_none());
     }
 }

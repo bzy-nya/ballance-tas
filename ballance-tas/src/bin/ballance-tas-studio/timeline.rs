@@ -21,6 +21,44 @@ const INPUT_BAR: egui::Color32 = egui::Color32::from_rgb(63, 156, 141);
 const CHECKPOINT: egui::Color32 = egui::Color32::from_rgb(255, 200, 92);
 const PAUSED: egui::Color32 = egui::Color32::from_rgb(184, 151, 249);
 
+fn pause_change(events: &[GameEvent]) -> Option<bool> {
+    events
+        .iter()
+        .rev()
+        .find_map(|event| match event.name.as_str() {
+            "OnPauseLevel" => Some(true),
+            "OnUnpauseLevel" => Some(false),
+            _ => None,
+        })
+}
+
+/// Each recording has its own comparison clock. Pause events take effect
+/// before the current input's duration, including on the resume frame.
+#[derive(Default)]
+pub(super) struct ActiveClock {
+    elapsed_ms: f64,
+    paused: bool,
+}
+
+impl ActiveClock {
+    /// Return a timestamp only when this input contributes a new reference sample.
+    pub(super) fn advance(&mut self, delta_ms: f32, events: &[GameEvent]) -> Option<f64> {
+        if let Some(paused) = pause_change(events) {
+            self.paused = paused;
+        }
+        if self.paused {
+            return None;
+        }
+        self.elapsed_ms += f64::from(delta_ms);
+        Some(self.elapsed_ms)
+    }
+}
+
+struct SpeedSample {
+    active_ms: f64,
+    speed: f32,
+}
+
 pub(super) struct MarkerScanner {
     epoch: u64,
     cancel: Arc<AtomicBool>,
@@ -49,13 +87,13 @@ enum ScanMessage {
         epoch: u64,
         scanned_to: usize,
         speed_start: usize,
-        speeds: Vec<f32>,
+        speeds: Vec<SpeedSample>,
     },
     Done {
         epoch: u64,
         scanned_to: usize,
         speed_start: usize,
-        speeds: Vec<f32>,
+        speeds: Vec<SpeedSample>,
     },
 }
 
@@ -109,6 +147,7 @@ impl MarkerScanner {
                     return;
                 }
                 let mut startup = startup_inputs();
+                let mut clock = ActiveClock::default();
                 let mut last_reported = 0usize;
                 let mut batch_start = 1usize;
                 let mut batch_speeds = Vec::with_capacity(512);
@@ -121,6 +160,7 @@ impl MarkerScanner {
                             if let Some(cursor) = step.completed_input
                                 && let Some(o) = step.simulation.observation()
                             {
+                                clock.advance(step.delta_ms, &o.events);
                                 let speed = o.ball.as_ref().map_or(0.0, |b| {
                                     let [x, y, z] = b.velocity;
                                     (x * x + y * y + z * z).sqrt()
@@ -130,7 +170,10 @@ impl MarkerScanner {
                                 }
                                 let expected = batch_start + batch_speeds.len();
                                 if cursor == expected {
-                                    batch_speeds.push(speed);
+                                    batch_speeds.push(SpeedSample {
+                                        active_ms: clock.elapsed_ms,
+                                        speed,
+                                    });
                                 }
                                 if !o.events.is_empty() {
                                     let relevant: Vec<GameEvent> = o
@@ -248,11 +291,12 @@ pub(super) struct Timeline {
     scrub: Option<usize>,
     frame_text: String,
     cumulative_ms: Vec<f64>,
+    /// Like `cumulative_ms`, but frozen during in-game pauses. Only scanned inputs are known.
+    active_ms: Vec<f64>,
     /// Ball speed `|v|` indexed by 1-based completed input cursor (`speeds[cursor]`).
     speeds: Vec<f32>,
 }
 
-#[derive(Default)]
 struct Marker {
     checkpoint: bool,
     paused: Option<bool>,
@@ -274,18 +318,33 @@ impl Timeline {
         self.markers.clear();
         self.scanned_to = 0;
         self.scrub = None;
+        self.active_ms.clear();
         self.speeds.clear();
     }
 
-    pub(super) fn record_speeds(&mut self, start_cursor: usize, chunk: &[f32]) {
+    fn record_speeds(&mut self, start_cursor: usize, chunk: &[SpeedSample]) {
         if chunk.is_empty() {
             return;
         }
         let end = start_cursor + chunk.len();
         if self.speeds.len() < end {
+            self.active_ms.resize(end, f64::NAN);
             self.speeds.resize(end, f32::NAN);
         }
-        self.speeds[start_cursor..end].copy_from_slice(chunk);
+        for (cursor, sample) in (start_cursor..end).zip(chunk) {
+            self.active_ms[cursor] = sample.active_ms;
+            self.speeds[cursor] = sample.speed;
+        }
+    }
+
+    pub(super) fn active_ms_at(&self, cursor: usize) -> Option<f64> {
+        if cursor == 0 {
+            return Some(0.0);
+        }
+        self.active_ms
+            .get(cursor)
+            .copied()
+            .filter(|v| v.is_finite())
     }
 
     pub(super) fn speed_at(&self, cursor: usize) -> Option<f32> {
@@ -316,7 +375,7 @@ impl Timeline {
         }
         Some((
             slice,
-            &self.cumulative_ms[start..end],
+            &self.active_ms[start..end],
             center.saturating_sub(start),
         ))
     }
@@ -335,15 +394,10 @@ impl Timeline {
 
     pub(super) fn observe(&mut self, cursor: usize, events: &[GameEvent]) {
         self.scanned_to = self.scanned_to.max(cursor);
-        let mut marker = Marker::default();
-        for event in events {
-            match event.name.as_str() {
-                "OnPostCheckpointReached" => marker.checkpoint = true,
-                "OnPauseLevel" => marker.paused = Some(true),
-                "OnUnpauseLevel" => marker.paused = Some(false),
-                _ => {}
-            }
-        }
+        let marker = Marker {
+            checkpoint: events.iter().any(|e| e.name == "OnPostCheckpointReached"),
+            paused: pause_change(events),
+        };
         if marker.checkpoint || marker.paused.is_some() {
             self.markers.insert(cursor, marker);
         }
@@ -352,6 +406,7 @@ impl Timeline {
     pub(super) fn invalidate_after(&mut self, cursor: usize) {
         self.markers.split_off(&(cursor + 1));
         self.scanned_to = self.scanned_to.min(cursor);
+        self.active_ms.truncate(cursor + 1);
         self.speeds.truncate(cursor + 1);
     }
 
@@ -685,6 +740,56 @@ pub(super) fn legend(ui: &mut egui::Ui) {
 mod tests {
     use super::*;
     use ballance_core::physics::DeltaTime;
+
+    #[test]
+    fn comparison_and_speed_trace_ignore_paused_inputs_but_keep_movie_time() {
+        let inputs = [
+            (4., None),
+            (25., Some("OnPauseLevel")),
+            (7.5, None),
+            (6., Some("OnUnpauseLevel")),
+            (2., None),
+        ];
+        let frames = inputs.map(|(ms, _)| TasFrame {
+            delta: DeltaTime::from_millis(ms).unwrap(),
+            keys: Buttons::default(),
+        });
+        let mut timeline = Timeline::default();
+        timeline.sync_frames(&frames);
+        let mut clock = ActiveClock::default();
+        let samples = inputs.map(|(ms, event)| {
+            let event = event.map(|name| GameEvent {
+                name: name.into(),
+                data: String::new(),
+            });
+            clock.advance(ms, event.as_slice());
+            SpeedSample {
+                active_ms: clock.elapsed_ms,
+                speed: 1.,
+            }
+        });
+        timeline.record_speeds(1, &samples);
+        assert_eq!(timeline.active_ms_at(0), Some(0.));
+        assert_eq!(timeline.time_ms_at(4), 42.5);
+        assert_eq!(timeline.active_ms_at(4), Some(10.));
+        assert_eq!(timeline.active_ms_at(2), Some(4.));
+        let (_, times, _) = timeline.speed_window(3, 120).unwrap();
+        assert_eq!(times, [4., 4., 4., 10., 12.]);
+
+        timeline.invalidate_after(2);
+        assert_eq!(timeline.active_ms_at(2), Some(4.));
+        assert_eq!(timeline.active_ms_at(3), None);
+        timeline.record_speeds(
+            3,
+            &[SpeedSample {
+                active_ms: 11.5,
+                speed: 1.,
+            }],
+        );
+        assert_eq!(timeline.active_ms_at(3), Some(11.5));
+        timeline.reset_markers();
+        assert_eq!(timeline.active_ms_at(2), None);
+    }
 
     #[test]
     fn rewinding_keeps_markers_and_editing_keeps_only_the_unchanged_prefix() {
