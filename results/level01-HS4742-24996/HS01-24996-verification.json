@@ -1,0 +1,246 @@
+{
+  "movie": "results/level01-HS4742-24996/HS01-4742-24996.tas",
+  "movie_sha256": "7f81ee98a30a2621baedd5d100c3ef4739474c182df015da9b1ea42b87e2a0f5",
+  "fps": 264,
+  "total_frames": 28558,
+  "pause_windows": [
+    {
+      "segment": 1,
+      "pause_frame": 8923,
+      "unpause_frame": 9137,
+      "duration_frames": 214,
+      "on_pause_level": 8924,
+      "on_unpause_level": 9138
+    },
+    {
+      "segment": 2,
+      "pause_frame": 13321,
+      "unpause_frame": 13438,
+      "duration_frames": 117,
+      "on_pause_level": 13322,
+      "on_unpause_level": 13439
+    },
+    {
+      "segment": 3,
+      "pause_frame": 17626,
+      "unpause_frame": 17770,
+      "duration_frames": 144,
+      "on_pause_level": 17627,
+      "on_unpause_level": 17771
+    },
+    {
+      "segment": 4,
+      "pause_frame": 24342,
+      "unpause_frame": 24349,
+      "duration_frames": 7,
+      "on_pause_level": 24343,
+      "on_unpause_level": 24350
+    }
+  ],
+  "verified_on_commit": "c878467c30ac94ad03dab77b87c7425e4e141d84",
+  "rules_runtime": {
+    "ball": {
+      "angular_velocity": [
+        -8.599075226811692e-05,
+        -7.132878181437263e-06,
+        0.00032388040563091636
+      ],
+      "position": [
+        765.3630981445312,
+        -12.266120910644531,
+        -874.1790771484375
+      ],
+      "velocity": [
+        1.6916632652282715,
+        0.18380162119865417,
+        -0.0005722811911255121
+      ]
+    },
+    "checkpoints": [
+      9149,
+      14769,
+      18350
+    ],
+    "counter_stop": 24999,
+    "energy": 3242,
+    "finish": 24996,
+    "lives": 7,
+    "score": 4742,
+    "sector": 4,
+    "sr_ms": 89340.7421875
+  },
+  "virtools_runtime": {
+    "ball": {
+      "angular_velocity": [
+        -8.599075226811692e-05,
+        -7.132878181437263e-06,
+        0.00032388040563091636
+      ],
+      "position": [
+        765.3630981445312,
+        -12.266120910644531,
+        -874.1790771484375
+      ],
+      "velocity": [
+        1.6916632652282715,
+        0.18380162119865417,
+        -0.0005722811911255121
+      ]
+    },
+    "checkpoints": [
+      9149,
+      14769,
+      18350
+    ],
+    "counter_stop": 24999,
+    "energy": 3242,
+    "finish": 24996,
+    "lives": 7,
+    "score": 4742,
+    "sector": 4,
+    "sr_ms": 89340.7421875
+  },
+  "rules_virtools_bit_exact": true,
+  "contact_window": [
+    0,
+    29000
+  ],
+  "contact_window_hash_scope": "SHA-256 of search_replay stdout for pose=true, including the final LF",
+  "rules_trace": {
+    "first_input": 0,
+    "last_input": 27638,
+    "samples": 27639,
+    "sha256": "ab13d8b08ea1975e1341a0a4e50da861a709f3b01e068dbe5cb4dfc96301d802"
+  },
+  "virtools_trace": {
+    "first_input": 0,
+    "last_input": 27638,
+    "samples": 27639,
+    "sha256": "ab13d8b08ea1975e1341a0a4e50da861a709f3b01e068dbe5cb4dfc96301d802"
+  },
+  "comparison_vs_hs01_25166": {
+    "finish_delta_frames": -170,
+    "active_delta_frames": -56,
+    "sr_ms_delta": -212.1875,
+    "matching_trace": {
+      "first_input": 0,
+      "last_input": 27808,
+      "samples": 27809,
+      "sha256": "fa3928e36c2fe80c3a33dda1eafcd18c29c66b129a50bc55a26035ef0fca7206"
+    }
+  },
+  "comparison_vs_hs01_25276": {
+    "finish_delta_frames": -280,
+    "active_delta_frames": -170,
+    "sr_ms_delta": -644.140625
+  },
+  "comparison_vs_hs01_25371": {
+    "finish_delta_frames": -375,
+    "active_delta_frames": -265,
+    "sr_ms_delta": -1004.1015625
+  },
+  "verification_details": [
+    {
+      "movie": "results/level01-HS4741-25166/HS01-4741-25166.tas",
+      "movie_sha256": "6d53c3170b29dd645bac270cbf6b16fea366f879dffc983eff7634eb04f8e6ee",
+      "pause_windows": [
+        {
+          "segment": 1,
+          "pause_frame": 8881,
+          "unpause_frame": 9141,
+          "duration_frames": 260,
+          "on_pause_level": 8882,
+          "on_unpause_level": 9142
+        },
+        {
+          "segment": 2,
+          "pause_frame": 14683,
+          "unpause_frame": 14853,
+          "duration_frames": 170,
+          "on_pause_level": 14684,
+          "on_unpause_level": 14854
+        },
+        {
+          "segment": 3,
+          "pause_frame": 18331,
+          "unpause_frame": 18497,
+          "duration_frames": 166,
+          "on_pause_level": 18332,
+          "on_unpause_level": 18498
+        }
+      ],
+      "pause_frames": 596,
+      "checkpoints": [
+        9221,
+        14903,
+        18517
+      ],
+      "finish": 25166,
+      "counter_stop": 25169,
+      "sr_ms": 89552.9296875,
+      "last_deduction": 25155,
+      "deductions": 179,
+      "energy_at_stop": 3001,
+      "last_reward": 25484,
+      "pre_end": 27808,
+      "energy": 3241,
+      "lives": 7,
+      "score": 4741
+    },
+    {
+      "movie": "results/level01-HS4742-24996/HS01-4742-24996.tas",
+      "movie_sha256": "7f81ee98a30a2621baedd5d100c3ef4739474c182df015da9b1ea42b87e2a0f5",
+      "pause_windows": [
+        {
+          "segment": 1,
+          "pause_frame": 8923,
+          "unpause_frame": 9137,
+          "duration_frames": 214,
+          "on_pause_level": 8924,
+          "on_unpause_level": 9138
+        },
+        {
+          "segment": 2,
+          "pause_frame": 13321,
+          "unpause_frame": 13438,
+          "duration_frames": 117,
+          "on_pause_level": 13322,
+          "on_unpause_level": 13439
+        },
+        {
+          "segment": 3,
+          "pause_frame": 17626,
+          "unpause_frame": 17770,
+          "duration_frames": 144,
+          "on_pause_level": 17627,
+          "on_unpause_level": 17771
+        },
+        {
+          "segment": 4,
+          "pause_frame": 24342,
+          "unpause_frame": 24349,
+          "duration_frames": 7,
+          "on_pause_level": 24343,
+          "on_unpause_level": 24350
+        }
+      ],
+      "pause_frames": 482,
+      "checkpoints": [
+        9149,
+        14769,
+        18350
+      ],
+      "finish": 24996,
+      "counter_stop": 24999,
+      "sr_ms": 89340.7421875,
+      "last_deduction": 24909,
+      "deductions": 178,
+      "energy_at_stop": 3002,
+      "last_reward": 25317,
+      "pre_end": 27638,
+      "energy": 3242,
+      "lives": 7,
+      "score": 4742
+    }
+  ]
+}

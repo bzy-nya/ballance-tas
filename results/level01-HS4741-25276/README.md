@@ -1,8 +1,10 @@
-# Level_01 · HS01 从 4740 到 4741
+# Level_01 · HS01 首次 4741（输入 25276）
 
 > 后续提速至 **25184**（有效帧再提前 96 帧）的完整图文报告、录像与双后端验证已独立归档至 [Level_01 · HS01 从 25276 到 25184](../level01-HS4741-25184/README.md)。
 
-**HS01 在 Windows 原版录制中已确认得到 4741 分。** 两份 TAS 都固定为 264 FPS。口语大赛、onlyforyou 的 4740 纪录在输入 **25371** 触发终点，新纪录在 **25276** 触发，共提前 **95 个输入帧**，约 0.36 秒。两条路线都收齐奖励，以 7 条命完赛。[原 4740 录像](../../fixtures/tas/HS01_fabfcbf78bb8.tas) · [4741 录像](HS01-4741.tas) · [SR01 成果](../Level01-SR/README.md)
+**HS01 在 Windows 原版录制中已确认得到 4741 分。** 两份 TAS 都固定为 264 FPS。口语大赛、onlyforyou 的 4740 纪录在输入 **25371** 触发终点，新纪录在 **25276** 触发，共提前 **95 个输入帧**，约 0.36 秒。两条路线都收齐奖励，以 7 条命完赛。[原 4740 录像](../../fixtures/tas/HS01_fabfcbf78bb8.tas) · [4741 录像](HS01-4741-25276.tas) · [SR01 成果](../Level01-SR/README.md)
+
+首次 4741 版的第一检查点在 **输入 9270**（264 FPS，从 0 编号）。输入 9260 收到 `OnPreCheckpointReached`，10 帧后收到 `OnPostCheckpointReached`。下表按后者记过点帧。
 
 | 从起点到 | 4740 输入 | 4741 输入 | 本段净省 | 累计领先 |
 | --- | ---: | ---: | ---: | ---: |
@@ -105,7 +107,7 @@
 cargo build --offline --release -p ballance-search --bin search_replay
 target/release/search_replay rules <<'MOVIES'
 {"movie":"fixtures/tas/HS01_fabfcbf78bb8.tas"}
-{"movie":"results/Level01-HS4741/HS01-4741.tas"}
+{"movie":"results/level01-HS4741-25276/HS01-4741-25276.tas"}
 MOVIES
 ```
 

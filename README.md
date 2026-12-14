@@ -14,7 +14,7 @@
 ![Graphics](https://img.shields.io/badge/Graphics-Metal%20%7C%20Vulkan-8B5CF6?style=flat-square)
 ![Parity](https://img.shields.io/badge/Env__A%20Parity-31%2F31%20Bit--Exact-10B981?style=flat-square)
 
-[快速开始](#快速开始) · [Core API](docs/core-api.md) · [性能基准](docs/benchmark.md) · [一致性说明](docs/consistency.md) · [HS01 4741 (25184) 路线](results/level01-HS4741-25184/README.md)
+[快速开始](#快速开始) · [Core API](docs/core-api.md) · [性能基准](docs/benchmark.md) · [一致性说明](docs/consistency.md) · [HS01 4742（24996）路线](results/level01-HS4742-24996/README.md)
 
 </div>
 
@@ -22,7 +22,7 @@
 
 | 原版对齐 | 物理阶段 | 原生运行时 | 检查点与搜索 | 原生渲染 |
 | :---: | :---: | :---: | :---: | :---: |
-| 与 Env_A 逐位一致<br><sub>31/31 份 tas 97 万+ 帧</sub> | 深入指令集的极致优化 <br><sub>200+k 帧/秒</sub> | Virtools 不使用<br><sub>30+× 提速</sub> | 全方位的多线程搜索支持<br><sub>中间状态仅 20-40KiB</sub> | Win/Linux/MacOS 现代管线三端支持<br><sub>1,100+ FPS</sub> |
+| 与 Env_A 逐位一致<br><sub>31/31 份 tas 97 万+ 帧</sub> | 深入指令集的极致优化 <br><sub>200+k 帧/秒</sub> | Virtools 不使用<br><sub>30× 提速</sub> | 全方位的多线程搜索支持<br><sub>中间状态仅 20-40KiB</sub> | Win/Linux/MacOS 现代管线三端支持<br><sub>1,100+ FPS</sub> |
 
 ## 核心特性
 
@@ -43,15 +43,14 @@
 
 ## 取得进展
 
-基于本仓库的确定性无头模拟内核、CoW 检查点与并行搜索工具链（PPO、132 Hz 束搜索与多维状态拼接），已在 Level 01 高分（HS）与速通（SR）路线上取得可复现的实质性提速成果：
+基于本仓库的确定性无头模拟内核、CoW 检查点与并行搜索工具，已在 Level 01 HS 路线上取得可复现的实质性提速成果：
 
-| 关卡与类别 | 参照基准（264 FPS） | 当前进展 | 相比基准提升 | 验证状态与报告 |
+| 关卡与类别 | 参照基准 | 当前进展 | 相比基准提升 | 验证状态与报告 |
 | --- | --- | --- | --- | --- |
-| Level 01 · HS01（首次突破 4741） | 4740 分 · 输入 `25371`（SR 90.345 s） | 4741 分 · 输入 `25276`（SR 89.985 s） | +1 分，提前 95 帧（≈ 0.360 s） | Windows 原版实测确认 4741 · [路线报告](results/Level01-HS4741/README.md) |
-| Level 01 · HS01（进一步提速） | 4741 分 · 输入 `25276`（SR 89.985 s） | 4741 分 · 输入 `25184`（SR 89.621 s） | 净省 92 输入帧 / 96 有效帧（较 4740 累计提前 187 帧） | 双后端逐比特校验通过 · [路线报告](results/level01-HS4741-25184/README.md) |
-| Level 01 · SR01（速通） | 输入 `20586`（SR 74.457 s） | 输入 `20575`（SR 74.416 s） | 提前 11 帧（0.042 s） | `ballance-runtime` 复核通过 · [复核说明](results/Level01-SR/README.md) |
+| Level 01 · HS | [4740 分](fixtures/tas/HS01_fabfcbf78bb8.tas)（SR 90.345 s）by onlyforyou | 首次 [4741 分](results/level01-HS4741-25276/HS01-4741-25276.tas)（SR 89.985 s） | +1 分，提前 95 帧 | Windows 原版实测，[路线报告（25276）](results/level01-HS4741-25276/README.md) |
+| Level 01 · HS | [4740 分](fixtures/tas/HS01_fabfcbf78bb8.tas)（SR 90.345 s）by onlyforyou | **[4742 分](results/level01-HS4742-24996/HS01-4742-24996.tas)**（SR 89.341 s） | +2 分，提前 375 帧 | Windows 原版实测，[路线报告（24996）](results/level01-HS4742-24996/README.md) |
 
-所有成果录像、逐路标对照图与验证记录均归档在 `results/` 目录下，可使用 `ballance-search` 或 `ballance-tas` 直接从输入 0 完整复核。
+两行都以原 4740 录像的终点输入 `25371` 为基准。帧差按 264 FPS 录像的终点输入编号计算，包含暂停。SR 计时扣除暂停。所有录像、路线图与验证记录均归档在 [`results/`](results/)，可使用 `ballance-search` 或 `ballance-tas` 从输入 0 完整复核。
 
 ---
 
@@ -149,7 +148,7 @@ flowchart LR
 
 - 使用与客户端：[Ballance Player](ballance-player/README.md) · [TAS Studio 与 CLI](ballance-tas/README.md) · [共享桌面客户端](ballance-client/README.md)
 - 架构与开发接入：[Core API 接入指南](docs/core-api.md) · [ballance-runtime 架构](docs/ballance-runtime.md) · [物理模拟](docs/physics.md) · [virtools-runtime](virtools-runtime/README.md)
-- 验证、性能与成果：[与原版的一致性](docs/consistency.md) · [性能基准与检查点内存](docs/benchmark.md) · [HS01 4741 路线报告（25276）](results/Level01-HS4741/README.md) · [HS01 4741 提速报告（25184）](results/level01-HS4741-25184/README.md)
+- 验证、性能与成果：[与原版的一致性](docs/consistency.md) · [性能基准与检查点内存](docs/benchmark.md) · [HS01 首次 4741（25276）](results/level01-HS4741-25276/README.md) · [4741 提速（25184）](results/level01-HS4741-25184/README.md) · [4742 路线报告（24996）](results/level01-HS4742-24996/README.md)
 - 资产、语料与逆向归档：[游戏资产](assets/README.md) · [原生关卡包](assets/runtime/README.md) · [公开 TAS 集](fixtures/tas/README.md) · [原版参考包](fixtures/reference/README.md) · [Physics_RT 汇编分析](docs/physics-rt-analysis.md)
 
 ---
