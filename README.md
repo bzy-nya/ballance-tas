@@ -18,6 +18,8 @@
 
 </div>
 
+> **本分支采用 v38 的原版回放修复。** 参见[构建、逐帧对照和已知限制](docs/reproducibility.md)。目标环境是启用 BallanceContactStabilizer 的 Windows 原版 Player。下文的 Env_A 和性能数据来自上游。
+
 > 覆盖原版 Level 1–13 全部关卡，从刚体物理到关卡逻辑全栈 Rust 重写。
 
 | 原版对齐 | 物理阶段 | 原生运行时 | 检查点与搜索 | 原生渲染 |
