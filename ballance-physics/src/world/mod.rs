@@ -352,10 +352,7 @@ impl PhysicsWorld {
             Arc::clone(&self.pose_time_code),
         );
         if fixed {
-            // Fixed cores retain their pose while the environment advances.
-            // Keep the direct quaternion matrix used by update_cache_object
-            // (ivp_cache_object.cxx, 0x10018bba) available for collision reads.
-            motion.cache_publication_basis(orientation, rotation(orientation));
+            motion.cache_fixed_basis(orientation)?;
         }
         self.next_body_serial += 1;
         let convex_ledge_order =
@@ -928,6 +925,11 @@ impl PhysicsWorld {
         self.gravity_length = stored_gravity_length(self.environment_gravity);
         self.time_factor = factor;
         Ok(())
+    }
+    /// Inspect the rest-check countdown and its generator without advancing either.
+    #[cfg(feature = "physics-trace")]
+    pub fn movement_schedule(&self) -> (u16, u32) {
+        (self.checks, self.random_seed)
     }
     /// Restore the pending movement checks and random sequence at a replay anchor.
     pub fn set_movement_schedule(&mut self, checks_remaining: u16, random_seed: u32) {

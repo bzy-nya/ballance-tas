@@ -371,11 +371,15 @@ pub(super) fn vertex_transition(
     } else {
         vertex_sector_root(clock, surface, triangle, tracked.as_ref())
     }?;
+    sector_elapsed(clock, tracked.as_ref(), selected, limit)
+}
+
+fn sector_elapsed(clock: SweepClock, tracked: &Tracked, selected: f64, limit: f64) -> Option<f64> {
     let now = clock.time_seconds;
     // The time manager delivers each min-list entry at its f32 queue key,
     // including other queries queued at the timestamp just processed.
     // A query already rechecked at that timestamp must use its new schedule.
-    let same_queue_time = clock.queued_time(selected) == now && tracked.as_ref().event_base < now;
+    let same_queue_time = clock.queued_time(selected) == now && tracked.event_base < now;
     let elapsed = if same_queue_time { 0. } else { selected - now };
     (elapsed <= limit && (same_queue_time || elapsed > 1e-9)).then_some(elapsed)
 }
@@ -595,7 +599,9 @@ pub(super) fn face_transition(
     };
     // calc_next_event_BK prepares the plane before invoking the sector
     // solver (0x1002d416–0x1002d49b). Reuse the fixed plane and speed for
-    // this prediction, while sampling from the current dispatch time.
+    // this prediction. As for BP, do not move the query start when another
+    // triangle dispatches a crossing at the same f32 queue key.
+    let start = tracked.as_ref().event_base.max(surface.anchor.time);
     let temporary;
     let sector = if cache_sector {
         if tracked.as_ref().face_sector.is_some() {
@@ -616,7 +622,6 @@ pub(super) fn face_transition(
     let sector = sector.as_ref()?;
     let anchor = &surface.anchor;
     let sample = |time: f64| plane_sample_certified(anchor.position_at(time), sector.plane, sector.normal);
-    let start = clock.time_seconds;
     let end = clock.last_psi_seconds + clock.psi;
     let value = -f64::from(0.01_f32 * 0.1_f32);
     let initial = sample(start);
@@ -624,8 +629,7 @@ pub(super) fn face_transition(
         return None;
     }
     let selected = raster_event(start, end, value, sector.speed, initial, sample)?;
-    let elapsed = selected - start;
-    (elapsed > 1e-9 && elapsed <= limit).then_some(elapsed)
+    sector_elapsed(clock, tracked.as_ref(), selected, limit)
 }
 
 #[derive(Debug, Default)]
@@ -1041,16 +1045,19 @@ pub(super) fn rounded_edge_projection(
 
 // Both faces incident to the directed edge have offset sector planes. Sample
 // those planes along the hull's motion and recheck the ledge at the crossing.
-pub(super) fn moving_hull_face_transition(
+fn moving_hull_face_transition(
     world: &PhysicsWorld,
     sphere: &Body,
     hull: &Body,
     faces: [[V; 3]; 2],
     base: f64,
+    edge_hit: Option<f64>,
     limit: f64,
 ) -> Option<f64> {
     let start = base.max(sphere.motion_time()).max(hull.motion_time());
-    let end = world.next_psi_nominal;
+    // calc_next_event_BK passes the current best time to both sector tests
+    // (0x1002d450–0x1002d49b). A retry delay is applied only afterwards.
+    let end = edge_hit.map_or(world.next_psi_nominal, |dt| world.clock.time_seconds + dt);
     if start >= end {
         return None;
     }
@@ -1165,10 +1172,6 @@ fn face_collision_root(
     if initial < 0. {
         normal = normal.map(|v| -v);
     }
-    let mut sample_normal = transform(matrix, sample_plane);
-    if initial < 0. {
-        sample_normal = sample_normal.map(|v| -v);
-    }
     let velocity = anchor.velocity.map(f64::from);
     let speed = crate::numerics::dot3_to_double(
         [velocity[2], velocity[1], velocity[0]],
@@ -1196,7 +1199,6 @@ fn face_collision_root(
     if duration <= 0. {
         return None;
     }
-    let sample = |time: f64| plane_sample_certified(anchor.position_at(time), point, sample_normal);
     let selected = if v0 <= value {
         // A neighboring impact can leave a tracked face inside the collision
         // margin while the sphere still moves toward it. Queue the retry from
@@ -1208,7 +1210,18 @@ fn face_collision_root(
         }
         start
     } else {
-        raster_event(start, end, value, max_speed, v0, &sample)?
+        // Static and moving faces use the same IVP point/face sampler.
+        // Rounding the transformed plane to binary64 before subtracting Z
+        // can change the f32 queue timestamp at a half-way boundary.
+        let n = if initial < 0. { sample_plane.map(|v| -v) } else { sample_plane };
+        raster_event_sampled(start, end, value, load(max_speed), load(v0), &|time, _| {
+            super::polyhedron::point_face_sample_wide(
+                anchor.position_at(time),
+                (surface.origin, matrix),
+                vertices[0],
+                n,
+            )
+        })?
     };
     let center = anchor.position_at(selected);
     let local = inverse(matrix, super::math::sub(center, surface.origin));
@@ -1417,28 +1430,31 @@ impl EdgeDistance {
     }
 }
 
-pub(super) fn moving_hull_edge_event(
+pub(super) fn moving_hull_edge_events(
     world: &PhysicsWorld,
     sphere: &Body,
     mesh: &Body,
-    vertices: [V; 2],
+    faces: [[V; 3]; 2],
     event_base: f64,
     limit: f64,
-) -> Option<f64> {
+) -> (Option<f64>, Option<f64>) {
     let start = event_base.max(sphere.motion_time()).max(mesh.motion_time());
     let end = world.clock.last_psi_seconds + world.psi;
     if start >= end {
-        return None;
+        return (None, None);
     }
     let center = sphere.object_pose(start).0;
     let (origin, matrix) = mesh.object_pose(start);
     let radius = sphere.radius();
-    let threshold = radius + super::COLLISION_DISTANCE;
-    let edge = EdgeDistance::new(center, vertices, (origin, matrix), threshold);
-    let direction = transform(matrix, edge.direction);
-    let offset = super::math::sub(add_world(origin, transform(matrix, edge.endpoint)), center);
-    let normal = normalized(cross_double(cross_double(offset, direction), direction), 4)
-        .map(|axis| f64::from(axis as f32));
+    let [a, b, _] = faces[0];
+    let local = inverse(matrix, super::math::sub(center, origin));
+    let (gap, normal) = edge_projection(
+        super::math::sub(b, a),
+        super::math::sub(local, a),
+        matrix,
+        radius,
+        None,
+    );
     let speed = super::polyhedron::projected_speed(
         sphere,
         mesh,
@@ -1446,12 +1462,22 @@ pub(super) fn moving_hull_edge_event(
         sphere.collision_speeds(),
         mesh.collision_speeds(),
     );
+    // update_exact_mindist_events applies the reach test before BK, so an
+    // unreachable moving edge cannot change the retained half-edge either.
+    let target = super::COLLISION_DISTANCE;
+    if speed < 1e-19 || load_single(gap) >= add(load(target), mul(load(end - start), load(speed))) {
+        return (None, None);
+    }
+    let threshold = radius + target;
+    let edge = EdgeDistance::new(center, [a, b], (origin, matrix), threshold);
     let initial = edge.sample(center, (origin, matrix));
     let sample = |time| edge.sample(sphere.pose_at(time).0, mesh.pose_at(time));
     let surface = f64::from(0.001_f32) + f64::from(0.9_f32) * radius;
-    let selected = collision_event(start, end, threshold, surface, speed, initial, &sample)?;
-    let elapsed = selected - world.clock.time_seconds;
-    (elapsed <= limit).then_some(elapsed)
+    let hit = collision_event(start, end, threshold, surface, speed, initial, &sample)
+        .map(|t| t - world.clock.time_seconds);
+    let transition =
+        moving_hull_face_transition(world, sphere, mesh, faces, event_base, hit, limit);
+    (hit.filter(|&t| t <= limit), transition)
 }
 
 // IVP_Mindist_Event_Solver::calc_next_event_BP (ivp_mindist_event.cxx,
@@ -1505,13 +1531,16 @@ pub(super) fn moving_hull_point_event(
         point_pair_value(center, point, direction)
     };
     let surface = f64::from(0.001_f32);
+    // The first sample uses the object cache that supplied the closest
+    // vertex. Only the later samples request new poses at trial times.
+    let initial = point_pair_value(center, compact_vertex_world(origin, matrix, vertex), direction);
     let mut selected = collision_event(
         start,
         end,
         target + radius,
         surface + radius * 0.5,
         speed,
-        sample(start),
+        initial,
         &sample,
     )
     .filter(|&time| time <= end)
@@ -1882,12 +1911,14 @@ pub(super) fn queued_collision(
     surface: &StaticSurface<'_>,
     triangle: &Triangle,
     tracked: Option<&Tracked>,
+    sector_time: Option<f64>,
     elapsed: f64,
     limit: f64,
 ) -> Option<f64> {
     let sphere = surface.sphere;
     let anchor = &surface.anchor;
     let base = tracked.map_or(anchor.time, |p| p.event_base.max(anchor.time));
+    let base = sector_time.map_or(base, |t| t.max(base));
     let mut selected = clock.time_seconds + elapsed;
     if selected - base < 1e-6_f32 as f64 {
         let center = surface.position_at_base(base);
@@ -1905,6 +1936,7 @@ pub(super) fn queued_collision(
         // (0x10018214), as does the bulk PSI update. A rejected collision
         // requests BIG_DELAY (0x10018210).
         let short_retry = base == clock.last_psi_seconds
+            || sector_time == Some(base)
             || tracked.is_some_and(|p| p.event_base == base && p.sector_recheck);
         selected = collision_retry(base, clock.psi, margin, speed, short_retry);
     }
@@ -2626,6 +2658,107 @@ mod tests {
         assert!(root > 0.5);
     }
 
+    fn sphere_on_mesh(triangle: &Triangle, position: V) -> PhysicsWorld {
+        let mut world = PhysicsWorld::new(WorldConfig {
+            gravity: [0.; 3],
+            ..Default::default()
+        })
+        .unwrap();
+        world
+            .insert(BodyDefinition {
+                id: 1,
+                body: BodyParameters::default(),
+                shape: Shape::TriangleMesh(Arc::new(
+                    CollisionMesh::new(&triangle.vertices, &[[0, 1, 2]]).unwrap(),
+                )),
+                material: Material { friction: 0., elasticity: 0. },
+                fixed: true,
+                frozen: false,
+                collision_enabled: true,
+                group: String::new(),
+            })
+            .unwrap();
+        world
+            .insert(BodyDefinition {
+                id: 2,
+                body: BodyParameters {
+                    position,
+                    velocity: [0., -0.4, 0.],
+                    ..Default::default()
+                },
+                shape: Shape::Sphere(2.),
+                material: Material { friction: 0., elasticity: 0. },
+                fixed: false,
+                frozen: false,
+                collision_enabled: true,
+                group: String::new(),
+            })
+            .unwrap();
+        world
+    }
+
+    #[test]
+    fn static_face_secant_preserves_the_native_queue_rounding_boundary() {
+        // A rolling stone first diverged here. One binary64 step later the
+        // relative time is exactly halfway between consecutive queue slots.
+        let triangle = Triangle {
+            vertices: [
+                [1.52587890625e-5, 1.8000047206878662, 352.500732421875],
+                [-2.4999847412109375, 2.500004529953003, 347.500732421875],
+                [-2.4999847412109375, 2.500004529953003, 352.500732421875],
+            ],
+            feature: 0,
+        };
+        let origin = [-724.1620483398438, -161.68719482421875, 514.96728515625];
+        let matrix = [
+            [-0.999999999999996, -1.5257377232998089e-9, 8.740945863370417e-8],
+            [-7.619396424922283e-9, 0.9975640504874093, -0.06975647048950803],
+            [-8.70901035270795e-8, -0.06975647048950842, -0.9975640504874053],
+        ];
+        let anchor = LinearAnchor {
+            time: 143.77273155748844,
+            position: [-724.1542202667808, -182.36231320386898, 163.5361811727594],
+            velocity: [0.39978588, -0.5061948, -5.71546],
+        };
+        let start = anchor.time;
+        let psi = 1. / 66.;
+        let clock = SweepClock {
+            time_seconds: start,
+            last_psi_seconds: start,
+            psi,
+            next_psi_nominal: start + psi,
+        };
+        let world = sphere_on_mesh(&triangle, anchor.position);
+        let mesh = world.bodies.get(&1).unwrap();
+        let sphere = world.bodies.get(&2).unwrap();
+        let mut surface = StaticSurface::new(mesh, sphere, origin);
+        surface.basis.set(matrix).unwrap();
+        surface.anchor = anchor;
+        let time = face_collision_root(clock, &surface, &triangle, None, None).unwrap();
+        assert_eq!(time, 143.77429426152955);
+        assert_eq!(((time - start) as f32).to_bits(), 0x3acc_d3a5);
+    }
+
+    #[test]
+    fn fresh_static_face_overlap_waits_for_the_queued_impact() {
+        let triangle = Triangle {
+            vertices: [[-4., 0., -4.], [0., 0., 4.], [4., 0., -4.]],
+            feature: 0,
+        };
+        let mut world = sphere_on_mesh(&triangle, [0., 1.99, 0.]);
+        world.wake(2).unwrap();
+        assert!(!world.body(2).unwrap().sleeping);
+        let key = super::super::ContactKey {
+            a: 1,
+            b: 2,
+            feature: 0,
+            region: super::super::ContactRegion::Face,
+        };
+        assert!(world.detect_contacts(None, None, &[]).is_empty());
+        let impact = world.detect_contacts(Some(key), None, &[]);
+        assert!(impact.iter().any(|row| row.key == key));
+    }
+
     #[test]
     fn edge_to_face_query_crosses_the_offset_sector_before_contact() {
         let triangle = Triangle {
@@ -2717,6 +2850,11 @@ mod tests {
         assert!(crossing < (0.3 - 0.2 - super::super::COLLISION_DISTANCE) / 10.);
         world.clock.time_seconds = 0.5 * crossing;
         assert!(compare(&mut world) < crossing);
+        // A different triangle just fired at the shared queue timestamp.
+        let before = world.clock.time_seconds;
+        world.clock.time_seconds = SweepClock::from_world(&world).queued_time(crossing);
+        assert_eq!(compare(&mut world), 0.);
+        world.clock.time_seconds = before;
         world.recheck_sphere_triangle(
             super::super::ContactKey {
                 a: 1,

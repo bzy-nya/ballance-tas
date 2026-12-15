@@ -611,7 +611,7 @@ impl PhysicsWorld {
         )
     }
 
-    pub(super) fn constraint_order(&self) -> Vec<ConstraintId> {
+    fn constraint_units(&self) -> BTreeMap<u32, ConstraintUnit> {
         let mut registration: BTreeMap<u32, Vec<ConstraintId>> = BTreeMap::new();
         let mut owners = BTreeMap::new();
         let mut units: BTreeMap<u32, ConstraintUnit> = BTreeMap::new();
@@ -674,6 +674,19 @@ impl PhysicsWorld {
             }
         }
         units
+    }
+
+    /// Controller fusion retains the unit of the second anchor. Before
+    /// the first friction merge the movement ranks are still all zero.
+    pub(super) fn constraint_core_order(&self, target: u32) -> Option<Vec<u32>> {
+        self.constraint_units()
+            .into_values()
+            .find(|unit| unit.cores.contains(&target))
+            .map(|unit| unit.cores)
+    }
+
+    pub(super) fn constraint_order(&self) -> Vec<ConstraintId> {
+        self.constraint_units()
             .into_values()
             .flat_map(|unit| unit.controllers.into_iter().rev())
             .filter(|id| self.joints.contains_key(id))

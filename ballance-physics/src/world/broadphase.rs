@@ -10,6 +10,7 @@ use std::sync::{
 #[derive(Clone)]
 struct Proxy {
     clock: HullClock,
+    overlap_dispatch: Option<f32>,
     stamp: Option<ProxyStamp>,
     sleeping: bool,
     center: V,
@@ -19,6 +20,7 @@ struct Proxy {
 
 impl Proxy {
     fn restore_from(&mut self, src: &Self) {
+        self.overlap_dispatch = src.overlap_dispatch;
         if !self.clock.same_bits(&src.clock) {
             self.clock.copy_from(&src.clock);
         }
@@ -44,6 +46,7 @@ struct ProxyStamp {
 #[derive(Default)]
 pub(super) struct Broadphase {
     proxies: CowFastMap<u32, Proxy>,
+    fixed_watch_order: Arc<FastMap<u32, u32>>,
     next_clock_id: u32,
     pairs: Arc<BTreeMap<(u32, u32), Pair>>,
     revived_pairs_count: usize,
@@ -102,11 +105,105 @@ fn range(body: &Body, psi: f64, speed: f64) -> f64 {
     }
     store_double(distance)
 }
+// A retail overlap node spans two cells per axis. Sibling nodes can
+// overlap, so reuse an enclosing node before creating another parent.
+// Only the ordering of fixed proxies is needed here. Sphere intersection
+// and actual overlap lifetime remain the responsibility of recheck().
+#[derive(Default)]
+struct WatchNode {
+    level: i32,
+    cell: [i64; 3],
+    children: Vec<usize>,
+    members: Vec<u32>,
+}
+
+impl WatchNode {
+    fn bounds(center: V, radius: f32) -> (i32, [i64; 3]) {
+        let r = f64::from(radius);
+        let mut level = r.log2().ceil() as i32;
+        loop {
+            let scale = 2_f64.powi(level);
+            let cell = center.map(|x| ((x - r) / scale).floor() as i64);
+            if (0..3).all(|i| center[i] + r <= (cell[i] as f64 + 2.) * scale) {
+                return (level, cell);
+            }
+            level += 1;
+        }
+    }
+
+    fn insert(nodes: &mut Vec<Self>, level: i32, cell: [i64; 3], top: i32) -> usize {
+        if let Some(idx) = nodes.iter().position(|n| n.level == level && n.cell == cell) {
+            return idx;
+        }
+        let parent = (level < top).then(|| {
+            nodes.iter().position(|n| {
+                n.level == level + 1 && (0..3).all(|i| {
+                    let offset = i128::from(cell[i]) - 2 * i128::from(n.cell[i]);
+                    (0..=2).contains(&offset)
+                })
+            }).unwrap_or_else(|| Self::insert(nodes, level + 1, cell.map(|x| x >> 1), top))
+        });
+        let idx = nodes.len();
+        nodes.push(Self { level, cell, ..Self::default() });
+        if let Some(p) = parent {
+            nodes[p].children.push(idx);
+        }
+        idx
+    }
+
+    fn visit(nodes: &[Self], idx: usize, order: &mut FastMap<u32, u32>) {
+        // Equal keys are prepended. In the resulting list, later child
+        // nodes precede earlier siblings and the containing node comes last.
+        for &child in nodes[idx].children.iter().rev() {
+            Self::visit(nodes, child, order);
+        }
+        for &id in &nodes[idx].members {
+            order.insert(id, order.len() as u32);
+        }
+    }
+
+    fn order(mut input: Vec<(u64, u32, i32, [i64; 3])>) -> FastMap<u32, u32> {
+        let mut order = FastMap::default();
+        let Some(top) = input.iter().map(|t| t.2 + 1).max() else { return order };
+        input.sort_unstable();
+        let mut nodes = Vec::new();
+        for (_, id, level, cell) in input {
+            let index = Self::insert(&mut nodes, level, cell, top);
+            nodes[index].members.push(id);
+        }
+        for i in (0..nodes.len()).rev() {
+            if nodes[i].level == top {
+                Self::visit(&nodes, i, &mut order);
+            }
+        }
+        order
+    }
+}
+
 impl Broadphase {
+    pub(super) fn fixed_watch_order(&self, id: u32) -> u32 {
+        self.fixed_watch_order.get(&id).copied().unwrap_or(id)
+    }
+
+    fn rebuild_watch_order(&mut self, bodies: &BodyMap) {
+        let input = self.proxies.iter().filter_map(|(&id, proxy)| {
+            let body = &bodies[&id];
+            if !body.fixed || !proxy.radius.is_finite() || proxy.radius <= 0.
+                || !proxy.center.iter().all(|v| v.is_finite())
+            {
+                return None;
+            }
+            let (level, cell) = WatchNode::bounds(proxy.center, proxy.radius);
+            Some((body.creation_epoch, id, level, cell))
+        }).collect();
+        self.fixed_watch_order = Arc::new(WatchNode::order(input));
+    }
+
     pub(super) fn restore_from(&mut self, source: &Self) {
         self.proxies
             .restore_from_with(&source.proxies, Proxy::restore_from);
         self.next_clock_id = source.next_clock_id;
+        self.fixed_watch_order.clone_from(&source.fixed_watch_order);
         if !Arc::ptr_eq(&self.pairs, &source.pairs) {
             if source.pairs.len() <= 64
                 && let Some(dst) = Arc::get_mut(&mut self.pairs)
@@ -207,6 +304,14 @@ impl Broadphase {
     #[inline]
     pub fn clock_ref(&self, id: u32) -> Option<&HullClock> {
         Some(&self.proxies.get(&id)?.clock)
+    }
+    pub fn overlap_dispatch(&self, id: u32) -> Option<f32> {
+        self.proxies.get(&id)?.overlap_dispatch
+    }
+    pub fn retire_overlap_dispatch(&mut self, id: u32) {
+        if let Some(p) = self.proxies.get_mut(&id) {
+            p.overlap_dispatch = None;
+        }
     }
     #[inline]
     pub fn clock_refs(&self, a: u32, b: u32) -> Option<[&HullClock; 2]> {
@@ -419,8 +524,10 @@ impl Broadphase {
             let mut pending = std::mem::take(&mut self.pending_enable);
             pending.sort_unstable();
             pending.dedup();
+            let mut fixed_added = false;
             for id in pending {
                 let b = &bodies[&id];
+                fixed_added |= b.fixed;
                 // The enable callback creates and scans a proxy (0x10017735,
                 // 0x1001774f). Keep initial scans before the queued-revival pass.
                 let sleeping = b.sleeping || revivals.contains(&id);
@@ -434,6 +541,7 @@ impl Broadphase {
                     id,
                     Proxy {
                         clock: HullClock::with_id(self.next_clock_id),
+                        overlap_dispatch: None,
                         stamp: None,
                         sleeping,
                         center: b.position,
@@ -447,12 +555,18 @@ impl Broadphase {
                 let activation = (!b.fixed && !sleeping).then_some(now);
                 self.recheck(id, bodies, psi, 0., activation);
             }
+            if fixed_added {
+                self.rebuild_watch_order(bodies);
+            }
         }
         let visit_body = |this: &mut Self, id: u32, b: &Body| {
             if !b.collision_enabled {
                 return;
             }
             let p = this.proxies.get_mut(&id).unwrap();
+            if b.sleeping {
+                p.overlap_dispatch = None;
+            }
             if b.sleeping && p.sleeping && p.stamp.is_some() && p.key >= p.clock.next() {
                 // A dormant manager has zero gradient. Keep its time anchor
                 // current for revival without rebuilding a stationary pose stamp.
@@ -497,6 +611,11 @@ impl Broadphase {
             // dormant pair, so the next revival can create a new mindist.
             let overlap_due = p.key < p.clock.next();
             if overlap_due && !b.sleeping {
+                // Broadphase geometry is refreshed eagerly. Retain its
+                // slot in the sphere's listener queue until it is served.
+                if matches!(b.shape, super::Shape::Sphere(_)) {
+                    p.overlap_dispatch.get_or_insert(p.key);
+                }
                 let ids = this.hull_event_ids.get_mut().unwrap();
                 if !ids.contains(&id) {
                     ids.push(id);
@@ -563,6 +682,9 @@ impl Broadphase {
                 && let Some(delta) = p.clock.reset(now)
             {
                 p.key += delta;
+                if let Some(key) = p.overlap_dispatch.as_mut() {
+                    *key += delta;
+                }
                 self.clock_updates.push(id);
             }
         }
@@ -572,6 +694,19 @@ impl Broadphase {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watch_tree_uses_child_and_in_node_registration_order() {
+        let order = WatchNode::order(vec![
+            (40, 2, 2, [-1, -1, -1]),
+            (30, 1, 1, [0, -2, -1]),
+            (10, 5, 2, [-1, -1, -1]),
+            (20, 4, 1, [-1, -1, -1]),
+        ]);
+        assert_eq!([1, 4, 5, 2].map(|id| order[&id]), [0, 1, 2, 3]);
+        // A cell aligned at the origin can share its existing parent.
+        assert_eq!(WatchNode::bounds([1.25, -1., 0.], 1.), (1, [0, -1, -1]));
+    }
 
     #[test]
     fn registered_fixed_proxy_keeps_zero_hull_travel() {
@@ -627,6 +762,7 @@ mod tests {
             1,
             Proxy {
                 clock,
+                overlap_dispatch: None,
                 stamp: None,
                 sleeping: false,
                 center: [0.; 3],
@@ -656,6 +792,7 @@ impl Clone for Broadphase {
         };
         Self {
             proxies: self.proxies.clone(),
+            fixed_watch_order: self.fixed_watch_order.clone(),
             next_clock_id: self.next_clock_id,
             pairs: self.pairs.clone(),
             revived_pairs_count: self.revived_pairs_count,

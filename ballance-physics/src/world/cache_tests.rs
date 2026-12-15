@@ -708,6 +708,142 @@ fn impact_revives_an_unpushed_neighbor_at_the_same_time() {
 }
 
 #[test]
+fn waking_an_assembly_grows_only_the_first_nearby_exact_contact() {
+    fn strike(link: bool, offset: f64, reverse: bool) -> ([f32; 3], bool) {
+        let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+        for (id, center) in [(1, [0., -1., 0.]), (3, [offset, 1., 0.])] {
+            let mut block = cube(id, 1.);
+            block.fixed = false;
+            block.frozen = true;
+            block.body.position = center;
+            world.insert(block).unwrap();
+        }
+        let mut sphere = ball();
+        sphere.body.position = [-1.505, -0.02, 0.1];
+        world.insert(sphere).unwrap();
+        if link {
+            let mut joint = BallJoint {
+                a: 3,
+                b: 1,
+                anchor_a: [-offset, -1., 0.],
+                anchor_b: [0., 1., 0.],
+            };
+            if reverse {
+                std::mem::swap(&mut joint.a, &mut joint.b);
+                std::mem::swap(&mut joint.anchor_a, &mut joint.anchor_b);
+            }
+            world.add_joint(joint).unwrap();
+        }
+        world.wake(2).unwrap();
+        let body = world.bodies.get_mut(&2).unwrap();
+        body.velocity = [10., 0., 0.];
+        body.update_interpolation(0., world.psi, &world.angular_speed_limit, false)
+            .unwrap();
+        world.refresh_proximities(world.psi);
+        assert!(world.body(1).unwrap().sleeping && world.body(3).unwrap().sleeping);
+        let key = world
+            .detect_contacts(None, None, &[])
+            .into_iter()
+            .find(|c| (c.key.a, c.key.b) == (1, 2))
+            .unwrap()
+            .key;
+        assert!(world.solve_contacts(Some(key)).unwrap());
+        let touched = world
+            .contacts
+            .values()
+            .any(|c| (c.key.a, c.key.b) == (2, 3));
+        (world.body(3).unwrap().velocity, touched)
+    }
+    let (velocity, touched) = strike(true, 0.019, false);
+    assert!(touched && velocity[0] > 0.);
+    assert_eq!(strike(true, 0.019, true), ([0.; 3], false));
+    assert_eq!(strike(false, 0.019, false), ([0.; 3], false));
+    assert_eq!(strike(true, 0.06, false), ([0.; 3], false));
+}
+
+#[test]
+fn sleeping_hull_waits_for_its_terminal_query_even_with_exact_triangles() {
+    let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+    let mut block = cube(1, 1.);
+    block.fixed = false;
+    block.frozen = true;
+    let mut sphere = ball();
+    sphere.body.position = [-1.55, 0.1, -0.2];
+    world.insert(block).unwrap();
+    world.insert(sphere).unwrap();
+    world.wake(2).unwrap();
+    let body = world.bodies.get_mut(&2).unwrap();
+    body.velocity = [10., 0., 0.];
+    body.update_interpolation(0., world.psi, &world.angular_speed_limit, false)
+        .unwrap();
+    world.refresh_proximities(world.psi);
+    assert!(world.body(1).unwrap().sleeping);
+    assert!(world.sphere_hull_is_exact(2, 1));
+    // Preserve provisional triangle data while retiring the single
+    // terminal ledge. Only a new exact terminal query can restore the event.
+    let query = world.sphere_queries.get_mut(&(2, 1)).unwrap();
+    let exact = std::mem::take(query);
+    assert!(!exact.exact.is_empty());
+    query.exact = exact.exact.clone();
+    query.tracked = exact.tracked.clone();
+    assert!(world.first_event(world.psi).is_none());
+    *world.sphere_queries.get_mut(&(2, 1)).unwrap() = exact;
+    let event = world.first_event(world.psi).unwrap();
+    assert!(event.collision);
+    assert!((event.elapsed - 0.004).abs() < 1e-7);
+}
+
+#[test]
+fn sleeping_hull_rechecks_edge_sector_before_face_impact() {
+    let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+    let mut block = cube(1, 1.);
+    block.fixed = false;
+    block.frozen = true;
+    let mut sphere = ball();
+    sphere.body.position = [-1.55, 1.04, -0.2];
+    world.insert(block).unwrap();
+    world.insert(sphere).unwrap();
+    world.wake(2).unwrap();
+    let body = world.bodies.get_mut(&2).unwrap();
+    body.velocity = [5., -10., 0.];
+    body.update_interpolation(0., world.psi, &world.angular_speed_limit, false)
+        .unwrap();
+    world.refresh_proximities(world.psi);
+    assert!(world.body(1).unwrap().sleeping);
+    assert_eq!(world.tracked_sphere_hull(2, 1).unwrap().0.kind, 1);
+    let event = world.first_event(world.psi).unwrap();
+    // The sector threshold is -0.001. Face impact follows at 0.008 s.
+    assert!(!event.collision);
+    assert!(event.poly_query.is_some());
+    assert!((event.elapsed - 0.0041).abs() < 1e-7);
+    assert!(world.body(1).unwrap().sleeping);
+}
+
+#[test]
+fn awake_convex_pair_waits_for_impact_before_starting_separated_friction() {
+    let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+    let mut block = cube(1, 1.);
+    block.fixed = false;
+    let mut sphere = ball();
+    sphere.body.position = [-1.508, 0.1, -0.2];
+    world.insert(block).unwrap();
+    world.insert(sphere).unwrap();
+    world.wake(1).unwrap();
+    world.wake(2).unwrap();
+    world.bodies.get_mut(&2).unwrap().velocity = [0.32, 0., 0.];
+    world.refresh_proximities(world.psi);
+    let candidates = world.detect_contacts(None, None, &[]);
+    assert_eq!(candidates.len(), 1);
+    let candidate = &candidates[0];
+    assert!(candidate.penetration < 0.);
+    world.solve_contacts(None).unwrap();
+    assert_eq!(world.contacts.len(), 0);
+    assert_eq!(world.body(2).unwrap().velocity[0], 0.32);
+    assert!(world.solve_contacts(Some(candidate.key)).unwrap());
+    assert!(world.body(1).unwrap().velocity[0] > 0.);
+}
+
+#[test]
 fn moving_mesh_predicts_contact_with_a_sleeping_sphere() {
     let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
     let mut moving = cube(1, 1.);

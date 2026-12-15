@@ -156,6 +156,18 @@ pub(super) struct PolyQueueMap {
 }
 
 impl PolyQueueMap {
+    pub(super) fn cache_invalid_surface_poses(&self, world: &PhysicsWorld) {
+        for (pair, queue) in self.entries.iter() {
+            if let LedgeLifecycle::Surface(ref lifecycle) = queue.lifecycle
+                && lifecycle.has_invalid()
+                && let Some(body) = world.bodies.get(&pair.bodies[0])
+                && !body.sleeping
+            {
+                body.object_pose(world.clock.time_seconds);
+            }
+        }
+    }
+
     #[inline]
     pub(super) fn get(&self, pair: &LedgePair) -> Option<&Queue> {
         self.entries.get(pair)
@@ -619,6 +631,14 @@ impl SphereCompound {
             if !motion_changed && !child.recheck {
                 continue;
             }
+            // create_exact_mindists hashes the previous pair of ledges in
+            // synapse order (0x10016db0), but looks up the new pair in
+            // watcher order (0x10016d80). With the compound first those
+            // orders disagree because the ball occupies synapse zero.
+            // A new walk must not inherit the old directed face edge.
+            if scan.is_some() && first.id == body.id {
+                child.last = None;
+            }
             child.recheck = false;
             child
                 .lifecycle
@@ -944,7 +964,7 @@ pub(super) fn consume(world: &mut PhysicsWorld, event: ScheduledEvent, rejected:
         {
             child.recheck = true;
         } else if rejected || !event.collision {
-            world.recheck_sphere_hull(pair.bodies);
+            world.recheck_sphere_hull(pair.bodies, !event.collision);
         }
         return;
     }
@@ -1072,7 +1092,7 @@ pub(super) fn point_face_sample(position: V, face_pose: (V, M), point: V, normal
     store_double(point_face_sample_wide(position, face_pose, point, normal))
 }
 
-fn point_face_sample_wide(position: V, face_pose: (V, M), point: V, normal: V) -> Extended {
+pub(super) fn point_face_sample_wide(position: V, face_pose: (V, M), point: V, normal: V) -> Extended {
     use crate::numerics::{
         add_mul_add_to_double, add_mul_to_double, dot3_to_double, multiply_to_double, sub_to_double,
     };
@@ -2344,7 +2364,8 @@ pub(super) fn sweep(
     if queue.stamp.as_ref() != Some(&stamp) {
         queue.stamp = Some(stamp);
         queue.rechecks.clear();
-        queue.events = predictions(
+        let mut keep_events = Vec::new();
+        let mut next: Vec<_> = predictions(
             ctx,
             poly_features,
             poly_serial,
@@ -2356,10 +2377,17 @@ pub(super) fn sweep(
             false,
             None,
             rescues,
+            &mut keep_events,
         )
         .into_iter()
         .map(|event| (ctx.last_psi_seconds + f64::from(event.queued), event))
         .collect();
+        if !keep_events.is_empty() {
+            next.extend(queue.events.iter().copied().filter(|(at, event)| {
+                *at >= ctx.time_seconds && keep_events.contains(&event.key.feature)
+            }));
+        }
+        queue.events = next;
     } else {
         for (feature, short_delay) in std::mem::take(&mut queue.rechecks) {
             queue
@@ -2378,6 +2406,7 @@ pub(super) fn sweep(
                     short_delay,
                     Some(feature),
                     rescues,
+                    &mut Vec::new(),
                 )
                 .into_iter()
                 .map(|event| (ctx.last_psi_seconds + f64::from(event.queued), event)),
@@ -2433,6 +2462,7 @@ fn predictions(
     small_delay: bool,
     only: Option<u64>,
     rescues: &mut Vec<(u32, [f32; 3])>,
+    keep_events: &mut Vec<u64>,
 ) -> Vec<ScheduledEvent> {
     let start = ctx.time_seconds;
     let sa = a.collision_speeds();
@@ -2456,6 +2486,7 @@ fn predictions(
         surface,
         only,
         rescues,
+        keep_events,
     ) {
         let reverse = Triangle {
             vertices: [

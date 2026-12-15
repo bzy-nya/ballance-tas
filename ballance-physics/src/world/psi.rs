@@ -636,6 +636,10 @@ impl PhysicsWorld {
                 self.any_rebuild_force_order = remaining_rebuild;
             }
             self.classify_units(units, fast);
+            // An invalid synapse is rechecked at 0x1001242d, before the
+            // integrator replaces the interpolation anchors (0x1001ea50).
+            // Preserve that pose through the later surface query.
+            self.caches.poly_queue.cache_invalid_surface_poses(self);
             let defer_sample = scope.is_none();
             let same_awake_set = self.joints.is_empty()
                 && self.unit_components.get().is_some()

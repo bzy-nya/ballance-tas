@@ -688,6 +688,7 @@ impl Eq for HullListener {}
 pub(super) struct Lifecycle<T = Triangle> {
     clocks: [HullClock; 2],
     parent: Option<[f32; 2]>,
+    parent_tie: WatchTie,
     serial: u64,
     entries: EntryMap<T>,
     exact_features: Vec<u32>,
@@ -703,6 +704,7 @@ impl<T> Default for Lifecycle<T> {
         Self {
             clocks: Default::default(),
             parent: None,
+            parent_tie: WatchTie::default(),
             serial: 0,
             entries: EntryMap::Empty,
             exact_features: Vec::new(),
@@ -725,6 +727,7 @@ impl<T: Clone> Lifecycle<T> {
             self.clocks[1].copy_from(&src.clocks[1]);
         }
         self.parent = src.parent;
+        self.parent_tie = src.parent_tie;
         self.serial = src.serial;
         self.entries.restore_from(&src.entries);
         if !self.exact_features.is_empty() || !src.exact_features.is_empty() {
@@ -1026,6 +1029,79 @@ fn first_hull_synapse(a: &Body, b: &Body, broadphase: Option<&Broadphase>) -> us
     }
 }
 
+// commit_all_hull_managers starts each object at 100 and stops after
+// dispatching the entry with the old counter at -1 (0x1001eb2b–1001eb6a).
+// All static meshes seen by one moving sphere share this same queue.
+const HULL_DISPATCH_LIMIT: usize = 102;
+
+// Equal-distance listeners are prepended to the hull manager list.
+// On renewal, fewer remaining slots means a later callback, hence an
+// earlier place in the next batch. Initial registrations use the order
+// of the fixed proxies in the overlap tree.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+struct WatchTie {
+    inserted: std::cmp::Reverse<u64>,
+    rank: u64,
+}
+
+pub(super) struct SphereDispatch {
+    pending: Vec<(f32, WatchTie, u32)>,
+    overlap: Option<f32>,
+    remaining: usize,
+    pub resuming: bool,
+}
+
+impl SphereDispatch {
+    pub fn new(overlap: Option<f32>) -> Self {
+        Self {
+            pending: Vec::new(),
+            overlap,
+            remaining: HULL_DISPATCH_LIMIT,
+            resuming: false,
+        }
+    }
+
+    pub fn next_mesh(&mut self) -> Option<u32> {
+        if self.remaining == 0 {
+            return None;
+        }
+        self.resuming = true;
+        self.pending.pop().map(|(_, _, id)| id)
+    }
+
+    pub fn overlap_pending(&self) -> bool {
+        self.remaining == 0 && self.overlap.is_some()
+    }
+
+    #[cfg(test)]
+    fn claim(&mut self, id: u32, key: f32) -> bool {
+        self.claim_ordered(id, key, WatchTie::default())
+    }
+
+    fn claim_ordered(&mut self, id: u32, key: f32, tie: WatchTie) -> bool {
+        if self.remaining == 0 {
+            return false;
+        }
+        let item = (key, tie, id);
+        if !self.resuming || self.pending.last().is_some_and(|&next| next < item) {
+            let pos = self.pending.partition_point(|&entry| entry > item);
+            self.pending.insert(pos, item);
+            return false;
+        }
+        // The broadphase already ran the overlap watcher. Charge its
+        // slot only when the ordered callbacks actually reach its key.
+        if self.overlap.is_some_and(|k| k <= key) {
+            self.overlap = None;
+            self.remaining -= 1;
+            if self.remaining == 0 {
+                return false;
+            }
+        }
+        self.remaining -= 1;
+        true
+    }
+}
+
 fn hull_callback_sides(a: &Body, b: &Body, bulk_psi: bool) -> [usize; 2] {
     // commit_all_hull_managers (0x1001eb10) dispatches due listeners
     // in the order published by the PSI integrator.
@@ -1093,6 +1169,12 @@ fn shares_slow(distance: f32, sa: CollisionSpeeds, sb: CollisionSpeeds) -> [f64;
     [first_distance, second_distance].map(f64::from)
 }
 impl<T: Clone> Lifecycle<T> {
+    pub(super) fn has_invalid(&self) -> bool {
+        self.exact_features.iter().any(|id| {
+            self.entries.get(id).is_some_and(|entry| entry.invalid_at.is_some())
+        })
+    }
+
     pub fn rebase_clock(&mut self, old_time: f64) {
         self.earliest_hull = None;
         for clock in &mut self.clocks {
@@ -1884,6 +1966,7 @@ impl Lifecycle<Triangle> {
         surface: &CollisionMesh,
         only: Option<u64>,
         rescues: &mut Vec<(u32, [f32; 3])>,
+        keep_events: &mut Vec<u64>,
     ) -> Vec<(Triangle, Closest, u64)> {
         if let Some(clocks) = ctx.broadphase.clock_refs(a.id, b.id) {
             self.synchronize(clocks);
@@ -1931,6 +2014,19 @@ impl Lifecycle<Triangle> {
                                 ctx.psi,
                             );
                             rescues.push((a.id, delta));
+                            // An intrusion in a timed recheck applies the
+                            // push but leaves the synapse exact. A failed
+                            // post-impact refresh leaves its old event in
+                            // the queue until delivery. Only the bulk PSI
+                            // pass moves this synapse to the invalid list.
+                            if ctx.time_seconds != ctx.last_psi_seconds
+                                && origin == QueryOrigin::Retained
+                            {
+                                if only.is_none() {
+                                    keep_events.push(u64::from(triangle.feature));
+                                }
+                                return QueryUpdate::Unavailable;
+                            }
                         }
                         QueryUpdate::Intrusion
                     }
@@ -2217,6 +2313,7 @@ impl Lifecycle<Triangle> {
         only: Option<u64>,
         reciprocal_hull: Option<&CollisionMesh>,
         broadphase: Option<&Broadphase>,
+        dispatch: &mut SphereDispatch,
         out: &mut Vec<(Triangle, u64)>,
         mut query: impl FnMut(&Triangle, QueryOrigin) -> QueryUpdate<()>,
     ) {
@@ -2252,6 +2349,11 @@ impl Lifecycle<Triangle> {
         let first = first_hull_synapse(a, b, broadphase);
         let mut halfspace_origin = HalfspaceOrigin::new([&a.position, &b.position], now, first);
         with_exact_refresh_scratch(|pending| {
+            // Exact children were refreshed during the first pass. A
+            // resumed mesh only delivers its newly due hull listeners.
+            if dispatch.resuming {
+                return;
+            }
             if let Some(feature) = only {
                 if let Ok(feature) = u32::try_from(feature) {
                     pending.extend(
@@ -2344,15 +2446,43 @@ impl Lifecycle<Triangle> {
                     continue;
                 }
                 let mut checked_hull = false;
-                for _ in 0..102 {
+                for _ in 0..HULL_DISPATCH_LIMIT {
                     let candidate = self.next_listener(side);
                     let parent = self
                         .parent
                         .is_none_or(|key| key[side] < self.clocks[side].next);
+                    if side == 0 && b.fixed && self.parent.is_some() {
+                        let parent_key = self.parent.filter(|_| parent).map(|p| p[side]);
+                        let key = match (parent_key, candidate.map(|c| c.0)) {
+                            (Some(x), Some(y)) => x.min(y),
+                            (Some(x), None) | (None, Some(x)) => x,
+                            (None, None) => break,
+                        };
+                        let tie = if parent_key == Some(key) {
+                            self.parent_tie
+                        } else {
+                            WatchTie::default()
+                        };
+                        if !dispatch.claim_ordered(b.id, key, tie) {
+                            break;
+                        }
+                    }
                     if parent
                         && candidate.is_none_or(|c| self.parent.is_none_or(|key| key[side] <= c.0))
                     {
                         checked_hull |= self.parent.is_some();
+                        if b.fixed {
+                            let rank = if self.parent.is_some() {
+                                dispatch.remaining as u64
+                            } else {
+                                HULL_DISPATCH_LIMIT as u64
+                                    + u64::from(broadphase.map_or(b.id, |bp| bp.fixed_watch_order(b.id)))
+                            };
+                            self.parent_tie = WatchTie {
+                                inserted: std::cmp::Reverse(now.to_bits()),
+                                rank,
+                            };
+                        }
                         self.rescan_parent_unit(
                             now,
                             psi,
@@ -2865,6 +2995,52 @@ pub(super) fn range(
 mod tests {
     use super::super::PhysicsWorld;
     use super::*;
+
+    #[test]
+    fn equal_watcher_keys_use_previous_callback_order_at_the_limit() {
+        let mut queue = SphereDispatch::new(None);
+        let tie = |rank| WatchTie { inserted: std::cmp::Reverse(7), rank };
+        queue.remaining = 1;
+        assert!(!queue.claim_ordered(2, 4., tie(101)));
+        assert!(!queue.claim_ordered(3, 4., tie(100)));
+        assert_eq!(queue.next_mesh(), Some(3));
+        assert!(queue.claim_ordered(3, 4., tie(100)));
+        assert_eq!(queue.next_mesh(), None);
+    }
+
+    #[test]
+    fn overlap_watcher_survives_an_exhausted_dispatch() {
+        let mut queue = SphereDispatch::new(Some(5.));
+        assert!(!queue.claim(1, 4.));
+        assert_eq!(queue.next_mesh(), Some(1));
+        for _ in 0..HULL_DISPATCH_LIMIT {
+            assert!(queue.claim(1, 4.));
+        }
+        assert!(queue.overlap_pending());
+        let mut next = SphereDispatch::new(queue.overlap);
+        assert!(!next.claim(1, 6.));
+        assert_eq!(next.next_mesh(), Some(1));
+        assert!(next.claim(1, 6.));
+        assert_eq!(next.remaining, HULL_DISPATCH_LIMIT - 2);
+        assert!(!next.overlap_pending());
+    }
+
+    #[test]
+    fn static_mesh_listeners_share_one_sphere_dispatch_limit() {
+        let mut queue = SphereDispatch::new(Some(1.5));
+        assert!(!queue.claim(1, 2.0));
+        assert!(!queue.claim(2, 1.0));
+        assert_eq!(queue.next_mesh(), Some(2));
+        assert!(queue.claim(2, 1.0));
+        assert!(!queue.claim(2, 3.0));
+        assert_eq!(queue.next_mesh(), Some(1));
+        // The overlap watcher between keys 1 and 2 takes the second slot.
+        for _ in 0..100 {
+            assert!(queue.claim(1, 2.0));
+        }
+        assert!(!queue.claim(1, 2.0));
+        assert_eq!(queue.next_mesh(), None);
+    }
     use crate::{
         BodyParameters,
         world::{BodyDefinition, Material, Shape, WorldConfig},

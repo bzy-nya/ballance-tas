@@ -1410,7 +1410,7 @@ fn eval_exact_sphere_triangle(
         (Some(a), Some(b)) => Some(if a.total_cmp(&b).is_le() { a } else { b }),
         (a, b) => a.or(b),
     }
-    .and_then(|t| ccd::queued_collision(clock, surface, triangle, tracked_ref, t, time));
+    .and_then(|t| ccd::queued_collision(clock, surface, triangle, tracked_ref, None, t, time));
     if let Some(t) = candidate {
         if trace_collision {
             eprintln!(
@@ -1670,6 +1670,17 @@ fn mesh_sweep(
             None
         };
         let exact_hull = !exact_only && world.sphere_hull_is_exact(sphere.id, body.id);
+        // A sleeping convex core still has a single terminal mindist.
+        // Individual triangles from the static sweep cannot schedule a
+        // collision before the terminal query becomes exact.
+        if body.sleeping
+            && !body.fixed
+            && !exact_hull
+            && matches!(world.bodies[&sphere.id].shape, Shape::Sphere(_))
+            && matches!(world.bodies[&body.id].shape, Shape::Convex(_))
+        {
+            return;
+        }
         let hull_feature = if matches!(world.bodies[&body.id].shape, Shape::Convex(_))
             && (!triangles.is_empty() || exact_hull)
         {
@@ -1692,12 +1703,17 @@ fn mesh_sweep(
             }
             return;
         }
-        let terminal_edge = hull_feature
-            .filter(|(handle, _)| exact_hull && !body.fixed && !body.sleeping && handle.kind == 1);
-        // The native edge event retains a single ledge mindist. At delivery
-        // simulate_time_event (0x100181c4) can walk to the other incident face
-        // before creating the contact from that mindist.
-        let ledge_query = compound_feature.or(terminal_edge).map(|(handle, _)| {
+        // A dormant movable hull retains its directed edge or face. During
+        // the approach the sphere can cross an incident face's sector plane
+        // before the projected edge hit, without waking the hull. The sector
+        // event must refresh that same ledge (0x1002d450, 0x100181c4).
+        let terminal_feature = hull_feature
+            .filter(|(handle, _)| exact_hull && !body.fixed && handle.kind != 0);
+        // The native event retains a single ledge mindist. Do not schedule
+        // an independent edge hit through a seam while a face is tracked.
+        // At delivery simulate_time_event (0x100181c4) can walk to the
+        // other incident face before creating the contact from that mindist.
+        let ledge_query = compound_feature.or(terminal_feature).map(|(handle, _)| {
             (
                 polyhedron::LedgePair::from_leaves(
                     [sphere.id, body.id],
@@ -1709,8 +1725,7 @@ fn mesh_sweep(
         let feature = hull_feature.or(compound_feature);
         let hull_face = feature.filter(|(handle, _)| handle.kind == 2);
         let hull_edge = feature.filter(|(handle, _)| handle.kind == 1);
-        let moving_hull =
-            (exact_hull || compound_feature.is_some()) && !body.fixed && !body.sleeping;
+        let moving_hull = terminal_feature.is_some() || compound_feature.is_some();
         // The exact ledge query follows the moving feature until it is rechecked.
         // A bound in the mesh's current pose can miss it rotating into range.
         if moving_hull
@@ -1727,18 +1742,20 @@ fn mesh_sweep(
         {
             triangles.push(*triangle);
         }
-        if !body.fixed
-            && !body.sleeping
-            && let Some((handle, base)) = hull_edge
-            && let Some(elapsed) = ccd::moving_hull_face_transition(
-                world,
-                sphere,
-                body,
-                mesh.topology().edge_faces(handle.edge),
-                base,
-                time,
-            )
-        {
+        let (hull_edge_hit, transition) = hull_edge
+            .filter(|_| moving_hull)
+            .map(|(handle, base)| {
+                ccd::moving_hull_edge_events(
+                    world,
+                    sphere,
+                    body,
+                    mesh.topology().edge_faces(handle.edge),
+                    base,
+                    time,
+                )
+            })
+            .unwrap_or_default();
+        if let (Some((handle, base)), Some(elapsed)) = (hull_edge, transition) {
             ScheduledEvent::consider(
                 best,
                 ScheduledEvent {
@@ -1833,7 +1850,8 @@ fn mesh_sweep(
                     },
                 );
             }
-            let precise = (body.fixed || body.sleeping) && sphere.center_offset == [0.; 3];
+            let precise = (body.fixed || (body.sleeping && terminal_feature.is_none()))
+                && sphere.center_offset == [0.; 3];
             let inside_margin = !precise && {
                 let (p, _) = local_motion();
                 length(sub(p, triangle.closest(p))) <= radius
@@ -1875,15 +1893,8 @@ fn mesh_sweep(
                     moving_sweep,
                 )
             };
-            let edge = if let Some((handle, base)) = tracked_edge {
-                ccd::moving_hull_edge_event(
-                    world,
-                    sphere,
-                    body,
-                    mesh.topology().edge_vertices(handle.edge),
-                    base,
-                    time,
-                )
+            let edge = if tracked_edge.is_some() {
+                hull_edge_hit
             } else if ledge_query.is_some() || !exact_triangle {
                 None
             } else if precise {
@@ -1911,8 +1922,12 @@ fn mesh_sweep(
             let candidate = face.into_iter().chain(edge).min_by(f64::total_cmp);
             // Queue rasterization and the short-interval conservative retry are
             // manager semantics for movable partners as well as fixed surfaces.
-            let candidate = candidate
-                .and_then(|t| ccd::queued_collision(clock, &surface, &triangle, tracked, t, time));
+            let sector_time = tracked_edge.or(tracked_face).and_then(|(_, base)| {
+                world.sphere_queries.get(&(sphere.id, body.id))?
+                    .convex_sector_time.filter(|&t| t == base)
+            });
+            let candidate = candidate.and_then(|t|
+                ccd::queued_collision(clock, &surface, &triangle, tracked, sector_time, t, time));
             if let Some(t) = candidate {
                 if trace::settings().collision.is_some_and(|start| {
                     world.clock.time_seconds >= start && world.clock.time_seconds < start + 0.02

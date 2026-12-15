@@ -726,7 +726,10 @@ impl PhysicsWorld {
                     } else {
                         ContactMap::find_in_pair(pair_keys, pair_vals, &key)
                     };
-                    if unscheduled && distance > radius && existing.is_none() {
+                    // At a bulk PSI the static triangle manifold only
+                    // refreshes existing friction rows. Even a newly
+                    // overlapping ledge needs its own queued impact.
+                    if unscheduled && existing.is_none() {
                         return;
                     }
                     let normal = transform(
@@ -971,6 +974,94 @@ impl PhysicsWorld {
             },
         );
     }
+    /// Waking a jointed unit walks its other exact synapses before the
+    /// triggering impulse is solved. A nearby hull can therefore contribute
+    /// pressure now even though its own timed impact is still in the queue.
+    fn grow_unit_contact(&self, trigger: ContactKey, rows: &[Contact]) -> Option<(Contact, u32)> {
+        let a = &self.bodies[&trigger.a];
+        let b = &self.bodies[&trigger.b];
+        let (sphere, target) = if a.sleeping { (b, a) } else { (a, b) };
+        let Shape::Sphere(radius) = &sphere.shape else {
+            return None;
+        };
+        if sphere.fixed
+            || sphere.sleeping
+            || target.fixed
+            || !target.sleeping
+            || self.contacts.values().any(|row| {
+                [row.key.a, row.key.b].contains(&sphere.id) && row.friction.is_some()
+            })
+        {
+            return None;
+        }
+        let unit = self
+            .connected_units()
+            .iter()
+            .find(|unit| unit.contains(&target.id) && unit.len() > 1)?;
+        // IVP_Simulation_Unit (0x10011f80) revives in reverse core order.
+        // Once any one core creates friction with the sphere, 0x1001d4d0
+        // rejects the remaining synapses for that sphere. The timed impact
+        // still runs on its own pair even if another core got there first.
+        let order = if unit.iter().any(|id| self.bodies[id].movement.unit_rank != 0) {
+            let mut order = unit.clone();
+            order.sort_by_key(|id| self.bodies[id].movement.unit_rank);
+            order
+        } else {
+            self.constraint_core_order(target.id)?
+        };
+        let mut candidates = Vec::new();
+        for id in order.into_iter().rev() {
+            if id == target.id {
+                if rows.iter().any(|c| {
+                    c.key.a == trigger.a && c.key.b == trigger.b
+                        && (c.key == trigger || c.exact_convex_order.is_some())
+                        && (-c.penetration as f32) < CONTACT_RANGE as f32
+                }) {
+                    return None;
+                }
+                continue;
+            }
+            if !self.sphere_hull_is_exact(sphere.id, id) {
+                continue;
+            }
+            let hull = &self.bodies[&id];
+            let Shape::Convex(mesh) = &hull.shape else {
+                continue;
+            };
+            if !hull.sleeping || !hull.collision_enabled {
+                continue;
+            }
+            let Some((handle, _)) = self.sphere_hull_feature(sphere, hull, mesh) else {
+                continue;
+            };
+            candidates.clear();
+            self.mesh_contacts(
+                &mut QueryCaches::default(),
+                sphere,
+                *radius,
+                hull,
+                &hull.shape,
+                mesh,
+                sphere.id > id,
+                0,
+                Some(trigger),
+                &mut candidates,
+            );
+            if let Some(mut row) = candidates.drain(..).find(|row| {
+                row.key.feature == (handle.edge / 3) as u64
+                    && (-row.penetration as f32) < CONTACT_RANGE as f32
+            }) {
+                friction::initialize(
+                    &self.bodies[&row.key.a],
+                    &self.bodies[&row.key.b],
+                    &mut row,
+                );
+                return Some((row, id));
+            }
+        }
+        None
+    }
+
     pub(super) fn solve_contacts(&mut self, scheduled: Option<ContactKey>) -> Result<bool> {
         self.solve_contacts_in(scheduled, None, None)
     }
@@ -1036,6 +1127,15 @@ impl PhysicsWorld {
                 scope.map(BodyFilter::Scope)
             };
             let mut contacts = self.detect_contacts(scheduled, affected_filter, geometry);
+            let unit_contact = scheduled
+                .and_then(|trigger| self.grow_unit_contact(trigger, &contacts))
+                .map(|(row, id)| {
+                    impact_island_buf.insert(id);
+                    let key = row.key;
+                    contacts.push(row);
+                    contacts.sort_by_key(|row| row.key);
+                    (key, id)
+                });
             #[cfg(feature = "physics-profile")]
             let _response = profiling::span(profiling::Component::ContactResponse);
             // PSI preparation visited every awake persistent row before the
@@ -1212,16 +1312,14 @@ impl PhysicsWorld {
                         // timed mindist reaches the impact path (0x100181fe).
                         return false;
                     }
-                    if (a.sleeping || b.sleeping)
-                        && matches!(
-                            (&a.shape, &b.shape),
-                            (Shape::Sphere(_), Shape::Convex(_))
-                                | (Shape::Convex(_), Shape::Sphere(_))
-                        )
-                    {
-                        // A separated sphere/ledge candidate cannot wake a
-                        // core at a bulk PSI. The impact revives both cores and
-                        // grows their friction system before solving (0x1001d59b).
+                    if matches!(
+                        (&a.shape, &b.shape),
+                        (Shape::Sphere(_), Shape::Convex(_))
+                            | (Shape::Convex(_), Shape::Sphere(_))
+                    ) {
+                        // A separated terminal ledge gains its first friction
+                        // row at impact, even when both cores are awake. A
+                        // bulk PSI may only refresh an existing separated row.
                         return false;
                     }
                     let query = match (&a.shape, &b.shape) {
@@ -1362,13 +1460,14 @@ impl PhysicsWorld {
                 }
             }
             let remaining = self.clock.last_psi_seconds + self.psi - self.clock.time_seconds;
-            let mut grown_contact = None;
+            let mut grown_contact = unit_contact;
             let outcome: Result<()> = (|| {
                 if let Some(trigger) = scheduled {
                     let a = &self.bodies[&trigger.a];
                     let b = &self.bodies[&trigger.b];
                     let (reviving, other) = if a.sleeping { (a, b) } else { (b, a) };
-                    if !reviving.fixed
+                    if unit_contact.is_none()
+                        && !reviving.fixed
                         && reviving.sleeping
                         && !other.fixed
                         && !other.sleeping
@@ -1394,6 +1493,11 @@ impl PhysicsWorld {
                             friction::initialize(a, b, contact);
                             grown_contact = Some((contact.key, reviving.id));
                         }
+                    }
+                    if let Some((_, id)) = unit_contact {
+                        let body = self.bodies.get_mut(&id).unwrap();
+                        body.revive_at_impact(self.clock.time_seconds, remaining);
+                        body.cache_revived_object_pose(self.clock.time_seconds);
                     }
                     for &id in known.iter() {
                         let body = self.bodies.get_mut(&id).unwrap();
@@ -2674,8 +2778,9 @@ impl PhysicsWorld {
                     .map(|c| {
                         dynamic_friction_changed = true;
                         let (a, b) = (c.key.a, c.key.b);
-                        if let Some((grown, reviving)) = grown_contact
-                            && (grown.a, grown.b) == (a, b)
+                        if let Some((_, reviving)) = grown_contact
+                            .into_iter()
+                            .find(|(grown, _)| (grown.a, grown.b) == (a, b))
                         {
                             // grow_friction_system protects the waking core's unit
                             // at 0x1001d59b, before the impact can merge the pair.

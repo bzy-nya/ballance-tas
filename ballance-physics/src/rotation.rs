@@ -233,7 +233,8 @@ impl Rotation {
         self.set_anchors(self.last, next);
         self.cache_orientation(self.next);
         let factor = load(2.0 * f64::from(inverse_duration));
-        self.angular = relative.map(|v| store_single(mul(factor, load(libm::asin(v)))));
+        self.angular = relative
+            .map(|v| store_single(mul(factor, load(super::numerics::retail_asin(v)))));
         finite(self.angular)?;
         Ok(self.next)
     }
@@ -1485,9 +1486,9 @@ impl Interpolation {
         let sign = if cosine > load(0.) { 1. } else { -1. };
         let cosine = cosine.abs();
         if cosine < load(1.0 - f64::from(0.001_f32)) {
-            // The captured CRT uses fdlibm's binary64 acos path.
+            // The CRT computes the angle on the x87 before its binary64 store.
             let cosine = store_double(cosine);
-            let omega = libm::acos(cosine);
+            let omega = super::numerics::retail_acos(cosine);
             let cosine = load(cosine);
             let one = load(1.);
             let inverse = div(one, square_root(sub(one, mul(cosine, cosine))));
@@ -1852,6 +1853,53 @@ pub(super) fn finite_quaternion(q: Quaternion) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
+    #[test]
+    fn inverse_angles_use_the_retail_pc64_rounding_path() {
+        use crate::numerics::{retail_acos, retail_asin};
+        // Two observed wood-ball impacts at opposite rounding boundaries.
+        for (cosine, angle) in [
+            (0x3fef_e8e1_f4da_2458, 0x3fb3_3c9a_6520_451a),
+            (0x3fef_f76e_4a62_ca9b, 0x3fa7_6baa_553b_b8f2),
+        ] {
+            assert_eq!(retail_acos(f64::from_bits(cosine)).to_bits(), angle);
+        }
+        let x = f64::from_bits(0x3f68_46e4_a177_c200);
+        let expected = f64::from_bits(0x3f68_46e6_f5a3_c94e);
+        assert_eq!(retail_asin(x), expected);
+        assert_eq!(retail_asin(-x), -expected);
+        assert_eq!(retail_asin(-0.).to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(retail_acos(1.), 0.);
+        assert_eq!(retail_asin(1.), std::f64::consts::FRAC_PI_2);
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
+    #[test]
+    fn wood_contact_interpolates_the_core_orientation_without_losing_a_bit() {
+        let from = [
+            -0.14478683568153336,
+            -0.44985690675219314,
+            0.5713052602195963,
+            0.6710259572520996,
+        ];
+        let to = [
+            -0.09613490837065689,
+            -0.40119525975504844,
+            0.5862776092290051,
+            0.697193665963315,
+        ];
+        let sample = Interpolation::new(from, to).sample(from, to, 0.3779120547696948);
+        assert_eq!(
+            sample,
+            [
+                -0.1264820008976997,
+                -0.43175099944389356,
+                0.5773474748099401,
+                0.6813686749907858,
+            ]
+        );
+    }
 
     #[test]
     fn angular_speed_limit_matches_native_comparison_and_component_stores() {
