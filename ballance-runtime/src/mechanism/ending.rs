@@ -120,7 +120,7 @@ fn place(
 fn rotate(s: &mut SceneContext, id: u32, axis: [f32; 3], angle: f32, children: bool) -> Result<()> {
     let old = s.matrix(id)?;
     let axis = scene::vector(old, axis);
-    let mut m = scene::multiply(old, scene::rotation_matrix(axis, angle));
+    let mut m = scene::multiply(old, crate::scene::sse_rotation(axis, angle));
     m[3] = old[3];
     s.set_matrix(id, m, children)
 }
@@ -372,7 +372,9 @@ impl EndingState {
                     + f64::from(pos[i] - old[i]) * f64::from(self.damping)
                     + f64::from(pos[i])) as f32;
             }
-            place(s, craft, None, next, true)?;
+            // The rotor has already used the craft's inverse during rotation.
+            // The carried ball will read its translated form later in this tick.
+            s.move_hierarchy(craft, next)?;
         }
         if follow {
             self.previous_motion = Some(pos);

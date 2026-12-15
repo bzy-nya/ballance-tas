@@ -1,5 +1,6 @@
 //! The point crystal releases six orbiting pieces toward the current ball.
 use super::proximity::{DistanceRule, FloorProbe, Sensor, Trigger};
+use crate::scene::sse_rotation as rotation_matrix;
 use crate::{
     Error, Result,
     host::{Host, Lifecycle},
@@ -8,10 +9,7 @@ use crate::{
 use ballance_host::{
     assets::{parameter::Value, scene::SceneResource},
     frame::ExtraRewardMode,
-    scene::{
-        self, Matrix, SceneContext, inverse, parameters::ParameterView, point, rotation_matrix,
-        vector,
-    },
+    scene::{self, Matrix, SceneContext, inverse, parameters::ParameterView, point, vector},
 };
 use serde::{Deserialize, Serialize};
 
@@ -181,7 +179,18 @@ fn distance_squared(a: Position, b: Position) -> f32 {
 }
 
 fn scatter(p: Position, last: Position, origin: Position, damping: f32, force: f32) -> Position {
-    std::array::from_fn(|i| p[i] + (p[i] - last[i]) * damping + (p[i] - origin[i]) * force)
+    // TT Extra spills the Y and Z offsets. X stays in the register, as
+    // do the damped velocity and the sum until the position is published.
+    std::array::from_fn(|i| {
+        let x = f64::from(p[i]);
+        let dx = if i == 0 {
+            x - f64::from(origin[i])
+        } else {
+            f64::from(p[i] - origin[i])
+        };
+        let velocity = (x - f64::from(last[i])) * f64::from(damping);
+        (x + (velocity + dx * f64::from(force))) as f32
+    })
 }
 
 fn pursue(
@@ -192,7 +201,43 @@ fn pursue(
     force: f32,
     dt: f32,
 ) -> Position {
-    std::array::from_fn(|i| p[i] + (p[i] - last[i]) * damping + (player[i] - p[i]) * force * dt)
+    std::array::from_fn(|i| {
+        let x = f64::from(p[i]);
+        let pull = (f64::from(player[i]) - x) * f64::from(force) * f64::from(dt);
+        let velocity = (x - f64::from(last[i])) * f64::from(damping);
+        (x + (pull + velocity)) as f32
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{pursue, scatter};
+
+    #[test]
+    fn crystal_piece_motion_matches_recorded_positions() {
+        let dt = 4.1666665_f32 * 0.001;
+        assert_eq!(
+            scatter(
+                [-1124.7214, -0.089579314, 952.632],
+                [-1124.7272, -0.16386738, 952.607],
+                [-1125.6873, -12.675832, 948.394],
+                0.3,
+                dt,
+            ),
+            [-1124.7157, -0.014850172, 952.65717],
+        );
+        assert_eq!(
+            pursue(
+                [-1126.3456, 9.320537, 957.7276],
+                [-1126.346, 9.221022, 957.7073],
+                [-1122.4573, -7.769691, 927.7003],
+                0.95,
+                0.12,
+                dt,
+            ),
+            [-1126.3433, 9.40653, 957.7319],
+        );
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -204,6 +249,18 @@ struct Orbit {
 }
 
 impl Orbit {
+    fn step(&self, ball: &mut Satellite, rotation: Matrix) {
+        let v = vector(rotation, ball.local).map(f64::from);
+        let length = (v[2] * v[2] + v[1] * v[1] + v[0] * v[0]).sqrt();
+        let scale = if length > 0.0 { 2.0 / length } else { 1.0 };
+        ball.pos = point(self.parent, v.map(|x| (x * scale) as f32));
+        // SetPosition recomputes the translation in the local matrix
+        // with the affine SSE product, including the rounded world pose.
+        let [x, y, z] = ball.pos;
+        let m = &self.inverse;
+        ball.local = std::array::from_fn(|j| (z * m[2][j] + m[3][j]) + (x * m[0][j] + y * m[1][j]));
+    }
+
     fn new(parent: Matrix, angle: f32, count: usize) -> Result<Self> {
         Ok(Self {
             parent,
@@ -240,6 +297,7 @@ impl Orbit {
 #[derive(Debug, Clone)]
 struct Satellite {
     id: u32,
+    local: Position,
     pos: [f32; 3],
     previous: [f32; 3],
     force: f32,
@@ -270,12 +328,7 @@ impl Pieces {
                 .get(i)
                 .copied()
                 .unwrap_or(orbit.rotations[0]);
-            let mut p = vector(rotation, point(orbit.inverse, ball.pos));
-            let length = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
-            if length > 0.0 && length != 2.0 {
-                p.iter_mut().for_each(|v| *v *= (1.0 / length) * 2.0);
-            }
-            ball.pos = point(matrix, p);
+            orbit.step(ball, rotation);
         }
         Ok(())
     }
@@ -322,6 +375,11 @@ pub(crate) struct PointState {
     watching: bool,
     running: bool,
     flying: bool,
+    // TT Extra may finish on the same tick as the outgoing sector
+    // requests a restart. In that case its completed state survives
+    // the restore and the next placement of this particular prefab.
+    settled_at: Option<u64>,
+    retain_settled: bool,
     sensor: Sensor,
     cached_owner: Option<u32>,
     cached_player: Option<u32>,
@@ -340,6 +398,8 @@ impl Default for PointState {
             watching: false,
             running: false,
             flying: false,
+            settled_at: None,
+            retain_settled: false,
             sensor: Sensor::default(),
             cached_owner: None,
             cached_player: None,
@@ -414,7 +474,12 @@ impl PointState {
     ) -> Result<()> {
         self.active = enabled;
         if reset {
-            self.notify(Lifecycle::Reset, game)?;
+            if self.settled_at.take().and_then(|t| t.checked_add(1)) == Some(game.frame) {
+                self.retain_settled = true;
+            }
+            if !self.retain_settled {
+                self.notify(Lifecycle::Reset, game)?;
+            }
             self.start = true;
             self.preparation = Preparation::Idle;
             self.source = None;
@@ -424,7 +489,11 @@ impl PointState {
             self.running = false;
             self.watching = false;
         }
-        if !enabled {
+        // The outgoing script also requests its own deactivation. When
+        // TT Extra already stopped on the request tick, the block receives
+        // no second teardown before the next initialization input.
+        if !enabled && !self.retain_settled {
+            self.settled_at = None;
             self.notify(Lifecycle::Deactivate, game)?;
         }
         Ok(())
@@ -446,8 +515,10 @@ impl PointState {
             let id = scene.resolve(game.key, id)?;
             force += step;
             let pos = position(&scene, id)?;
+            let local = scene.local_matrix(id)?[3][..3].try_into().unwrap();
             balls.push(Satellite {
                 id,
+                local,
                 pos,
                 previous: pos,
                 force,
@@ -518,6 +589,7 @@ impl PointState {
         let mut start_watch = false;
         if start {
             if game.level().fixtures_enabled {
+                self.retain_settled = false;
                 self.preparation = Preparation::Probe {
                     floors: game.scene.borrow().find_global(&def.ground.group, 23),
                 };
@@ -587,8 +659,11 @@ impl PointState {
                             light(game, s.id, true)?;
                             game.scene.borrow_mut().object_mut(s.id)?.hidden = false;
                         }
+                        // Activation only makes the pieces visible. The
+                        // first orbit step runs on the following tick.
+                    } else {
+                        self.step_motion(def, owner, delta_ms, instant, p, game)?;
                     }
-                    self.step_motion(def, owner, delta_ms, instant, p, game)?;
                 }
                 Some(Trigger::Leave) => self.stop(def, instant, p, game)?,
                 _ => {}
@@ -754,6 +829,11 @@ impl PointState {
             Phase::Collecting => {
                 if pieces.state.remaining_pieces <= 0 {
                     pieces.state.phase = Phase::Settled;
+                    // Activation requests issued on this tick are delivered
+                    // on the next tick, regardless of owner traversal order.
+                    if !instant {
+                        self.settled_at = Some(game.frame);
+                    }
                     self.stop(def, instant, p, game)?;
                     return Ok(());
                 }

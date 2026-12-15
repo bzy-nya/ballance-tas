@@ -126,6 +126,7 @@ pub type Matrix = [[f32; 4]; 4];
 mod affine;
 pub use affine::{
     inverse, multiply, orientation as orientation_matrix, rotation as rotation_matrix,
+    rotation_from_unit_axis, update_inverse_origin,
 };
 mod copy;
 mod intersection;
@@ -355,6 +356,9 @@ pub struct SceneContext {
     objects: Slots<Arc<ContextObject>>,
     children: Slots<Vec<u32>>,
     local_matrices: Slots<Matrix>,
+    // A translated inverse may differ from inverting the final matrix afresh.
+    // Its per-axis rounding is part of the state, including at a checkpoint.
+    translated_inverses: BTreeMap<u32, (Matrix, Matrix)>,
     matrix_inverses: RefCell<BTreeMap<u32, (Matrix, Matrix)>>,
     saved_mesh_bounds: RefCell<Slots<[f32; 6]>>,
     pub tables: TableMap,
@@ -409,6 +413,7 @@ pub struct SceneSnapshot {
     objects: Slots<Arc<ContextObject>>,
     children: Slots<Vec<u32>>,
     local_matrices: Slots<Matrix>,
+    translated_inverses: BTreeMap<u32, (Matrix, Matrix)>,
     tables: TableMap,
     generated_meshes: CowMap<u32, (crate::assets::geometry::Mesh, Vec<u32>)>,
     messages: CowVec<Vec<u8>>,
@@ -460,6 +465,7 @@ impl SceneSnapshot {
             objects: self.objects,
             children: self.children,
             local_matrices: self.local_matrices,
+            translated_inverses: self.translated_inverses,
             matrix_inverses: RefCell::default(),
             saved_mesh_bounds: RefCell::new(Slots::indexed()),
             tables: self.tables,
@@ -597,6 +603,7 @@ impl Default for SceneContext {
             objects: Slots::indexed(),
             children: Slots::indexed(),
             local_matrices: Slots::indexed(),
+            translated_inverses: BTreeMap::new(),
             matrix_inverses: RefCell::default(),
             saved_mesh_bounds: RefCell::new(Slots::indexed()),
             tables: TableMap::new(),
@@ -711,6 +718,7 @@ impl SceneContext {
             objects: self.objects.clone(),
             children: self.children.clone(),
             local_matrices: self.local_matrices.clone(),
+            translated_inverses: self.translated_inverses.clone(),
             tables: self.tables.clone(),
             generated_meshes: self.generated_meshes.clone(),
             messages: self.messages.clone(),
@@ -761,6 +769,8 @@ impl SceneContext {
         self.note_visual_full_dirty();
         self.children.restore_from(&snapshot.children);
         self.local_matrices.restore_from(&snapshot.local_matrices);
+        self.translated_inverses
+            .clone_from(&snapshot.translated_inverses);
         let inverses = self.matrix_inverses.get_mut();
         if !inverses.is_empty() {
             inverses.clear();
@@ -1034,18 +1044,29 @@ impl SceneContext {
                 }
             })
             .collect();
-        // Resolve reuse before inserting anything. Two equal slots in this
-        // resource can reuse an older object, but never each other.
+        // Mesh and material lookups see already loaded objects. The texture
+        // loader also reuses the first named texture in this file, before the
+        // rest of the file is published to the global lookup.
+        let mut textures = BTreeMap::new();
         let mut mapping = Vec::with_capacity(resource.objects.len());
         let mut ck_ids = Vec::with_capacity(resource.objects.len());
         for (index, object) in resource.objects.iter().enumerate() {
             let reuse = (policy.reuse_meshes && object.class == 32)
                 || (policy.reuse_materials && [30, 31].contains(&object.class));
+            let texture = policy.reuse_materials && object.class == 31 && !object.name.is_empty();
+            if texture && let Some(&(id, ck_id)) = textures.get(&object.name) {
+                mapping.push(id);
+                ck_ids.push(ck_id);
+                continue;
+            }
             if reuse && let Some(id) = self.object_lookup().find_exact(&object.name, object.class) {
                 mapping.push(id);
                 ck_ids.push(self.objects[&id].ck_id);
             } else {
                 let (id, ck_id) = Arc::make_mut(&mut self.object_ids).register()?;
+                if texture {
+                    textures.insert(&object.name, (id, ck_id));
+                }
                 if resource.lifecycle.level == Some(index as u32) {
                     // CKLevel creates the embedded scene before the next
                     // file slot (CK2.dll 0x2402c90e and 0x2402c9cb).
@@ -1528,6 +1549,7 @@ impl SceneContext {
             let bounds = self.saved_mesh_bounds.get_mut();
             for id in ids {
                 inverses.remove(id);
+                self.translated_inverses.remove(id);
                 self.local_matrices.remove(id);
                 bounds.remove(id);
             }
@@ -2224,7 +2246,10 @@ impl SceneContext {
 
     pub fn cached_matrix_inverse(&self, id: u32, matrix: Matrix) -> Result<Matrix> {
         let mut inverses = self.matrix_inverses.borrow_mut();
-        if let Some((previous, inverse)) = inverses.get(&id)
+        if let Some((previous, inverse)) = self
+            .translated_inverses
+            .get(&id)
+            .or_else(|| inverses.get(&id))
             && previous
                 .iter()
                 .flatten()
@@ -2243,7 +2268,10 @@ impl SceneContext {
         }
         let matrix = self.matrix(id)?;
         Ok(if let Some(parent) = self.object(id)?.parent {
-            multiply(matrix, inverse(self.matrix(parent)?)?)
+            multiply(
+                matrix,
+                self.cached_matrix_inverse(parent, self.matrix(parent)?)?,
+            )
         } else {
             matrix
         })
@@ -2256,12 +2284,26 @@ impl SceneContext {
             return Ok(None);
         };
         let local = if let Some(parent) = self.object(id)?.parent {
-            multiply(matrix, inverse(self.matrix(parent)?)?)
+            multiply(
+                matrix,
+                self.cached_matrix_inverse(parent, self.matrix(parent)?)?,
+            )
         } else {
             matrix
         };
         self.local_matrices.insert(id, local);
         Ok(Some(local))
+    }
+    /// Move a hierarchy after its parent's inverse has been used in this tick.
+    /// The basis stays fixed. Keep the per-axis stores used for a translation.
+    pub fn move_hierarchy(&mut self, id: u32, position: [f32; 3]) -> Result<()> {
+        let mut world = self.matrix(id)?;
+        let mut inverted = self.cached_matrix_inverse(id, world)?;
+        world[3][..3].copy_from_slice(&position);
+        update_inverse_origin(&mut inverted, world[3]);
+        self.set_matrix(id, world, true)?;
+        self.translated_inverses.insert(id, (world, inverted));
+        Ok(())
     }
     pub fn set_matrix(&mut self, id: u32, matrix: Matrix, hierarchy: bool) -> Result<()> {
         self.set_matrix_with_parent_frame(id, matrix, hierarchy, None)
@@ -2286,6 +2328,7 @@ impl SceneContext {
             return Err(Error("non-finite entity transform".into()));
         }
         matrix[3][..3].copy_from_slice(&position);
+        self.translated_inverses.remove(&id);
         self.local_matrices.remove(&id);
         Ok(())
     }
@@ -2397,6 +2440,7 @@ impl SceneContext {
             if slot.parent.is_none() && !has_children {
                 // A root leaf's local frame is its world frame. A later reparent
                 // or child attachment can recover the frame from the live pose.
+                self.translated_inverses.remove(&id);
                 if slot.matrix != Some(matrix) {
                     Arc::make_mut(slot).matrix = Some(matrix);
                     self.local_matrices.remove(&id);
@@ -2466,6 +2510,7 @@ impl SceneContext {
             matrix
         };
         self.local_matrices.insert(id, local);
+        self.translated_inverses.remove(&id);
         Arc::make_mut(self.objects.get_mut(&id).unwrap()).matrix = Some(matrix);
         self.note_visual_dirty(id);
         if !has_children {
@@ -2512,6 +2557,7 @@ impl SceneContext {
                 }
             }
             for child in dirty_children {
+                self.translated_inverses.remove(&child);
                 self.note_visual_dirty(child);
             }
         } else {
@@ -2853,6 +2899,79 @@ impl SceneContext {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn translated_parent_preserves_the_native_offset_at_attachment() {
+    let mut scene = SceneContext::default();
+    let parent = scene.create(33, b"parent".to_vec(), "scene", true).unwrap();
+    let child = scene.create(41, b"child".to_vec(), "scene", true).unwrap();
+    let basis = [
+        [0.0332873091, 0.0980593488, -0.994561672, 0.],
+        [-0.00163744902, 0.995169342, 0.098059684, 0.],
+        [0.999382973, -0.00163037982, 0.0332880802, 0.],
+        [0., 0., 0., 1.],
+    ];
+    let pos = [341.796814, -617.498169, -555.981201];
+    scene.set_matrix(parent, basis, true).unwrap();
+    scene.move_hierarchy(parent, pos).unwrap();
+    let snap = scene.snapshot();
+    let translated = scene.matrix(parent).unwrap();
+    let expected = scene.cached_matrix_inverse(parent, translated).unwrap();
+    let child_scene = snap.clone().into_scene();
+    assert_eq!(
+        child_scene
+            .cached_matrix_inverse(parent, translated)
+            .unwrap(),
+        expected
+    );
+    scene.set_matrix(parent, basis, true).unwrap();
+    scene.restore_snapshot(&snap);
+    assert_eq!(
+        scene.cached_matrix_inverse(parent, translated).unwrap(),
+        expected
+    );
+    let mut pose = identity();
+    pose[3][..3].copy_from_slice(&pos);
+    scene.set_matrix(child, pose, true).unwrap();
+    scene.set_parent(child, Some(parent)).unwrap();
+    assert_eq!(
+        scene.local_matrix(child).unwrap()[3],
+        [-0.0000343322754, 0., 0., 1.]
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn named_texture_reuse_keeps_one_ck_id_per_file() {
+    use crate::assets::scene::ObjectSlot;
+    let mut source = SceneResource::default();
+    source.objects = [31, 31, 30]
+        .map(|class| ObjectSlot {
+            class,
+            name: b"shared".to_vec(),
+        })
+        .into();
+    Arc::get_mut(&mut source.bindings)
+        .unwrap()
+        .reserved
+        .extend(0..3);
+    let mut scene = SceneContext::default();
+    let policy = LoadPolicy {
+        reuse_materials: true,
+        ..Default::default()
+    };
+    scene
+        .load_with_policy("textures", Arc::new(source), None, policy)
+        .unwrap();
+    let tex = scene.resolve("textures", 0).unwrap();
+    let material = scene.resolve("textures", 2).unwrap();
+    assert_eq!(tex, scene.resolve("textures", 1).unwrap());
+    assert_eq!(
+        scene.object(tex).unwrap().ck_id + 1,
+        scene.object(material).unwrap().ck_id
+    );
 }
 
 #[cfg(test)]

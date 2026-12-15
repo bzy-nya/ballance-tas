@@ -2,8 +2,10 @@
 use crate::{FrameInput, Result};
 use ballance_host::{
     assets::parameter::Value,
-    scene::{self, SceneContext, parameters::ParameterView},
+    scene::{self, SceneContext, parameters::ParameterView, update_inverse_origin},
 };
+
+const TURN_MS: f32 = 250.;
 
 #[derive(Default, Clone)]
 pub(super) struct Camera {
@@ -12,6 +14,7 @@ pub(super) struct Camera {
     finish_turn: bool,
     pub enabled: bool,
     modifier: bool,
+    lift_waiting_for_press: bool,
     arrows: [bool; 2],
     arrows_armed: bool,
     cached_handles: Option<CameraHandles>,
@@ -23,6 +26,7 @@ pub(super) struct Camera {
 struct CameraFollow {
     old_target: Option<[f32; 3]>,
     old_camera: Option<[f32; 3]>,
+    target_inverse_cached: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -78,6 +82,54 @@ impl Camera {
     pub fn reset_follow(&mut self) {
         self.follow = CameraFollow::default();
     }
+    fn arrow_edge(&mut self, modifier: bool, arrows: [bool; 2], turned: bool) -> Option<usize> {
+        let changed = modifier != self.modifier;
+        if changed {
+            self.arrows_armed = modifier;
+        }
+        // Re-entering the modifier branch can deliver a press immediately.
+        // When a held modifier is rearmed by a completed turn, its key
+        // listener only sees rising edges beginning with the next frame.
+        let was_armed = self.arrows_armed;
+        let edge = if modifier && was_armed {
+            let priority = if changed { [1, 0] } else { [0, 1] };
+            priority
+                .into_iter()
+                .find(|&i| arrows[i] && (!self.arrows[i] || changed))
+        } else {
+            None
+        };
+        self.arrows_armed = modifier && edge.is_none() && (was_armed || turned);
+        self.arrows = arrows;
+        self.modifier = modifier;
+        edge
+    }
+    fn advance_turn(
+        &mut self,
+        scene: &mut SceneContext,
+        d: &super::LevelGameplay,
+        frame: (u32, u32, Option<u32>),
+        (time, angle): (f32, f32),
+        dt: f32,
+    ) -> Result<()> {
+        let (orient, reference, moved_parent) = frame;
+        let elapsed = time + dt;
+        let fraction = (elapsed / TURN_MS).min(1.);
+        apply_yaw(
+            scene,
+            orient,
+            reference,
+            angle * d.ingame.turn_curve.y(fraction),
+            true,
+            moved_parent,
+        )?;
+        self.follow.target_inverse_cached = true;
+        self.turn = (fraction < 1.).then_some((elapsed, angle));
+        self.finish_turn |= fraction >= 1.;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
         scene: &mut SceneContext,
@@ -86,7 +138,8 @@ impl Camera {
         d: &super::LevelGameplay,
         ball_frame: u32,
         render: bool,
-        dt: f32,
+        before_respawn: bool,
+        tutorial_closing: bool,
     ) -> Result<(bool, bool, bool)> {
         let handles = match self.cached_handles {
             Some(h) => h,
@@ -121,7 +174,13 @@ impl Camera {
             Ok(input.key_held(code))
         };
         let modifier = self.enabled && key(0)?;
-        let up = render && self.enabled && key(1)?;
+        let lift = render && self.enabled && key(1)?;
+        if lift || !self.enabled {
+            self.lift_waiting_for_press = false;
+        }
+        let up = lift || self.lift_waiting_for_press;
+        let dt = input.delta_millis();
+        let target = handles.target;
         // Entering camera mode treats held arrows as new presses. Outside
         // it, only dynamic bindings need evaluation (including errors).
         let arrows = if modifier || self.cached_keys.is_none() {
@@ -134,52 +193,54 @@ impl Camera {
         let reference = handles.reference;
         let mut turned = false;
         if let (Some(orient), Some(reference)) = (orient, reference) {
+            // GetInverseWorldMatrix computes a complete inverse on the first
+            // child rotation after a scene restore. Later translations update
+            // the already materialized inverse of Cam_Target.
+            let moved_parent = self
+                .follow
+                .old_target
+                .and(target)
+                .filter(|_| self.follow.target_inverse_cached);
             if std::mem::take(&mut self.finish_turn) {
-                apply_yaw(scene, reference, orient, 0., false)?;
+                apply_yaw(scene, reference, orient, 0., false, moved_parent)?;
+                self.follow.target_inverse_cached = true;
                 turned = true;
             }
-            if changed || turned {
-                self.arrows_armed = modifier;
+            let next = self.arrow_edge(modifier, arrows, turned).map(|i| {
+                let angle = std::f32::consts::FRAC_PI_2;
+                (0., if i == 0 { angle } else { -angle })
+            });
+            // A turn already running advances before an arrow starts a new
+            // curve. Both writes preserve the length of each current basis
+            // vector, and the first curve can still queue a completion.
+            for turn in self.turn.take().into_iter().chain(next) {
+                self.advance_turn(scene, d, (orient, reference, moved_parent), turn, dt)?;
             }
-            if modifier && self.arrows_armed {
-                // Holding both arrows when entering camera mode selects right. Once
-                // the mode is active, simultaneous arrow presses select left.
-                let priority = if changed { [1, 0] } else { [0, 1] };
-                if let Some(i) = priority
-                    .into_iter()
-                    .find(|&i| arrows[i] && (!self.arrows[i] || changed))
-                {
-                    self.arrows_armed = false;
-                    self.turn = Some((
-                        0.,
-                        if i == 0 {
-                            std::f32::consts::FRAC_PI_2
-                        } else {
-                            -std::f32::consts::FRAC_PI_2
-                        },
-                    ));
-                }
-            }
-            if let Some((time, ang)) = &mut self.turn {
-                *time += dt;
-                let fraction = (*time / 250.).min(1.);
-                apply_yaw(
-                    scene,
-                    orient,
-                    reference,
-                    *ang * d.ingame.turn_curve.y(fraction),
-                    true,
-                )?;
-                if fraction >= 1. {
-                    self.turn = None;
-                    self.finish_turn = true;
-                }
-            }
+        } else {
+            self.arrows = arrows;
+            self.modifier = modifier;
         }
-        self.arrows = arrows;
-        self.modifier = modifier;
-        self.follow
-            .advance(scene, handles, ball_frame, render.then_some(up), dt)?;
+        self.follow.advance(
+            scene,
+            handles,
+            ball_frame,
+            render.then_some(up),
+            dt,
+            before_respawn,
+        )?;
+        // Tutorial Ready and Ball_Lightning both activate CamNav. The
+        // running turn gets another tick after the follow callbacks. Do
+        // not sample keys or integrate the follow controller twice.
+        if tutorial_closing {
+            if let (Some(orient), Some(reference), Some(turn)) = (orient, reference, self.turn) {
+                self.advance_turn(scene, d, (orient, reference, target), turn, dt)?;
+            }
+            // Reactivation arms the key-down listeners for the next tick,
+            // leaving both the turn in progress and the active lift intact.
+            self.modifier = false;
+            self.arrows_armed = false;
+            self.lift_waiting_for_press = up;
+        }
         Ok((modifier, changed, turned))
     }
 }
@@ -192,13 +253,14 @@ impl CameraFollow {
         ball_frame: u32,
         up: Option<bool>,
         dt: f32,
+        before_respawn: bool,
     ) -> Result<()> {
         if let (Some(target), Some(position), Some(camera)) =
             (handles.target, handles.position, handles.camera)
         {
-            if let Some(up) = up {
+            let mut follow_camera = |scene: &mut SceneContext| -> Result<()> {
+                let Some(up) = up else { return Ok(()) };
                 let (height, force) = if up { (-50., 2.) } else { (0., 0.8) };
-                // The camera samples the previous target position before the target follows the ball.
                 follow(
                     scene,
                     camera,
@@ -209,8 +271,10 @@ impl CameraFollow {
                     [0.5, 0.3, 0.5],
                     [0., height, 0.],
                     dt,
-                )?;
-            }
+                )
+            };
+            // The camera samples the previous target before the target follows the ball.
+            follow_camera(scene)?;
             // Cam_Target also owns the control frame. Updating its descendants
             // reproduces the exact basis sampled when a force is installed.
             follow(
@@ -224,6 +288,10 @@ impl CameraFollow {
                 [0.; 3],
                 dt,
             )?;
+            if before_respawn {
+                // A last follow callback sees the moved target before the hierarchy resets.
+                follow_camera(scene)?;
+            }
         }
         Ok(())
     }
@@ -235,10 +303,64 @@ fn apply_yaw(
     reference: u32,
     angle: f32,
     hierarchy: bool,
+    moved_parent: Option<u32>,
 ) -> Result<()> {
     let (c, s) = (f64::from(angle).cos() as f32, f64::from(angle).sin() as f32);
     let axes = [[c, 0., -s], [0., 1., 0.], [s, 0., c]];
     let matrix =
         scene::orientation_matrix(scene.matrix(target)?, axes, Some(scene.matrix(reference)?));
+    if let Some(parent) = moved_parent
+        && scene.object(target)?.parent == Some(parent)
+    {
+        let world = scene.matrix(parent)?;
+        let mut inverse = scene.cached_matrix_inverse(parent, world)?;
+        update_inverse_origin(&mut inverse, world[3]);
+        return scene.set_matrix_with_parent_frame(
+            target,
+            matrix,
+            hierarchy,
+            Some((parent, &world, &inverse)),
+        );
+    }
     scene.set_matrix(target, matrix, hierarchy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn held_shift_rearms_after_processing_the_completion_frame() {
+        let mut camera = Camera::default();
+        assert_eq!(camera.arrow_edge(true, [false, true], false), Some(1));
+        assert_eq!(camera.arrow_edge(true, [false, false], false), None);
+        assert_eq!(camera.arrow_edge(true, [true, false], true), None);
+        assert_eq!(camera.arrow_edge(true, [true, false], false), None);
+        assert_eq!(camera.arrow_edge(true, [false, false], false), None);
+        assert_eq!(camera.arrow_edge(true, [true, false], false), Some(0));
+    }
+
+    #[test]
+    fn pressing_shift_again_on_completion_accepts_the_held_arrow() {
+        let mut camera = Camera::default();
+        assert_eq!(camera.arrow_edge(true, [false, true], false), Some(1));
+        assert_eq!(camera.arrow_edge(false, [false, true], false), None);
+        assert_eq!(camera.arrow_edge(true, [false, true], true), Some(1));
+    }
+
+    #[test]
+    fn translating_the_target_rounds_the_inverse_offset_after_each_axis() {
+        let mut inverse = scene::identity();
+        inverse[0][2] = f32::from_bits(0x3f7fff22);
+        inverse[1][2] = f32::from_bits(0xa9cbd280);
+        inverse[2][2] = f32::from_bits(0x3597d0f6);
+        let position = [
+            f32::from_bits(0xc24a6053),
+            f32::from_bits(0x41683290),
+            f32::from_bits(0x4281da4a),
+            1.,
+        ];
+        update_inverse_origin(&mut inverse, position);
+        assert_eq!(inverse[3][2].to_bits(), 0x424a5f91);
+    }
 }

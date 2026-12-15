@@ -92,6 +92,10 @@ pub fn rotation(mut axis: [f32; 3], angle: f32) -> Matrix {
     if square > 0. {
         axis.iter_mut().for_each(|v| *v *= inverse);
     }
+    rotation_from_unit_axis(axis, angle)
+}
+
+pub fn rotation_from_unit_axis(axis: [f32; 3], angle: f32) -> Matrix {
     let [x, y, z] = axis.map(load);
     let xx = mul(x, x);
     let yy = mul(y, y);
@@ -133,6 +137,17 @@ pub fn rotation(mut axis: [f32; 3], angle: f32) -> Matrix {
         [0., 0., 0., 1.],
     ]
 }
+// Updating an existing transform after SetPosition stores each component
+// after accumulating each axis. A fresh cofactor inversion only rounds
+// after the complete dot product. Camera and carried ball offsets keep this bit.
+pub fn update_inverse_origin(inverse: &mut Matrix, position: [f32; 4]) {
+    for col in 0..3 {
+        let x = position[0] * inverse[0][col];
+        let xy = position[1].mul_add(inverse[1][col], x);
+        inverse[3][col] = -position[2].mul_add(inverse[2][col], xy);
+    }
+}
+
 pub fn inverse(m: Matrix) -> Result<Matrix> {
     let v = m.map(|row| row.map(load));
     let a = mul(v[1][1], v[2][2]);

@@ -537,6 +537,7 @@ impl Runtime {
 
     fn action_host<'a, H>(&'a mut self, key: &'a str, host: &'a mut H) -> ActionHost<'a, H> {
         ActionHost {
+            frame: self.frame,
             key,
             host,
             scene: &self.world.scene,
