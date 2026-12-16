@@ -25,6 +25,11 @@ path = "src/bin/branch_probe.rs"
 name = "build_pgo"
 path = "src/bin/build_pgo.rs"
 
+[[bin]]
+name = "audit_trace"
+path = "src/bin/audit_trace.rs"
+required-features = ["physics-trace"]
+
 [dependencies]
 ballance-core.workspace = true
 ballance-tas = { path = "../../ballance-tas" }
