@@ -9,13 +9,32 @@ use ballance_host::{
     rigid_body::CollisionShape,
 };
 use ballance_runtime::{
-    level::checks::Condition,
-    scene::{Gameplay, object_refs::Startup},
+    mechanism::{
+        moving_fixture::{Mount, Part},
+        platform::PlatformKind,
+    },
+    scene::{Gameplay, Mechanism, object_refs::Startup},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+
+fn fixtures(parts: &mut [Part], mounts: &mut [Mount], visit: &mut impl FnMut(&mut u32)) {
+    for part in parts {
+        visit(&mut part.entity);
+        if let CollisionShape::Mesh {
+            convex, concave, ..
+        } = &mut part.body.shape
+        {
+            convex.iter_mut().chain(concave).for_each(&mut *visit);
+        }
+    }
+    for mount in mounts {
+        visit(&mut mount.entity);
+        mount.joint.channels_mut().into_iter().for_each(&mut *visit);
+    }
+}
 
 /// Visit mutable state and resource bindings. Object IDs, timing constants, curves
 /// and copy-allocation reservations belong to separate parts of the archive.
@@ -51,6 +70,121 @@ fn level_bindings(g: &mut Gameplay, mut visit: impl FnMut(&mut u32)) {
             }
         }
     }
+    for emitter in g.particle_sources_mut() {
+        emitter
+            .properties
+            .iter_mut()
+            .flatten()
+            .chain(&mut emitter.settings)
+            .for_each(&mut visit);
+    }
+    if let Some(mechanism) = &mut g.mechanism {
+        match mechanism {
+            Mechanism::MovingFixture(m) => {
+                let m = Arc::make_mut(m);
+                slots!(m, level, sector_active);
+                fixtures(&mut m.parts, &mut m.mounts, &mut visit);
+                if let Some(w) = &mut m.wake {
+                    slots!(w, ball, center, entity);
+                    if let Some(d) = &mut w.depth_test {
+                        slots!(d, group_name, pieces);
+                    }
+                    if let Some(b) = &mut w.breakaway {
+                        slots!(
+                            b,
+                            ball,
+                            center,
+                            level,
+                            ball_kind,
+                            required_name,
+                            crack_sound
+                        );
+                    }
+                }
+                if let Some(s) = &mut m.swing {
+                    visit(&mut s.target);
+                    for stroke in &mut s.strokes {
+                        slots!(stroke, basis, strength);
+                    }
+                }
+            }
+            Mechanism::Finish(f) => {
+                let f = Arc::make_mut(f);
+                slots!(f, level, player, platform_channel);
+                f.receivers.iter_mut().for_each(&mut visit);
+                fixtures(&mut f.parts, &mut f.mounts, &mut visit);
+                for force in f.lift.iter_mut().chain([&mut f.departure]) {
+                    slots!(
+                        force,
+                        target,
+                        position,
+                        position_frame,
+                        direction,
+                        direction_frame,
+                        magnitude
+                    );
+                }
+                slots!(
+                    f.ending, camera, player, wood_ball, engine, grab_sound, music
+                );
+            }
+            Mechanism::Transformation(t) => visit(&mut Arc::make_mut(t).table),
+            Mechanism::ExtraLife(l) => {
+                let l = Arc::make_mut(l);
+                slots!(l, level, player, gameplay, sound, texture_time, initial_uvs);
+            }
+            Mechanism::PointCrystal(p) => {
+                let p = Arc::make_mut(p);
+                slots!(
+                    p,
+                    player,
+                    level,
+                    sector,
+                    objects,
+                    gameplay_group,
+                    sound_group,
+                    hit_effects
+                );
+            }
+            Mechanism::Fan(f) => {
+                let f = Arc::make_mut(f);
+                slots!(
+                    f,
+                    level,
+                    level_output,
+                    position_output,
+                    ball_output,
+                    ball_position,
+                    wake_center,
+                    sound_center,
+                    wind_center,
+                    air_column,
+                    sound_pool,
+                    sound_row,
+                    sound,
+                    can_start_sound,
+                    can_stop_sound,
+                    rotor,
+                    strength,
+                    basis
+                );
+            }
+            Mechanism::Platform(p) => match &mut Arc::make_mut(p).kind {
+                PlatformKind::Checkpoint(c) => {
+                    slots!(
+                        c,
+                        level_table,
+                        ball_position,
+                        gameplay_recipient,
+                        sound_recipient
+                    );
+                }
+                PlatformKind::Start(s) => {
+                    slots!(s, level_table, ball_position, texture);
+                }
+            },
+        }
+    }
     if let Some(base) = &mut g.base {
         visit(&mut Arc::make_mut(base).startup.message);
     }
@@ -82,14 +216,12 @@ fn level_bindings(g: &mut Gameplay, mut visit: impl FnMut(&mut u32)) {
         l.events,
         checkpoints,
         reset_points,
-        checkpoint,
         disable_pause,
         was_paused,
         god_mode,
         level_manager,
         sounds,
         balls,
-        ball,
         camera_frame,
         camera,
         cloud
@@ -123,47 +255,24 @@ fn level_bindings(g: &mut Gameplay, mut visit: impl FnMut(&mut u32)) {
         controls,
         keyboard,
         ball_types,
-        ball,
         options,
         game_settings,
         force,
         freeze
     );
     let play = &mut l.ingame;
-    slots!(play, fall_group, loss_group, limit, ball_frame);
+    visit(&mut play.ball_frame);
     let movement = Arc::make_mut(&mut play.movement);
     movement.keys.iter_mut().for_each(&mut visit);
     slots!(
         movement,
-        ball,
         camera,
         strength,
         lift_enabled,
         lift_strength,
         lift_sample
     );
-    for check in [&mut play.fall, &mut play.ball_loss] {
-        for slot in [&mut check.group, &mut check.cursor, &mut check.member] {
-            visit(slot);
-        }
-        match &mut check.condition {
-            Condition::BelowDepth { height, limit } => {
-                visit(height);
-                visit(limit);
-            }
-            Condition::BallIntersection {
-                ball,
-                member_hierarchy,
-                ball_hierarchy,
-            } => {
-                for slot in [ball, member_hierarchy, ball_hierarchy] {
-                    visit(slot);
-                }
-            }
-        }
-    }
     let score = &mut l.scoreboard;
-    score.initial_values.iter_mut().for_each(&mut visit);
     slots!(
         score,
         life_group,
@@ -172,7 +281,6 @@ fn level_bindings(g: &mut Gameplay, mut visit: impl FnMut(&mut u32)) {
         point_sprite,
         point_material
     );
-    slots!(score.timer, elapsed, deadline, interval, points);
     visit(&mut l.tutorial.sprite);
     for text in [&mut l.tutorial.display, &mut score.display] {
         slots!(
@@ -206,7 +314,10 @@ fn table_values(t: &Table) -> impl Iterator<Item = u32> + '_ {
 }
 
 pub fn reduce(entry: &mut SceneEntry) -> Result<()> {
-    if !matches!(entry.namespace.as_str(), "Levelinit" | "Gameplay" | "base") {
+    entry.resolve_particle_defaults();
+    if !matches!(entry.namespace.as_str(), "Levelinit" | "Gameplay" | "base")
+        && entry.scene.gameplay.mechanism.is_none()
+    {
         return Ok(());
     }
     let mut values = std::mem::take(&mut entry.scene.parameters.entries);

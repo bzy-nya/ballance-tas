@@ -276,7 +276,7 @@ fn object_copier_preserves_individual_script_activation_when_waking_the_copy() {
             let copied = scene.object(copied_owner).unwrap();
             assert_eq!(copied.activity & 8 != 0, awake || source_owner_active);
             let copied_scripts: Vec<_> = copied
-                .scripts
+                .scripts()
                 .iter()
                 .map(|id| {
                     let script = scene.object(*id).unwrap();
@@ -1400,8 +1400,11 @@ fn dependency_copy_keeps_external_channels_and_isolates_live_internal_state() {
     assert!(copy.mapping.contains_key(&output));
     let scene = session.scene();
     let scene = scene.borrow();
-    assert_eq!(scene.object(copy.mapping[&owner]).unwrap().scripts.len(), 1);
-    assert_eq!(scene.object(owner).unwrap().scripts.len(), 1);
+    assert_eq!(
+        scene.object(copy.mapping[&owner]).unwrap().scripts().len(),
+        1
+    );
+    assert_eq!(scene.object(owner).unwrap().scripts().len(), 1);
     assert_eq!(
         scene.resources[&copy.resources[0].0].mapping.len(),
         scene.resources["module"].mapping.len()

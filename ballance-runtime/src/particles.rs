@@ -32,7 +32,8 @@ pub struct ParticleSource {
     /// A finite burst stops spawning after this many simulation frames.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub burst_frames: Option<std::num::NonZeroU16>,
-    pub properties: Vec<u32>,
+    /// Absent properties use the emitter default, which may be nonzero.
+    pub properties: Vec<Option<u32>>,
     pub settings: Vec<u32>,
     pub initially_requested: bool,
 }
@@ -53,6 +54,7 @@ impl ParticleSource {
             && self
                 .properties
                 .iter()
+                .flatten()
                 .chain(&self.settings)
                 .all(|id| scene.parameters.entries.contains_key(id))
     }
@@ -206,7 +208,7 @@ pub(crate) enum Status {
 }
 
 pub(crate) struct Properties<'a> {
-    pub inputs: &'a [u32],
+    pub inputs: &'a [Option<u32>],
     pub locals: &'a [u32],
     pub parameters: ParameterView<'a>,
 }
@@ -217,23 +219,10 @@ impl Properties<'_> {
         i: usize,
         read: impl FnOnce(&Value) -> Result<T>,
     ) -> Result<Option<T>> {
-        let Some(&id) = self.inputs.get(i) else {
+        let Some(&Some(id)) = self.inputs.get(i) else {
             return Ok(None);
         };
-        if self.parameters.unbound_input(id)? {
-            return Ok(None);
-        }
         self.parameters.read_with(id, read).map(Some)
-    }
-
-    fn input_with<T>(&self, i: usize, read: impl FnOnce(&Value) -> Result<T>) -> Result<T> {
-        self.parameters.read_with(
-            *self
-                .inputs
-                .get(i)
-                .ok_or_else(|| Error("missing emitter parameter".into()))?,
-            read,
-        )
     }
 
     fn local_with<T>(&self, i: usize, read: impl FnOnce(&Value) -> Result<T>) -> Result<T> {
@@ -355,7 +344,7 @@ fn integer(c: &Properties<'_>, slot: usize) -> Result<i32> {
     Ok(c.optional_input_with(slot, Value::as_int)?.unwrap_or(0))
 }
 fn color(c: &Properties<'_>, slot: usize) -> Result<[f32; 4]> {
-    c.input_with(slot, |value| {
+    c.optional_input_with(slot, |value| {
         let StoredValue::Bytes(bytes) = &value.stored else {
             return Err(Error("expected float storage".into()));
         };
@@ -368,6 +357,7 @@ fn color(c: &Properties<'_>, slot: usize) -> Result<[f32; 4]> {
             .map_err(|_| Error("invalid particle color".into()))?;
         Ok(channels.map(f32::from_le_bytes))
     })
+    .map(|color| color.unwrap_or_default())
 }
 pub(crate) struct EmitterFrame {
     pub id: u32,

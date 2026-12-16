@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControlBindings {
-    pub ball: u32,
     pub camera: u32,
     pub strength: u32,
     pub keys: [u32; 5],
@@ -26,7 +25,6 @@ impl ControlBindings {
     pub(crate) fn valid(&self, resource: &ballance_host::assets::scene::SceneResource) -> bool {
         let in_scene = |id: u32| (id as usize) < resource.objects.len();
         [
-            self.ball,
             self.camera,
             self.strength,
             self.lift_enabled,
@@ -45,7 +43,10 @@ impl ControlBindings {
     }
 }
 
-use crate::{Error, FrameInput, Result, host::Movement};
+use crate::{
+    Error, FrameInput, Result,
+    host::{Movement, MovementTarget},
+};
 use crate::{host::Host, runtime::ActionHost};
 use ballance_host::{
     assets::parameter::{FLOAT, Value},
@@ -55,7 +56,6 @@ use ballance_host::{
 #[derive(Clone, Copy)]
 struct ResolvedDriveHandles {
     drives: [u32; 5],
-    ball: u32,
     camera: u32,
     strength: u32,
     lift_sample: u32,
@@ -103,7 +103,6 @@ impl PlayerController {
                 scene.resolve(game.key, def.drives[3].handle)?,
                 scene.resolve(game.key, def.drives[4].handle)?,
             ],
-            ball: scene.resolve(game.key, def.ball)?,
             camera: scene.resolve(game.key, def.camera)?,
             strength: scene.resolve(game.key, def.strength)?,
             lift_sample: scene.resolve(game.key, def.lift_sample)?,
@@ -200,7 +199,7 @@ impl<H: Host> ActionHost<'_, H> {
     ) -> Result<()> {
         let drive = def.drives[index];
         let handle = handles.drives[index];
-        let ball = handles.ball;
+        let target = MovementTarget::Player;
         let wake = handles.wake;
         let command = if on {
             let strength = if index == 4 {
@@ -213,7 +212,7 @@ impl<H: Host> ActionHost<'_, H> {
             };
             Movement::Push {
                 handle,
-                ball,
+                target,
                 camera: handles.camera,
                 strength,
                 direction: drive.direction,
@@ -223,7 +222,10 @@ impl<H: Host> ActionHost<'_, H> {
         };
         self.host.movement(command, self.scene, self.parameters)?;
         self.host.movement(
-            Movement::Wake { handle: wake, ball },
+            Movement::Wake {
+                handle: wake,
+                target,
+            },
             self.scene,
             self.parameters,
         )
@@ -237,10 +239,8 @@ pub struct InputSettings {
     pub controller: u32,
     pub keyboard: u32,
     pub ball_types: u32,
-    pub ball: u32,
     pub options: u32,
     pub game_settings: u32,
-    pub current_level: u32,
     pub keys: [u32; 6],
     pub camera_turn: [u32; 2],
     pub force: u32,
@@ -250,20 +250,18 @@ pub struct InputSettings {
 }
 impl InputSettings {
     pub(crate) fn valid(&self, scene: &ballance_host::assets::scene::SceneResource) -> bool {
-        scene.tables.contains_key(&self.current_level)
-            && [
-                self.keyboard,
-                self.ball_types,
-                self.ball,
-                self.options,
-                self.game_settings,
-                self.force,
-                self.freeze,
-            ]
-            .into_iter()
-            .chain(self.keys)
-            .chain(self.camera_turn)
-            .all(|id| scene.parameters.entries.contains_key(&id))
+        [
+            self.keyboard,
+            self.ball_types,
+            self.options,
+            self.game_settings,
+            self.force,
+            self.freeze,
+        ]
+        .into_iter()
+        .chain(self.keys)
+        .chain(self.camera_turn)
+        .all(|id| scene.parameters.entries.contains_key(&id))
             && self
                 .gravity
                 .iter()
@@ -299,8 +297,9 @@ impl InputSettings {
                 p.write(*out, v)?;
             }
         }
-        let name = p
-            .read_with(self.ball, Value::object_id)?
+        let name = game
+            .level()
+            .active_ball
             .and_then(|id| scene.object(id).ok())
             .map_or(&[][..], |o| o.name.as_slice());
         let Some(row) =
@@ -323,11 +322,7 @@ impl InputSettings {
         for (destination, value) in self.camera_turn.into_iter().zip(directions) {
             p.write(destination, value)?;
         }
-        let level = scene.resolve(game.key, self.current_level)?;
-        let Some(quest) = scene.tables[&level].cell_value(0, 0, game.parameters)? else {
-            return Ok(());
-        };
-        let factor = if quest.as_int()? == 1 {
+        let factor = if game.level().level_id == 1 {
             let Some(tutorial) = settings.cell_value(0, 12, game.parameters)? else {
                 return Ok(());
             };

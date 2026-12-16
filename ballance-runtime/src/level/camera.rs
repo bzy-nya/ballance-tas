@@ -2,23 +2,27 @@
 use crate::{FrameInput, Result};
 use ballance_host::{
     assets::parameter::Value,
-    scene::{self, Matrix, SceneContext, parameters::ParameterView},
+    scene::{self, SceneContext, parameters::ParameterView},
 };
 
 #[derive(Default, Clone)]
 pub(super) struct Camera {
-    old_target: Option<[f32; 3]>,
-    old_camera: Option<[f32; 3]>,
+    follow: CameraFollow,
     turn: Option<(f32, f32)>,
     finish_turn: bool,
     pub enabled: bool,
     modifier: bool,
-    up: bool,
     arrows: [bool; 2],
     arrows_armed: bool,
     cached_handles: Option<CameraHandles>,
     key_revision: Option<u64>,
     cached_keys: Option<[u8; 4]>,
+}
+
+#[derive(Default, Clone)]
+struct CameraFollow {
+    old_target: Option<[f32; 3]>,
+    old_camera: Option<[f32; 3]>,
 }
 
 #[derive(Clone, Copy)]
@@ -30,6 +34,7 @@ struct CameraHandles {
     reference: Option<u32>,
 }
 
+#[inline]
 pub(super) fn follow(
     scene: &mut SceneContext,
     entity: u32,
@@ -47,16 +52,13 @@ pub(super) fn follow(
     let inverse = reference
         .map(|(id, m)| scene.cached_matrix_inverse(id, m))
         .transpose()?;
-    let pos = |m: Matrix| {
-        let p = [m[3][0], m[3][1], m[3][2]];
-        inverse.map_or(p, |m| scene::point(m, p))
-    };
+    let pos = |p| inverse.map_or(p, |m| scene::point(m, p));
     let mut m = scene.matrix(entity)?;
-    let current = pos(m);
+    let current = pos([m[3][0], m[3][1], m[3][2]]);
     let Some(previous) = old.replace(current) else {
         return Ok(());
     };
-    let destination = pos(scene.matrix(target)?);
+    let destination = pos(scene.world_position(target)?);
     let factor = f64::from(dt) * f64::from(0.001f32);
     let next = std::array::from_fn(|i| {
         let gain = (factor * f64::from(force[i])) as f32;
@@ -66,12 +68,15 @@ pub(super) fn follow(
     });
     let next = reference.map_or(next, |(_, m)| scene::point(m, next));
     m[3][..3].copy_from_slice(&next);
-    scene.set_matrix(entity, m, true)
+    if frame.is_none() {
+        scene.set_tracking_frame(entity, m)
+    } else {
+        scene.set_matrix(entity, m, true)
+    }
 }
 impl Camera {
     pub fn reset_follow(&mut self) {
-        self.old_target = None;
-        self.old_camera = None;
+        self.follow = CameraFollow::default();
     }
     pub fn update(
         &mut self,
@@ -80,6 +85,8 @@ impl Camera {
         p: &ParameterView<'_>,
         d: &super::LevelGameplay,
         ball_frame: u32,
+        render: bool,
+        dt: f32,
     ) -> Result<(bool, bool, bool)> {
         let handles = match self.cached_handles {
             Some(h) => h,
@@ -95,9 +102,6 @@ impl Camera {
                 h
             }
         };
-        let camera = handles.camera;
-        let position = handles.position;
-        let target = handles.target;
         let key_ids = [
             d.controls.keys[4],
             d.controls.keys[5],
@@ -117,8 +121,14 @@ impl Camera {
             Ok(input.key_held(code))
         };
         let modifier = self.enabled && key(0)?;
-        self.up = self.enabled && key(1)?;
-        let arrows = [key(2)?, key(3)?];
+        let up = render && self.enabled && key(1)?;
+        // Entering camera mode treats held arrows as new presses. Outside
+        // it, only dynamic bindings need evaluation (including errors).
+        let arrows = if modifier || self.cached_keys.is_none() {
+            [key(2)?, key(3)?]
+        } else {
+            [false; 2]
+        };
         let changed = modifier != self.modifier;
         let orient = handles.orient;
         let reference = handles.reference;
@@ -151,7 +161,7 @@ impl Camera {
                 }
             }
             if let Some((time, ang)) = &mut self.turn {
-                *time += input.delta_millis();
+                *time += dt;
                 let fraction = (*time / 250.).min(1.);
                 apply_yaw(
                     scene,
@@ -168,20 +178,41 @@ impl Camera {
         }
         self.arrows = arrows;
         self.modifier = modifier;
-        if let (Some(target), Some(position), Some(camera)) = (target, position, camera) {
-            let (height, force) = if self.up { (-50., 2.) } else { (0., 0.8) };
-            // The camera samples the previous target position before the target follows the ball.
-            follow(
-                scene,
-                camera,
-                position,
-                &mut self.old_camera,
-                None,
-                [5., force, 5.],
-                [0.5, 0.3, 0.5],
-                [0., height, 0.],
-                input.delta_millis(),
-            )?;
+        self.follow
+            .advance(scene, handles, ball_frame, render.then_some(up), dt)?;
+        Ok((modifier, changed, turned))
+    }
+}
+
+impl CameraFollow {
+    fn advance(
+        &mut self,
+        scene: &mut SceneContext,
+        handles: CameraHandles,
+        ball_frame: u32,
+        up: Option<bool>,
+        dt: f32,
+    ) -> Result<()> {
+        if let (Some(target), Some(position), Some(camera)) =
+            (handles.target, handles.position, handles.camera)
+        {
+            if let Some(up) = up {
+                let (height, force) = if up { (-50., 2.) } else { (0., 0.8) };
+                // The camera samples the previous target position before the target follows the ball.
+                follow(
+                    scene,
+                    camera,
+                    position,
+                    &mut self.old_camera,
+                    None,
+                    [5., force, 5.],
+                    [0.5, 0.3, 0.5],
+                    [0., height, 0.],
+                    dt,
+                )?;
+            }
+            // Cam_Target also owns the control frame. Updating its descendants
+            // reproduces the exact basis sampled when a force is installed.
             follow(
                 scene,
                 target,
@@ -191,10 +222,10 @@ impl Camera {
                 [10.; 3],
                 [0.; 3],
                 [0.; 3],
-                input.delta_millis(),
+                dt,
             )?;
         }
-        Ok((modifier, changed, turned))
+        Ok(())
     }
 }
 

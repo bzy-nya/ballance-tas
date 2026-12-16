@@ -7,7 +7,7 @@ use super::{
 use crate::{
     Result,
     error::physics_error,
-    observation::{LevelPhase, Observation},
+    observation::LevelPhase,
     physics::DeltaTime,
     simulation::{FrameContext, SimulationHooks},
 };
@@ -158,6 +158,10 @@ impl SearchTracker {
 }
 
 impl SimulationHooks for SearchTracker {
+    fn has_commands(&self) -> bool {
+        false
+    }
+
     fn trace_unbound_flow(&self) -> bool {
         false
     }
@@ -229,10 +233,12 @@ impl SimulationHooks for SearchTracker {
         Ok(())
     }
 
-    fn observe(&mut self, observation: &mut Observation) -> Result<()> {
-        if let Some(level) = observation.world.as_mut().and_then(|w| w.level.as_mut()) {
-            level.phase = self.phase;
-        }
+    fn finish_frame(
+        &mut self,
+        _frame: u64,
+        output: &mut crate::observation::FrameOutput,
+    ) -> Result<()> {
+        output.phase = self.phase;
         Ok(())
     }
 }

@@ -1,15 +1,23 @@
-//! Bind the selected map, its catalog row and the group which owns the imported objects.
+//! Compile placement markers and bind the selected map and catalog.
 use super::SceneResource;
 use ballance_host::binding::Effect;
 use ballance_runtime::level::load::MapLoad;
 use virtools_runtime::{Error, Result};
 
-pub fn layout(
+/// Lower the four marker passes to final rows and an identity-only allocation plan.
+/// Vacant file slots keep the numbering of unrelated meshes and script bindings.
+pub fn compile_layout(
     s: &SceneResource,
     setup: &SceneResource,
-) -> Result<ballance_runtime::level::placement::MapLayout> {
-    use ballance_host::assets::table::Cell;
-    use ballance_runtime::level::placement::FixturePool;
+    scene: &mut ballance_runtime::scene::Scene,
+) -> Result<()> {
+    use ballance_host::{assets::table::Cell, scene::sort_objects};
+    use ballance_runtime::level::placement::{
+        FixturePool, FixtureProgram, MapLayout, Placement, Platforms,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+    use virtools_runtime::query::Query;
+
     let number = |name: &[u8]| -> Result<u32> {
         name.rsplit(|&b| b == b'_')
             .next()
@@ -23,66 +31,203 @@ pub fn layout(
                 ))
             })
     };
-    let mut sectors = std::collections::BTreeMap::new();
+    let mut groups = BTreeMap::new();
     for &id in s.groups.keys() {
         let name = &s.objects[id as usize].name;
-        if name.starts_with(b"Sector_") && sectors.insert(number(name)?, id).is_some() {
+        if name.starts_with(b"Sector_") && groups.insert(number(name)?, id).is_some() {
             return Err(Error("duplicate sector number".into()));
         }
     }
-    if sectors.keys().copied().ne(1..=sectors.len() as u32) {
+    if groups.keys().copied().ne(1..=groups.len() as u32) {
         return Err(Error("missing sector group in map".into()));
     }
-    let group = s.find(b"PR_Resetpoints", 23)?;
-    let respawns = s.groups[&group]
-        .iter()
-        .map(|&id| Ok((id, number(&s.objects[id as usize].name)? - 1)))
-        .collect::<Result<_>>()?;
-    let sectors_by_object: std::collections::BTreeMap<_, _> = sectors
-        .iter()
-        .flat_map(|(&sector, id)| s.groups[id].iter().map(move |&entity| (entity, sector)))
-        .collect();
-    let catalog = &setup.tables[&setup.find(b"PH_Groups", 52)?];
+    let mut recycle: [Vec<u32>; 4] = Default::default();
     let mut fixtures = Vec::new();
+    let mut placements = Vec::new();
+    let mut sectors = Vec::new();
+    let mut by_entity = BTreeMap::new();
+    let mut pools = Vec::new();
+    let mut markers = BTreeSet::new();
+    let catalog = &setup.tables[&setup.find(b"PH_Groups", 52)?];
     for row in &catalog.rows {
         let Some(Cell::String(name)) = row.first() else {
-            return Err(Error("invalid fixture catalog".into()));
+            return Err(Error("invalid fixture group entry".into()));
         };
         let Ok(group) = s.find(name, 23) else {
             continue;
         };
-        let mut counts = vec![0u32; sectors.len()];
-        let mut markers = Vec::new();
-        for &entity in &s.groups[&group] {
-            let Some(&sector) = sectors_by_object.get(&entity) else {
-                return Err(Error(format!(
-                    "fixture {} has no sector",
-                    String::from_utf8_lossy(&s.objects[entity as usize].name)
-                )));
-            };
-            counts[(sector - 1) as usize] += 1;
-            markers.push((entity, sector));
+        let members = &s.groups[&group];
+        if members.is_empty() {
+            continue;
         }
-        if !markers.is_empty() {
-            fixtures.push(FixturePool {
-                name: String::from_utf8(name.clone())
-                    .map_err(|_| Error("invalid template name".into()))?,
-                capacity: counts.into_iter().max().unwrap_or(0),
-                markers,
+        markers.extend(members.iter().copied());
+        pools.push((
+            group,
+            String::from_utf8(name.clone()).map_err(|_| Error("invalid template name".into()))?,
+        ));
+    }
+    let mut next = s.objects.len() as u32;
+    for (sector, group) in groups {
+        recycle[0].push(group);
+        let mut members = Vec::new();
+        for &id in &s.groups[&group] {
+            if markers.contains(&id) {
+                if by_entity.insert(id, (sector, next)).is_some() {
+                    return Err(Error("fixture belongs to multiple sectors".into()));
+                }
+                members.push(None);
+                next += 1;
+            } else {
+                members.push(Some(id));
+            }
+        }
+        sectors.push(members);
+    }
+    let entity = |id: u32| {
+        s.entities
+            .get(&id)
+            .ok_or_else(|| Error(format!("missing map entity {id}")))
+    };
+    let release = |id: u32, parameter: Option<u32>, batch: &mut Vec<u32>| -> Result<()> {
+        batch.push(id);
+        batch.extend(parameter);
+        batch.extend(entity(id)?.current_mesh);
+        Ok(())
+    };
+    for (group, name) in pools {
+        let mut counts = vec![0; sectors.len()];
+        for &id in &s.groups[&group] {
+            let &(sector, attribute) = by_entity
+                .get(&id)
+                .ok_or_else(|| Error(format!("fixture {name} has no sector")))?;
+            counts[sector as usize - 1] += 1;
+            placements.push(Placement {
+                sector,
+                pool: fixtures.len() as u32,
+                instance: 0,
+                matrix: entity(id)?.world_matrix,
             });
+            release(id, Some(attribute), &mut recycle[0])?;
+        }
+        fixtures.push(FixturePool {
+            name,
+            capacity: counts.into_iter().max().unwrap_or(0),
+        });
+    }
+    // CKDataArray's sort is unstable. The pool cursor also carries across templates.
+    sort_objects(&mut placements, |a, b| a.sector.cmp(&b.sector));
+    let cursor = Query::new(setup).behavior(1594)?.output_parameters[1];
+    let mut previous = u32::try_from(setup.parameters.value(cursor)?.as_int()?)
+        .map_err(|_| Error("invalid fixture cursor".into()))?;
+    for (i, pool) in fixtures.iter().enumerate() {
+        for row in placements.iter_mut().filter(|row| row.pool as usize == i) {
+            previous = if previous < pool.capacity - 1 {
+                previous + 1
+            } else {
+                0
+            };
+            row.instance = previous;
         }
     }
-    Ok(ballance_runtime::level::placement::MapLayout {
-        sectors: sectors.into_values().collect(),
+    let numbered = |members: &[u32]| -> Result<Vec<_>> {
+        let mut rows = vec![None; members.len()];
+        for &id in members {
+            let i = (number(&s.objects[id as usize].name)? - 1) as usize;
+            let row = rows
+                .get_mut(i)
+                .ok_or_else(|| Error("platform number outside table".into()))?;
+            if row.replace(entity(id)?.world_matrix).is_some() {
+                return Err(Error("duplicate platform number".into()));
+            }
+        }
+        rows.into_iter()
+            .map(|m| m.ok_or_else(|| Error("missing platform number".into())))
+            .collect()
+    };
+    let platforms =
+        |group: &[u8], checkpoints: bool, batch: &mut Vec<u32>| -> Result<Option<Platforms>> {
+            let Ok(g) = s.find(group, 23) else {
+                return Ok(None);
+            };
+            let members = &s.groups[&g];
+            let Some(&first) = members.first() else {
+                return Ok(None);
+            };
+            let name = std::str::from_utf8(&s.objects[first as usize].name)
+                .map_err(|_| Error("invalid platform template".into()))?;
+            let (template, _) = name
+                .rsplit_once('_')
+                .ok_or_else(|| Error("invalid platform name".into()))?;
+            let matrices = if checkpoints {
+                numbered(members)?
+            } else {
+                vec![entity(first)?.world_matrix]
+            };
+            for &id in members {
+                release(id, None, batch)?;
+            }
+            Ok(Some(Platforms {
+                template: template.to_owned(),
+                matrices,
+            }))
+        };
+    let checkpoints = platforms(b"PC_Checkpoints", true, &mut recycle[1])?;
+    let resets = &s.groups[&s.find(b"PR_Resetpoints", 23)?];
+    let respawns = numbered(resets)?;
+    for &id in resets {
+        release(id, None, &mut recycle[1])?;
+    }
+    let start = platforms(b"PS_Levelstart", false, &mut recycle[2])?;
+    let finish = platforms(b"PE_Levelende", false, &mut recycle[3])?;
+    for pool in &fixtures {
+        recycle[3].push(s.find(pool.name.as_bytes(), 23)?);
+    }
+
+    // A marker can also be present in a collision group (e.g. Level_03).
+    // Remove every occurrence while preserving the original traversal order.
+    let mut vacant = BTreeSet::new();
+    for batch in &mut recycle {
+        batch.retain(|&id| vacant.insert(id));
+    }
+    for &id in &vacant {
+        let Some(slot) = scene.slots.get_mut(id as usize) else {
+            continue;
+        };
+        slot.name.clear();
+        slot.class = 0;
+        scene.meshes.remove(&id);
+        scene.entities.remove(&id);
+        scene.groups.remove(&id);
+        scene.owners.remove(&id);
+        scene.descriptors.remove(&id);
+        scene.presentation.hidden.remove(&id);
+        scene.presentation.initial.remove(&id);
+        scene.presentation.deletion_dependencies.remove(&id);
+    }
+    for members in scene.groups.values_mut() {
+        members.retain(|id| !vacant.contains(id));
+    }
+    let mut layout = MapLayout {
+        program: None,
+        sectors,
         respawns,
         fixtures,
-    })
+        placements,
+        checkpoints,
+        start,
+        finish,
+        recycle,
+    };
+    let depth = &setup.tables[&setup.find(b"DepthTestGroups", 52)?];
+    layout.program = Some(FixtureProgram::compile(&layout, catalog, depth)?);
+    scene.layout = Some(layout);
+    Ok(())
 }
 
 pub fn level_setup(s: &SceneResource) -> Result<ballance_runtime::scene::Gameplay> {
     use ballance_host::assets::{lifecycle::Dependencies, parameter::StoredValue, table::Cell};
     use ballance_runtime::level::{
-        placement::{MapPlacements, RespawnMarkers},
+        placement::MapPlacements,
         setup::LevelSetup,
         terrain::{FloorGroup, Terrain},
     };
@@ -169,10 +314,6 @@ pub fn level_setup(s: &SceneResource) -> Result<ballance_runtime::scene::Gamepla
         reset_points: s.find(b"ResetPoints", 52)?,
         start_reset: *start_reset,
     };
-    let respawns = RespawnMarkers {
-        table: s.find(b"ResetPoints", 52)?,
-        release: Dependencies::decode(s.parameters.value(input(2052, 1)?)?)?,
-    };
     let placements = MapPlacements {
         sector_attribute: attribute(1253)?,
         after_last_sector: *q
@@ -182,8 +323,6 @@ pub fn level_setup(s: &SceneResource) -> Result<ballance_runtime::scene::Gamepla
             .ok_or_else(|| Error("missing finish sector binding".into()))?,
         table: s.find(b"PH", 52)?,
         groups: s.find(b"PH_Groups", 52)?,
-        release_sector: Dependencies::decode(s.parameters.value(input(1301, 1)?)?)?,
-        release_marker: Dependencies::decode(s.parameters.value(input(1339, 1)?)?)?,
     };
     let map = extract(s, q.graph(controller, b"Load LevelXX")?)
         .ok_or_else(|| Error("invalid map loading resources".into()))?;
@@ -196,18 +335,10 @@ pub fn level_setup(s: &SceneResource) -> Result<ballance_runtime::scene::Gamepla
         map,
         terrain,
         placements,
-        respawns,
         fix_cube,
         copy_checkpoint: copy(1629)?,
         copy_fixture: copy(1158)?,
-        release_group: Dependencies::decode(s.parameters.value(input(1540, 1)?)?)?,
         convex_mesh: q.behavior(2887)?.output_parameters[0],
-        initial_fixture_index: usize::try_from(
-            s.parameters
-                .value(q.behavior(1594)?.output_parameters[1])?
-                .as_int()?,
-        )
-        .map_err(|_| Error("invalid fixture pool cursor".into()))?,
     };
     Ok(ballance_runtime::scene::Gameplay {
         setup: Some(def.into()),

@@ -330,15 +330,8 @@ impl CreditsState {
         drop(s);
         self.animate(d, input.delta_millis(), p, game)?;
         if leave {
-            let (page, owner) = {
-                let s = ctx.scene.borrow();
-                (
-                    s.resolve(game.key, menu.navigation.home.controller)?,
-                    s.script_owner(live),
-                )
-            };
+            let page = ctx.global(menu.navigation.home.controller)?;
             game.request(page, true, true, true)?;
-            let _ = owner;
             if let Some(sound) = p.read_with(menu.navigation.sounds, Value::object_id)? {
                 game.send_to(crate::Signal::MenuClick, sound);
             }

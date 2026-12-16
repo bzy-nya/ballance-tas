@@ -85,6 +85,13 @@ fn background(s: &SceneResource) -> Option<Gameplay> {
         return None;
     }
     let def = MenuBackground {
+        // The transfer pass resolves this permutation after binding the native scene.
+        release_order: (0..(s.objects.len()
+            + s.structures
+                .values()
+                .map(|v| v.members.len())
+                .sum::<usize>()) as u32)
+            .collect(),
         initialize,
         roll,
         face_camera,

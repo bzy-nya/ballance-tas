@@ -1,180 +1,328 @@
-//! Strongly-typed live gameplay progress owned directly by `Runtime`.
-use ballance_host::{
-    assets::{parameter::Value, table::Table},
-    scene::{SceneContext, parameters::ParameterGraph},
-};
-use std::collections::BTreeSet;
+//! Bridge the named game tables to the native level state on resource load.
 
-/// Typed live gameplay progress (level ID, active ball, active sector, score, lives).
-/// Eliminates per-frame `CurrentLevel` / `Energy` / `IngameParameter` table queries
-/// on native observation and hot gameplay loops.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct LevelProgress {
-    revision: Option<u64>,
-    current_table: Option<u32>,
-    energy_table: Option<u32>,
-    ingame_table: Option<u32>,
-    col_level_id: Option<i32>,
-    col_active_ball: Option<i32>,
-    col_points: Option<i32>,
-    col_lives: Option<i32>,
-    col_sector: Option<i32>,
-    pub ready: bool,
-    pub level_id: i32,
-    pub active_ball: Option<u32>,
-    pub sector: i32,
-    pub score: i32,
-    pub lives: i32,
+pub use ballance_host::scene::progress::LevelProgress;
+use ballance_host::{
+    assets::table::{Cell, Table},
+    scene::{SceneContext, parameters::ParameterGraph, progress::LevelField},
+};
+
+/// All authoritative per-playthrough data. Bindings are a compatibility view.
+#[derive(Default)]
+pub(crate) struct GameState {
+    pub progress: ballance_host::scene::progress::ProgressStore,
+    pub mechanisms: Vec<super::extensions::MechanismState>,
+    pub run: crate::level::run::LevelRun,
 }
 
-fn find_column(table: &Table, name: &[u8]) -> Option<i32> {
-    let mut matches = table
+#[derive(Clone)]
+pub(crate) struct GameSnapshot {
+    progress: LevelProgress,
+    mechanisms: Vec<super::extensions::MechanismState>,
+    run: crate::level::run::LevelRun,
+}
+
+impl GameState {
+    pub fn snapshot(&self) -> GameSnapshot {
+        GameSnapshot {
+            mechanisms: self.mechanisms.clone(),
+            progress: self.progress.get(),
+            run: self.run.clone(),
+        }
+    }
+
+    pub fn from_snapshot(snapshot: GameSnapshot) -> Self {
+        Self {
+            progress: ballance_host::scene::progress::ProgressStore::new(snapshot.progress),
+            mechanisms: snapshot.mechanisms,
+            run: snapshot.run,
+        }
+    }
+
+    pub fn restore(&mut self, snapshot: &GameSnapshot) {
+        self.progress.set(snapshot.progress);
+        self.mechanisms.clone_from(&snapshot.mechanisms);
+        self.run.clone_from(&snapshot.run);
+    }
+}
+
+fn bind(
+    table: &mut Table,
+    name: &[u8],
+    field: LevelField,
+    state: &mut LevelProgress,
+    values: &ParameterGraph,
+) -> bool {
+    let mut cols = table
         .columns
         .iter()
         .enumerate()
         .filter(|(_, c)| c.name == name);
-    let first = matches.next()?;
-    if matches.next().is_some() {
-        return None;
+    let Some((index, _)) = cols.next() else {
+        return false;
+    };
+    if cols.next().is_some() {
+        return false;
     }
-    Some(first.0 as i32)
+    let Some(cell) = table.rows.first_mut().and_then(|row| row.get_mut(index)) else {
+        return false;
+    };
+    use LevelField::*;
+    use ballance_host::assets::parameter::{OBJECT, Value};
+    let value = match (&*cell, field) {
+        (Cell::Level(bound), _) => return *bound == field,
+        (Cell::Object(id), ActiveBall | BallFrame | TransformPad) => Value::object(OBJECT, *id),
+        (_, ActiveBall | BallFrame | TransformPad) => return false,
+        (
+            Cell::Parameter(Some(id)),
+            Respawn | FixturesEnabled | ScoreInterval | TutorialActive | RollingSound,
+        ) => {
+            return values.bind_level_parameter(*id, field, state);
+        }
+        (Cell::Integer(n), _) => Value::integer(*n),
+        _ => return false,
+    };
+    if field.write(state, &value).is_err() {
+        return false;
+    }
+    *cell = Cell::Level(field);
+    true
 }
 
-impl LevelProgress {
-    pub(crate) fn energy_table(&self) -> Option<u32> {
-        self.energy_table
+pub(crate) fn bind_progress(scene: &mut SceneContext, values: &ParameterGraph) {
+    use LevelField::*;
+    // Bind once by column name. Partial scenes can expose just the observation fields.
+    values.update_level(|level| {
+        level.ready = true;
+        for (name, columns, optional) in [
+            (
+                b"CurrentLevel".as_slice(),
+                &[
+                    (b"Level ID".as_slice(), LevelId),
+                    (b"ActiveBall", ActiveBall),
+                ][..],
+                &[
+                    (b"Ball_Pos_Frame".as_slice(), BallFrame),
+                    (b"CurrentResetpoint", Respawn),
+                    (b"Activation Phase?", FixturesEnabled),
+                    (b"Points", PublishedPoints),
+                ][..],
+            ),
+            (
+                b"Energy",
+                &[(b"Points".as_slice(), Score), (b"Lifes", Lives)][..],
+                &[
+                    (b"StartPoints".as_slice(), InitialScore),
+                    (b"StartLifes", InitialLives),
+                    (b"Timefactor", ScoreInterval),
+                    (b"LifeBonus", LifeBonus),
+                ][..],
+            ),
+            (
+                b"IngameParameter",
+                &[(b"Activate Sector".as_slice(), Sector)][..],
+                &[
+                    (b"Activetrafo".as_slice(), TransformPad),
+                    (b"Deactivate Sector", PreviousSector),
+                    (b"Tutorial activ?", TutorialActive),
+                    (b"RollSound activate?", RollingSound),
+                ][..],
+            ),
+        ] {
+            let Some(table) = scene
+                .find_global(name, 52)
+                .and_then(|id| scene.tables.get_mut(&id))
+            else {
+                if name == b"CurrentLevel" {
+                    level.active_ball = None;
+                    level.ball_frame = None;
+                }
+                level.ready = false;
+                continue;
+            };
+            for &(column, field) in optional {
+                bind(table, column, field, level, values);
+            }
+            for &(column, field) in columns {
+                if !bind(table, column, field, level, values) {
+                    level.ready = false;
+                    if field == ActiveBall {
+                        level.active_ball = None;
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ballance_host::assets::{
+        parameter::{OBJECT, Value},
+        table::{Column, ColumnType},
+    };
+
+    fn add(scene: &mut SceneContext, name: &[u8], cells: &[(&[u8], Cell)]) -> u32 {
+        let id = scene.create(52, name.to_vec(), "base", false).unwrap();
+        let columns = cells
+            .iter()
+            .map(|(name, cell)| Column {
+                name: name.to_vec(),
+                kind: if matches!(cell, Cell::Object(_)) {
+                    ColumnType::Object
+                } else {
+                    ColumnType::Integer
+                },
+            })
+            .collect();
+        scene.tables.insert(
+            id,
+            Table {
+                columns,
+                rows: vec![cells.iter().map(|(_, value)| value.clone()).collect()],
+                order: 0,
+                column_index: 0,
+                key_column: 0,
+            },
+        );
+        id
     }
 
-    pub(crate) fn sync_bindings(&mut self, scene: &SceneContext, parameters: &ParameterGraph) {
-        let rev = scene.data_array_binding_revision();
-        if self.revision == Some(rev) {
-            return;
-        }
-        self.revision = Some(rev);
-        self.current_table = scene.find_global(b"CurrentLevel", 52);
-        self.energy_table = scene.find_global(b"Energy", 52);
-        self.ingame_table = scene.find_global(b"IngameParameter", 52);
+    #[test]
+    fn tables_and_rules_share_one_state_across_rebind_restore_and_fork() {
+        let mut scene = SceneContext::default();
+        let values = ParameterGraph::indexed();
+        let current = add(
+            &mut scene,
+            b"CurrentLevel",
+            &[
+                (b"Level ID", Cell::Integer(3)),
+                (b"ActiveBall", Cell::Object(None)),
+            ],
+        );
+        let energy = add(
+            &mut scene,
+            b"Energy",
+            &[
+                (b"Points", Cell::Integer(991)),
+                (b"Lifes", Cell::Integer(2)),
+                (b"Initial", Cell::Integer(999)),
+            ],
+        );
+        bind_progress(&mut scene, &values);
+        assert!(!values.level().ready);
+        values.update_level(|level| level.score += 100);
+        let sectors = add(
+            &mut scene,
+            b"IngameParameter",
+            &[
+                (b"Unused", Cell::Integer(0)),
+                (b"Activate Sector", Cell::Integer(1)),
+            ],
+        );
+        bind_progress(&mut scene, &values);
+        assert!(values.level().ready);
+        assert_eq!(values.level().level_id, 3);
+        assert_eq!(values.level().score, 1091);
+        assert_eq!(
+            scene.tables[&energy].rows[0][0],
+            Cell::Level(LevelField::Score)
+        );
+        assert_eq!(scene.tables[&energy].rows[0][2], Cell::Integer(999));
+        let write = |scene: &mut SceneContext, id, col, v| {
+            scene
+                .tables
+                .get_mut(&id)
+                .unwrap()
+                .set_cell(0, col, &v, &values)
+                .unwrap()
+        };
+        assert!(write(
+            &mut scene,
+            current,
+            1,
+            Value::object(OBJECT, Some(41))
+        ));
+        assert!(write(&mut scene, energy, 1, Value::integer(-1)));
+        assert!(write(&mut scene, sectors, 1, Value::integer(4)));
+        assert!(!write(&mut scene, energy, 5, Value::integer(42)));
+        assert_eq!(values.level().active_ball, Some(41));
+        assert_eq!(values.level().sector, 4);
+        assert_eq!(values.level().lives, -1);
 
-        self.col_level_id = None;
-        self.col_active_ball = None;
-        self.col_points = None;
-        self.col_lives = None;
-        self.col_sector = None;
-
-        if let Some(id) = self.current_table
-            && let Some(table) = scene.tables.get(&id)
-        {
-            self.col_level_id = find_column(table, b"Level ID");
-            self.col_active_ball = find_column(table, b"ActiveBall");
-            if let Some(col) = self.col_level_id
-                && let Ok(Some(v)) = table.cell_value(0, col, parameters)
-                && let Ok(level) = v.as_int()
-            {
-                self.level_id = level;
-            }
-            if let Some(col) = self.col_active_ball
-                && let Ok(Some(v)) = table.cell_value(0, col, parameters)
-                && let Ok(ball) = v.object_id()
-            {
-                self.active_ball = ball;
-            }
-        } else {
-            self.active_ball = None;
-        }
-
-        if let Some(id) = self.energy_table
-            && let Some(table) = scene.tables.get(&id)
-        {
-            self.col_points = find_column(table, b"Points");
-            self.col_lives = find_column(table, b"Lifes");
-            if let Some(col) = self.col_points
-                && let Ok(Some(v)) = table.cell_value(0, col, parameters)
-                && let Ok(points) = v.as_int()
-            {
-                self.score = points;
-            }
-            if let Some(col) = self.col_lives
-                && let Ok(Some(v)) = table.cell_value(0, col, parameters)
-                && let Ok(lives) = v.as_int()
-            {
-                self.lives = lives;
-            }
-        }
-
-        if let Some(id) = self.ingame_table
-            && let Some(table) = scene.tables.get(&id)
-        {
-            self.col_sector = find_column(table, b"Activate Sector");
-            if let Some(col) = self.col_sector
-                && let Ok(Some(v)) = table.cell_value(0, col, parameters)
-                && let Ok(sector) = v.as_int()
-            {
-                self.sector = sector;
-            }
-        }
-
-        self.ready = self.current_table.is_some()
-            && self.energy_table.is_some()
-            && self.ingame_table.is_some()
-            && self.col_level_id.is_some()
-            && self.col_active_ball.is_some()
-            && self.col_points.is_some()
-            && self.col_lives.is_some()
-            && self.col_sector.is_some();
+        let snapshot = values.snapshot();
+        let fork = ParameterGraph::from_snapshot(snapshot.clone());
+        let points = |store| {
+            scene.tables[&energy]
+                .cell_value(0, 0, store)
+                .unwrap()
+                .unwrap()
+                .as_int()
+                .unwrap()
+        };
+        values.update_level(|level| level.score -= 1);
+        fork.update_level(|level| level.score += 10);
+        assert_eq!(points(&values), 1090);
+        assert_eq!(points(&fork), 1101);
+        values.restore_snapshot(&snapshot);
+        assert_eq!(points(&values), 1091);
+        assert_eq!(points(&fork), 1101);
+        assert!(write(&mut scene, current, 1, Value::object(OBJECT, None)));
+        assert_eq!(values.level().active_ball, None);
+        assert_eq!(fork.level().active_ball, Some(41));
     }
 
-    pub(crate) fn on_table_write(&mut self, table: u32, row: i32, column: i32, value: &Value) {
-        if row != 0 {
-            return;
-        }
-        if Some(table) == self.current_table {
-            if Some(column) == self.col_level_id
-                && let Ok(level) = value.as_int()
-            {
-                self.level_id = level;
-            } else if Some(column) == self.col_active_ball
-                && let Ok(ball) = value.object_id()
-            {
-                self.active_ball = ball;
-            }
-        } else if Some(table) == self.energy_table {
-            if Some(column) == self.col_points
-                && let Ok(points) = value.as_int()
-            {
-                self.score = points;
-            } else if Some(column) == self.col_lives
-                && let Ok(lives) = value.as_int()
-            {
-                self.lives = lives;
-            }
-        } else if Some(table) == self.ingame_table
-            && Some(column) == self.col_sector
-            && let Ok(sector) = value.as_int()
-        {
-            self.sector = sector;
-        }
+    #[test]
+    fn parameter_projections_keep_their_ids_across_rebind_copy_and_restore() {
+        use ballance_host::assets::parameter::{BOOL, MATRIX};
+        let mut scene = SceneContext::default();
+        let values = ParameterGraph::indexed();
+        let matrix = ballance_host::scene::identity();
+        values
+            .insert(17, Value::floats(MATRIX, matrix.into_iter().flatten()))
+            .unwrap();
+        values.insert(18, Value::truth(false)).unwrap();
+        let current = add(
+            &mut scene,
+            b"CurrentLevel",
+            &[
+                (b"CurrentResetpoint", Cell::Parameter(Some(17))),
+                (b"Activation Phase?", Cell::Parameter(Some(18))),
+            ],
+        );
+        bind_progress(&mut scene, &values);
+        let snapshot = values.snapshot();
+        assert_eq!(values.level().respawn, matrix);
+        values.write_word(18, BOOL, 1).unwrap();
+        assert!(values.level().fixtures_enabled);
+        values.update_level(|state| state.respawn[3][0] = 42.);
+        bind_progress(&mut scene, &values);
+        assert_eq!(values.read(17).unwrap().float_values().unwrap()[12], 42.);
+        assert_eq!(scene.tables[&current].rows[0][0], Cell::Parameter(Some(17)));
+        values.copy_channels(&[(17, 19)].into()).unwrap();
+        assert_eq!(values.read(19).unwrap(), values.read(17).unwrap());
+        values.restore_snapshot(&snapshot);
+        assert!(!values.read(18).unwrap().boolean().unwrap());
+        assert_eq!(values.level().respawn, matrix);
     }
 
-    pub(crate) fn refresh_level_id(&mut self, scene: &SceneContext, parameters: &ParameterGraph) {
-        if let (Some(id), Some(col)) = (self.current_table, self.col_level_id)
-            && let Some(table) = scene.tables.get(&id)
-            && let Ok(Some(v)) = table.cell_value(0, col, parameters)
-            && let Ok(level) = v.as_int()
-        {
-            self.level_id = level;
-        }
-    }
-
-    pub(crate) fn on_destroyed(&mut self, destroyed: &BTreeSet<u32>) {
-        if self.active_ball.is_some_and(|id| destroyed.contains(&id)) {
-            self.active_ball = None;
-        }
-        if self.current_table.is_some_and(|id| destroyed.contains(&id))
-            || self.energy_table.is_some_and(|id| destroyed.contains(&id))
-            || self.ingame_table.is_some_and(|id| destroyed.contains(&id))
-        {
-            self.revision = None;
-            self.ready = false;
-        }
+    #[test]
+    fn settings_are_read_from_current_cells_without_write_notifications() {
+        let mut scene = SceneContext::default();
+        let values = ParameterGraph::indexed();
+        let id = add(
+            &mut scene,
+            b"GameSettings",
+            &[(b"Driver", Cell::Integer(1))],
+        );
+        let before = crate::GameSettings::read(&scene, &values);
+        scene
+            .tables
+            .get_mut(&id)
+            .unwrap()
+            .set_cell(0, 0, &Value::integer(2), &values)
+            .unwrap();
+        assert_eq!(before.driver, 1);
+        assert_eq!(crate::GameSettings::read(&scene, &values).driver, 2);
     }
 }

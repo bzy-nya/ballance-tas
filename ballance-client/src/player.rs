@@ -187,9 +187,9 @@ impl<R: ReplaySource> Player<R> {
     }
 }
 
-pub(crate) fn capture_presentation_parameters(
+pub fn capture_presentation_parameters(
     scene: &ballance_host::scene::SceneContext,
-    source: &ballance_host::scene::parameters::ParameterGraph,
+    source: &dyn ballance_host::scene::parameters::ParameterReader,
 ) -> ballance_host::scene::parameters::ParameterContext {
     let parameters = ballance_host::scene::parameters::ParameterContext::default();
     let mut seen = std::collections::BTreeSet::new();

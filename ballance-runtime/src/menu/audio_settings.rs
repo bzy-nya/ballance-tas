@@ -206,7 +206,6 @@ impl AudioPage {
                 let kind = t.cell_value(0, 0, ctx.parameters)?.unwrap().guid;
                 let value = Value::real(kind, self.volume as f32 * 0.01);
                 t.set_cell(0, 0, &value, ctx.parameters)?;
-                game.settings.on_table_write(id, 0, 0, &value);
                 if !s.save_database(key, d.controller) {
                     return Ok(false);
                 }

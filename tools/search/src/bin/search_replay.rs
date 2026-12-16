@@ -8,15 +8,13 @@
 //! indices. Contact normals and event velocities use the physics world's
 //! original body order.
 use ballance_core::{
-    observation::ObservationMode,
-    runtime::GameplayRuntime,
-    simulation::ExtraRewardMode,
+    observation::ObservationMode, runtime::GameplayRuntime, simulation::ExtraRewardMode,
     tas_support::PlayMinionMode,
 };
 use ballance_tas::{
     compat::player_hotfix,
     environment::{self, parse_level_number},
-    replay::{self, LevelFinish},
+    replay::{self, FinishFrames, LevelFinish},
     tas::{KeyBindings, KeyboardSemantics, Recording},
 };
 use serde::Deserialize;
@@ -53,12 +51,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => return Err(format!("unknown search_replay argument {arg}").into()),
         }
     }
-    let (mut assets, mut config) = environment::load_for_headless_runtime(
-        Path::new("assets"),
-        b"..",
-        level_number,
-        runtime,
-    )?;
+    let (mut assets, mut config) =
+        environment::load_for_headless_runtime(Path::new("assets"), b"..", level_number, runtime)?;
     if runtime == GameplayRuntime::Virtools {
         environment::apply_reference_environment(&mut assets, &mut config, Some("A"))?;
     }
@@ -73,7 +67,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             runtime,
             PlayMinionMode::Original,
         )?;
-        let mut result_state = LevelFinish::for_level(level_number);
+        let mut legacy = LevelFinish::for_level(level_number);
+        let mut result_state = FinishFrames::default();
         let mut checkpoints = Vec::new();
         let mut contact_trace = Vec::new();
         for (index, input) in movie
@@ -89,7 +84,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             {
                 checkpoints.push(index);
             }
-            let finished = result_state.observe(index, &observation.events, rewards);
+            let game_over = result_state.record(index, &observation.events);
+            let legacy_stop = runtime == GameplayRuntime::Virtools
+                && legacy.observe(index, &observation.events, rewards);
             if request
                 .contact_window
                 .is_some_and(|[lo, hi]| (lo..=hi).contains(&index))
@@ -143,14 +140,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 contact_trace.push(json!({"input":index, "psi":world.progress().psi_steps,
                     "ball":ball, "resources":resources, "contacts":contacts, "impacts":impacts}));
             }
-            if finished {
+            if game_over
+                || legacy_stop
+                || sim
+                    .runtime_state()
+                    .level_progress()
+                    .is_some_and(|p| p.result.is_some())
+            {
                 break;
             }
         }
         let obs = sim.observation().ok_or("missing observation")?;
         let level = obs.world.as_ref().and_then(|world| world.level.as_ref());
-        // Stock AllLevel.LevelBonus is level * 100, Energy.LifeBonus is 200.
-        let score = level.and_then(|l| result_state.score(l.score, l.lives));
+        let score = match sim.runtime_state().level_progress() {
+            Some(progress) => progress.result.map(|result| result.total()),
+            // The original graph provides only live score and life cells.
+            None => level.and_then(|l| legacy.score(l.score, l.lives)),
+        };
         let mut result = json!({
             "finish": result_state.finish, "counter_stop": result_state.counter_stop, "score": score, "energy": level.map(|l| l.score),
             "lives": level.map(|l| l.lives), "checkpoints": checkpoints,

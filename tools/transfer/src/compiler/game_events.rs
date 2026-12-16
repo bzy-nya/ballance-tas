@@ -52,14 +52,12 @@ fn bind(s: &SceneResource, controller: u32) -> Option<LevelEvents> {
         sector_manager: value(5289, 1)?.object_id().ok()??,
         checkpoints: target(5181)?,
         reset_points: target(5312)?,
-        checkpoint: param_dest(5335)?,
         disable_pause: param_dest(5410)?,
         was_paused: param_dest(5855)?,
         god_mode: source(5419, 1)?,
         level_manager: source(5372, 1)?,
         sounds: source(5746, 1)?,
         balls: source(5849, 1)?,
-        ball: target(5589)?,
         camera_frame: target(5488)?,
         camera: target(5863)?,
         cloud: target(5808)?,
@@ -93,8 +91,6 @@ pub(super) fn controls(s: &SceneResource) -> Result<ballance_runtime::player::In
             Some(destination)
         };
         let row = node(5078)?.output_parameters.as_slice();
-        let ball_name = q.source(input(5102, 0)?).ok()?;
-        let op = s.operations.values().find(|op| op.output == ball_name)?;
         if row.len() != 6 || dest(5065, 0)? != dest(4975, 1)? || dest(4975, 0)? != dest(5065, 1)? {
             return None;
         }
@@ -102,10 +98,8 @@ pub(super) fn controls(s: &SceneResource) -> Result<ballance_runtime::player::In
             controller,
             keyboard: target(5078)?,
             ball_types: target(5102)?,
-            ball: q.source(op.inputs[0]?).ok()?,
             options: target(5087)?,
             game_settings: target(5019)?,
-            current_level: s.parameters.value(target(5030)?).ok()?.object_id().ok()??,
             keys: [
                 dest(5078, 0)?,
                 dest(5078, 1)?,

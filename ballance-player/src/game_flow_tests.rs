@@ -215,9 +215,9 @@ fn authored_exit_game_cleans_up_and_stops_the_player() {
     );
     let dynamic = player
         .simulation
-        .runtime_state()
-        .scene()
-        .borrow_mut()
+        .runtime_state_mut()
+        .edit_world()
+        .scene
         .create(27, b"exit cleanup test".to_vec(), "base", true)
         .unwrap();
     for name in [b"M_Main_But_5".as_slice(), b"M_YesNo_But_Yes"] {

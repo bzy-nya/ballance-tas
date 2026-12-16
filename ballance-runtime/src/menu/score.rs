@@ -1,6 +1,6 @@
 //! The settlement screen counts the level bonus, remaining time points and extra lives.
-use super::{CreditFont, Label, Menu, group_visible, menu_message};
-use crate::{Error, FrameInput, Result, host::Host, music, runtime::ActionHost};
+use super::{CreditFont, Label, Menu, group_visible};
+use crate::{FrameInput, Result, host::Host, music, runtime::ActionHost};
 use ballance_host::{
     assets::{
         parameter::{COLOR, VECTOR2, Value},
@@ -155,10 +155,8 @@ pub(super) struct ScorePage {
     stage: Stage,
     /// The score display and sound pitches each update once per frame, including during fades.
     shown: [i32; 4],
-    final_parts: [i32; 3],
-    life_bonus: i32,
-    remaining_time: i32,
-    lives: i32,
+    remaining_points: i32,
+    remaining_lives: i32,
     pitch: [Option<f32>; 2],
     beat: u8,
     cleanup: LifeCleanup,
@@ -194,46 +192,18 @@ impl ScorePage {
         let ctx = game.context();
         let mut s = ctx.scene.borrow_mut();
         let own = s.resolve(game.key, d.controller)?;
-        let sender = s.script_owner(own);
         let group = s.resolve(game.key, d.group)?;
         let id = |param| p.read_with(param, Value::object_id);
         let sound = id(menu.navigation.sounds)?;
         let actors = id(menu.navigation.gameplay)?;
         let tone = [id(d.tones[0])?, id(d.tones[1])?];
-        let energy = id(d.energy)?;
-        let level = id(d.current_level)?;
-        let levels = id(d.levels)?;
         let tiers = s.resolve(game.key, d.tiers)?;
         let dt = input.delta_millis();
         let held = [1, 28, 57].map(|k| input.key_held(k));
         let pressed = held.iter().zip(self.held).any(|(on, was)| *on && !was);
         self.held = held;
-        let dong = |g: &mut ActionHost<'_, _>| menu_message(g, sender, sound, b"Menu_Dong");
-        let sub_life = |g: &mut ActionHost<'_, _>| menu_message(g, sender, actors, b"Sub Life");
-        let integer = |s: &SceneContext, id: Option<u32>, row, col| -> Result<Option<i32>> {
-            let Some(table) = id.and_then(|n| s.tables.get(&n)) else {
-                return Ok(None);
-            };
-            table
-                .cell_value(row, col, ctx.parameters)?
-                .map(|v| v.as_int())
-                .transpose()
-        };
-        let set = |s: &mut SceneContext,
-                   progress: &mut crate::LevelProgress,
-                   id: Option<u32>,
-                   col,
-                   value: i32|
-         -> Result<()> {
-            if let Some(n) = id
-                && let Some(table) = s.tables.get_mut(&n)
-            {
-                let v = Value::integer(value);
-                table.set_cell(0, col, &v, ctx.parameters)?;
-                progress.on_table_write(n, 0, col, &v);
-            }
-            Ok(())
-        };
+        let dong = |g: &mut ActionHost<'_, _>| g.send_if_bound(crate::Signal::MenuDong, sound);
+        let sub_life = |g: &mut ActionHost<'_, _>| g.send_if_bound(crate::Signal::SubLife, actors);
         if matches!(self.stage, Stage::Opening) {
             group_visible(&mut s, group, true)?;
             d.cursor(0, &mut s, game.key)?;
@@ -274,18 +244,9 @@ impl ScorePage {
                 };
             }
             Stage::ReadBonus => {
-                let Some(n) = integer(&s, level, 0, 0)? else {
-                    return Ok(false);
-                };
-                let (Some(bonus), Some(time), Some(lives), Some(unit)) = (
-                    integer(&s, levels, n - 1, 6)?,
-                    integer(&s, energy, 0, 0)?,
-                    integer(&s, energy, 0, 1)?,
-                    integer(&s, energy, 0, 5)?,
-                ) else {
-                    return Ok(false);
-                };
-                self.final_parts = [bonus, time, lives.wrapping_mul(unit)];
+                let result = game.settled_result()?;
+                self.remaining_points = result.time_points;
+                self.remaining_lives = result.lives;
                 self.stage = Stage::StartCounting;
             }
             _ => {}
@@ -295,9 +256,7 @@ impl ScorePage {
             && (!skip && !revealing
                 || matches!(before, Stage::TimePoints { .. } | Stage::PlayLifeTone))
         {
-            self.advance_count(
-                d, &mut s, p, game, dt, energy, tiers, tone, sender, sound, actors,
-            )?;
+            self.advance_count(d, &mut s, p, game, dt, tiers, tone, sound, actors)?;
         }
         if matches!(before, Stage::Delay { next: 0, .. } | Stage::Life) && !revealing {
             self.total(d, p)?;
@@ -305,9 +264,7 @@ impl ScorePage {
         if let Some(tier) = self.last_time_step.take() {
             let wait = self.stage;
             self.stage = Stage::TimePoints { tier };
-            self.advance_count(
-                d, &mut s, p, game, dt, energy, tiers, tone, sender, sound, actors,
-            )?;
+            self.advance_count(d, &mut s, p, game, dt, tiers, tone, sound, actors)?;
             self.stage = wait;
         }
         if revealing {
@@ -315,16 +272,15 @@ impl ScorePage {
                 self.last_time_step = Some(tier);
             }
             d.cursor(4, &mut s, game.key)?;
-            for (i, v) in self.final_parts.into_iter().enumerate() {
+            for (i, v) in game.settled_result()?.parts().into_iter().enumerate() {
                 self.number(d, i, v, p)?;
             }
-            set(&mut s, game.progress, energy, 0, 0)?;
-            self.remaining_time = 0;
+            self.remaining_points = 0;
             self.cleanup = LifeCleanup::Start;
             self.stage = Stage::Wait(0.);
         }
         if let LifeCleanup::Start = self.cleanup {
-            let remaining = integer(&s, energy, 0, 1)?.unwrap_or_default();
+            let remaining = self.remaining_lives;
             self.cleanup = if remaining > 0 {
                 sub_life(game);
                 LifeCleanup::Waiting {
@@ -356,7 +312,7 @@ impl ScorePage {
         if let Stage::Wait(t) = self.stage {
             if pressed || t + dt >= d.dismiss_ms {
                 if pressed {
-                    menu_message(game, sender, sound, b"Menu_Click");
+                    game.send_if_bound(crate::Signal::MenuClick, sound);
                 }
                 self.stage = Stage::FadeOut(0.);
             } else {
@@ -365,7 +321,8 @@ impl ScorePage {
         }
         if let Stage::FadeOut(t) = self.stage {
             self.stage = if d.fade(true, t + dt, &mut s, game.key, p)? {
-                set(&mut s, game.progress, level, 5, self.shown[3])?;
+                let total = game.settled_result()?.total();
+                game.update_level(|state| state.published_points = total);
                 Stage::Close
             } else {
                 Stage::FadeOut(t + dt)
@@ -410,34 +367,14 @@ impl ScorePage {
         p: &mut ParameterView<'_>,
         game: &mut ActionHost<'_, impl Host>,
         dt: f32,
-        energy: Option<u32>,
         tiers: u32,
         tones: [Option<u32>; 2],
-        sender: Option<u32>,
         sound: Option<u32>,
         actors: Option<u32>,
     ) -> Result<()> {
         let params = game.parameters;
-        let read = |s: &SceneContext, col| -> Result<i32> {
-            energy
-                .and_then(|id| s.tables.get(&id))
-                .ok_or_else(|| Error("missing score energy table".into()))?
-                .cell_value(0, col, params)?
-                .ok_or_else(|| Error("missing score value".into()))?
-                .as_int()
-        };
-        let set =
-            |s: &mut SceneContext, progress: &mut crate::LevelProgress, col, v| -> Result<()> {
-                if let Some(id) = energy
-                    && let Some(tab) = s.tables.get_mut(&id)
-                {
-                    let value = Value::integer(v);
-                    tab.set_cell(0, col, &value, params)?;
-                    progress.on_table_write(id, 0, col, &value);
-                }
-                Ok(())
-            };
-        let dong = |game: &mut ActionHost<'_, _>| menu_message(game, sender, sound, b"Menu_Dong");
+        let dong =
+            |game: &mut ActionHost<'_, _>| game.send_if_bound(crate::Signal::MenuDong, sound);
         if matches!(self.stage, Stage::StartCounting) {
             self.stage = Stage::Delay {
                 next: 0,
@@ -456,7 +393,7 @@ impl ScorePage {
             match next {
                 0 => {
                     dong(game);
-                    self.number(d, 0, self.final_parts[0], p)?;
+                    self.number(d, 0, game.settled_result()?.level_bonus, p)?;
                     self.stage = Stage::Delay {
                         next: 1,
                         elapsed: dt,
@@ -464,21 +401,18 @@ impl ScorePage {
                     return Ok(());
                 }
                 1 => {
-                    self.remaining_time = read(s, 0)?;
                     self.stage = Stage::TimePoints { tier: 0 };
                     set_pitch(s, &tones, 1.);
                     self.start_tier(d, s, game, 0, tiers, tones, dt)?;
                     if let Some((_, step)) = tier_values(s, tiers, 0, params)?
-                        && self.remaining_time < step
+                        && self.remaining_points < step
                     {
-                        self.finish_time(d, s, p, game, energy, dt, sender, sound)?;
+                        self.finish_time(d, p, game, dt, sound)?;
                     }
                     return Ok(());
                 }
                 2 => {
                     set_pitch(s, &tones[..1], 1.);
-                    self.lives = read(s, 1)?;
-                    self.life_bonus = read(s, 5)?;
                     self.stage = Stage::Life;
                 }
                 _ => {
@@ -494,8 +428,7 @@ impl ScorePage {
                     self.stage = Stage::Idle;
                     return Ok(());
                 };
-                self.remaining_time = self.remaining_time.wrapping_sub(step);
-                set(s, game.progress, 0, self.remaining_time)?;
+                self.remaining_points = self.remaining_points.wrapping_sub(step);
                 let score = self.shown[1].wrapping_add(step);
                 self.number(d, 1, score, p)?;
                 if score < limit {
@@ -510,42 +443,46 @@ impl ScorePage {
                         }
                     }
                     self.beat = (self.beat + 1) % 4;
-                    if self.remaining_time < step {
-                        self.finish_time(d, s, p, game, energy, dt, sender, sound)?;
+                    if self.remaining_points < step {
+                        self.finish_time(d, p, game, dt, sound)?;
                     }
                 } else {
                     self.start_tier(d, s, game, tier + 1, tiers, tones, dt)?;
                     if let Some((_, new_step)) = tier_values(s, tiers, tier + 1, params)?
-                        && self.remaining_time < new_step
+                        && self.remaining_points < new_step
                     {
-                        self.finish_time(d, s, p, game, energy, dt, sender, sound)?;
+                        self.finish_time(d, p, game, dt, sound)?;
                     }
                 }
             }
             Stage::Life => {
-                if self.lives <= 0 {
-                    self.number(d, 2, self.final_parts[2], p)?;
+                if self.remaining_lives <= 0 {
+                    self.number(d, 2, game.settled_result()?.parts()[2], p)?;
                     self.stage = Stage::Delay {
                         next: 3,
                         elapsed: dt,
                     };
                 } else {
-                    self.lives -= 1;
-                    set(s, game.progress, 1, self.lives)?;
-                    self.number(d, 2, self.shown[2].wrapping_add(self.life_bonus), p)?;
-                    if self.lives > 0 {
+                    self.remaining_lives -= 1;
+                    self.number(
+                        d,
+                        2,
+                        self.shown[2].wrapping_add(game.settled_result()?.life_bonus),
+                        p,
+                    )?;
+                    if self.remaining_lives > 0 {
                         music::stop(s, tones[0], 0.);
                         self.stage = Stage::PlayLifeTone;
                     } else {
                         dong(game);
-                        menu_message(game, sender, actors, b"Sub Life");
+                        game.send_if_bound(crate::Signal::SubLife, actors);
                         self.stage = Stage::LifeDelay(dt);
                     }
                 }
             }
             Stage::PlayLifeTone => {
                 music::play(s, tones[0], false);
-                menu_message(game, sender, actors, b"Sub Life");
+                game.send_if_bound(crate::Signal::SubLife, actors);
                 self.stage = Stage::LifeDelay(dt);
             }
             Stage::LifeDelay(elapsed) => {
@@ -585,23 +522,14 @@ impl ScorePage {
     fn finish_time(
         &mut self,
         d: &Settlement,
-        s: &mut SceneContext,
         p: &mut ParameterView<'_>,
         game: &mut ActionHost<'_, impl Host>,
-        energy: Option<u32>,
         dt: f32,
-        sender: Option<u32>,
         sound: Option<u32>,
     ) -> Result<()> {
-        self.number(d, 1, self.final_parts[1], p)?;
-        if let Some(id) = energy
-            && let Some(tab) = s.tables.get_mut(&id)
-        {
-            let value = Value::integer(0);
-            tab.set_cell(0, 0, &value, game.parameters)?;
-            game.progress.on_table_write(id, 0, 0, &value);
-        }
-        menu_message(game, sender, sound, b"Menu_Dong");
+        self.number(d, 1, game.settled_result()?.time_points, p)?;
+        self.remaining_points = 0;
+        game.send_if_bound(crate::Signal::MenuDong, sound);
         self.stage = Stage::Delay {
             next: 2,
             elapsed: dt,

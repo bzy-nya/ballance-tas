@@ -142,7 +142,6 @@ impl PortalState {
         let key = game.key;
         let mut s = ctx.scene.borrow_mut();
         let own = s.resolve(key, d.controller)?;
-        let sender = s.script_owner(own);
         let message = |dest: Option<u32>, kind: crate::Signal| {
             dest.map(|to| crate::DispatchedSignal::single(kind, to))
         };
@@ -169,7 +168,7 @@ impl PortalState {
                 s.find_global(b"I_Zone_SuDu_ParticleB", 33),
             ];
             self.scripts =
-                emitters.map(|id| id.and_then(|id| s.object(id).ok()?.scripts.first().copied()));
+                emitters.map(|id| id.and_then(|id| s.object(id).ok()?.scripts().first().copied()));
             self.lighting(d, true, &mut s)?;
             drop(s);
             if let Some(m) = message(sounds, crate::Signal::Thunder) {
@@ -258,7 +257,7 @@ impl PortalState {
                     }
                     let home = s.resolve(key, menu.navigation.home.controller)?;
                     if self.enter_level {
-                        menu.select_level(d.level, sender, &mut s, p, game)?;
+                        menu.select_level(d.level, p, game)?;
                         self.phase = Phase::Load(3, 0.);
                     } else {
                         s.set_visibility(bg, true, false)?;

@@ -13,8 +13,7 @@ use std::{
 };
 
 const BUNDLED_ZH_MENU: &str = include_str!("../../assets/desktop/locales/zh-menu.tsv");
-const BUNDLED_ZH_TUTORIAL: &[u8] =
-    include_bytes!("../../assets/desktop/locales/zh-tutorial.txt");
+const BUNDLED_ZH_TUTORIAL: &[u8] = include_bytes!("../../assets/desktop/locales/zh-tutorial.txt");
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Language {
@@ -68,7 +67,10 @@ impl Language {
         let tutorial = assets
             .and_then(|root| fs::read(root.join("desktop/locales/zh-tutorial.txt")).ok())
             .unwrap_or_else(|| BUNDLED_ZH_TUTORIAL.to_vec());
-        config.system.files.insert(b"../Text/Tutorial6.txt", tutorial);
+        config
+            .system
+            .files
+            .insert(b"../Text/Tutorial6.txt", tutorial);
     }
     fn set_registry(self, system: &mut VirtualSystem) {
         system.set_registry(
@@ -104,10 +106,11 @@ impl Language {
         if session.apply_menu_language(Self::COLUMNS[self as usize], self as u32)? {
             return Ok(());
         }
-        let scene = session.scene();
-        let parameters = session.parameters();
+        let mut edit = session.edit_world();
+        let parameters = edit.parameters;
+
         let (language_id, settings_id, settings_column, column, strings, key_names) = {
-            let scene = scene.borrow();
+            let scene = &edit.scene;
             let menu = scene
                 .resources
                 .get("Menu")
@@ -182,7 +185,7 @@ impl Language {
         for (id, text) in strings {
             parameters.write(id, text)?;
         }
-        let mut scene = scene.borrow_mut();
+        let scene = &mut edit.scene;
         scene.tables.get_mut(&settings_id).unwrap().set_cell(
             0,
             settings_column,
@@ -202,8 +205,8 @@ impl Language {
 }
 
 pub(crate) fn prepare_locales(pack: &mut ResourcePack, assets: Option<&Path>) -> Result<()> {
-    let menu_tsv = assets
-        .and_then(|root| fs::read_to_string(root.join("desktop/locales/zh-menu.tsv")).ok());
+    let menu_tsv =
+        assets.and_then(|root| fs::read_to_string(root.join("desktop/locales/zh-menu.tsv")).ok());
     let menu_source = menu_tsv.as_deref().unwrap_or(BUNDLED_ZH_MENU);
     let labels: std::collections::BTreeMap<_, _> = menu_source
         .lines()

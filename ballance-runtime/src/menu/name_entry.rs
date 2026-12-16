@@ -132,10 +132,8 @@ impl EntryState {
                 let id = s.resolve(game.key, label.sprite)?;
                 s.set_visibility(id, true, false)?;
             }
-            if let Some(results) = p.read_with(d.results, Value::object_id)?
-                && let Some(score) = s.tables[&results].cell_value(0, 5, ctx.parameters)?
-            {
-                let mut line = score.as_int()?.to_string().into_bytes();
+            if let Some(result) = game.level().result {
+                let mut line = result.total().to_string().into_bytes();
                 line.push(b' ');
                 line.extend(p.read(d.points_unit)?.string()?);
                 p.write(d.score_text, Value::text(line))?;

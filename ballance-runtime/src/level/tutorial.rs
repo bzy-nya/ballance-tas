@@ -1,7 +1,10 @@
 //! The ten lessons in level one. The opening choice releases the ball spawn delay.
 use super::{LevelGameplay, scoreboard::ScoreText};
-use crate::runtime::ActionHost;
 use crate::{FrameInput, Result, host::Host};
+use crate::{
+    Signal,
+    runtime::{ActionHost, Role},
+};
 use ballance_host::{assets::parameter::Value, scene::parameters::ParameterView};
 use serde::{Deserialize, Serialize};
 
@@ -41,20 +44,6 @@ pub(super) struct LessonState {
     quit: bool,
     directions: u8,
     ball_off: bool,
-}
-
-pub(super) fn message(
-    game: &mut ActionHost<'_, impl Host>,
-    owner: u32,
-    kind: &[u8],
-    recipient: &[u8],
-) -> Result<()> {
-    let dest = game.scene.borrow().find_global(recipient, 1);
-    if let (Some(id), Some(signal)) = (dest, crate::Signal::from_bytes(kind)) {
-        let _ = owner;
-        game.send_to(signal, id);
-    }
-    Ok(())
 }
 
 fn visible(game: &ActionHost<'_, impl Host>, name: &[u8], on: bool) -> Result<()> {
@@ -99,15 +88,9 @@ const LANDMARKS: [(&[u8], f32, f32); 5] = [
     (b"Tut_Checkpoint", 20., 2.5),
 ];
 
-fn near(
-    game: &ActionHost<'_, impl Host>,
-    p: &ParameterView<'_>,
-    ball: u32,
-    target: &[u8],
-    radius: f32,
-) -> Result<bool> {
+fn near(game: &ActionHost<'_, impl Host>, target: &[u8], radius: f32) -> Result<bool> {
     let scene = game.scene.borrow();
-    let Some(ball) = p.read_with(ball, Value::object_id)? else {
+    let Some(ball) = game.level().active_ball else {
         return Ok(false);
     };
     let Some(target) = scene.find_global(target, 33) else {
@@ -138,8 +121,7 @@ impl LessonState {
         p: &mut ParameterView<'_>,
         game: &mut ActionHost<'_, impl Host>,
     ) -> Result<()> {
-        let energy = game.required_object(b"Energy", 52)?;
-        game.set_table_cell(energy, 0, 0, &game.table_cell(energy, 0, 2)?)?;
+        game.update_level(|level| level.score = level.initial_score);
         let elements = game.group_members(b"All_Tutorial");
         {
             let mut scene = game.scene.borrow_mut();
@@ -162,10 +144,12 @@ impl LessonState {
         lesson_text(game)?;
         p.write(d.controls.freeze, Value::truth(true))?;
         game.host.set_physics_globals(d.controls.gravity, 0.)?;
-        let settings = game.required_object(b"IngameParameter", 52)?;
-        game.set_table_cell(settings, 0, 4, &Value::truth(false))?;
-        game.set_table_cell(settings, 0, 3, &Value::truth(true))?;
-        message(game, d.events.owner, b"CamNav deactivate", b"All_Gameplay")
+        game.update_level(|state| {
+            state.rolling_sound = false;
+            state.tutorial_active = true;
+        });
+        game.notify(Role::Gameplay, Signal::CamNavDeactivate);
+        Ok(())
     }
     fn display(
         &self,
@@ -239,13 +223,13 @@ impl LessonState {
             unreachable!()
         };
         self.lesson = if confirm || skip || elapsed + dt >= 25000. {
-            message(game, d.events.owner, b"Tutorial Ready", b"All_Gameplay")?;
-            message(game, d.events.owner, b"Menu_Click", b"All_Sound")?;
+            game.notify(Role::Gameplay, Signal::TutorialReady);
+            game.notify(Role::Sound, Signal::MenuClick);
             if confirm {
                 Lesson::Next(dt)
             } else {
                 game.host.set_physics_globals(d.controls.gravity, 2.)?;
-                message(game, d.events.owner, b"CamNav activate", b"All_Gameplay")?;
+                game.notify(Role::Gameplay, Signal::CamNavActivate);
                 Lesson::Closing(dt)
             }
         } else {
@@ -272,7 +256,7 @@ impl LessonState {
             if let (Some(arrows), Some(camera), Some(ball)) = (
                 scene.find_global(b"Tut_Pfeile", 33),
                 p.read_with(d.events.camera, Value::object_id)?,
-                p.read_with(d.controls.ball, Value::object_id)?,
+                game.level().active_ball,
             ) {
                 crate::scene::orient(
                     &mut scene,
@@ -311,7 +295,7 @@ impl LessonState {
                 }
                 match self.chapter {
                     1 => {
-                        message(game, d.events.owner, b"CamNav activate", b"All_Gameplay")?;
+                        game.notify(Role::Gameplay, Signal::CamNavActivate);
                         Lesson::Read
                     }
                     2 | 9 => Lesson::Read,
@@ -324,7 +308,7 @@ impl LessonState {
             }
             Lesson::Guide(time) => {
                 if self.chapter >= 4 && enter && p.read_with(d.controls.freeze, Value::boolean)? {
-                    message(game, d.events.owner, b"Menu_Click", b"All_Sound")?;
+                    game.notify(Role::Sound, Signal::MenuClick);
                     p.write(d.controls.freeze, Value::truth(false))?;
                     game.host.set_physics_globals(d.controls.gravity, 2.)?;
                 }
@@ -363,14 +347,14 @@ impl LessonState {
                 let reached = match self.chapter {
                     4..=8 => {
                         let (name, distance, _) = LANDMARKS[self.chapter - 4];
-                        near(game, p, d.controls.ball, name, distance)?
+                        near(game, name, distance)?
                     }
                     9 => time + dt >= 4000.,
                     _ => true,
                 };
                 if reached {
                     if self.chapter == 6
-                        && p.read_with(d.controls.ball, Value::object_id)?
+                        && game.level().active_ball
                             == game.scene.borrow().find_global(b"Ball_Wood", 41)
                     {
                         self.chapter += 1;
@@ -387,7 +371,7 @@ impl LessonState {
                 Lesson::Show
             }
             Lesson::Read if enter => {
-                message(game, d.events.owner, b"Menu_Click", b"All_Sound")?;
+                game.notify(Role::Sound, Signal::MenuClick);
                 if self.chapter >= 4 {
                     p.write(d.controls.freeze, Value::truth(false))?;
                     game.host.set_physics_globals(d.controls.gravity, 2.)?;
@@ -422,8 +406,8 @@ impl LessonState {
                     )
                 };
                 if (self.chapter == 3 && (self.directions == 15 || self.ball_off))
-                    || near(game, p, d.controls.ball, target, distance)?
-                    || (self.chapter == 7 && !near(game, p, d.controls.ball, target, 40.)?)
+                    || near(game, target, distance)?
+                    || (self.chapter == 7 && !near(game, target, 40.)?)
                 {
                     if self.chapter == 3 {
                         Lesson::LeaveMovement(dt)
@@ -442,12 +426,7 @@ impl LessonState {
             Lesson::Closing(time) if time + dt >= 500. => {
                 p.write(d.controls.freeze, Value::truth(false))?;
                 self.hide(d, game)?;
-                game.set_table_cell(
-                    game.required_object(b"IngameParameter", 52)?,
-                    0,
-                    3,
-                    &Value::truth(false),
-                )?;
+                game.update_level(|state| state.tutorial_active = false);
                 self.active = false;
                 Lesson::Done
             }

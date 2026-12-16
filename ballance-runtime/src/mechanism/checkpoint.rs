@@ -1,4 +1,4 @@
-use super::proximity::{DistanceRule, Sensor, Trigger};
+use super::proximity::{ContactPriority, ContactZone, DistanceRule, PlayerZone, Sensor};
 use crate::{Result, host::Host, runtime::ActionHost};
 use ballance_host::{assets::parameter::Value, scene::parameters::ParameterView};
 use serde::{Deserialize, Serialize};
@@ -23,17 +23,14 @@ pub struct Checkpoint {
 enum Phase {
     #[default]
     Disabled,
-    Armed {
-        near: bool,
-    },
+    Armed,
     Reached,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct CheckpointState {
     phase: Phase,
-    approach: Sensor,
-    touch: Sensor,
+    zone: ContactZone,
     after_touch: Sensor,
 }
 
@@ -41,10 +38,7 @@ impl CheckpointState {
     #[inline]
     pub(crate) fn sleep_frames(&self) -> u32 {
         match self.phase {
-            Phase::Armed { near: false } => self.approach.sleep_frames(),
-            Phase::Armed { near: true } => {
-                self.approach.sleep_frames().min(self.touch.sleep_frames())
-            }
+            Phase::Armed => self.zone.sleep_frames(),
             Phase::Reached => self.after_touch.sleep_frames(),
             Phase::Disabled => 0,
         }
@@ -53,11 +47,7 @@ impl CheckpointState {
     #[inline]
     pub(crate) fn fast_forward_sleep(&mut self, skipped: u32) {
         match self.phase {
-            Phase::Armed { near: false } => self.approach.fast_forward(skipped),
-            Phase::Armed { near: true } => {
-                self.approach.fast_forward(skipped);
-                self.touch.fast_forward(skipped);
-            }
+            Phase::Armed => self.zone.fast_forward(skipped),
             Phase::Reached => self.after_touch.fast_forward(skipped),
             Phase::Disabled => {}
         }
@@ -71,72 +61,38 @@ impl CheckpointState {
         game: &mut ActionHost<'_, impl Host>,
     ) -> Result<bool> {
         if enter {
-            if !game.flames_enabled(params, def.level_table)? {
+            if !game.level().fixtures_enabled {
                 self.phase = Phase::Disabled;
                 game.flames(def.side_flames, false)?;
                 game.flames([def.center_flame], false)?;
                 return Ok(false);
             }
-            self.phase = Phase::Armed { near: false };
+            self.phase = Phase::Armed;
+            self.zone.near = false;
         }
         let mut touched = false;
-        if let Phase::Armed { mut near } = self.phase {
-            if near {
-                touched = matches!(
-                    self.touch.tick_player(
-                        false,
-                        def.touch,
-                        def.ball_position,
-                        def.center,
-                        params,
-                        game
-                    )?,
-                    Some(Trigger::Enter)
-                );
-            }
-            // A touch wins over leaving the approach area on the same input.
-            if !touched {
-                match self.approach.tick_player(
-                    enter,
-                    def.approach,
-                    def.ball_position,
-                    def.platform,
-                    params,
-                    game,
-                )? {
-                    Some(Trigger::Enter) => {
-                        near = true;
-                        touched = matches!(
-                            self.touch.tick_player(
-                                true,
-                                def.touch,
-                                def.ball_position,
-                                def.center,
-                                params,
-                                game
-                            )?,
-                            Some(Trigger::Enter)
-                        );
-                        game.flames([def.center_flame], true)?;
-                    }
-                    Some(Trigger::Leave) => {
-                        near = false;
-                        game.flames([def.center_flame], false)?;
-                    }
-                    _ => {}
-                }
-                self.phase = Phase::Armed { near };
-            }
+        if let Phase::Armed = self.phase {
+            let zone = PlayerZone {
+                player: def.ball_position,
+                approach: (def.platform, def.approach),
+                contact: (def.center, def.touch),
+                priority: ContactPriority::Touch,
+            };
+            let (edge, hit) = self.zone.sample(enter, zone, params, game)?;
+            game.update_flames([def.center_flame], edge)?;
+            touched = hit;
         }
         if touched {
             self.phase = Phase::Reached;
             game.flames([def.center_flame], false)?;
-            let _ = game.scene.borrow().resolve(game.key, def.platform)?;
-            for destination in [def.gameplay_recipient, def.sound_recipient] {
-                if let Some(id) = params.read_with(destination, Value::object_id)? {
-                    game.send_to(crate::Signal::CheckpointReached, id);
-                }
-            }
+            game.trigger(
+                crate::MechanismTrigger::CheckpointTouched,
+                game.run.checkpoint_id(game.level().sector),
+                [
+                    params.read_with(def.gameplay_recipient, Value::object_id)?,
+                    params.read_with(def.sound_recipient, Value::object_id)?,
+                ],
+            );
             game.flames(def.side_flames, true)?;
         }
         if let Phase::Reached = self.phase {

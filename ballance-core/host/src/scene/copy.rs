@@ -9,18 +9,45 @@ pub struct CopyResult {
     pub mapping: BTreeMap<u32, u32>,
     pub resources: Vec<(String, BTreeSet<u32>)>,
 }
+struct CopySelection {
+    selected: BTreeSet<u32>,
+    insertion_order: Vec<(u32, u32)>,
+}
 impl SceneContext {
-    pub fn copy_objects(
-        &mut self,
-        targets: &[u32],
-        policy: &Dependencies,
-        dynamic: bool,
-    ) -> Result<CopyResult> {
-        let prev_lookup_rev = self.object_lookup_revision;
-        self.data_array_binding_revision = self.data_array_binding_revision.wrapping_add(1);
-        self.object_lookup_revision = self.object_lookup_revision.wrapping_add(1);
-        self.object_lookup_epoch = next_layout_epoch();
-        self.resources_epoch = next_resources_epoch();
+    // Headless scenes omit live sprites. Their copy dependencies still consume
+    // IDs, which determine activation order for subsequently loaded mechanisms.
+    fn saved_sprite_dependencies(&self, sprite: &ContextObject, mask: u32, out: &mut Vec<u32>) {
+        if mask & 1 != 0
+            && let Some(instance) = self.resources.get(&sprite.resource)
+            && let Some(overlay) = instance.source.presentation.overlays.get(&sprite.local)
+            && let Some(slot) = overlay.material
+            && let Some(&id) = instance.mapping.get(slot as usize)
+            && self.objects.contains_key(&id)
+        {
+            out.push(id);
+        }
+        if mask & 2 == 0 {
+            return;
+        }
+
+        // A copied child can still point to its original parent. Visit only
+        // overlay slots, skipping aliases, and match the live map's handle order.
+        let first = out.len();
+        for (key, instance) in &self.resources {
+            for (&slot, child) in &instance.source.presentation.overlays {
+                if let Some(parent) = child.parent
+                    && instance.mapping.get(parent as usize) == Some(&sprite.id)
+                    && let Some(&id) = instance.mapping.get(slot as usize)
+                    && self.objects.get(&id).is_some_and(|o| &o.resource == key)
+                {
+                    out.push(id);
+                }
+            }
+        }
+        out[first..].sort_unstable();
+    }
+
+    fn select_copy(&self, targets: &[u32], policy: &Dependencies) -> Result<CopySelection> {
         let mut selected = BTreeSet::new();
         let mut pending = targets.iter().rev().copied().collect::<Vec<_>>();
         let mut insertion_order = Vec::new();
@@ -71,6 +98,9 @@ impl SceneContext {
                             .map(|(&id, _)| id),
                     );
                 }
+            } else if self.headless_presentation && crate::scene::value::is_child_class(o.class, 27)
+            {
+                self.saved_sprite_dependencies(o, policy.mask(27), &mut dependencies);
             }
             if o.class == 23 && policy.mask(23) & 1 != 0 {
                 dependencies.extend(&o.group);
@@ -90,6 +120,42 @@ impl SceneContext {
             }
             pending.extend(dependencies.drain(..).rev());
         }
+        Ok(CopySelection {
+            selected,
+            insertion_order,
+        })
+    }
+
+    /// Keep the allocator order of an omitted visual copy, including its material.
+    /// Only the root would be released by deletion of the containing sprite group.
+    pub fn reserve_sprite_copy(&mut self, root: u32, policy: &Dependencies) -> Result<u32> {
+        let selection = self.select_copy(&[root], policy)?;
+        let mut buckets = object_ids::INITIAL_DEPENDENCY_BUCKETS;
+        let mut sprite = None;
+        for (_, original) in object_ids::dependency_order(selection.insertion_order, &mut buckets) {
+            let slot = self.reserve_identity()?;
+            if original == root {
+                sprite = Some(slot);
+            }
+        }
+        sprite.ok_or_else(|| Error("missing sprite copy root".into()))
+    }
+
+    pub fn copy_objects(
+        &mut self,
+        targets: &[u32],
+        policy: &Dependencies,
+        dynamic: bool,
+    ) -> Result<CopyResult> {
+        let prev_lookup_rev = self.object_lookup_revision;
+        self.data_array_binding_revision = self.data_array_binding_revision.wrapping_add(1);
+        self.object_lookup_revision = self.object_lookup_revision.wrapping_add(1);
+        self.object_lookup_epoch = next_layout_epoch();
+        self.resources_epoch = next_resources_epoch();
+        let CopySelection {
+            selected,
+            insertion_order,
+        } = self.select_copy(targets, policy)?;
         let mut ck_ids = BTreeMap::new();
         let mut handles = Vec::with_capacity(selected.len());
         // CKContext::CopyObjects constructs a fresh dependency context at
@@ -335,4 +401,77 @@ impl SceneContext {
         }
         Ok(CopyResult { mapping, resources })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn headless_sprite_copies_preserve_material_and_child_ids() {
+    use crate::assets::{entity2d::Entity2d, scene::ObjectSlot};
+
+    let mut source = SceneResource::default();
+    source.objects = [27, 29, 30]
+        .map(|class| ObjectSlot {
+            class,
+            name: vec![],
+        })
+        .into();
+    Arc::get_mut(&mut source.bindings)
+        .unwrap()
+        .reserved
+        .extend(0..3);
+    for (local, parent) in [(0, None), (1, Some(0))] {
+        source.presentation.overlays.insert(
+            local,
+            Entity2d {
+                flags: 0,
+                rect: [0.; 4],
+                source: [0.; 4],
+                z_order: 0,
+                parent,
+                material: Some(2),
+            },
+        );
+    }
+    let source = Arc::new(source);
+    let run = |headless| {
+        let mut scene = SceneContext::default();
+        scene.set_headless_presentation(headless).unwrap();
+        scene.load("menu", source.clone(), None).unwrap();
+        let root = scene.resolve("menu", 0).unwrap();
+        let policy = Dependencies::Custom(BTreeMap::from([(27, 3)]));
+        let copy = scene.copy_objects(&[root], &policy, false).unwrap();
+        assert_eq!(copy.mapping.len(), 3);
+        let button = copy.mapping[&root];
+        let material = copy.mapping[&scene.resolve("menu", 2).unwrap()];
+        let copied = scene.select_copy(&[button], &policy).unwrap();
+        assert_eq!(copied.selected, copy.mapping.values().copied().collect());
+        let material_only = Dependencies::Custom(BTreeMap::from([(27, 1)]));
+        assert_eq!(
+            scene
+                .select_copy(&[button], &material_only)
+                .unwrap()
+                .selected,
+            BTreeSet::from([button, material])
+        );
+        let reserved = scene.reserve_sprite_copy(button, &policy).unwrap();
+        let child = scene.resolve("menu", 1).unwrap();
+        let extra = scene
+            .copy_objects(&[child], &Dependencies::None, false)
+            .unwrap();
+        let children_only = Dependencies::Custom(BTreeMap::from([(27, 2)]));
+        assert_eq!(
+            scene.select_copy(&[root], &children_only).unwrap().selected,
+            BTreeSet::from([root, child, extra.mapping[&child]])
+        );
+        scene.delete(&BTreeSet::from([material]));
+        let remaining = scene.select_copy(&[button], &policy).unwrap();
+        assert_eq!(remaining.selected.len(), 2);
+        assert_eq!(scene.entities_2d.is_empty(), headless);
+        (
+            copied.insertion_order,
+            reserved,
+            scene.reserve_identity().unwrap(),
+        )
+    };
+    assert_eq!(run(true), run(false));
 }

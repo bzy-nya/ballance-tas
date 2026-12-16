@@ -67,7 +67,7 @@ pub(super) fn extract(
                     entity,
                     shape,
                     burst_frames,
-                    properties: b.input_parameters.clone(),
+                    properties: b.input_parameters.iter().copied().map(Some).collect(),
                     settings: b.local_parameters.clone(),
                     initially_requested: graph.ports[&port].flags & 0x100 != 0,
                 },

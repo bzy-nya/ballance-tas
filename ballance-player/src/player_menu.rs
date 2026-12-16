@@ -502,10 +502,9 @@ mod tests {
         });
 
         {
-            let state = frontend.borrow();
-            let game = state.game.as_ref().unwrap();
-            let shared = game.simulation.runtime_state().scene();
-            let mut scene = shared.borrow_mut();
+            let mut state = frontend.borrow_mut();
+            let game = state.game.as_mut().unwrap();
+            let scene = &mut game.simulation.runtime_state_mut().edit_world().scene;
             let id = scene.find_global(b"DB_Highscore_Lv01", 52).unwrap();
             let top = &scene.tables[&id].rows[0];
             assert_eq!(
@@ -743,7 +742,12 @@ mod tests {
             let scene = shared.borrow();
             let click_wav = scene.system.file(b"Menu_click.wav").unwrap();
             assert_eq!(&click_wav[..4], b"OggS");
-            assert!(scene.system.file(b"..\\Textures\\sky\\Sky_A_Back.bmp").is_some());
+            assert!(
+                scene
+                    .system
+                    .file(b"..\\Textures\\sky\\Sky_A_Back.bmp")
+                    .is_some()
+            );
             assert!(scene.system.file(b"../Text/Tutorial1.txt").is_some());
         }
         // Verify PNG texture decode from resource.pack works with zero loose Textures/.
@@ -751,12 +755,7 @@ mod tests {
             let mut images = Assets::<Image>::default();
             let mut view = ballance_client::render::scene::SceneView::new(root).unwrap();
             let mut gui = app.world_mut().non_send_mut::<Gui>();
-            let scene_ref = gui
-                .player
-                .as_ref()
-                .unwrap()
-                .presentation_scene()
-                .unwrap();
+            let scene_ref = gui.player.as_ref().unwrap().presentation_scene().unwrap();
             let scene = scene_ref.borrow();
             let sky_tex = scene
                 .resources
@@ -778,7 +777,9 @@ mod tests {
             pickable(g, b"M_Start_But_01").is_some()
         });
         click_window(&mut app, b"M_Start_But_01");
-        until(&mut app, "packed level gameplay", |_| status.get() == "game");
+        until(&mut app, "packed level gameplay", |_| {
+            status.get() == "game"
+        });
         assert_live_keyboard(&mut app);
     }
 
@@ -890,9 +891,11 @@ mod tests {
         });
         click_window(&mut app, b"M_Start_But_01");
         until(&mut app, "Level 1 playing", |_| {
-            frontend.borrow().game.as_ref().is_some_and(|game| {
-                game.simulation.hooks().phase() == Some(LevelPhase::Playing)
-            })
+            frontend
+                .borrow()
+                .game
+                .as_ref()
+                .is_some_and(|game| game.simulation.hooks().phase() == Some(LevelPhase::Playing))
         });
         // Enable god_mode in Level 1's live scene and re-init Gameplay_Init + Gameplay_Events
         // so pressing Digit3 exercises the full Level_Finish -> Menu_Score -> Highscore -> Menu_End flow.
@@ -901,9 +904,9 @@ mod tests {
             let game = state.game.as_mut().unwrap();
             let scene = game.simulation.runtime_state().scene();
             let settings = scene.borrow().find_global(b"GameSettings", 52).unwrap();
-            let params = game.simulation.runtime_state().parameters();
-            scene
-                .borrow_mut()
+            let mut edit = game.simulation.runtime_state_mut().edit_world();
+            let params = edit.parameters;
+            edit.scene
                 .tables
                 .get_mut(&settings)
                 .unwrap()
@@ -914,6 +917,8 @@ mod tests {
                     &params,
                 )
                 .unwrap();
+            drop(edit);
+            let scene = game.simulation.runtime_state().scene();
             let init = scene.borrow().find_global(b"Gameplay_Init", 8).unwrap();
             let events = scene.borrow().find_global(b"Gameplay_Events", 8).unwrap();
             game.simulation.set_script_active(init, true, true).unwrap();
@@ -923,7 +928,9 @@ mod tests {
             }
             let mut state = frontend.borrow_mut();
             let game = state.game.as_mut().unwrap();
-            game.simulation.set_script_active(events, true, true).unwrap();
+            game.simulation
+                .set_script_active(events, true, true)
+                .unwrap();
         }
         for _ in 0..3 {
             update(&mut app);
@@ -939,9 +946,11 @@ mod tests {
             .clear();
         // Wait for OnLevelFinish -> press Space to skip finish wait -> Menu_Score -> Highscore -> Menu_End
         until(&mut app, "Level 1 finished", |_| {
-            frontend.borrow().game.as_ref().is_some_and(|game| {
-                game.simulation.hooks().phase() == Some(LevelPhase::Finished)
-            })
+            frontend
+                .borrow()
+                .game
+                .as_ref()
+                .is_some_and(|game| game.simulation.hooks().phase() == Some(LevelPhase::Finished))
         });
         // Advance through finish wait -> Menu_Score -> Menu_HighscoreEntry -> Menu_Highscore -> Menu_End.
         let mut reached_end = false;

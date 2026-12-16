@@ -28,8 +28,43 @@ pub const fn stock_level_bonus(level: u8) -> i32 {
     level as i32 * 100
 }
 
-/// Level-generic finish and settlement state machine shared by headless replay
-/// and search tools.
+/// Native timing markers. Only LevelProgress.result determines settlement.
+/// A game-over terminates the worker without generating a result.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FinishFrames {
+    pub finish: Option<usize>,
+    pub counter_stop: Option<usize>,
+}
+
+impl FinishFrames {
+    pub fn record_flags(&mut self, frame: usize, flags: FrameEventFlags) -> bool {
+        if flags.contains(FrameEventFlags::FINISH_REACHED) {
+            self.finish.get_or_insert(frame);
+        }
+        if flags.contains(FrameEventFlags::COUNTER_INACTIVE) && self.finish.is_some() {
+            self.counter_stop.get_or_insert(frame);
+        }
+        flags.contains(FrameEventFlags::GAME_OVER)
+    }
+
+    pub fn record(&mut self, frame: usize, events: &[GameEvent]) -> bool {
+        for event in events {
+            match event.name.as_str() {
+                "OnLevelFinish" => {
+                    self.finish.get_or_insert(frame);
+                }
+                "OnCounterInactive" if self.finish.is_some() => {
+                    self.counter_stop.get_or_insert(frame);
+                }
+                "OnGameOver" => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+}
+
+/// Compatibility fallback for a legacy graph with no native LevelResult.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LevelFinish {
     pub finish: Option<usize>,

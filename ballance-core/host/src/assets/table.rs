@@ -24,6 +24,9 @@ pub enum Cell {
     String(Vec<u8>),
     Object(Option<u32>),
     Parameter(Option<u32>),
+    /// Runtime-only projection installed when the native game tables are bound.
+    #[serde(skip)]
+    Level(crate::scene::progress::LevelField),
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]

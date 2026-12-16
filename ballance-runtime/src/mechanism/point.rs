@@ -6,10 +6,7 @@ use crate::{
     runtime::ActionHost,
 };
 use ballance_host::{
-    assets::{
-        parameter::{ENTITY_3D, Value},
-        scene::SceneResource,
-    },
+    assets::{parameter::Value, scene::SceneResource},
     frame::ExtraRewardMode,
     scene::{
         self, Matrix, SceneContext, inverse, parameters::ParameterView, point, rotation_matrix,
@@ -28,7 +25,6 @@ pub struct PointCrystal {
     pub level: u32,
     pub sector: u32,
     pub objects: u32,
-    pub energy: u32,
     pub gameplay_group: u32,
     pub sound_group: u32,
     pub points: [i32; 2],
@@ -68,7 +64,6 @@ impl PointCrystal {
                 self.level,
                 self.sector,
                 self.objects,
-                self.energy,
                 self.gameplay_group,
                 self.sound_group,
                 self.hit_effects,
@@ -252,7 +247,7 @@ struct Satellite {
 }
 #[derive(Debug, Clone)]
 struct Pieces {
-    balls: Vec<Satellite>,
+    balls: Box<[Satellite]>,
     floor: u32,
     center: u32,
     orbit: Option<Box<Orbit>>,
@@ -261,7 +256,7 @@ struct Pieces {
 }
 
 impl Pieces {
-    fn update_orbit_memory(&mut self, matrix: Matrix, angle: f32) -> Result<()> {
+    fn advance_orbit(&mut self, matrix: Matrix, angle: f32) -> Result<()> {
         let orbit = match &mut self.orbit {
             Some(orbit) => {
                 orbit.refresh(matrix, angle)?;
@@ -285,49 +280,24 @@ impl Pieces {
         Ok(())
     }
 
-    fn update_orbit(
-        &mut self,
-        scene: &mut SceneContext,
-        target: u32,
-        matrix: Matrix,
-        angle: f32,
-        position_only: bool,
-    ) -> Result<()> {
-        let orbit = match &mut self.orbit {
-            Some(orbit) => {
-                orbit.refresh(matrix, angle)?;
-                orbit
-            }
-            slot => slot.insert(Box::new(Orbit::new(matrix, angle, self.balls.len())?)),
-        };
-        for (i, ball) in self.balls.iter_mut().enumerate() {
-            let rotation = orbit
-                .rotations
-                .get(i)
-                .copied()
-                .unwrap_or(orbit.rotations[0]);
-            // Extra.cpp reads the current position before rotating and
-            // renormalizing it on each tick, including between pickups.
-            let step = |position| {
-                let mut p = vector(rotation, point(orbit.inverse, position));
-                let length = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
-                if length > 0.0 && length != 2.0 {
-                    p.iter_mut().for_each(|v| *v *= (1.0 / length) * 2.0);
-                }
-                point(matrix, p)
-            };
-            let next = step(ball.pos);
-            ball.pos = next;
+    /// Visual output is optional. The orbit itself is always integrated,
+    /// including the per-input normalization and its rounding history.
+    fn show_orbit(&self, scene: &mut SceneContext, target: u32, position_only: bool) -> Result<()> {
+        let orbit = self
+            .orbit
+            .as_ref()
+            .expect("orbit advanced before presentation");
+        for ball in &self.balls {
             if position_only {
-                scene.move_reward_satellite(ball.id, |_| next)?;
+                scene.move_reward_satellite(ball.id, |_| ball.pos)?;
             } else {
-                let mut satellite = scene.matrix(ball.id)?;
-                satellite[3][..3].copy_from_slice(&next);
+                let mut transform = scene.matrix(ball.id)?;
+                transform[3][..3].copy_from_slice(&ball.pos);
                 scene.set_matrix_with_parent_frame(
                     ball.id,
-                    satellite,
+                    transform,
                     true,
-                    Some((target, &matrix, &orbit.inverse)),
+                    Some((target, &orbit.parent, &orbit.inverse)),
                 )?;
             }
         }
@@ -357,7 +327,8 @@ pub(crate) struct PointState {
     cached_player: Option<u32>,
     pieces: Option<Pieces>,
     /// The level object list can contain this prefab in several sectors.
-    mark_row: Option<(i32, i32)>,
+    source: Option<crate::FixtureId>,
+    pending_pickup: Option<(crate::FixtureId, u32)>,
 }
 
 impl Default for PointState {
@@ -373,7 +344,8 @@ impl Default for PointState {
             cached_owner: None,
             cached_player: None,
             pieces: None,
-            mark_row: None,
+            source: None,
+            pending_pickup: None,
         }
     }
 }
@@ -396,7 +368,7 @@ fn light(game: &mut ActionHost<'_, impl Host>, id: u32, active: bool) -> Result<
             .children(id)?
             .first()
             .and_then(|child| scene.object(*child).ok())
-            .and_then(|o| o.scripts.first().copied())
+            .and_then(|o| o.scripts().first().copied())
     };
     if let Some(actor) = actor {
         game.request(actor, active, active, false)?;
@@ -407,23 +379,6 @@ fn object(p: &ParameterView<'_>, slot: u32) -> Result<u32> {
     p.read_with(slot, Value::object_id)?
         .ok_or_else(|| Error("missing point crystal resource".into()))
 }
-fn send(
-    game: &mut ActionHost<'_, impl Host>,
-    p: &ParameterView<'_>,
-    owner: u32,
-    group: u32,
-    kind: &[u8],
-) -> Result<()> {
-    if let (Some(target), Some(signal)) = (
-        p.read_with(group, Value::object_id)?,
-        crate::Signal::from_bytes(kind),
-    ) {
-        let _ = owner;
-        game.send_to(signal, target);
-    }
-    Ok(())
-}
-
 impl PointState {
     pub(crate) fn initialized(&self) -> bool {
         self.pieces.is_some()
@@ -462,7 +417,8 @@ impl PointState {
             self.notify(Lifecycle::Reset, game)?;
             self.start = true;
             self.preparation = Preparation::Idle;
-            self.mark_row = None;
+            self.source = None;
+            self.pending_pickup = None;
             self.cached_owner = None;
             self.cached_player = None;
             self.running = false;
@@ -504,7 +460,7 @@ impl PointState {
             let f = scene.object_mut(floor)?;
             f.hidden = true;
             f.activity &= !8;
-            game.change_owner(f.ck_id, floor, -1);
+            game.change_owner(f, -1);
         }
         for id in std::iter::once(center).chain(balls.iter().map(|s| s.id)) {
             light(game, id, false)?;
@@ -513,7 +469,7 @@ impl PointState {
         self.pieces = Some(Pieces {
             floor,
             center,
-            balls,
+            balls: balls.into_boxed_slice(),
             orbit: None,
             particle_children: None,
             state: Reward::new(count as i32, def.scatter_ms),
@@ -527,7 +483,7 @@ impl PointState {
             && self.watching
             && !self.running
             && !self.start
-            && self.mark_row.is_none()
+            && self.pending_pickup.is_none()
             && matches!(self.preparation, Preparation::Idle)
         {
             self.sensor.sleep_frames()
@@ -556,41 +512,40 @@ impl PointState {
                 id
             }
         };
-        let instant = game.resources.extra_reward_mode == ExtraRewardMode::Instant;
+        let instant = game.reward_mode() == ExtraRewardMode::Instant;
         let start = std::mem::take(&mut self.start);
         let next = std::mem::take(&mut self.preparation);
         let mut start_watch = false;
         if start {
-            let level = object(p, def.level)?;
-            let active = game.scene.borrow().tables[&level].cell_value(0, 4, game.parameters)?;
-            if let Some(active) = active {
-                if active.boolean()? {
-                    self.preparation = Preparation::Probe {
-                        floors: game.scene.borrow().find_global(&def.ground.group, 23),
-                    };
-                } else {
-                    self.stop(def, instant, p, game)?;
-                    for &id in &def.stop_actors {
-                        game.request(game.context().global(id)?, false, false, false)?;
-                    }
-                    let mut scene = game.scene.borrow_mut();
-                    let children = scene.descendants(owner)?;
-                    scene.restore_initial(owner)?;
-                    for id in children {
-                        scene.restore_initial(id)?;
-                    }
-                    if let Some(pieces) = &mut self.pieces {
-                        for ball in &mut pieces.balls {
-                            ball.pos = position(&scene, ball.id)?;
-                        }
-                    }
-                    self.watching = false;
+            if game.level().fixtures_enabled {
+                self.preparation = Preparation::Probe {
+                    floors: game.scene.borrow().find_global(&def.ground.group, 23),
+                };
+            } else {
+                self.stop(def, instant, p, game)?;
+                for &id in &def.stop_actors {
+                    game.request(game.context().global(id)?, false, false, false)?;
                 }
+                let mut scene = game.scene.borrow_mut();
+                let children = scene.descendants(owner)?;
+                scene.restore_initial(owner)?;
+                for id in children {
+                    scene.restore_initial(id)?;
+                }
+                if let Some(pieces) = &mut self.pieces {
+                    for ball in &mut pieces.balls {
+                        ball.pos = position(&scene, ball.id)?;
+                    }
+                }
+                self.watching = false;
             }
         } else {
             match next {
                 Preparation::Probe { floors } => {
-                    self.flying = !def.ground.hit(&game.scene.borrow(), owner, floors)?;
+                    // Only the ground projection depends on this ray. Keep the
+                    // preparation frame even when no projection is drawn.
+                    self.flying = game.skip_view_motion()
+                        || !def.ground.hit(&game.scene.borrow(), owner, floors)?;
                     if self.pieces.is_none() {
                         self.initialize(def, game)?;
                     }
@@ -639,12 +594,16 @@ impl PointState {
                 _ => {}
             }
         }
-        if let Some((row, sector)) = self.mark_row.take() {
-            self.mark_collected(def, owner, row, sector, p, game)?;
+        if let Some((id, delay)) = self.pending_pickup.take() {
+            if delay == 0 {
+                game.run.collect(id);
+            } else {
+                self.pending_pickup = Some((id, delay - 1));
+            }
         }
         self.active = self.watching
             || self.running
-            || self.mark_row.is_some()
+            || self.pending_pickup.is_some()
             || !matches!(self.preparation, Preparation::Idle);
         Ok(self.active)
     }
@@ -667,6 +626,7 @@ impl PointState {
                 Self::award(
                     def,
                     game.context().global(def.owner)?,
+                    self.source,
                     count,
                     false,
                     p,
@@ -739,18 +699,10 @@ impl PointState {
                     > def.trigger_radius * def.trigger_radius
                 {
                     if !instant {
-                        if headless {
-                            pieces.update_orbit_memory(matrix, def.orbit_speed * dt)?;
-                            game.stats.reward_position_updates += pieces.balls.len() as u64;
-                        } else {
-                            pieces.update_orbit(
-                                &mut game.scene.borrow_mut(),
-                                owner,
-                                matrix,
-                                def.orbit_speed * dt,
-                                fast,
-                            )?;
-                            game.stats.reward_position_updates += pieces.balls.len() as u64;
+                        pieces.advance_orbit(matrix, def.orbit_speed * dt)?;
+                        game.stats.reward_position_updates += pieces.balls.len() as u64;
+                        if !headless {
+                            pieces.show_orbit(&mut game.scene.borrow_mut(), owner, fast)?;
                         }
                     }
                 } else {
@@ -769,47 +721,34 @@ impl PointState {
                         }
                     }
                     self.watching = false;
-                    if let Some(sector) = game.scene.borrow().tables[&object(p, def.sector)?]
-                        .cell_value(0, 1, game.parameters)?
-                    {
-                        self.mark_row = Some((0, sector.as_int()?));
-                    }
-                    Self::award(def, owner, 1, true, p, game)?;
+                    self.pending_pickup = game.run.pickup(owner, game.level().sector);
+                    // Preserve the placement even after delayed collection, a sector
+                    // change, or a late piece from an already depleted crystal.
+                    self.source = self.pending_pickup.map(|p| p.0);
+                    Self::award(def, owner, self.source, 1, true, p, game)?;
                 }
             }
             Phase::Scattering { .. } => {
                 if let Some(origin) = pieces.state.scatter_frame(delta) {
-                    if headless {
-                        for ball in &mut pieces.balls {
-                            let pos = ball.pos;
-                            let next = scatter(
-                                pos,
-                                ball.previous,
-                                origin,
-                                def.scatter_damping,
-                                def.scatter_strength * dt,
-                            );
-                            ball.previous = pos;
-                            ball.pos = next;
-                            game.stats.reward_position_updates += 1;
-                        }
-                    } else {
-                        let mut scene = game.scene.borrow_mut();
-                        for ball in &mut pieces.balls {
-                            let pos = position(&scene, ball.id)?;
-                            let next = scatter(
-                                pos,
-                                ball.previous,
-                                origin,
-                                def.scatter_damping,
-                                def.scatter_strength * dt,
-                            );
-                            ball.previous = pos;
-                            ball.pos = next;
-                            set_position(&mut scene, ball.id, next, fast)?;
-                            game.stats.reward_position_updates += 1;
+                    let mut view = (!headless).then(|| game.scene.borrow_mut());
+                    for ball in &mut pieces.balls {
+                        let pos = match &view {
+                            Some(scene) => position(scene, ball.id)?,
+                            None => ball.pos,
+                        };
+                        ball.pos = scatter(
+                            pos,
+                            ball.previous,
+                            origin,
+                            def.scatter_damping,
+                            def.scatter_strength * dt,
+                        );
+                        ball.previous = pos;
+                        if let Some(scene) = &mut view {
+                            set_position(scene, ball.id, ball.pos, fast)?;
                         }
                     }
+                    game.stats.reward_position_updates += pieces.balls.len() as u64;
                 }
             }
             Phase::Collecting => {
@@ -849,7 +788,7 @@ impl PointState {
                             if let Some(frame) = frame {
                                 let mut scene = game.scene.borrow_mut();
                                 set_position(&mut scene, frame, pos, false)?;
-                                let flash = scene.object(frame)?.scripts.first().copied();
+                                let flash = scene.object(frame)?.scripts().first().copied();
                                 drop(scene);
                                 if let Some(flash) = flash {
                                     game.request(flash, true, true, false)?;
@@ -866,12 +805,10 @@ impl PointState {
                             );
                             ball.previous = pos;
                             ball.pos = next;
-                            if headless {
-                                game.stats.reward_position_updates += 1;
-                            } else {
+                            if !headless {
                                 set_position(&mut game.scene.borrow_mut(), ball.id, next, fast)?;
-                                game.stats.reward_position_updates += 1;
                             }
+                            game.stats.reward_position_updates += 1;
                         }
                     }
                 }
@@ -880,7 +817,7 @@ impl PointState {
                     if !instant {
                         game.stats.reward_piece_hits += hits as u64;
                     }
-                    Self::award(def, owner, hits, false, p, game)?;
+                    Self::award(def, owner, self.source, hits, false, p, game)?;
                 }
             }
             Phase::Settled => {}
@@ -891,94 +828,49 @@ impl PointState {
     fn award(
         def: &PointCrystal,
         owner: u32,
+        source: Option<crate::FixtureId>,
         count: i32,
         first: bool,
         p: &ParameterView<'_>,
         game: &mut ActionHost<'_, impl Host>,
     ) -> Result<()> {
-        send(
-            game,
-            p,
-            owner,
-            def.sound_group,
-            if first {
-                b"Extrapoint_Hit"
+        if let Some(target) = p.read_with(def.sound_group, Value::object_id)? {
+            let sound = if first {
+                crate::Signal::ExtrapointHit
             } else {
-                b"Extrapoint_Pieces"
-            },
-        )?;
-        let Some(id) = p.read_with(def.energy, Value::object_id)? else {
-            return Ok(());
-        };
-        let mut scene = game.scene.borrow_mut();
-        let energy = scene
-            .tables
-            .get_mut(&id)
-            .ok_or_else(|| Error("missing energy table".into()))?;
-        let Some(before) = energy.cell_value(0, 0, game.parameters)? else {
-            return Ok(());
-        };
-        let old = before.as_int()?;
+                crate::Signal::ExtrapointPieces
+            };
+            game.send_to(sound, target);
+        }
+        let old = game.level().score;
         let each = def.points[usize::from(!first)];
-        let total = old.wrapping_add(each.wrapping_mul(count));
-        let value = Value::integer(total);
-        if energy.set_cell(0, 0, &value, game.parameters)? {
-            game.progress.on_table_write(id, 0, 0, &value);
-            game.stats.energy_point_awards += 1;
-            if scene
-                .environment
-                .get("debug_enabled")
-                .map(Value::boolean)
-                .transpose()?
-                .unwrap_or(false)
-            {
-                let mut text = scene.object(owner)?.name.clone();
-                text.extend_from_slice(format!(" add {each} * {count} to {old}").as_bytes());
-                scene
-                    .diagnostics
-                    .push((game.key.into(), def.controller, text));
-            }
-            drop(scene);
-            send(game, p, owner, def.gameplay_group, b"Extrapoint")?;
-        }
-        Ok(())
-    }
-
-    fn mark_collected(
-        &mut self,
-        def: &PointCrystal,
-        owner: u32,
-        start: i32,
-        sector: i32,
-        p: &ParameterView<'_>,
-        game: &ActionHost<'_, impl Host>,
-    ) -> Result<()> {
-        let id = object(p, def.objects)?;
+        game.update_level(|level| level.add_points(each.wrapping_mul(count)));
         let mut scene = game.scene.borrow_mut();
-        let table = scene
-            .tables
-            .get_mut(&id)
-            .ok_or_else(|| Error("missing level objects".into()))?;
-        let row = table.find_row(
-            3,
-            1,
-            &Value::object(ENTITY_3D, Some(owner)),
-            start,
-            game.parameters,
-        )?;
-        if let Some(row) = row {
-            let row = row as i32;
-            if table
-                .cell_value(row, 0, game.parameters)?
-                .map(|value| value.as_int())
-                .transpose()?
-                == Some(sector)
-            {
-                table.set_cell(row, 4, &Value::truth(false), game.parameters)?;
-            } else {
-                self.mark_row = Some((row + 1, sector));
-            }
+        game.stats.energy_point_awards += 1;
+        if scene
+            .environment
+            .get("debug_enabled")
+            .map(Value::boolean)
+            .transpose()?
+            .unwrap_or(false)
+        {
+            let mut text = scene.object(owner)?.name.clone();
+            text.extend_from_slice(format!(" add {each} * {count} to {old}").as_bytes());
+            scene
+                .diagnostics
+                .push((game.key.into(), def.controller, text));
         }
+        drop(scene);
+        let trigger = if first {
+            crate::MechanismTrigger::CrystalHit
+        } else {
+            crate::MechanismTrigger::CrystalPiecesCollected
+        };
+        game.trigger(
+            trigger,
+            source,
+            [p.read_with(def.gameplay_group, Value::object_id)?],
+        );
         Ok(())
     }
 }

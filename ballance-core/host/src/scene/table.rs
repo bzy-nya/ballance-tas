@@ -7,7 +7,7 @@ use crate::{
     },
     scene::{SceneContext, parameters::ParameterGraph, value},
 };
-const BEOBJECT: Guid = [0x30ec20ab, 0x6df6517d];
+pub(super) const BEOBJECT: Guid = [0x30ec20ab, 0x6df6517d];
 
 impl SceneContext {
     pub fn collect_owned_cells(
@@ -204,7 +204,7 @@ impl Table {
         &self,
         row: i32,
         column: i32,
-        parameters: &ParameterGraph,
+        parameters: &dyn super::parameters::ParameterReader,
     ) -> Result<Option<Value>> {
         let Some(cell) = usize::try_from(row)
             .ok()
@@ -214,6 +214,7 @@ impl Table {
             return Ok(None);
         };
         Ok(match cell {
+            Cell::Level(field) => Some(field.read(parameters.level())),
             Cell::Integer(v) => Some(Value::integer(*v)),
             Cell::Float(v) => Some(Value::real(FLOAT, *v)),
             Cell::String(v) => Some(Value::text(v)),
@@ -238,6 +239,9 @@ impl Table {
             return Ok(false);
         };
         match cell {
+            Cell::Level(field) => {
+                parameters.update_level(|state| field.write(state, value))?;
+            }
             Cell::Integer(v) => *v = value.as_word()? as i32,
             Cell::Float(v) => *v = f32::from_bits(value.as_word()?),
             Cell::String(v) => *v = value::convert(value, STRING)?.string()?.to_vec(),

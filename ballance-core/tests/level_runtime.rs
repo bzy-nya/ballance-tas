@@ -64,9 +64,9 @@ fn explicit_lifecycle_separates_level_instancing_from_body_and_mechanism_activat
     sim.step(&input).unwrap();
     assert_eq!(sim.physics_world().bodies().count(), 0);
 
-    let scene = sim.runtime_state().scene();
-    scene
-        .borrow_mut()
+    sim.runtime_state_mut()
+        .edit_world()
+        .scene
         .set_matrix(
             b,
             [

@@ -1,5 +1,5 @@
 //! Display mode, vertical sync and clouds share one draft until Graphics is accepted.
-use super::{Label, Menu, group_visible, menu_message, set_material};
+use super::{Label, Menu, group_visible, set_material};
 use crate::{Error, FrameInput, Result, host::Host, runtime::ActionHost};
 use ballance_host::{
     assets::{
@@ -121,7 +121,6 @@ impl GraphicsPage {
         let ctx = game.context();
         let mut s = ctx.scene.borrow_mut();
         let own = s.resolve(game.key, d.controller)?;
-        let owner = s.script_owner(own);
         let group = s.resolve(game.key, d.group)?;
         if matches!(self.phase, Phase::Hide) {
             group_visible(&mut s, group, false)?;
@@ -281,7 +280,7 @@ impl GraphicsPage {
                 || (!change && click && hover == Some(fields[3])));
         let sound_id = p.read_with(sound, Value::object_id)?;
         for _ in 0..clicks + usize::from(accept || pressed[5]) {
-            menu_message(game, owner, sound_id, b"Menu_Click");
+            game.send_if_bound(crate::Signal::MenuClick, sound_id);
         }
         if accept || pressed[5] {
             if accept && self.original.sync != self.draft.sync {
@@ -341,7 +340,6 @@ impl GraphicsPage {
                 ctx.parameters,
                 game.key,
                 d.controller,
-                game.settings,
             )? {
                 return Ok(false);
             }
@@ -354,12 +352,9 @@ impl GraphicsPage {
                 }
                 s.environment
                     .insert("cursor_visible".into(), Value::truth(false));
-                let sender = s.script_owner(s.resolve(game.key, d.controller)?);
-                menu_message(
-                    game,
-                    sender,
+                game.send_if_bound(
+                    crate::Signal::MouseOn,
                     p.read_with(menu.navigation.level, Value::object_id)?,
-                    b"Mouse On",
                 );
             }
         }
@@ -380,7 +375,6 @@ impl GraphicsPage {
         parameters: &ParameterGraph,
         key: &str,
         controller: u32,
-        game_settings: &mut crate::game::GameSettings,
     ) -> Result<bool> {
         let mut changed = false;
         for (different, tab, col, num) in [
@@ -416,7 +410,6 @@ impl GraphicsPage {
                     .guid;
                 let value = Value::word(kind, num as u32);
                 table.set_cell(0, col, &value, parameters)?;
-                game_settings.on_table_write(tab, 0, col, &value);
                 changed = true;
             }
         }

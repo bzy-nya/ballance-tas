@@ -234,7 +234,6 @@ impl Selector {
         let Some(index) = selected else {
             return Ok(true);
         };
-        let sender = s.script_owner(own);
         if let Some(sound) = p.read_with(menu.navigation.sounds, Value::object_id)? {
             game.send_to(crate::Signal::MenuClick, sound);
         }
@@ -250,7 +249,7 @@ impl Selector {
             game.request(id, true, true, true)?;
         } else {
             let bg = s.resolve(key, menu.navigation.home.background)?;
-            menu.select_level((index + 1) as i32, sender, &mut s, p, game)?;
+            menu.select_level((index + 1) as i32, p, game)?;
             s.set_visibility(bg, false, false)?;
         }
         self.closing = true;

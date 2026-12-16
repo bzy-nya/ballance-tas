@@ -3,8 +3,8 @@ pub use self::surfaces::SurfaceImage;
 use super::{Error, Preparation, Resource, ResourceBackend, ResourcePack, Result};
 mod geometry;
 pub(crate) mod surfaces;
-pub use crate::physics::world::InertiaImage;
 use crate::physics::world::InertiaCache;
+pub use crate::physics::world::InertiaImage;
 use ballance_runtime::scene::Scene;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -16,7 +16,58 @@ mod pack;
 use ballance_runtime::scene::Gameplay;
 pub use pack::{MenuLayout, write_bundle, write_menu_pack};
 
-pub const VERSION: u32 = 6;
+/// Hash only the edited scene at prepare time. NativeScene::prepare preserves
+/// the binding Arc. Match the rest exhaustively so new writable fields cannot
+/// accidentally escape the checkpoint identity.
+pub(super) fn prepared_scene_sha256(
+    source: &ballance_host::assets::scene::SceneResource,
+) -> Result<String> {
+    use ballance_host::assets::{lifecycle::SavedScene, scene::SceneResource};
+    use sha2::{Digest, Sha256};
+    let SceneResource {
+        objects,
+        meshes,
+        entities,
+        groups,
+        tables,
+        parameters,
+        structures,
+        bindings: _,
+        lifecycle:
+            SavedScene {
+                descriptors,
+                settings,
+                environment,
+                level,
+            },
+        owners,
+        attribute_types,
+        messages,
+        presentation,
+    } = source;
+    let mut hash = Sha256::new();
+    serde_json::to_writer(
+        &mut hash,
+        &(
+            objects,
+            meshes,
+            entities,
+            groups,
+            tables,
+            parameters,
+            structures,
+            (descriptors, settings, environment, level),
+            owners,
+            attribute_types,
+            messages,
+            presentation,
+        ),
+    )
+    .map_err(|e| Error(format!("cannot identify prepared scene: {e}")))?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+pub const VERSION: u32 = 10;
 const MAX_SCENE_JSON: u64 = 256 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -47,6 +98,26 @@ pub struct Prepared {
     #[serde(default, skip_serializing_if = "Gameplay::is_empty")]
     pub gameplay: Gameplay,
     pub removed_play_minions: usize,
+}
+
+impl SceneEntry {
+    /// A disconnected particle input requests the emitter default. Resolve this
+    /// while the source parameters are still present, including in older packs.
+    pub fn resolve_particle_defaults(&mut self) {
+        use ballance_host::assets::parameter::Parameter;
+        let values = &self.scene.parameters.entries;
+        for game in std::iter::once(&mut self.scene.gameplay)
+            .chain(self.variants.values_mut().map(|v| &mut v.gameplay))
+        {
+            for property in game.particle_sources_mut().flat_map(|e| &mut e.properties) {
+                if property.is_some_and(|id| {
+                    matches!(values.get(&id), Some(Parameter::Input { source: None, .. }))
+                }) {
+                    *property = None;
+                }
+            }
+        }
+    }
 }
 
 impl ResourcePack {
@@ -105,7 +176,9 @@ impl ResourcePack {
         let mut removed = 0;
         for entry in self.resources.values_mut() {
             let (scene, variants) = match &mut entry.backend {
-                ResourceBackend::Native { scene, variants } => (scene, variants),
+                ResourceBackend::Native {
+                    scene, variants, ..
+                } => (scene, variants),
                 #[cfg(feature = "virtools")]
                 ResourceBackend::Original(_) => continue,
             };
@@ -165,6 +238,7 @@ fn bind_entries(entries: Vec<SceneEntry>) -> Result<BTreeMap<String, Resource>> 
                     backend: ResourceBackend::Native {
                         scene,
                         variants: Arc::new(entry.variants),
+                        prepared_sha256: None,
                     },
                     preparations: vec![],
                 },

@@ -29,13 +29,11 @@ harness = false
 name = "level_benchmark"
 path = "benchmark/level_benchmark.rs"
 harness = false
-required-features = ["virtools"]
 
 [[bench]]
 name = "physics_benchmark"
 path = "benchmark/physics_benchmark.rs"
 harness = false
-required-features = ["virtools"]
 
 [[bench]]
 name = "world_benchmark"

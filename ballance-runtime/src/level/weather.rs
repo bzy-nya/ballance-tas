@@ -362,13 +362,16 @@ impl Storm {
         if pause {
             self.paused = true;
         }
-        let light = scene.resolve(game.key, def.storm_light)?;
         if strike {
-            self.flash = Some(0.);
             self.thunder = Some(0.);
-            scene.set_visibility(light, true, false)?;
+            if !game.skip_view_motion() {
+                self.flash = Some(0.);
+                let light = scene.resolve(game.key, def.storm_light)?;
+                scene.set_visibility(light, true, false)?;
+            }
         }
         if let Some(t) = &mut self.flash {
+            let light = scene.resolve(game.key, def.storm_light)?;
             *t += dt;
             let brightness = def.flash.curve.y((*t / def.flash.duration_ms).min(1.));
             let color = std::array::from_fn::<_, 4, _>(|i| {

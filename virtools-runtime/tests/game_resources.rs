@@ -70,7 +70,7 @@ fn original_resources_load_into_a_shared_namespace_with_all_graphs_and_lazy_oper
             assert_eq!(object.class, 3);
             assert!(session.parameters().contains(object.id));
         }
-        for script in &object.scripts {
+        for script in object.scripts() {
             assert_eq!(scene.script_owner(*script), Some(object.id));
         }
     }

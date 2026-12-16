@@ -1,4 +1,5 @@
 //! Context-wide parameter identity, lazy operations and output propagation.
+use super::progress::{LevelField, LevelProgress, ProgressStore};
 use crate::assets::parameter::{Guid, Parameter, Parameters, StoredValue, Value};
 use crate::{Error, Result, scene::slots::Slots};
 use std::{
@@ -14,6 +15,37 @@ use std::{
 const MESSAGE_PARAMETER: Guid = [0x03881e12, 0x5ba34e2b];
 const KEY_PARAMETER: Guid = [0xfa6e1bdd, 0x62d2abd7];
 
+/// Only expose reads to frame consumers, even though the compatibility
+/// graph also supports writes through shared references inside a tick.
+pub trait ParameterReader {
+    fn read(&self, id: u32) -> Result<Value>;
+    fn level(&self) -> LevelProgress;
+}
+impl ParameterReader for ParameterGraph {
+    fn read(&self, id: u32) -> Result<Value> {
+        ParameterGraph::read(self, id)
+    }
+    fn level(&self) -> LevelProgress {
+        ParameterGraph::level(self)
+    }
+}
+impl ParameterReader for ParameterContext {
+    fn read(&self, id: u32) -> Result<Value> {
+        ParameterContext::read(self, id)
+    }
+    fn level(&self) -> LevelProgress {
+        self.graph().level()
+    }
+}
+impl<P: ParameterReader + ?Sized> ParameterReader for &P {
+    fn read(&self, id: u32) -> Result<Value> {
+        (**self).read(id)
+    }
+    fn level(&self) -> LevelProgress {
+        (**self).level()
+    }
+}
+
 /// Owned, `Send` parameter graph without `Rc` or scene environment handles.
 #[derive(Debug, Clone, Default)]
 pub struct ParameterGraph {
@@ -22,6 +54,10 @@ pub struct ParameterGraph {
     operations: RefCell<Slots<crate::scene::operation::Expression>>,
     message_revision: Cell<u64>,
     key_revision: Cell<u64>,
+    level: ProgressStore,
+    // Parameter-valued table cells keep their public identity. Aliases and
+    // table access both resolve to the field, with no second stored value.
+    level_fields: RefCell<BTreeMap<u32, LevelField>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -33,11 +69,19 @@ struct ParameterContextInner {
 /// Thread-safe, `RefCell`-free snapshot of a live parameter graph.
 #[derive(Debug, Clone)]
 pub struct ParameterGraphSnapshot {
+    data: ParameterDataSnapshot,
+    level: LevelProgress,
+}
+
+/// Graph data alone, for a native checkpoint whose game owns the progress.
+#[derive(Debug, Clone)]
+pub struct ParameterDataSnapshot {
     definitions: Slots<Parameter>,
     values: Slots<Value>,
     operations: Slots<crate::scene::operation::Expression>,
     message_revision: u64,
     key_revision: u64,
+    level_fields: BTreeMap<u32, LevelField>,
 }
 
 /// Thread-safe snapshot of an executor's parameter store bound to a shared context.
@@ -141,15 +185,6 @@ impl<'a> ParameterView<'a> {
         self.graph.key_revision()
     }
 
-    pub fn unbound_input(&self, id: u32) -> Result<bool> {
-        let id = self.mapped(id)?;
-        let definitions = self.graph.definitions.borrow();
-        let definition = definitions
-            .get(&id)
-            .ok_or_else(|| Error(format!("unknown parameter {id}")))?;
-        Ok(matches!(definition, Parameter::Input { source: None, .. }))
-    }
-
     pub fn stored_key_codes<const N: usize>(&self, inputs: &[u32; N]) -> Option<[u8; N]> {
         let mut keys = [0; N];
         for (key, &input) in keys.iter_mut().zip(inputs) {
@@ -161,12 +196,18 @@ impl<'a> ParameterView<'a> {
 
 impl ParameterGraph {
     pub fn indexed() -> Self {
+        Self::projecting(&ProgressStore::default())
+    }
+
+    pub fn projecting(progress: &ProgressStore) -> Self {
         Self {
             definitions: RefCell::new(Slots::indexed()),
             values: RefCell::new(Slots::indexed()),
             operations: RefCell::new(Slots::indexed()),
             message_revision: Cell::default(),
             key_revision: Cell::default(),
+            level: progress.project(),
+            level_fields: RefCell::default(),
         }
     }
 
@@ -256,27 +297,80 @@ impl ParameterGraph {
         })
     }
 
+    pub fn level(&self) -> LevelProgress {
+        self.level.get()
+    }
+
+    pub fn update_level<T>(&self, edit: impl FnOnce(&mut LevelProgress) -> T) -> T {
+        self.level.update(edit)
+    }
+
+    /// Project a stored native cell without breaking an external parameter reference.
+    pub fn bind_level_parameter(
+        &self,
+        id: u32,
+        field: LevelField,
+        state: &mut LevelProgress,
+    ) -> bool {
+        if let Some(bound) = self.level_fields.borrow().get(&id) {
+            return *bound == field;
+        }
+        let mut values = self.values.borrow_mut();
+        let Some(value) = values.get(&id) else {
+            return false;
+        };
+        if value.guid != field.read(*state).guid
+            || !matches!(self.definitions.borrow().get(&id), Some(Parameter::Data { destinations, .. }) if destinations.is_empty())
+            || self.operations.borrow().contains_key(&id)
+            || field.write(state, value).is_err()
+        {
+            return false;
+        }
+        values.remove(&id);
+        self.level_fields.borrow_mut().insert(id, field);
+        true
+    }
+
     pub fn snapshot(&self) -> ParameterGraphSnapshot {
         ParameterGraphSnapshot {
+            data: self.snapshot_data(),
+            level: self.level(),
+        }
+    }
+
+    pub fn snapshot_data(&self) -> ParameterDataSnapshot {
+        ParameterDataSnapshot {
             definitions: self.definitions.borrow().clone(),
             values: self.values.borrow().clone(),
             operations: self.operations.borrow().clone(),
             message_revision: self.message_revision.get(),
             key_revision: self.key_revision.get(),
+            level_fields: self.level_fields.borrow().clone(),
         }
     }
 
     pub fn from_snapshot(snapshot: ParameterGraphSnapshot) -> Self {
+        Self::from_data(snapshot.data, &ProgressStore::new(snapshot.level))
+    }
+
+    pub fn from_data(snapshot: ParameterDataSnapshot, progress: &ProgressStore) -> Self {
         Self {
             definitions: RefCell::new(snapshot.definitions),
             values: RefCell::new(snapshot.values),
             operations: RefCell::new(snapshot.operations),
             message_revision: Cell::new(snapshot.message_revision),
             key_revision: Cell::new(snapshot.key_revision),
+            level: progress.project(),
+            level_fields: RefCell::new(snapshot.level_fields),
         }
     }
 
     pub fn restore_snapshot(&self, snapshot: &ParameterGraphSnapshot) {
+        self.level.set(snapshot.level);
+        self.restore_data(&snapshot.data);
+    }
+
+    pub fn restore_data(&self, snapshot: &ParameterDataSnapshot) {
         self.definitions
             .borrow_mut()
             .restore_from(&snapshot.definitions);
@@ -286,6 +380,9 @@ impl ParameterGraph {
             .restore_from(&snapshot.operations);
         self.message_revision.set(snapshot.message_revision);
         self.key_revision.set(snapshot.key_revision);
+        self.level_fields
+            .borrow_mut()
+            .clone_from(&snapshot.level_fields);
     }
 
     pub fn key_revision(&self) -> u64 {
@@ -394,9 +491,12 @@ impl ParameterGraph {
             None => (),
         }
         let values = self.values.borrow();
-        let old = values
-            .get(&index)
-            .ok_or_else(|| Error(format!("parameter {index} requires owner binding")))?;
+        let Some(old) = values.get(&index) else {
+            if let Some(field) = self.level_fields.borrow().get(&index) {
+                return convert(Cow::Owned(field.read(self.level())));
+            }
+            return invalid(&format!("parameter {index} requires owner binding"));
+        };
         let operation = self.operations.borrow().get(&index).cloned();
         if let Some(op) = operation {
             let old = old.clone();
@@ -443,6 +543,9 @@ impl ParameterGraph {
         let definitions = self.definitions.borrow();
         let (value, destinations) = writable(&definitions, index, value)?;
         if destinations.is_empty() {
+            if let Some(field) = self.level_fields.borrow().get(&index) {
+                return self.update_level(|state| field.write(state, &value));
+            }
             self.invalidate_binding(value.guid);
             self.values.borrow_mut().insert(index, value);
             return Ok(());
@@ -473,6 +576,18 @@ impl ParameterGraph {
         }
         if changes.iter().any(|(_, value)| value.guid == KEY_PARAMETER) {
             self.invalidate_keys();
+        }
+        // Preserve the graph's atomic write contract for projected destinations.
+        let fields = self.level_fields.borrow();
+        if !fields.is_empty() {
+            let mut state = self.level();
+            for (id, value) in &changes {
+                if let Some(field) = fields.get(id) {
+                    field.write(&mut state, value)?;
+                }
+            }
+            self.level.set(state);
+            changes.retain(|(id, _)| !fields.contains_key(id));
         }
         self.values.borrow_mut().extend(changes);
         Ok(())
@@ -648,7 +763,12 @@ impl ParameterGraph {
                 }
                 definitions.push((new, definition));
             }
-            if let Some(mut value) = self.values.borrow().get(&old).cloned() {
+            if let Some(mut value) = self.values.borrow().get(&old).cloned().or_else(|| {
+                self.level_fields
+                    .borrow()
+                    .get(&old)
+                    .map(|field| field.read(self.level()))
+            }) {
                 remap_value(&mut value);
                 values.push((new, value));
             }
@@ -714,6 +834,20 @@ impl ParameterGraph {
         let mut values = self.values.borrow_mut();
         let mut operations = self.operations.borrow_mut();
         let mut definitions = self.definitions.borrow_mut();
+        self.level_fields
+            .borrow_mut()
+            .retain(|id, _| !ids.contains(id));
+        self.update_level(|state| {
+            for id in [
+                &mut state.active_ball,
+                &mut state.ball_frame,
+                &mut state.transform_pad,
+            ] {
+                if id.is_some_and(|id| ids.contains(&id)) {
+                    *id = None;
+                }
+            }
+        });
         for id in ids {
             values.remove(id);
             operations.remove(id);
@@ -1342,4 +1476,23 @@ mod tests {
         graph.write(1, Value::integer(7)).unwrap();
         assert_eq!(graph.read(2).unwrap(), Value::integer(7));
     }
+}
+
+#[test]
+fn nested_projection_edits_preserve_unrelated_changes_and_forks_are_independent() {
+    let source = ProgressStore::default();
+    let graph = ParameterGraph::projecting(&source);
+    graph.update_level(|level| {
+        level.lives = 4;
+        source.update(|inner| {
+            inner.score = 971;
+            inner.score_interval_ms = -0.0;
+        });
+    });
+    let progress = graph.level();
+    assert_eq!((progress.lives, progress.score), (4, 971));
+    assert_eq!(progress.score_interval_ms.to_bits(), (-0.0f32).to_bits());
+    let fork = graph.clone();
+    fork.update_level(|state| state.score += 1);
+    assert_eq!(source.get().score, 971);
 }

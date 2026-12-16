@@ -1,12 +1,12 @@
 //! Selects a gameplay engine at construction. Inside a frame each engine calls its own scheduler.
 use crate::{Result, input::InputFrame};
+use ballance_host::scene::{WorldEdit, WorldView, parameters::ParameterReader};
 use ballance_host::{
     assets::parameter::Value,
     frame::ExtraRewardMode,
     host::{GameplayRuntimeStats, Host},
-    scene::{Matrix, SceneContext, parameters::ParameterGraph, particles::ParticleMode},
+    scene::{Matrix, particles::ParticleMode},
 };
-use std::cell::RefCell;
 
 enum Backend {
     #[cfg(feature = "virtools")]
@@ -76,7 +76,11 @@ macro_rules! with_engine {
 }
 
 impl RuntimeState {
-    pub(super) fn new(native: bool) -> Result<Self> {
+    pub(super) fn new(
+        native: bool,
+        rules: std::sync::Arc<[ballance_runtime::MapRule]>,
+        mechanisms: std::sync::Arc<[ballance_runtime::MechanismRegistration]>,
+    ) -> Result<Self> {
         match native {
             #[cfg(feature = "virtools")]
             false => Ok(Self(Backend::Virtools(Default::default()))),
@@ -84,22 +88,41 @@ impl RuntimeState {
             false => Err(crate::Error(
                 "this ballance-core build requires a native scene archive".into(),
             )),
-            true => Ok(Self(Backend::Native(Default::default()))),
+            true => Ok(Self(Backend::Native(
+                ballance_runtime::Runtime::with_mechanisms(rules, mechanisms),
+            ))),
         }
     }
 
-    pub fn scene(&self) -> &RefCell<SceneContext> {
+    /// Read-only frame view. Use `Simulation::set_script_active` for script requests.
+    ///
+    /// ```compile_fail
+    /// fn mutate(state: &ballance_core::simulation::RuntimeState) {
+    ///     state.scene().borrow_mut();
+    /// }
+    /// ```
+    pub fn scene(&self) -> WorldView<'_> {
         match &self.0 {
             #[cfg(feature = "virtools")]
-            Backend::Virtools(engine) => engine.scene_ref(),
+            Backend::Virtools(engine) => WorldView::new(engine.scene_ref()),
             Backend::Native(engine) => engine.scene(),
         }
     }
-    pub fn parameters(&self) -> &ParameterGraph {
+    pub fn parameters(&self) -> &dyn ParameterReader {
         match &self.0 {
             #[cfg(feature = "virtools")]
             Backend::Virtools(engine) => engine.parameters_ref(),
             Backend::Native(engine) => engine.parameters(),
+        }
+    }
+    /// Exclusive compatibility edit. Gameplay changes normally use typed commands.
+    pub fn edit_world(&mut self) -> WorldEdit<'_> {
+        match &mut self.0 {
+            #[cfg(feature = "virtools")]
+            Backend::Virtools(engine) => {
+                WorldEdit::new(engine.scene_ref(), engine.parameters_ref())
+            }
+            Backend::Native(engine) => engine.edit_world(),
         }
     }
     pub fn frame(&self) -> u64 {
@@ -138,7 +161,50 @@ impl RuntimeState {
         }
     }
 
-    pub fn level_progress(&self) -> Option<&ballance_runtime::LevelProgress> {
+    /// Ordered native trigger contacts on the last completed frame.
+    pub fn mechanism_events(&self) -> &[ballance_runtime::MechanismEvent] {
+        match &self.0 {
+            #[cfg(feature = "virtools")]
+            Backend::Virtools(_) => &[],
+            Backend::Native(scene) => scene.mechanism_events(),
+        }
+    }
+
+    pub fn mechanism_state(&self, key: &str) -> Option<&[i64]> {
+        match &self.0 {
+            #[cfg(feature = "virtools")]
+            Backend::Virtools(_) => None,
+            Backend::Native(scene) => scene.mechanism_state(key),
+        }
+    }
+
+    pub fn fixture_count(&self) -> usize {
+        match &self.0 {
+            #[cfg(feature = "virtools")]
+            Backend::Virtools(_) => 0,
+            Backend::Native(scene) => scene.fixture_count(),
+        }
+    }
+
+    /// Clear derived native dispatch data. The next tick rebuilds it from the schedule.
+    pub fn discard_execution_plan(&mut self) {
+        match &mut self.0 {
+            #[cfg(feature = "virtools")]
+            Backend::Virtools(_) => {}
+            Backend::Native(scene) => scene.discard_execution_plan(),
+        }
+    }
+
+    /// Read the clock driving point deductions in the selected runtime.
+    pub fn score_timer(&self) -> ballance_host::scene::timing::Clock {
+        match &self.0 {
+            #[cfg(feature = "virtools")]
+            Backend::Virtools(session) => session.scene().borrow().toolbox_timer.clone(),
+            Backend::Native(scene) => scene.score_timer().clone(),
+        }
+    }
+
+    pub fn level_progress(&self) -> Option<ballance_runtime::LevelProgress> {
         match &self.0 {
             #[cfg(feature = "virtools")]
             Backend::Virtools(_) => None,
@@ -146,7 +212,7 @@ impl RuntimeState {
         }
     }
 
-    pub fn game_settings(&self) -> Option<&ballance_runtime::GameSettings> {
+    pub fn game_settings(&self) -> Option<ballance_runtime::GameSettings> {
         match &self.0 {
             #[cfg(feature = "virtools")]
             Backend::Virtools(_) => None,
@@ -211,19 +277,33 @@ impl RuntimeState {
         }
         Ok(())
     }
-    pub(super) fn suppress_script(
+    pub(super) fn disable_presentation(
         &mut self,
-        key: &str,
-        name: &[u8],
+        system: ballance_runtime::PresentationSystem,
     ) -> ballance_host::Result<bool> {
-        with_engine!(&mut self.0, |engine| engine.suppress_script(key, name))
-    }
-    pub(super) fn suppress_script_body(
-        &mut self,
-        key: &str,
-        name: &[u8],
-    ) -> ballance_host::Result<bool> {
-        with_engine!(&mut self.0, |engine| engine.suppress_script_body(key, name))
+        match &mut self.0 {
+            Backend::Native(engine) => engine.disable_presentation(system),
+            #[cfg(feature = "virtools")]
+            Backend::Virtools(engine) => {
+                use ballance_runtime::PresentationSystem::*;
+                let (resource, script) = match system {
+                    Sky => ("Gameplay", b"Gameplay_Sky".as_slice()),
+                    Shadow => ("Balls", b"Ball_Shadow".as_slice()),
+                    SceneMotion => return Ok(false),
+                    LifeAnimation => ("P_Extra_Life", b"P_Extra_Life Anim Script".as_slice()),
+                    Music => ("Sound", b"Music_Manager".as_slice()),
+                    Sound => ("Sound", b"Sound_Manager".as_slice()),
+                };
+                if !engine.has_registered_resource(resource) {
+                    return Ok(false);
+                }
+                if system == Sound {
+                    engine.suppress_script_body(resource, script)
+                } else {
+                    engine.suppress_script(resource, script)
+                }
+            }
+        }
     }
     pub(super) fn load_registered(&mut self, key: &str) -> ballance_host::Result<()> {
         with_engine!(&mut self.0, |engine| engine.load_registered(key))

@@ -6,7 +6,7 @@ use ballance_host::{
         parameter::{COLOR, Value},
         scene::SceneResource,
     },
-    scene::{self, SceneContext, parameters::ParameterView},
+    scene::{self, SceneContext},
 };
 use serde::{Deserialize, Serialize};
 
@@ -132,7 +132,6 @@ impl TransformationState {
         &mut self,
         def: &Transformation,
         dt: f32,
-        params: &ParameterView<'_>,
         game: &mut ActionHost<'_, impl Host>,
     ) -> Result<bool> {
         let key = game.key;
@@ -140,16 +139,7 @@ impl TransformationState {
         let bars = s.resolve(key, def.bars)?;
         let field = s.resolve(key, def.field)?;
         if matches!(self.phase, Phase::Begin) {
-            let table = params.read_with(def.table, Value::object_id)?;
-            self.pad = if let Some(table) = table.and_then(|id| s.tables.get(&id)) {
-                table
-                    .cell_value(0, 0, game.parameters)?
-                    .map(|v| v.object_id())
-                    .transpose()?
-                    .flatten()
-            } else {
-                None
-            };
+            self.pad = game.level().transform_pad;
             let Some(pad) = self.pad else {
                 self.active = false;
                 return Ok(false);

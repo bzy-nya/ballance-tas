@@ -1,9 +1,12 @@
 //! Transitions between menus, loading, play, pause and settlement.
 use super::Base;
-use crate::runtime::ActionHost;
 use crate::{
     FrameInput, Result,
     host::{Host, LevelEvent},
+};
+use crate::{
+    Signal,
+    runtime::{ActionHost, Controller, Role},
 };
 use ballance_host::assets::{
     curve::Curve,
@@ -62,7 +65,7 @@ enum Transition {
 #[derive(Default, Clone)]
 pub(super) struct FlowState {
     pub active: bool,
-    ready: bool,
+    level_controllers: Option<std::sync::Arc<[u32]>>,
     pending: Vec<Event>,
     state: Transition,
     loaded: bool,
@@ -78,7 +81,7 @@ struct Fade {
 impl FlowState {
     #[inline]
     pub fn is_dormant(&self) -> bool {
-        self.ready
+        self.level_controllers.is_some()
             && self.pending.is_empty()
             && !self.show_cursor
             && self.fade.is_none()
@@ -92,10 +95,9 @@ impl FlowState {
         self.active = active;
     }
     pub fn receive(&mut self, signal: crate::Signal) -> bool {
-        if !self.ready {
+        if self.level_controllers.is_none() {
             return false;
         }
-        use crate::Signal;
         let event = match signal {
             Signal::Loaded => {
                 self.loaded = true;
@@ -127,30 +129,6 @@ impl FlowState {
         }
         true
     }
-}
-fn send(game: &mut ActionHost<'_, impl Host>, base: &Base, kind: &[u8], dest: &[u8]) -> Result<()> {
-    let level = game.context().global(base.owner)?;
-    let target = if dest == b"Level" {
-        Some(level)
-    } else {
-        game.scene.borrow().find_global(dest, 23)
-    };
-    if let (Some(id), Some(signal)) = (target, crate::Signal::from_bytes(kind)) {
-        game.send_to(signal, id);
-    }
-    Ok(())
-}
-fn actor(
-    game: &mut ActionHost<'_, impl Host>,
-    name: &[u8],
-    active: bool,
-    reset: bool,
-) -> Result<Option<u32>> {
-    let target = game.scene.borrow().find_global(name, 8);
-    if let Some(id) = target {
-        game.request(id, active, reset, active)?;
-    }
-    Ok(target)
 }
 fn milestone(game: &mut ActionHost<'_, impl Host>, event: LevelEvent) -> Result<()> {
     game.host.level_event(event, &game.context())
@@ -188,145 +166,123 @@ fn int(game: &ActionHost<'_, impl Host>, name: &[u8], col: i32) -> Result<i32> {
     game.table_cell(game.required_object(name, 52)?, 0, col)?
         .as_int()
 }
-fn start_pieces(game: &mut ActionHost<'_, impl Host>) -> Result<()> {
-    for name in [
-        b"Ball_ResetPieces_Paper".as_slice(),
-        b"Ball_ResetPieces_Wood",
-        b"Ball_ResetPieces_Stone",
-    ] {
-        actor(game, name, true, true)?;
-    }
-    Ok(())
-}
 impl FlowState {
-    fn register_scripts(&self, game: &mut ActionHost<'_, impl Host>) -> Result<()> {
-        let table = game.required_object(b"Logic_Scripts", 52)?;
-        game.scene.borrow_mut().restore_initial(table)?;
+    /// Capture the authored reset order once. Piece resets must keep running
+    /// after a death or exit, so they are excluded from the stop list.
+    fn bind_level_controllers(&mut self, game: &ActionHost<'_, impl Host>) -> Result<()> {
+        let resets = [
+            Controller::ResetPaper,
+            Controller::ResetWood,
+            Controller::ResetStone,
+        ]
+        .map(|kind| game.controller(kind));
+        let scene = game.scene.borrow();
+        let mut controllers = Vec::new();
         for name in [
             b"All_Gameplay".as_slice(),
             b"All_Camera",
             b"All_Balls",
             b"All_AnimTrafo",
         ] {
-            let Some(group) = game.scene.borrow().find_global(name, 23) else {
+            let Some(group) = scene.find_global(name, 23) else {
                 continue;
             };
-            for owner in std::iter::once(group).chain(game.group_members(name)) {
-                let ids = game.scene.borrow().object(owner)?.scripts.clone();
-                for id in ids {
-                    if owner == group
-                        && matches!(
-                            game.scene.borrow().object(id)?.name.as_slice(),
-                            b"Ball_ResetPieces_Paper"
-                                | b"Ball_ResetPieces_Wood"
-                                | b"Ball_ResetPieces_Stone"
-                        )
-                    {
-                        continue;
+            for owner in std::iter::once(group).chain(scene.object(group)?.group.iter().copied()) {
+                for &id in scene.object(owner)?.scripts() {
+                    if owner != group || !resets.contains(&Some(id)) {
+                        controllers.push(id);
                     }
-                    let row =
-                        game.scene
-                            .borrow_mut()
-                            .insert_table_row(table, None, game.parameters)?
-                            as i32;
-                    game.set_table_cell(table, row, 0, &Value::object(OBJECT, Some(id)))?;
                 }
             }
         }
+        drop(scene);
+        game.reserve_controller_slots(controllers.len())?;
+        self.level_controllers = Some(controllers.into());
         Ok(())
     }
     fn pause(&self, base: &Base, game: &mut ActionHost<'_, impl Host>, pause: bool) -> Result<()> {
-        for name in [
-            b"Gameplay_Events".as_slice(),
-            b"Gameplay_Ingame",
-            b"Gameplay_Tutorial",
-        ] {
+        for controller in [Controller::Events, Controller::Ingame, Controller::Tutorial] {
             if !pause
-                && name == b"Gameplay_Tutorial"
-                && (int(game, b"CurrentLevel", 0)? != 1
+                && controller == Controller::Tutorial
+                && (game.level().level_id != 1
                     || int(game, b"GameSettings", 12)? == 0
-                    || int(game, b"IngameParameter", 3)? == 0)
+                    || !game.level().tutorial_active)
             {
                 continue;
             }
-            actor(game, name, !pause, false)?;
+            game.set_controller(controller, !pause, false)?;
         }
         if !pause {
-            actor(game, b"Gameplay_Refresh", true, true)?;
-            actor(game, b"Sound_Refresh", true, true)?;
+            game.start_controller(Controller::Controls)?;
+            let refresh = game.scene.borrow().find_global(b"Sound_Refresh", 8);
+            if let Some(id) = refresh {
+                game.request(id, true, true, true)?;
+            }
         }
         game.host
             .set_physics_globals(base.flow.gravity, if pause { 0. } else { 2. })?;
-        send(
-            game,
-            base,
-            if pause { b"End Music" } else { b"Start Music" },
-            b"All_Sound",
-        )?;
+        game.notify(
+            Role::Sound,
+            if pause {
+                Signal::EndMusic
+            } else {
+                Signal::StartMusic
+            },
+        );
         if int(game, b"GameSettings", 5)? != 0 {
-            send(
-                game,
-                base,
-                if pause { b"Mouse On" } else { b"Mouse Off" },
-                b"Level",
-            )?;
+            game.notify(
+                Role::Game,
+                if pause {
+                    Signal::MouseOn
+                } else {
+                    Signal::MouseOff
+                },
+            );
         }
         if pause {
-            actor(game, b"Menu_Pause", true, true)?;
+            game.start_controller(Controller::Pause)?;
             milestone(game, LevelEvent::Pause)?;
         } else {
-            send(game, base, b"BallNav activate", b"All_Gameplay")?;
-            if int(game, b"IngameParameter", 4)? != 0 {
-                send(game, base, b"BallNav activate", b"All_Sound")?;
+            game.notify(Role::Gameplay, Signal::BallNavActivate);
+            if game.level().rolling_sound {
+                game.notify(Role::Sound, Signal::BallNavActivate);
             }
             milestone(game, LevelEvent::Resume)?;
         }
         Ok(())
     }
-    fn start_build(
-        &self,
-        base: &Base,
-        game: &mut ActionHost<'_, impl Host>,
-        next: bool,
-    ) -> Result<Transition> {
+    fn start_build(&self, game: &mut ActionHost<'_, impl Host>, next: bool) -> Result<Transition> {
         if int(game, b"GameSettings", 5)? != 0 {
-            send(game, base, b"Mouse Off", b"Level")?;
+            game.notify(Role::Game, Signal::MouseOff);
         }
-        let id = game.required_object(b"Levelinit_build", 8)?;
-        game.request(id, true, true, true)?;
+        let id = game
+            .start_controller(Controller::BuildLevel)?
+            .ok_or_else(|| crate::Error("missing level builder".into()))?;
         Ok(Transition::Build(id, next))
     }
     fn reset_checkpoints(&self, game: &mut ActionHost<'_, impl Host>) -> Result<()> {
-        let table = game.required_object(b"Checkpoints", 52)?;
-        set_flag(game, b"CurrentLevel", 4, &Value::truth(true))?;
-        let count = game.scene.borrow().tables[&table].rows.len();
-        for row in 0..count {
-            if let Some(id) = game.table_cell(table, row as i32, 1)?.object_id()? {
-                let script = game.scene.borrow().object(id)?.scripts.first().copied();
-                if let Some(script) = script {
-                    game.request(script, true, true, true)?;
-                }
+        game.update_level(|level| level.fixtures_enabled = true);
+        for &(id, _) in game.run.checkpoints.clone().iter() {
+            let script = game.scene.borrow().object(id)?.scripts().first().copied();
+            if let Some(script) = script {
+                game.request(script, true, true, true)?;
             }
         }
-        set_flag(game, b"CurrentLevel", 4, &Value::truth(false))
+        game.update_level(|level| level.fixtures_enabled = false);
+        Ok(())
     }
-    fn deactivate_scripts(&self, game: &mut ActionHost<'_, impl Host>) -> Result<()> {
-        let table = game.required_object(b"Logic_Scripts", 52)?;
-        let count = game.scene.borrow().tables[&table].rows.len();
-        for row in 0..count {
-            if let Some(id) = game.table_cell(table, row as i32, 0)?.object_id()? {
+    fn stop_level_controllers(&self, game: &mut ActionHost<'_, impl Host>) -> Result<()> {
+        for &id in self.level_controllers.as_deref().unwrap_or_default() {
+            if game.scene.borrow().object(id).is_ok() {
                 game.request(id, false, false, false)?;
             }
         }
         Ok(())
     }
     fn sector_off(&self, game: &mut ActionHost<'_, impl Host>) -> Result<u32> {
-        let active = int(game, b"IngameParameter", 1)?;
-        set_flag(game, b"IngameParameter", 2, &Value::integer(active))?;
-        set_flag(game, b"IngameParameter", 1, &Value::integer(0))?;
-        let id = game.required_object(b"Gameplay_SectorManager", 8)?;
-        game.request(id, true, true, true)?;
-        Ok(id)
+        game.update_level(|level| level.change_sector(0));
+        game.start_controller(Controller::Sectors)?
+            .ok_or_else(|| crate::Error("missing sector controller".into()))
     }
     fn restore_level(
         &self,
@@ -334,12 +290,10 @@ impl FlowState {
         game: &mut ActionHost<'_, impl Host>,
         exiting: bool,
     ) -> Result<()> {
-        let ph = game.required_object(b"PH", 52)?;
-        if !exiting {
-            let n = game.scene.borrow().tables[&ph].rows.len();
-            for r in 0..n {
-                game.set_table_cell(ph, r as i32, 4, &Value::truth(true))?;
-            }
+        if exiting {
+            *game.run = Default::default();
+        } else {
+            game.run.restart();
         }
         let keep_members = match &base.flow.remove_group {
             Dependencies::Custom(entries) if entries.get(&23).copied().unwrap_or(0) & 1 != 0 => {
@@ -349,6 +303,7 @@ impl FlowState {
             }
             policy => policy.clone(),
         };
+        game.release_life_slots(base.flow.remove_template.mask(23) & 1 != 0);
         for name in [b"LifeBalls".as_slice(), b"Trafos", b"DepthTest"] {
             if name == b"DepthTest" && !exiting {
                 continue;
@@ -397,8 +352,8 @@ impl FlowState {
         Ok(())
     }
     fn score(&mut self, base: &Base, game: &mut ActionHost<'_, impl Host>) -> Result<Transition> {
-        let level = int(game, b"CurrentLevel", 0)?;
-        let points = int(game, b"CurrentLevel", 5)?;
+        let level = game.level().level_id;
+        let points = game.settled_result()?.total();
         let name = format!("DB_Highscore_Lv{level:02}");
         let table = game.scene.borrow().find_global(name.as_bytes(), 52);
         if let Some(table) = table
@@ -418,7 +373,7 @@ impl FlowState {
             });
             rows.truncate(10);
             drop(scene);
-            if let Some(id) = actor(game, b"Menu_HighscoreEntry", true, true)? {
+            if let Some(id) = game.start_controller(Controller::NameEntry)? {
                 return Ok(Transition::NameEntry(id));
             }
         }
@@ -431,7 +386,7 @@ impl FlowState {
         game: &mut ActionHost<'_, impl Host>,
         entry: bool,
     ) -> Result<()> {
-        let level = int(game, b"CurrentLevel", 0)?;
+        let level = game.level().level_id;
         let table = game.required_object(b"DB_Levelfreischaltung", 52)?;
         if (level as usize) < game.scene.borrow().tables[&table].rows.len() {
             game.set_table_cell(table, level, 0, &Value::integer(1))?;
@@ -448,7 +403,7 @@ impl FlowState {
                 }
             }
             drop(scene);
-            let end = game.scene.borrow().find_global(b"Menu_End", 8);
+            let end = game.controller(Controller::End);
             set_flag(
                 game,
                 b"Menu_ScriptParameters",
@@ -460,16 +415,11 @@ impl FlowState {
         game.scene
             .borrow_mut()
             .save_database(game.key, base.startup.events);
-        actor(
-            game,
-            if entry {
-                b"Menu_Highscore"
-            } else {
-                b"Menu_End"
-            },
-            true,
-            true,
-        )?;
+        game.start_controller(if entry {
+            Controller::HighScores
+        } else {
+            Controller::End
+        })?;
         milestone(
             game,
             if entry {
@@ -493,12 +443,12 @@ impl FlowState {
                 self.state = Transition::MenuBackdrop;
             }
             Event::Load => {
-                send(game, base, b"Blend FadeIn", b"Level")?;
+                game.notify(Role::Game, Signal::BlendFadeIn);
                 self.state = Transition::LoadFade(0.);
             }
             Event::Start => {
-                actor(game, b"Gameplay_Ingame", true, true)?;
-                send(game, base, b"Start Level", b"All_Sound")?;
+                game.start_controller(Controller::Ingame)?;
+                game.notify(Role::Sound, Signal::StartLevel);
                 milestone(game, LevelEvent::Start)?;
             }
             Event::Pause | Event::Resume => self.pause(base, game, event == Event::Pause)?,
@@ -508,26 +458,28 @@ impl FlowState {
                 game.scene.borrow_mut().request_exit();
             }
             Event::Dead => {
-                actor(game, b"Menu_Dead", true, true)?;
-                send(game, base, b"Mouse On", b"Level")?;
+                game.start_controller(Controller::GameOver)?;
+                game.notify(Role::Game, Signal::MouseOn);
                 milestone(game, LevelEvent::Dead)?;
             }
             Event::End => {
+                // Timed reward pieces may still arrive between stop and PreEnd.
+                game.run.pre_end();
                 milestone(game, LevelEvent::PreEnd)?;
-                send(game, base, b"Mouse On", b"Level")?;
-                if let Some(id) = actor(game, b"Menu_Score", true, true)? {
+                game.notify(Role::Game, Signal::MouseOn);
+                if let Some(id) = game.start_controller(Controller::Score)? {
                     self.state = Transition::Settlement(id);
                 }
             }
             Event::Reset => {
-                send(game, base, b"Blend FadeIn", b"Level")?;
-                start_pieces(game)?;
+                game.notify(Role::Game, Signal::BlendFadeIn);
+                game.reset_pieces()?;
                 self.state = Transition::ResetFade(0.);
             }
             Event::Next | Event::Exit => {
-                send(game, base, b"Menu_Load", b"All_Sound")?;
-                send(game, base, b"End Music", b"All_Sound")?;
-                send(game, base, b"Blend FadeIn", b"Level")?;
+                game.notify(Role::Sound, Signal::MenuLoad);
+                game.notify(Role::Sound, Signal::EndMusic);
+                game.notify(Role::Game, Signal::BlendFadeIn);
                 self.state = Transition::ExitFade(0., event == Event::Next);
             }
             Event::MouseOn | Event::MouseOff => {
@@ -610,7 +562,7 @@ impl FlowState {
         input: &dyn FrameInput,
         game: &mut ActionHost<'_, impl Host>,
     ) -> Result<bool> {
-        if self.ready
+        if self.level_controllers.is_some()
             && self.pending.is_empty()
             && !self.show_cursor
             && self.fade.is_none()
@@ -618,9 +570,8 @@ impl FlowState {
         {
             return Ok(true);
         }
-        if !self.ready {
-            self.register_scripts(game)?;
-            self.ready = true;
+        if self.level_controllers.is_none() {
+            self.bind_level_controllers(game)?;
         }
         for event in std::mem::take(&mut self.pending) {
             self.handle(base, event, game)?;
@@ -629,17 +580,17 @@ impl FlowState {
         let dt = input.delta_millis();
         self.state = match self.state {
             Transition::MenuBackdrop if self.loaded => {
-                actor(game, b"Menu_Main", true, true)?;
-                send(game, base, b"Blend FadeOut", b"Level")?;
+                game.start_controller(Controller::Home)?;
+                game.notify(Role::Game, Signal::BlendFadeOut);
                 if int(game, b"GameSettings", 5)? != 0 {
-                    send(game, base, b"Mouse On", b"Level")?;
+                    game.notify(Role::Game, Signal::MouseOn);
                 }
                 milestone(game, LevelEvent::PostStartMenu)?;
                 Transition::Idle
             }
             Transition::LoadFade(t) if t + dt >= 500. => {
                 milestone(game, LevelEvent::PreLoad)?;
-                actor(game, b"Loading_Screen", true, true)?;
+                game.start_controller(Controller::Progress)?;
                 self.unloaded = false;
                 batch(base, game, 2, false)?;
                 Transition::UnloadBackdrop
@@ -661,10 +612,10 @@ impl FlowState {
                         scene.environment.insert(key.into(), value.clone());
                     }
                 }
-                self.start_build(base, game, false)?
+                self.start_build(game, false)?
             }
             Transition::Build(id, next) if !game.is_scheduled(id) => {
-                send(game, base, b"Start Level", b"Level")?;
+                game.notify(Role::Game, Signal::StartLevel);
                 milestone(
                     game,
                     if next {
@@ -677,15 +628,14 @@ impl FlowState {
             }
             Transition::ResetFade(t) if t + dt >= 500. => {
                 milestone(game, LevelEvent::PreReset)?;
-                send(game, base, b"Mouse Off", b"Level")?;
-                self.deactivate_scripts(game)?;
+                game.notify(Role::Game, Signal::MouseOff);
+                self.stop_level_controllers(game)?;
                 Transition::ResetBall(2)
             }
             Transition::ResetFade(t) => Transition::ResetFade(t + dt),
             Transition::ResetBall(n) if n > 1 => Transition::ResetBall(n - 1),
             Transition::ResetBall(_) => {
-                let current = game.required_object(b"CurrentLevel", 52)?;
-                if let Some(id) = game.table_cell(current, 0, 1)?.object_id()? {
+                if let Some(id) = game.level().active_ball {
                     game.host.mechanism_body(id, None, &game.context())?;
                 }
                 self.reset_checkpoints(game)?;
@@ -694,19 +644,14 @@ impl FlowState {
             Transition::ResetSector(id) if !game.is_scheduled(id) => {
                 self.restore_level(base, game, false)?;
                 game.host.set_physics_globals(base.flow.gravity, 2.)?;
-                send(game, base, b"Start Level", b"Level")?;
+                game.notify(Role::Game, Signal::StartLevel);
                 milestone(game, LevelEvent::PostReset)?;
                 Transition::Idle
             }
             Transition::ExitFade(t, next) if t + dt >= 500. => {
                 if next {
-                    set_flag(
-                        game,
-                        b"CurrentLevel",
-                        0,
-                        &Value::integer(int(game, b"CurrentLevel", 0)? + 1),
-                    )?;
-                    actor(game, b"Loading_Screen", true, true)?;
+                    game.update_level(|level| level.level_id += 1);
+                    game.start_controller(Controller::Progress)?;
                 }
                 milestone(
                     game,
@@ -716,19 +661,19 @@ impl FlowState {
                         LevelEvent::PreExit
                     },
                 )?;
-                send(game, base, b"Exit Level", b"All_Balls")?;
+                game.notify(Role::Balls, Signal::ExitLevel);
                 Transition::ExitPieces(2, next)
             }
             Transition::ExitFade(t, next) => Transition::ExitFade(t + dt, next),
             Transition::ExitPieces(n, next) if n > 1 => Transition::ExitPieces(n - 1, next),
             Transition::ExitPieces(_, next) => {
-                start_pieces(game)?;
-                self.deactivate_scripts(game)?;
+                game.reset_pieces()?;
+                self.stop_level_controllers(game)?;
                 self.reset_checkpoints(game)?;
                 Transition::ExitSector(self.sector_off(game)?, next)
             }
             Transition::ExitSector(id, next) if !game.is_scheduled(id) => {
-                actor(game, b"Music_Manager", false, false)?;
+                game.set_controller(Controller::Music, false, false)?;
                 let bodies = game
                     .scene
                     .borrow()
@@ -749,11 +694,11 @@ impl FlowState {
             }
             Transition::UnloadLevel(id, next) if !game.is_scheduled(id) => {
                 if next {
-                    self.start_build(base, game, true)?
+                    self.start_build(game, true)?
                 } else {
-                    send(game, base, b"Start Menu", b"Level")?;
+                    game.notify(Role::Game, Signal::StartMenu);
                     milestone(game, LevelEvent::PostExit)?;
-                    set_flag(game, b"CurrentLevel", 0, &Value::integer(1))?;
+                    game.update_level(|level| level.level_id = 1);
                     Transition::Idle
                 }
             }

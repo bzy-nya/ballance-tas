@@ -97,8 +97,8 @@ impl ShadowState {
             .received(owner)
             .iter()
             .any(|s| matches!(s, crate::Signal::ResetLevel | crate::Signal::ExitLevel));
-        if !first && !self.start && !stop && self.check_ball && game.progress.ready {
-            self.ball = game.progress.active_ball;
+        if !first && !self.start && !stop && self.check_ball && game.level().ready {
+            self.ball = game.level().active_ball;
             if self.ball.is_some() {
                 return Ok(self.active);
             }
@@ -108,8 +108,8 @@ impl ShadowState {
         let key = game.key;
         let mut scene = game.scene.borrow_mut();
         if self.check_ball {
-            if game.progress.ready {
-                self.ball = game.progress.active_ball;
+            if game.level().ready {
+                self.ball = game.level().active_ball;
                 if self.ball.is_none() {
                     self.check_ball = false;
                     stop = true;

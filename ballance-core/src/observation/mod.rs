@@ -135,6 +135,21 @@ pub struct GameEvent {
     pub data: String,
 }
 
+/// Output committed exactly once per completed input, including headless inputs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FrameOutput {
+    pub phase: Option<LevelPhase>,
+    pub events: Vec<GameEvent>,
+}
+impl FrameOutput {
+    pub(crate) fn project(&self, out: &mut Observation) {
+        if let Some(level) = out.world.as_mut().and_then(|w| w.level.as_mut()) {
+            level.phase = self.phase;
+        }
+        out.events.clone_from(&self.events);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Observation {
     /// Zero-based index of the input frame being processed, not render count.

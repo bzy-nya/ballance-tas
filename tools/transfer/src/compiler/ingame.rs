@@ -1,10 +1,7 @@
 //! Import the player movement axes, depth sensors and camera curve from the game assets.
 use super::SceneResource;
 use ballance_runtime::{
-    level::{
-        checks::{Condition, LevelCheck},
-        ingame::Ingame,
-    },
+    level::{checks::LossDetector, ingame::Ingame},
     player::{ControlBindings, Drive},
 };
 use virtools_runtime::{Result, query::Query};
@@ -20,7 +17,6 @@ pub(super) fn bind(s: &SceneResource) -> Result<Ingame> {
         });
     }
     let movement = ControlBindings {
-        ball: 12,
         camera: 1574,
         strength: 1576,
         keys: [1585, 1593, 1601, 1623, 1678],
@@ -34,29 +30,11 @@ pub(super) fn bind(s: &SceneResource) -> Result<Ingame> {
     Ok(Ingame {
         controller: s.find(b"Gameplay_Ingame", 8)?,
         movement: movement.into(),
-        fall: LevelCheck {
-            group: 1877,
-            member: 1878,
-            cursor: 1879,
-            condition: Condition::BelowDepth {
-                height: 1886,
-                limit: 1907,
-            },
-        },
-        ball_loss: LevelCheck {
-            group: 2185,
-            member: 2186,
-            cursor: 2187,
-            condition: Condition::BallIntersection {
-                ball: 2193,
-                member_hierarchy: 2195,
-                ball_hierarchy: 2197,
-            },
+        ball_loss: LossDetector {
+            member_hierarchy: s.parameters.value(2195)?.boolean()?,
+            ball_hierarchy: s.parameters.value(2197)?.boolean()?,
         },
         ball_frame: 124,
-        fall_group: 1834,
-        loss_group: 1271,
-        limit: 881,
         material_attribute: s
             .attribute_types
             .iter()

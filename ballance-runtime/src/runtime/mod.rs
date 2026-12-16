@@ -1,10 +1,37 @@
 //! Advance the active scenes of the game in frame order and coordinate with the physics host.
+// Exhaustive destructuring makes omissions in a fast restore a compile error.
+// Use standard clone_from unless a field has a more specific reuse strategy.
+macro_rules! restore_fields {
+    ($dst:ident, $src:ident; $($field:ident $(=> $restore:path)?),* $(,)?) => {{
+        let Self { $($field),* } = $src;
+        $(restore_fields!(@field &mut $dst.$field, $field $(, $restore)?);)*
+    }};
+    (@field $dst:expr, $src:expr) => { Clone::clone_from($dst,$src) };
+    (@field $dst:expr, $src:expr, $restore:path) => { $restore($dst,$src) };
+}
+
+fn restore_shared<T: ?Sized>(dst: &mut Arc<T>, src: &Arc<T>) {
+    if !Arc::ptr_eq(dst, src) {
+        *dst = src.clone();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InstanceId(usize);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ControllerId(u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct EntityId(u32);
+
 mod actions;
+mod events;
+pub(crate) use events::{Controller, Role};
 mod instance;
 pub mod signal;
+use crate::scene::DispatchTarget;
 pub(crate) use actions::ActionHost;
 pub use instance::SceneInstance;
-pub(crate) use instance::{DispatchTarget, StepOutcome};
+pub(crate) use instance::StepOutcome;
 pub use signal::{DispatchedSignal, Signal, SignalTarget};
 pub use tick::RuntimeSnapshot;
 
@@ -19,8 +46,10 @@ use std::{
     sync::Arc,
 };
 
-use ballance_host::activation::PendingActivations;
+mod order;
 use ballance_host::frame::ExtraRewardMode;
+use order::CompatibilityOrder;
+pub(crate) use order::{MapBatch, PickupPlan, preload_schedule, reserve_rows};
 
 macro_rules! profile_phase {
     ($phase:expr, $operation:expr) => {{
@@ -71,7 +100,10 @@ struct Schedule {
     active: Arc<BTreeSet<u32>>,
     suppressed: Arc<BTreeSet<u32>>,
     skipped_bodies: Arc<BTreeSet<u32>>,
-    objects: PendingActivations,
+    order: CompatibilityOrder,
+    sleeping: BTreeMap<u32, tick::Sleep>,
+    routes: events::Routes,
+    contacts: Vec<crate::MechanismEvent>,
     outgoing: Vec<DispatchedSignal>,
     received: BTreeMap<u32, Vec<Signal>>,
     destroy: Vec<u32>,
@@ -81,38 +113,10 @@ struct Schedule {
 
 impl Schedule {
     fn restore_from(&mut self, source: &Self) {
-        if !self.scripts.is_empty() || !source.scripts.is_empty() {
-            self.scripts.clone_from(&source.scripts);
-        }
-        if !Arc::ptr_eq(&self.active, &source.active) {
-            if let Some(dst) = Arc::get_mut(&mut self.active) {
-                dst.clone_from(&source.active);
-            } else {
-                self.active = Arc::clone(&source.active);
-            }
-        }
-        if !Arc::ptr_eq(&self.suppressed, &source.suppressed) {
-            self.suppressed = source.suppressed.clone();
-        }
-        if !Arc::ptr_eq(&self.skipped_bodies, &source.skipped_bodies) {
-            self.skipped_bodies = source.skipped_bodies.clone();
-        }
-        self.objects.clone_from(&source.objects);
-        if !self.outgoing.is_empty() || !source.outgoing.is_empty() {
-            self.outgoing.clone_from(&source.outgoing);
-        }
-        if !self.received.is_empty() || !source.received.is_empty() {
-            self.received.clone_from(&source.received);
-        }
-        if !self.destroy.is_empty() || !source.destroy.is_empty() {
-            self.destroy.clone_from(&source.destroy);
-        }
-        if !self.destroy_reusable.is_empty() || !source.destroy_reusable.is_empty() {
-            self.destroy_reusable.clone_from(&source.destroy_reusable);
-        }
-        if !self.destroy_dynamic.is_empty() || !source.destroy_dynamic.is_empty() {
-            self.destroy_dynamic.clone_from(&source.destroy_dynamic);
-        }
+        restore_fields!(self,source;
+            scripts, active => restore_shared, suppressed => restore_shared, skipped_bodies => restore_shared,
+            order, sleeping, routes, contacts, outgoing, received, destroy, destroy_reusable, destroy_dynamic,
+        );
     }
 
     fn request_script(
@@ -133,7 +137,7 @@ impl Schedule {
             // CKScene::ActivateScript queues the owner at the point of
             // activation (0x2402ef27), separately from the script flags.
             if owner_object.activity & 8 != 0 || owner_object.class == 21 {
-                self.objects.change(owner_object.ck_id, owner, 1);
+                self.order.change(owner_object, 1);
             }
         } else {
             scene.object_mut(script)?.activity &= !8;
@@ -148,20 +152,19 @@ impl Schedule {
     }
 
     fn change_owner(&mut self, scene: &SceneContext, owner: u32, delta: i32) -> Result<()> {
-        self.objects
-            .change(scene.object(owner)?.ck_id, owner, delta);
+        self.order.change(scene.object(owner)?, delta);
         Ok(())
     }
 }
 #[derive(Clone, Default)]
 struct Executors {
-    indices: Arc<BTreeMap<String, usize>>,
+    indices: Arc<BTreeMap<String, InstanceId>>,
     keys: Arc<Vec<Arc<str>>>,
     slots: Vec<Option<Arc<SceneInstance>>>,
 }
 
 impl Executors {
-    fn index(&self, key: &str) -> Option<usize> {
+    fn index(&self, key: &str) -> Option<InstanceId> {
         self.indices.get(key).copied()
     }
 
@@ -170,40 +173,41 @@ impl Executors {
         let indices = Arc::make_mut(&mut self.indices);
         let keys = Arc::make_mut(&mut self.keys);
         let index = *indices.entry(key).or_insert_with(|| {
-            let index = self.slots.len();
+            let index = InstanceId(self.slots.len());
             keys.push(key_arc.clone());
             self.slots.push(None);
             index
         });
-        keys[index] = key_arc;
-        self.slots[index] = Some(Arc::new(executor));
+        keys[index.0] = key_arc;
+        self.slots[index.0] = Some(Arc::new(executor));
     }
 
     fn get(&self, key: &str) -> Option<&SceneInstance> {
-        self.slots[self.index(key)?].as_deref()
+        self.slots[self.index(key)?.0].as_deref()
     }
 
     fn get_mut(&mut self, key: &str) -> Option<&mut SceneInstance> {
         let index = self.index(key)?;
-        self.slots[index].as_mut().map(Arc::make_mut)
+        self.slots[index.0].as_mut().map(Arc::make_mut)
     }
 
-    fn take(&mut self, key: &str) -> Option<(usize, Arc<SceneInstance>)> {
+    fn take(&mut self, key: &str) -> Option<(InstanceId, Arc<SceneInstance>)> {
         let index = self.index(key)?;
-        Some((index, self.slots[index].take()?))
+        Some((index, self.slots[index.0].take()?))
     }
 
     fn restore_from(&mut self, source: &Self) {
-        if !Arc::ptr_eq(&self.indices, &source.indices) {
-            self.indices = source.indices.clone();
+        restore_fields!(self, source; indices => restore_shared, keys => restore_shared, slots => Self::restore_slots);
+    }
+
+    fn restore_slots(
+        dst: &mut Vec<Option<Arc<SceneInstance>>>,
+        src: &[Option<Arc<SceneInstance>>],
+    ) {
+        if dst.len() > src.len() {
+            dst.truncate(src.len());
         }
-        if !Arc::ptr_eq(&self.keys, &source.keys) {
-            self.keys = source.keys.clone();
-        }
-        if self.slots.len() > source.slots.len() {
-            self.slots.truncate(source.slots.len());
-        }
-        for (dst, src) in self.slots.iter_mut().zip(source.slots.iter()) {
+        for (dst, src) in dst.iter_mut().zip(src.iter()) {
             match (dst.as_mut(), src.as_ref()) {
                 (Some(a), Some(b)) if Arc::ptr_eq(a, b) => continue,
                 (Some(a), Some(b)) => {
@@ -217,11 +221,23 @@ impl Executors {
                 _ => *dst = src.clone(),
             }
         }
-        if self.slots.len() < source.slots.len() {
-            self.slots
-                .extend(source.slots[self.slots.len()..].iter().cloned());
+        if dst.len() < src.len() {
+            dst.extend(src[dst.len()..].iter().cloned());
         }
     }
+}
+
+/// Optional presentation work, independent of resource and script names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentationSystem {
+    Sky,
+    Shadow,
+    LifeAnimation,
+    /// Optional camera follow, fan blades and storm lighting. Gameplay still
+    /// advances yaw, air-column checks and the shared storm RNG.
+    SceneMotion,
+    Music,
+    Sound,
 }
 
 #[derive(Clone)]
@@ -232,7 +248,10 @@ enum ScriptExclusion {
 
 #[derive(Clone, Default)]
 pub(crate) struct Resources {
-    pub(super) map: Option<Arc<crate::level::placement::MapLayout>>,
+    map_rules: Arc<[crate::MapRule]>,
+    mechanisms: Arc<[crate::MechanismRegistration]>,
+    pub(crate) skip_view_motion: bool,
+    pub(super) map: Option<Arc<crate::level::placement::LoadedMap>>,
     definitions: Arc<BTreeMap<usize, Arc<NativeScene>>>,
     pub(crate) extra_reward_mode: ExtraRewardMode,
     executors: Executors,
@@ -244,26 +263,11 @@ pub(crate) struct Resources {
 
 impl Resources {
     fn restore_from(&mut self, source: &Self) {
-        match (&self.map, &source.map) {
-            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => {}
-            (None, None) => {}
-            _ => self.map = source.map.clone(),
-        }
-        if !Arc::ptr_eq(&self.definitions, &source.definitions) {
-            self.definitions = source.definitions.clone();
-        }
-        self.extra_reward_mode = source.extra_reward_mode;
-        self.executors.restore_from(&source.executors);
-        if !Arc::ptr_eq(&self.catalog, &source.catalog) {
-            self.catalog = source.catalog.clone();
-        }
-        if !Arc::ptr_eq(&self.script_exclusions, &source.script_exclusions) {
-            self.script_exclusions = source.script_exclusions.clone();
-        }
-        if !self.initialize.is_empty() || !source.initialize.is_empty() {
-            self.initialize.clone_from(&source.initialize);
-        }
-        self.serial = source.serial;
+        restore_fields!(self,source;
+            map_rules => restore_shared, mechanisms => restore_shared, skip_view_motion, map,
+            definitions => restore_shared, extra_reward_mode, executors => Executors::restore_from,
+            catalog => restore_shared, script_exclusions => restore_shared, initialize,serial,
+        );
     }
 
     pub(super) fn definition(&self, scene: &Arc<SceneResource>) -> Result<&Arc<NativeScene>> {
@@ -271,6 +275,18 @@ impl Resources {
             .get(&(Arc::as_ptr(scene) as usize))
             .ok_or_else(|| Error("scene has no registered native scene".into()))
     }
+    fn exclude(&mut self, source: &Arc<NativeScene>, script: u32, exclusion: ScriptExclusion) {
+        let exclusions = Arc::make_mut(&mut self.script_exclusions);
+        if let Some((_, _, mode)) = exclusions
+            .iter_mut()
+            .find(|(entry, slot, _)| Arc::ptr_eq(entry, source) && *slot == script)
+        {
+            *mode = exclusion;
+        } else {
+            exclusions.push((source.clone(), script, exclusion));
+        }
+    }
+
     fn suppress_loaded_scripts(
         &self,
         scene: &mut SceneContext,
@@ -302,15 +318,11 @@ mod tick;
 
 /// Owns the scene, gameplay state and ordered list of active objects for a native simulation.
 pub struct Runtime {
-    gameplay_frame: tick::Frame,
+    plan: tick::ExecutionPlan,
     world: NativeWorld,
     resources: Resources,
     schedule: Schedule,
-    progress: crate::game::LevelProgress,
-    settings: crate::game::GameSettings,
     stats: GameplayRuntimeStats,
-    scheduled_objects: Arc<Vec<u32>>,
-    schedule_revision: u64,
     frame: u64,
     valid: bool,
 }
@@ -326,12 +338,8 @@ impl Default for Runtime {
             world: NativeWorld::default(),
             resources: Resources::default(),
             schedule: Schedule::default(),
-            progress: crate::game::LevelProgress::default(),
-            settings: crate::game::GameSettings::default(),
             stats: GameplayRuntimeStats::default(),
-            scheduled_objects: Arc::new(Vec::new()),
-            gameplay_frame: Default::default(),
-            schedule_revision: 0,
+            plan: Default::default(),
             frame: 0,
             valid: true,
         }
@@ -339,6 +347,44 @@ impl Default for Runtime {
 }
 
 impl Runtime {
+    /// Install immutable level rules before loading any scene.
+    pub fn with_map_rules(rules: Arc<[crate::MapRule]>) -> Self {
+        Self::with_mechanisms(rules, Arc::default())
+    }
+
+    pub fn with_mechanisms(
+        rules: Arc<[crate::MapRule]>,
+        mechanisms: Arc<[crate::MechanismRegistration]>,
+    ) -> Self {
+        let mut runtime = Self::default();
+        runtime
+            .world
+            .game
+            .mechanisms
+            .resize_with(mechanisms.len(), Default::default);
+        runtime.resources.mechanisms = mechanisms;
+        runtime.resources.map_rules = rules;
+        runtime
+    }
+
+    pub fn mechanism_state(&self, key: &str) -> Option<&[i64]> {
+        let index = self
+            .resources
+            .mechanisms
+            .iter()
+            .position(|m| m.key() == key)?;
+        Some(&self.world.game.mechanisms[index].words)
+    }
+
+    pub fn fixture_count(&self) -> usize {
+        self.world.game.run.fixture_count()
+    }
+
+    /// Contacts on the last completed tick, in gameplay order.
+    pub fn mechanism_events(&self) -> &[crate::MechanismEvent] {
+        &self.schedule.contacts
+    }
+
     pub fn world(&self) -> &NativeWorld {
         &self.world
     }
@@ -351,12 +397,24 @@ impl Runtime {
         self.world.set_headless_presentation(enabled)
     }
 
-    pub fn level_progress(&self) -> &crate::game::LevelProgress {
-        &self.progress
+    /// Current gameplay values, copied from the same store as the compatibility cells.
+    pub fn level_progress(&self) -> crate::game::LevelProgress {
+        self.world.game.progress.get()
     }
 
-    pub fn game_settings(&self) -> &crate::game::GameSettings {
-        &self.settings
+    /// Current clock driving gameplay deductions, including the pause sampling phase.
+    pub fn score_timer(&self) -> &ballance_host::scene::timing::Clock {
+        &self.world.game.run.clock.timer
+    }
+
+    /// Check a placement, independent of which model currently represents it.
+    pub fn fixture_collected(&self, id: crate::FixtureId) -> bool {
+        self.world.game.run.collected(id)
+    }
+
+    /// Read the menu's current preferences. The returned snapshot is independent.
+    pub fn game_settings(&self) -> crate::game::GameSettings {
+        crate::game::GameSettings::read(&self.world.scene.borrow(), &self.world.values)
     }
 
     /// Switch the active menu language natively without requiring callers to probe Virtools tables.
@@ -462,22 +520,18 @@ impl Runtime {
             &lang_val,
             &self.world.values,
         )?;
-        self.settings
-            .on_table_write(settings_id, 0, settings_column, &lang_val);
         for (id, slot, text) in key_names {
             scene
                 .tables
                 .get_mut(&id)
                 .unwrap()
                 .set_cell(0, slot, &text, &self.world.values)?;
-            self.settings.on_table_write(id, 0, slot, &text);
         }
         scene.system.set_registry(
             br"Software\Ballance\Settings\",
             b"Language",
             ballance_host::scene::system::RegistryValue::Dword(registry_index),
         );
-        self.settings.sync_bindings(&scene, &self.world.values);
         Ok(())
     }
 
@@ -488,9 +542,9 @@ impl Runtime {
             scene: &self.world.scene,
             parameters: &self.world.values,
             resources: &mut self.resources,
+            progress: &self.world.game.progress,
+            run: &mut self.world.game.run,
             schedule: &mut self.schedule,
-            progress: &mut self.progress,
-            settings: &mut self.settings,
             stats: &mut self.stats,
         }
     }
@@ -524,11 +578,15 @@ impl Runtime {
         Ok(())
     }
 
-    pub fn scene(&self) -> &RefCell<SceneContext> {
-        &self.world.scene
+    pub fn scene(&self) -> ballance_host::scene::WorldView<'_> {
+        self.world.scene()
     }
-    pub fn parameters(&self) -> &ParameterGraph {
-        &self.world.values
+    pub fn parameters(&self) -> &dyn ballance_host::scene::parameters::ParameterReader {
+        self.world.values()
+    }
+    pub fn edit_world(&mut self) -> ballance_host::scene::WorldEdit<'_> {
+        self.discard_execution_plan();
+        self.world.edit()
     }
     pub fn frame(&self) -> u64 {
         self.frame
@@ -573,6 +631,7 @@ impl Runtime {
             self.resources
                 .suppress_loaded_scripts(&mut scene, key, &mut self.schedule)?;
             let mapping = scene.resources[key].mapping.clone();
+            self.schedule.routes.bind(&resource, &mapping);
             let executor =
                 SceneInstance::from_scene(&scene, key, resource, &self.world.values, mapping)?;
             scene.bind_structured_parameters(key, &self.world.values)?;
@@ -593,64 +652,52 @@ impl Runtime {
         entry.insert(resource);
         Ok(())
     }
-    /// Exclude a named attached script in every instance of its registered
-    /// resource. Returns whether the resource contains the script. Configure
-    /// exclusions before loading any scenes.
-    pub fn suppress_script(&mut self, resource: &str, name: &[u8]) -> Result<bool> {
-        self.exclude_script(resource, name, ScriptExclusion::Remove)
-    }
-
-    /// Skip an attached script's frame execution while retaining its authored
-    /// activation and owner ordering. Use for a script that normally stays
-    /// scheduled until explicitly deactivated.
-    pub fn suppress_script_body(&mut self, resource: &str, name: &[u8]) -> Result<bool> {
-        self.exclude_script(resource, name, ScriptExclusion::KeepScheduled)
-    }
-
-    fn exclude_script(
-        &mut self,
-        resource: &str,
-        name: &[u8],
-        exclusion: ScriptExclusion,
-    ) -> Result<bool> {
+    /// Exclude all instances of a presentation system. The sound controller
+    /// keeps its ordering slot even when its body is not needed for playback.
+    pub fn disable_presentation(&mut self, system: PresentationSystem) -> Result<bool> {
         self.check()?;
         if !self.world.scene.borrow().resources.is_empty() {
-            return Err(Error(
-                "script exclusions require an unloaded session".into(),
-            ));
+            return Err(Error("configure presentation before loading scenes".into()));
         }
-        let source = self
-            .resources
-            .catalog
-            .get(&resource.to_ascii_lowercase())
-            .cloned()
-            .ok_or_else(|| Error(format!("resource {resource} is not registered")))?;
-        let mut scripts = source
-            .owners
-            .values()
-            .flat_map(|owner| owner.scripts.iter().copied())
-            .filter(|&script| {
-                source
-                    .objects
-                    .get(script as usize)
-                    .is_some_and(|object| object.name == name)
-            });
-        let Some(script) = scripts.next() else {
-            return Ok(false);
-        };
-        if scripts.any(|id| id != script) {
-            return Err(Error("ambiguous attached script exclusion".into()));
+        if system == PresentationSystem::SceneMotion {
+            self.resources.skip_view_motion = true;
         }
-        let exclusions = Arc::make_mut(&mut self.resources.script_exclusions);
-        if let Some((_, _, mode)) = exclusions
-            .iter_mut()
-            .find(|(entry, slot, _)| Arc::ptr_eq(entry, &source) && *slot == script)
-        {
-            *mode = exclusion;
-        } else {
-            exclusions.push((source, script, exclusion));
+        let mut found = system == PresentationSystem::SceneMotion;
+        let catalog = self.resources.catalog.clone();
+        for source in catalog.values() {
+            let slot = match system {
+                PresentationSystem::Sky => source.level_gameplay.as_ref().map(|d| d.weather.sky),
+                PresentationSystem::Shadow => source.ball.as_ref().map(|d| d.shadow.controller),
+                PresentationSystem::LifeAnimation => match &source.mechanism {
+                    Some(crate::scene::Mechanism::ExtraLife(life)) => Some(life.animation),
+                    _ => None,
+                },
+                PresentationSystem::SceneMotion => match &source.mechanism {
+                    Some(crate::scene::Mechanism::Fan(fan))
+                        if self.world.scene.borrow().particle_mode()
+                            == ballance_host::scene::particles::ParticleMode::Skip =>
+                    {
+                        Some(fan.blades)
+                    }
+                    _ => None,
+                },
+                PresentationSystem::Music => source.music.as_ref().map(|d| d.controller),
+                PresentationSystem::Sound => source.sound.as_ref().map(|d| d.controller),
+            };
+            if let Some(slot) = slot {
+                let mode = if matches!(
+                    system,
+                    PresentationSystem::Sound | PresentationSystem::SceneMotion
+                ) {
+                    ScriptExclusion::KeepScheduled
+                } else {
+                    ScriptExclusion::Remove
+                };
+                self.resources.exclude(source, slot, mode);
+                found = true;
+            }
         }
-        Ok(true)
+        Ok(found)
     }
 
     pub fn has_registered_resource(&self, key: &str) -> bool {
@@ -693,7 +740,7 @@ impl Runtime {
             let mut scene = self.world.scene.borrow_mut();
             let attached: BTreeSet<_> = scene
                 .objects()
-                .flat_map(|o| o.scripts.iter().copied())
+                .flat_map(|o| o.scripts().iter().copied())
                 .collect();
             let ids: Vec<_> = scene.objects().map(|o| o.id).collect();
             let mut scripts = Vec::new();
@@ -729,15 +776,16 @@ impl Runtime {
                 .ok_or_else(|| Error("loaded resource has no executor".into()))?;
             let mut runner = self.action_host(&key, host);
             Arc::make_mut(&mut executor).initialize(&mut runner)?;
-            self.resources.executors.slots[slot] = Some(executor);
+            self.resources.executors.slots[slot.0] = Some(executor);
             host.after_load(&RuntimeContext {
                 resource: &key,
                 scene: &self.world.scene,
                 parameters: &self.world.values,
             })?;
-            let scene_ref = self.world.scene.borrow();
-            self.progress.sync_bindings(&scene_ref, &self.world.values);
-            self.settings.sync_bindings(&scene_ref, &self.world.values);
+            crate::game::state::bind_progress(
+                &mut self.world.scene.borrow_mut(),
+                &self.world.values,
+            );
         }
         Ok(())
     }
@@ -779,38 +827,9 @@ impl Runtime {
             Err(Error("level invalidated by a failed frame".into()))
         }
     }
-    fn sample_devices(&mut self, input: &dyn FrameInput, host: &mut impl Host) -> Result<()> {
-        self.world
-            .scene
-            .borrow_mut()
-            .sample_devices_and_media(input);
-        host.preprocess(input, &self.world.scene, &self.world.values)?;
-        Ok(())
-    }
-
-    fn apply_activation_requests(
-        &mut self,
-        frame: &mut tick::Frame,
-        host: &mut impl Host,
-    ) -> Result<()> {
-        let mut changed = false;
-        let mut added = false;
-        for (id, change) in self.schedule.objects.drain() {
-            if change < 0 {
-                if self.scheduled_objects.contains(&id) {
-                    Arc::make_mut(&mut self.scheduled_objects).retain(|o| *o != id);
-                    changed = true;
-                }
-            // The retail branch at 0x2400c84d also adds a net-zero entry.
-            } else if !self.scheduled_objects.contains(&id) {
-                Arc::make_mut(&mut self.scheduled_objects).push(id);
-                added = true;
-            }
-        }
+    fn apply_activation_requests(&mut self, host: &mut impl Host) -> Result<()> {
+        let owners = self.schedule.order.apply_pending();
         let pending = std::mem::take(&mut self.schedule.scripts);
-        if !pending.is_empty() {
-            self.flush_sleeping_frames(frame);
-        }
         for (id, request) in pending {
             let (key, local) = {
                 let scene = self.world.scene.borrow();
@@ -822,6 +841,11 @@ impl Runtime {
                 .executors
                 .take(&key)
                 .ok_or_else(|| Error("script resource is not loaded".into()))?;
+            let skipped = self.take_sleeping_frames(id);
+            if skipped != 0 {
+                let dispatch = executor.dispatch(local)?;
+                Arc::make_mut(&mut executor).fast_forward_sleep(dispatch, skipped);
+            }
             let mut runner = self.action_host(&key, host);
             Arc::make_mut(&mut executor).apply_activation(
                 local,
@@ -829,61 +853,34 @@ impl Runtime {
                 request.reset,
                 &mut runner,
             )?;
-            self.resources.executors.slots[slot] = Some(executor);
+            self.resources.executors.slots[slot.0] = Some(executor);
             if request.active {
                 if !self.schedule.active.contains(&id) {
                     Arc::make_mut(&mut self.schedule.active).insert(id);
-                    changed = true;
                 }
             } else if self.schedule.active.contains(&id) {
                 Arc::make_mut(&mut self.schedule.active).remove(&id);
-                changed = true;
             }
         }
-        // The same CK sort is used for equal-priority owners and graph children.
-        if added {
-            ballance_host::scene::sort_objects(
-                Arc::make_mut(&mut self.scheduled_objects).as_mut_slice(),
-                |a, b| {
-                    self.world
-                        .scene
-                        .borrow()
-                        .object(*b)
-                        .unwrap()
-                        .priority
-                        .wrapping_sub(self.world.scene.borrow().object(*a).unwrap().priority)
-                        .cmp(&0)
-                },
-            );
-        }
-        if changed || added {
-            self.schedule_revision = self.schedule_revision.wrapping_add(1);
-        }
+        self.schedule
+            .order
+            .finish_activation(owners, &self.world.scene.borrow());
         Ok(())
     }
 
     fn advance_bound(
         &mut self,
-        id: u32,
-        index: usize,
-        dispatch: DispatchTarget,
-        local: u32,
+        binding: tick::BoundController,
+        key: &str,
         input: &dyn FrameInput,
         host: &mut impl Host,
     ) -> Result<StepOutcome> {
-        let mut key_stack = [0u8; 64];
-        let mut key_heap = String::new();
-        let key: &str = {
-            let src = self.resources.executors.keys[index].as_bytes();
-            if src.len() <= key_stack.len() {
-                key_stack[..src.len()].copy_from_slice(src);
-                // SAFETY: `src` came from a valid UTF-8 `&str` (`Arc<str>`).
-                unsafe { std::str::from_utf8_unchecked(&key_stack[..src.len()]) }
-            } else {
-                key_heap.push_str(&self.resources.executors.keys[index]);
-                key_heap.as_str()
-            }
-        };
+        let tick::BoundController {
+            instance: InstanceId(index),
+            actor: ControllerId(id),
+            dispatch,
+            local,
+        } = binding;
         #[cfg(feature = "runtime-profile")]
         let _span = crate::profiling::script(key, local, || {
             self.world.scene.borrow().object(id).map_or_else(
@@ -894,6 +891,10 @@ impl Runtime {
         let mut executor = self.resources.executors.slots[index]
             .take()
             .ok_or_else(|| Error("script resource is not loaded".into()))?;
+        let skipped = self.take_sleeping_frames(id);
+        if skipped != 0 {
+            Arc::make_mut(&mut executor).fast_forward_sleep(dispatch, skipped);
+        }
         let mut runner = self.action_host(key, host);
         let result =
             Arc::make_mut(&mut executor).advance_dispatched(dispatch, local, input, &mut runner);
@@ -910,10 +911,6 @@ impl Runtime {
             match command {
                 crate::host::Command::Send(message) => {
                     if let Some(signal) = DispatchedSignal::from_message(&message) {
-                        if signal.kind == Signal::LoadLevel {
-                            self.progress
-                                .refresh_level_id(&self.world.scene.borrow(), &self.world.values);
-                        }
                         self.schedule.outgoing.push(signal);
                     }
                 }
@@ -929,12 +926,11 @@ impl Runtime {
                         instance.close_main_menu(obj.local)?;
                         if !self.schedule.active.contains(&menu) {
                             Arc::make_mut(&mut self.schedule.active).insert(menu);
-                            self.schedule_revision = self.schedule_revision.wrapping_add(1);
                         }
                         let owner = scene
                             .script_owner(menu)
                             .ok_or_else(|| Error("main menu has no owner".into()))?;
-                        if !self.scheduled_objects.contains(&owner) {
+                        if !self.schedule.order.owners().contains(&owner) {
                             self.schedule.change_owner(&scene, owner, 1)?;
                         }
                     }
@@ -966,7 +962,6 @@ impl Runtime {
             .copied()
             .collect::<BTreeSet<_>>();
         if !destroyed.is_empty() {
-            self.schedule_revision = self.schedule_revision.wrapping_add(1);
             let mut callbacks = BTreeMap::<String, BTreeSet<u32>>::new();
             {
                 let scene = self.world.scene.borrow();
@@ -994,7 +989,7 @@ impl Runtime {
                     &mut runner,
                     selected,
                 )?;
-                self.resources.executors.slots[slot] = Some(executor);
+                self.resources.executors.slots[slot.0] = Some(executor);
             }
             host.destroyed(
                 &destroyed.iter().copied().collect::<Vec<_>>(),
@@ -1006,12 +1001,16 @@ impl Runtime {
                 .borrow_mut()
                 .delete_scheduled(&destroyed, normal, reusable, dynamic);
             self.world.values.remove(&destroyed);
-            self.progress.on_destroyed(&destroyed);
-            self.settings.on_removed(&destroyed);
-            let scene_ref = self.world.scene.borrow();
-            self.progress.sync_bindings(&scene_ref, &self.world.values);
-            self.settings.sync_bindings(&scene_ref, &self.world.values);
-            drop(scene_ref);
+            self.schedule.routes.unbind(&destroyed);
+            self.world.game.progress.update(|level| {
+                if level.active_ball.is_some_and(|id| destroyed.contains(&id)) {
+                    level.active_ball = None;
+                }
+            });
+            crate::game::state::bind_progress(
+                &mut self.world.scene.borrow_mut(),
+                &self.world.values,
+            );
             if self.schedule.active.iter().any(|id| destroyed.contains(id)) {
                 Arc::make_mut(&mut self.schedule.active).retain(|id| !destroyed.contains(id));
             }
@@ -1035,60 +1034,10 @@ impl Runtime {
             self.schedule
                 .scripts
                 .retain(|id, _| !destroyed.contains(id));
-            self.schedule.objects.remove_deleted(&destroyed);
-            if self.scheduled_objects.iter().any(|id| destroyed.contains(id)) {
-                Arc::make_mut(&mut self.scheduled_objects).retain(|id| !destroyed.contains(id));
-            }
-        }
-        Ok(())
-    }
-    fn post_messages(&mut self, frame: &mut tick::Frame) -> Result<()> {
-        let mut activated = false;
-        if !self.schedule.received.is_empty() {
-            self.schedule.received.clear();
-        }
-        if self.schedule.outgoing.is_empty() {
-            return Ok(());
-        }
-        frame.wake_signal_sleepers();
-        for signal in std::mem::take(&mut self.schedule.outgoing) {
-            let scene = self.world.scene.borrow();
-            let mut recipients = match signal.target {
-                SignalTarget::Single(id) => vec![id],
-                SignalTarget::Group(id) => {
-                    let mut group = scene.object(id)?.group.clone();
-                    group.push(id);
-                    group
-                }
-                SignalTarget::Broadcast(class) => scene
-                    .objects()
-                    .filter(|o| ballance_host::scene::value::is_child_class(o.class, class))
-                    .map(|o| o.id)
-                    .collect(),
-            };
-            recipients.retain(|id| scene.object(*id).is_ok());
-            for &id in &recipients {
-                let recipient = scene.object(id)?;
-                if let Some(executor) = self.resources.executors.get_mut(&recipient.resource)
-                    && let Some(controller) = executor.receive_signal(recipient.local, signal.kind)
-                {
-                    let live = scene.resources[&recipient.resource].mapping[controller as usize];
-                    if !self.schedule.suppressed.contains(&live)
-                        && !self.schedule.active.contains(&live)
-                    {
-                        Arc::make_mut(&mut self.schedule.active).insert(live);
-                        activated = true;
-                    }
-                }
-                self.schedule
-                    .received
-                    .entry(id)
-                    .or_default()
-                    .push(signal.kind);
-            }
-        }
-        if activated {
-            self.schedule_revision = self.schedule_revision.wrapping_add(1);
+            self.schedule.order.remove(&destroyed);
+            self.schedule
+                .sleeping
+                .retain(|id, _| !destroyed.contains(id));
         }
         Ok(())
     }

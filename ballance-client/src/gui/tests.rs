@@ -1172,7 +1172,12 @@ fn native_runtime_displays_score_hud_matching_virtools() {
             .to_vec();
         let mut view = SceneView::new(&root).unwrap();
         let mut images = Assets::<Image>::default();
-        let overlays = crate::render::overlay::collect(&scene, params, &mut view, &mut images);
+        let overlays = crate::render::overlay::collect(
+            &scene,
+            &crate::player::capture_presentation_parameters(&scene, params),
+            &mut view,
+            &mut images,
+        );
         (text, overlays.len())
     };
     for frame in [900, 1500] {

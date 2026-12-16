@@ -229,13 +229,6 @@ impl StartupState {
         }
         game.request(game.context().global(base.load)?, true, true, true)
     }
-    fn actor(game: &mut ActionHost<'_, impl Host>, name: &[u8]) -> Result<Option<u32>> {
-        let actor = game.scene.borrow().find_global(name, 8);
-        if let Some(a) = actor {
-            game.request(a, true, true, true)?;
-        }
-        Ok(actor)
-    }
     fn prepare_menu(&mut self, base: &Base, game: &mut ActionHost<'_, impl Host>) -> Result<Stage> {
         for local in [base.startup.init, base.startup.events] {
             game.request(game.context().global(local)?, true, true, true)?;
@@ -309,7 +302,7 @@ impl StartupState {
                 }
                 Stage::IntroFile if self.loaded => {
                     self.opening_music = OpeningMusic::Delay(dt);
-                    let actor = Self::actor(game, b"Intro_Start")?;
+                    let actor = game.start_controller(crate::runtime::Controller::IntroStart)?;
                     self.stage = Stage::Intro(actor);
                     return Ok(true);
                 }
@@ -348,7 +341,7 @@ impl StartupState {
                     Stage::WaitForIntro
                 }
                 Stage::WaitForIntro if self.main_elapsed >= 2000. => {
-                    let actor = Self::actor(game, b"Intro_End")?;
+                    let actor = game.start_controller(crate::runtime::Controller::IntroEnd)?;
                     self.stage = Stage::IntroEnd(actor);
                     return Ok(true);
                 }

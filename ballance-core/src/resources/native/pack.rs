@@ -16,11 +16,15 @@ use std::{
     sync::{Arc, Mutex, OnceLock, Weak},
 };
 
+mod legacy;
+
 type Catalog = BTreeMap<String, Resource>;
 static CATALOGS: OnceLock<Mutex<BTreeMap<[u8; 32], Weak<Catalog>>>> = OnceLock::new();
 pub(super) const SHARED_FILENAME: &str = "shared.pack";
 pub(super) const MENU_FILENAME: &str = "menu.pack";
-const MAGIC: &[u8; 8] = b"BLNCPK7\0";
+const MAGIC: &[u8; 8] = b"BLNCPK10";
+const V8: &[u8; 8] = b"BLNCPK8\0";
+const V9_MAP: &[u8; 8] = b"BLNCPK9\0";
 
 /// Authored object names in the native menu pack used to bind desktop menu
 /// navigation buttons to the original menu scene.
@@ -98,6 +102,16 @@ pub fn write_bundle(destination: &Path, archive: Archive) -> Result<()> {
         ));
     }
     validate_map(&layout[0])?;
+    if !layout[0]
+        .scene
+        .layout
+        .as_ref()
+        .is_some_and(|m| m.program.is_some())
+    {
+        return Err(Error(
+            "a new map must include a compiled fixture program".into(),
+        ));
+    }
     fs::create_dir_all(destination).map_err(io_error)?;
     let common = Directory {
         level: 0,
@@ -208,18 +222,50 @@ fn compressed(write: impl FnOnce(&mut GzEncoder<Vec<u8>>) -> Result<()>) -> Resu
     encoder.finish().map_err(io_error)
 }
 
-fn decode(bytes: &[u8]) -> Result<(Directory, SurfaceImage)> {
-    let mut pack = geometry::Reader(bytes);
-    if pack.take(MAGIC.len())? != MAGIC {
+fn check_header(header: &[u8]) -> Result<()> {
+    if header == b"BLNCPK7\0" {
+        return Err(Error(
+            "native v7 assets require re-export with ballance-transfer".into(),
+        ));
+    }
+    if header != MAGIC && header != V8 && header != V9_MAP {
         return Err(Error("invalid native pack header".into()));
     }
+    Ok(())
+}
+
+fn read_directory(header: &[u8], bytes: &[u8]) -> Result<Directory> {
+    if header == MAGIC {
+        serde_json::from_slice(bytes).map_err(|error| Error(error.to_string()))
+    } else {
+        legacy::read_directory(bytes)
+    }
+}
+
+fn decode(bytes: &[u8]) -> Result<(Directory, SurfaceImage)> {
+    let mut pack = geometry::Reader(bytes);
+    let header = pack.take(MAGIC.len())?;
+    check_header(header)?;
     let directory = read_section(&mut pack)?;
     let symbols = read_section(&mut pack)?;
     let meshes = read_section(&mut pack)?;
     let surfaces = read_section(&mut pack)?;
     pack.finish()?;
-    let mut directory: Directory =
-        serde_json::from_slice(&directory).map_err(|error| Error(error.to_string()))?;
+    let mut directory = read_directory(header, &directory)?;
+    if header == V9_MAP && directory.level == 0 {
+        return Err(Error("invalid v9 map".into()));
+    }
+    if directory.level != 0
+        && header != V8
+        && !directory.scenes.iter().any(|e| {
+            e.scene
+                .layout
+                .as_ref()
+                .is_some_and(|layout| layout.program.is_some())
+        })
+    {
+        return Err(Error("missing compiled fixture program".into()));
+    }
     read_slots(&symbols, &mut directory.scenes)?;
     let mut meshes = geometry::Reader(&meshes);
     if meshes.count(4)? != directory.scenes.len() {
@@ -355,12 +401,17 @@ pub(super) fn load_menu(runtime: &Path) -> Result<ResourcePack> {
     let (directory, surfaces) =
         decode(&bytes).map_err(|error| Error(format!("{}: {error}", path.display())))?;
     if directory.level != 0 || directory.shared.is_some() || directory.scenes.is_empty() {
-        return Err(Error(format!("invalid native menu pack {}", path.display())));
+        return Err(Error(format!(
+            "invalid native menu pack {}",
+            path.display()
+        )));
     }
     Ok(ResourcePack {
         resources: bind_entries(directory.scenes)?,
         native_sha256: Some(format!("{:x}", Sha256::digest(&bytes))),
         native_preparations: 0,
+        map_rules: Arc::default(),
+        mechanisms: Arc::default(),
         inertia_cache: Arc::new(
             InertiaCache::from_image(directory.inertia).map_err(physics_error)?,
         ),
@@ -373,14 +424,17 @@ pub(super) fn load_menu_layout(runtime: &Path) -> Result<MenuLayout> {
     let path = runtime.join(MENU_FILENAME);
     let bytes = fs::read(&path).map_err(|error| Error(format!("{}: {error}", path.display())))?;
     let mut pack = geometry::Reader(&bytes);
-    if pack.take(MAGIC.len())? != MAGIC {
-        return Err(Error("invalid native pack header".into()));
+    let header = pack.take(MAGIC.len())?;
+    check_header(header)?;
+    if header == V9_MAP {
+        return Err(Error("expected a menu pack".into()));
     }
-    let directory = read_section(&mut pack)?;
-    let directory: Directory =
-        serde_json::from_slice(&directory).map_err(|error| Error(error.to_string()))?;
+    let directory = read_directory(header, &read_section(&mut pack)?)?;
     if directory.level != 0 || directory.shared.is_some() || directory.scenes.is_empty() {
-        return Err(Error(format!("invalid native menu pack {}", path.display())));
+        return Err(Error(format!(
+            "invalid native menu pack {}",
+            path.display()
+        )));
     }
     Ok(directory.menu.unwrap_or_default())
 }
@@ -416,7 +470,12 @@ pub(super) fn load_file(runtime: &Path, path: &Path) -> Result<(ResourcePack, u8
         .filter(|dir| dir.join(SHARED_FILENAME).is_file())
         .unwrap_or(runtime);
     let common = common(shared_dir, key)?;
-    let map = directory.scenes;
+    let mut map = directory.scenes;
+    if let Some(layout) = &mut map[0].scene.layout
+        && layout.program.is_none()
+    {
+        legacy::compile_fixtures(layout, &common)?;
+    }
     let mut resources = (*common).clone();
     resources.extend(bind_entries(map)?);
     Ok((
@@ -424,6 +483,8 @@ pub(super) fn load_file(runtime: &Path, path: &Path) -> Result<(ResourcePack, u8
             resources,
             native_sha256: Some(format!("{:x}", Sha256::digest(&bytes))),
             native_preparations: 0,
+            map_rules: Arc::default(),
+            mechanisms: Arc::default(),
             inertia_cache: Arc::new(
                 InertiaCache::from_image(directory.inertia).map_err(physics_error)?,
             ),
@@ -461,7 +522,6 @@ mod tests {
 
     #[test]
     fn stock_maps_fixtures_and_particle_sources_use_native_gameplay() {
-        use ballance_runtime::level::checks::Condition;
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/runtime");
         let (map, _) = decode(&std::fs::read(root.join(filename(1))).unwrap()).unwrap();
         let shared = fs::read(root.join(SHARED_FILENAME)).unwrap();
@@ -475,7 +535,9 @@ mod tests {
                     .iter()
                     .all(|slot| !matches!(slot.class, 6 | 9))
             );
-            if matches!(entry.namespace.as_str(), "base" | "Levelinit" | "Gameplay") {
+            if entry.scene.gameplay.mechanism.is_some()
+                || matches!(entry.namespace.as_str(), "base" | "Levelinit" | "Gameplay")
+            {
                 use ballance_host::assets::parameter::Parameter;
                 assert!(entry.scene.slots.iter().all(|slot| slot.class != 2));
                 assert!(entry.scene.parameters.entries.values().all(|p|
@@ -590,7 +652,63 @@ mod tests {
             validate_map(entry).unwrap();
             let layout = entry.scene.layout.as_ref().unwrap();
             assert!(!layout.sectors.is_empty() && !layout.respawns.is_empty());
+            let program = layout.program.as_ref().unwrap();
+            assert_eq!(program.pools.len(), layout.fixtures.len());
+            assert_eq!(program.sectors.len(), layout.sectors.len());
+            let mut rows: Vec<_> = program.sectors.iter().flatten().copied().collect();
+            rows.sort_unstable();
+            let count = layout.placements.len()
+                + usize::from(layout.start.is_some())
+                + usize::from(layout.finish.is_some());
+            assert!(rows.into_iter().eq(0..count as u32));
             assert!(entry.scene.gameplay.is_empty());
+            let vacant: BTreeSet<_> = layout.recycle.iter().flatten().copied().collect();
+            for &id in &vacant {
+                if let Some(slot) = entry.scene.slots.get(id as usize) {
+                    assert_eq!(slot.class, 0);
+                    assert!(slot.name.is_empty());
+                    assert!(!entry.scene.entities.contains_key(&id));
+                    assert!(!entry.scene.meshes.contains_key(&id));
+                    assert!(!entry.scene.groups.contains_key(&id));
+                }
+            }
+            assert!(
+                entry
+                    .scene
+                    .groups
+                    .values()
+                    .flatten()
+                    .all(|id| !vacant.contains(id))
+            );
+            assert_eq!(
+                layout.placements.len(),
+                layout
+                    .sectors
+                    .iter()
+                    .flatten()
+                    .filter(|id| id.is_none())
+                    .count()
+            );
+            if level == 1 {
+                let (i, pool) = layout
+                    .fixtures
+                    .iter()
+                    .enumerate()
+                    .find(|(_, f)| f.name == "P_Box")
+                    .unwrap();
+                assert_eq!(pool.capacity, 3);
+                assert_eq!(
+                    layout
+                        .placements
+                        .iter()
+                        .filter(|row| row.pool as usize == i)
+                        .count(),
+                    6
+                );
+            }
+            if level == 3 {
+                assert!(!entry.scene.slots.iter().any(|o| o.name == b"P_Modul_18_04"));
+            }
             let serialized = serde_json::to_value(entry).unwrap();
             assert!(serialized.get("events").is_none() && serialized.get("variants").is_none());
             assert!(serialized["scene"].get("gameplay").is_none());
@@ -602,14 +720,8 @@ mod tests {
             {
                 let controllers = if name == "Gameplay" {
                     let def = gameplay.level_gameplay.as_ref().unwrap();
-                    assert!(matches!(
-                        def.ingame.fall.condition,
-                        Condition::BelowDepth { .. }
-                    ));
-                    assert!(matches!(
-                        def.ingame.ball_loss.condition,
-                        Condition::BallIntersection { .. }
-                    ));
+                    assert!(!def.ingame.ball_loss.member_hierarchy);
+                    assert!(!def.ingame.ball_loss.ball_hierarchy);
                     assert_eq!(def.ingame.movement.drives.len(), 5);
                     assert_ne!(def.tutorial.controller, def.ingame.controller);
                     def.controllers().to_vec()
@@ -640,8 +752,33 @@ mod tests {
         {
             let setup = gameplay.setup.as_ref().unwrap();
             assert!(!setup.terrain.floors.is_empty());
-            assert_ne!(setup.respawns.table, setup.placements.table);
+            assert_ne!(setup.terrain.reset_points, setup.placements.table);
         }
+    }
+
+    #[test]
+    fn only_legacy_maps_can_omit_the_fixture_program() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/runtime");
+        let (mut map, surfaces) = decode(&fs::read(root.join(filename(1))).unwrap()).unwrap();
+        let layout = map.scenes[0].scene.layout.as_mut().unwrap();
+        layout.program = None;
+        let mut bytes = encode(map, &surfaces).unwrap();
+        assert_eq!(&bytes[..8], MAGIC);
+        assert!(decode(&bytes).is_err());
+        bytes[..8].copy_from_slice(V9_MAP);
+        assert!(decode(&bytes).is_err());
+        bytes[..8].copy_from_slice(V8);
+        let (mut legacy, _) = decode(&bytes).unwrap();
+        let layout = legacy.scenes[0].scene.layout.as_mut().unwrap();
+        assert!(layout.program.is_none());
+        let shared = common(&root, legacy.shared.unwrap()).unwrap();
+        legacy::compile_fixtures(layout, &shared).unwrap();
+        let (stock, _) = decode(&fs::read(root.join(filename(1))).unwrap()).unwrap();
+        let expected = stock.scenes[0].scene.layout.as_ref().unwrap();
+        assert_eq!(
+            serde_json::to_value(&layout.program).unwrap(),
+            serde_json::to_value(&expected.program).unwrap()
+        );
     }
 
     #[test]
@@ -660,7 +797,25 @@ mod tests {
             .find_map(|e| e.scene.gameplay.level_gameplay);
         assert!(validate_map(&entry).is_err());
         entry.scene.gameplay.level_gameplay = None;
-        entry.scene.layout.as_mut().unwrap().fixtures[0].markers[0].1 = u32::MAX;
+        let mut bad = entry.scene.clone();
+        let layout = bad.layout.as_mut().unwrap();
+        let slot = layout.recycle[0][0];
+        layout.recycle[1].push(slot);
+        assert!(bad.load().is_err());
+        let mut bad = entry.scene.clone();
+        bad.layout
+            .as_mut()
+            .unwrap()
+            .program
+            .as_mut()
+            .unwrap()
+            .sectors[0]
+            .push(0);
+        assert!(bad.load().is_err());
+        let mut bad = entry.scene.clone();
+        bad.layout.as_mut().unwrap().placements[0].instance = u32::MAX;
+        assert!(bad.load().is_err());
+        entry.scene.layout.as_mut().unwrap().placements[0].sector = u32::MAX;
         assert!(entry.scene.load().unwrap_err().0.contains("map sector"));
     }
 

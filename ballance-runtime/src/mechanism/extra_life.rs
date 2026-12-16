@@ -1,5 +1,7 @@
 //! The life pickup wakes near the player, pulses, then bursts and grants a life.
-use super::proximity::{DistanceRule, FloorProbe, Sensor, Trigger};
+use super::proximity::{
+    ContactPriority, ContactZone, DistanceRule, FloorProbe, PlayerZone, Trigger,
+};
 use crate::{Error, Result, host::Host, runtime::ActionHost};
 use ballance_host::{
     assets::{
@@ -69,10 +71,6 @@ impl ExtraLife {
             && self.pulse_ms.is_finite()
             && self.pulse_ms > 0.
     }
-
-    pub(crate) fn actors(&self) -> [u32; 2] {
-        [self.controller, self.animation]
-    }
 }
 
 #[derive(Clone, Default)]
@@ -84,9 +82,7 @@ pub(crate) struct LifeState {
     floor_group: Option<Option<u32>>,
     on_floor: bool,
     watching: bool,
-    can_pick_up: bool,
-    visibility: Sensor,
-    pickup: Sensor,
+    zone: ContactZone,
     cached_owner: Option<u32>,
     cached_sphere: Option<u32>,
     cached_shadow_mat: Option<u32>,
@@ -124,7 +120,7 @@ impl LifeState {
                 self.start_controller = true;
                 self.floor_group = None;
                 self.watching = false;
-                self.can_pick_up = false;
+                self.zone.near = false;
                 self.cached_owner = None;
             }
         } else {
@@ -139,6 +135,10 @@ impl LifeState {
         visible: bool,
         game: &mut ActionHost<'_, impl Host>,
     ) -> Result<()> {
+        self.zone.near = visible;
+        if game.skip_view_motion() {
+            return Ok(());
+        }
         {
             let mut scene = game.scene.borrow_mut();
             for slot in [def.sphere, def.silver_ball]
@@ -151,7 +151,6 @@ impl LifeState {
         }
         let animation = game.context().global(def.animation)?;
         game.request(animation, visible, visible, visible)?;
-        self.can_pick_up = visible;
         Ok(())
     }
 
@@ -162,13 +161,7 @@ impl LifeState {
             && !self.start_controller
             && self.floor_group.is_none()
         {
-            if self.can_pick_up {
-                self.visibility
-                    .sleep_frames()
-                    .min(self.pickup.sleep_frames())
-            } else {
-                self.visibility.sleep_frames()
-            }
+            self.zone.sleep_frames()
         } else {
             0
         }
@@ -176,10 +169,7 @@ impl LifeState {
 
     #[inline]
     pub(crate) fn fast_forward_sleep(&mut self, skipped: u32) {
-        self.visibility.fast_forward(skipped);
-        if self.can_pick_up {
-            self.pickup.fast_forward(skipped);
-        }
+        self.zone.fast_forward(skipped);
     }
 
     pub(crate) fn advance(
@@ -203,75 +193,55 @@ impl LifeState {
             }
         };
         let mut start_visible = false;
-        let mut start_pickup = false;
         if std::mem::take(&mut self.start_controller) {
-            if let Some(level) = p.read_with(def.level, Value::object_id)? {
-                let enabled = game
-                    .scene
-                    .borrow()
-                    .tables
-                    .get(&level)
-                    .ok_or_else(|| Error("missing life pickup level table".into()))?
-                    .cell_value(0, 4, game.parameters)?
-                    .map(|v| v.boolean())
-                    .transpose()?;
-                match enabled {
-                    Some(true) => {
-                        self.floor_group =
-                            Some(game.scene.borrow().find_global(&def.floor.group, 23))
-                    }
-                    Some(false) => {
-                        self.watching = false;
-                        self.show(def, false, game)?;
-                    }
-                    None => {}
-                }
+            if game.level().fixtures_enabled {
+                self.floor_group = Some(game.scene.borrow().find_global(&def.floor.group, 23));
+            } else {
+                self.watching = false;
+                self.show(def, false, game)?;
             }
         } else if let Some(group) = self.floor_group.take() {
-            self.on_floor = def.floor.hit(&game.scene.borrow(), owner, group)?;
-            if !self.on_floor {
+            self.on_floor =
+                !game.skip_view_motion() && def.floor.hit(&game.scene.borrow(), owner, group)?;
+            if !game.skip_view_motion() && !self.on_floor {
                 let shadow = game.context().global(def.shadow)?;
                 game.scene.borrow_mut().object_mut(shadow)?.hidden = true;
             }
             self.watching = true;
             start_visible = true;
         }
+        let mut picked_up = false;
         if self.watching {
-            let change = self.visibility.tick_player(
-                start_visible,
-                def.visible_range,
-                def.player,
-                def.owner,
-                p,
-                game,
-            )?;
+            let zone = PlayerZone {
+                player: def.player,
+                approach: (def.owner, def.visible_range),
+                contact: (def.owner, def.pickup_range),
+                priority: ContactPriority::Approach,
+            };
+            let (change, hit) = self.zone.sample(start_visible, zone, p, game)?;
             if matches!(change, Some(Trigger::Enter | Trigger::Leave)) {
-                start_pickup = change == Some(Trigger::Enter);
-                self.show(def, start_pickup, game)?;
+                self.show(def, change == Some(Trigger::Enter), game)?;
             }
+            picked_up = hit;
         }
-        if self.can_pick_up
-            && self.pickup.tick_player(
-                start_pickup,
-                def.pickup_range,
-                def.player,
-                def.owner,
-                p,
-                game,
-            )? == Some(Trigger::Enter)
-        {
+        if picked_up {
             for emitter in def.bursts {
                 game.request(game.context().global(emitter)?, true, true, true)?;
             }
-            for group in [def.gameplay, def.sound] {
-                if let Some(recipient) = p.read_with(group, Value::object_id)? {
-                    game.send_to(crate::Signal::LifeUp, recipient);
-                }
-            }
+            game.trigger(
+                crate::MechanismTrigger::ExtraLifePickedUp,
+                game.run
+                    .pickup(game.context().global(def.owner)?, game.level().sector)
+                    .map(|p| p.0),
+                [
+                    p.read_with(def.gameplay, Value::object_id)?,
+                    p.read_with(def.sound, Value::object_id)?,
+                ],
+            );
             self.watching = false;
             self.show(def, false, game)?;
         }
-        self.controller_active = self.watching || self.can_pick_up || self.floor_group.is_some();
+        self.controller_active = self.watching || self.zone.near || self.floor_group.is_some();
         Ok(self.controller_active)
     }
 

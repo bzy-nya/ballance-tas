@@ -171,7 +171,6 @@ fn extract(scene: &SceneResource) -> Option<Gameplay> {
         level: node(233)?.target?,
         sector: node(326)?.target?,
         objects: node(344)?.target?,
-        energy: node(309)?.target?,
         gameplay_group: input(315, 1)?,
         sound_group: input(375, 1)?,
         points: [int(242, 0)?, int(242, 1)?],

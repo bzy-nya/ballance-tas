@@ -8,10 +8,14 @@ use ballance_core::physics::world::profiling;
 use ballance_core::{
     Result, Simulation,
     input::InputFrame,
-    observation::Observation,
+    observation::FrameOutput,
     physics::DeltaTime,
     resources::ResourcePack,
     simulation::{FrameContext, SimulationHooks},
+};
+use ballance_host::{
+    action::FlowPoint,
+    host::{Command, RuntimeContext},
 };
 use ballance_tas::{
     compat::{BmlCompatibility, sr_timer::SrTimerVersion},
@@ -25,10 +29,6 @@ use std::{
     rc::Rc,
     time::{Duration, Instant},
 };
-use virtools_runtime::{
-    behavior::FlowPoint,
-    host::{Command, RuntimeContext},
-};
 
 #[derive(Default)]
 struct Timing {
@@ -41,6 +41,10 @@ struct Hooks {
     timing: Rc<RefCell<Timing>>,
 }
 impl SimulationHooks for Hooks {
+    fn has_commands(&self) -> bool {
+        self.plugin.has_commands()
+    }
+
     fn prepare_resources(&mut self, resources: &mut ResourcePack) -> Result<()> {
         self.plugin.prepare_resources(resources)
     }
@@ -92,8 +96,8 @@ impl SimulationHooks for Hooks {
     fn commands(&mut self) -> Vec<Command> {
         self.plugin.commands()
     }
-    fn observe(&mut self, o: &mut Observation) -> Result<()> {
-        self.plugin.observe(o)
+    fn finish_frame(&mut self, frame: u64, out: &mut FrameOutput) -> Result<()> {
+        self.plugin.finish_frame(frame, out)
     }
 }
 fn summary(rows: &[(Duration, u64, usize, usize, usize)]) -> serde_json::Value {
@@ -130,9 +134,11 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     if cfg!(debug_assertions) {
         return Err("use --release".into());
     }
+    let native =
+        !cfg!(feature = "virtools") || std::env::args().any(|arg| arg == "--ballance-runtime");
     let args = std::env::args()
         .skip(1)
-        .filter(|arg| arg != "--bench")
+        .filter(|arg| arg != "--bench" && arg != "--ballance-runtime")
         .collect::<Vec<_>>();
     if !(5..=6).contains(&args.len()) {
         return Err("expected LEVEL TAS START COUNT RUNS [held|lookahead|env-a]".into());
@@ -154,9 +160,25 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     if count == 0 || runs == 0 {
         return Err("COUNT and RUNS must be positive".into());
     }
-    let (mut pack, mut config) = ballance_tas::environment::load(Path::new("assets"), b"..")?;
+    let (mut pack, mut config) = if native {
+        ballance_tas::environment::load_for_headless_runtime(
+            Path::new("assets"),
+            b"..",
+            level,
+            ballance_core::runtime::GameplayRuntime::Rules,
+        )?
+    } else {
+        ballance_tas::environment::load(Path::new("assets"), b"..")?
+    };
     let timer = if env_a {
-        ballance_tas::environment::apply_reference_environment(&mut pack, &mut config, Some("A"))?;
+        // The native pack already incorporates the player screen-mode preparation.
+        if !native {
+            ballance_tas::environment::apply_reference_environment(
+                &mut pack,
+                &mut config,
+                Some("A"),
+            )?;
+        }
         ballance_tas::compat::player_hotfix::skip_opening(&mut pack)?;
         SrTimerVersion::BmlPlus034
     } else {
@@ -254,7 +276,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         all.extend_from_slice(&timing.borrow().rows);
         results.push(result);
     }
-    let output = serde_json::json!({"level":args[0],"tas":args[1],"start":start,"count":count,"runs":results,"aggregate":summary(&all),"target_phase_frames_per_second":200_000,"environment":env_a.then_some("A"),"input_semantics":format!("{semantics:?}"),"input_sha256":input_sha256,"tas_sha256":tas_sha256,"executable_sha256":executable_sha256,"scope":"Full LevelHost physics manager postprocess, including callbacks and scene pose synchronization. Per-frame monotonic timer overhead included; scripts, compatibility after_physics, observation/hash and startup excluded. Equivalent phase throughput is not whole-simulation throughput."});
+    let output = serde_json::json!({"runtime":if native {"ballance-runtime"} else {"virtools"},"level":args[0],"tas":args[1],"start":start,"count":count,"runs":results,"aggregate":summary(&all),"target_phase_frames_per_second":200_000,"environment":env_a.then_some("A"),"input_semantics":format!("{semantics:?}"),"input_sha256":input_sha256,"tas_sha256":tas_sha256,"executable_sha256":executable_sha256,"scope":"Full LevelHost physics manager postprocess, including callbacks and scene pose synchronization. Per-frame monotonic timer overhead included; scripts, compatibility after_physics, observation/hash and startup excluded. Equivalent phase throughput is not whole-simulation throughput."});
     #[cfg(feature = "physics-profile")]
     let output = {
         let mut output = output;

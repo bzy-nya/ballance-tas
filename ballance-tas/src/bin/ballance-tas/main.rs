@@ -8,15 +8,13 @@ mod validation_tests;
 
 use ballance_core::runtime::GameplayRuntime;
 use ballance_core::simulation::ExtraRewardMode;
-use ballance_tas::{
-    compat::PlayMinionMode, environment::parse_level_number, tas::Recording,
-};
+use ballance_tas::{compat::PlayMinionMode, environment::parse_level_number, tas::Recording};
 use std::{env, fs, path::PathBuf};
 use validation::{FloatComparison, Trace, TraceMetadata};
 
 const USAGE: &str = "\
 usage:
-  ballance-tas compare-world ASSETS REFERENCE.tar.gz|DIRECTORY [--frames N] [--matrices] [--native-sphere-addresses] [--keep-going] [--out REPORT.json]
+  ballance-tas compare-world ASSETS REFERENCE.tar.gz|DIRECTORY [--frames N] [--matrices] [--ballance-runtime] [--native-sphere-addresses] [--keep-going] [--out REPORT.json]
   ballance-tas reference-replay ASSETS REFERENCE.tar.gz [FRAME_LIMIT] [--frames N] [--ballance-runtime] [--suppress-sound-instances | --rewrite-play-minion]
   ballance-tas replay-level ASSET_ROOT INPUT.tas [--level 1..13|Level_XX] [--trace OUTPUT.csv] [--skip-opening] [--until-finish] [--ballance-runtime] [--instant-extra-rewards] [--suppress-sound-instances | --rewrite-play-minion]
   ballance-tas inspect INPUT.tas

@@ -218,7 +218,7 @@ fn extract(scene: &SceneResource) -> Option<Gameplay> {
             entity: owner(293)?,
             shape: Shape::Planar,
             burst_frames: None,
-            properties: b.input_parameters.clone(),
+            properties: b.input_parameters.iter().copied().map(Some).collect(),
             settings: b.local_parameters.clone(),
             initially_requested: true,
         })

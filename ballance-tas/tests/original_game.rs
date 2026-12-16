@@ -471,6 +471,9 @@ fn rust_hs01_and_hs10_match_original_through_convex_edge_impacts() {
     }
 }
 
+// The native map contains final objects only. Placement markers have no live instances.
+const SR01_MAP_OBJECTS: u64 = 225;
+
 #[test]
 fn rust_sr01_level_assembly_uses_the_live_sound_list_with_opening() {
     let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
@@ -514,12 +517,12 @@ fn rust_sr01_level_assembly_uses_the_live_sound_list_with_opening() {
             original = callbacks;
         } else {
             assert_eq!(callbacks, original);
-            assert!(
+            assert_eq!(
                 simulation
                     .gameplay_runtime_stats()
                     .unwrap()
-                    .map_objects_loaded
-                    == 356
+                    .map_objects_loaded,
+                SR01_MAP_OBJECTS
             );
         }
     }
@@ -577,14 +580,15 @@ fn rust_sr01_matches_the_complete_original_replay() {
             ballance_core::tas_support::startup_input(std::time::Duration::from_millis(1))
         })
         .take(20_000);
-        let Some((checkpoints, finish)) = assert_original_prefix_with_runtime(
-            pack,
-            include_bytes!("../../fixtures/tas/SR01_e51759cef1e6.tas"),
-            1,
-            20586,
-            (runtime, particle_mode, ExtraRewardMode::Simulate),
-            inputs,
-            |simulation| {
+        let Some((checkpoints, finish)) =
+            assert_original_prefix_with_runtime(
+                pack,
+                include_bytes!("../../fixtures/tas/SR01_e51759cef1e6.tas"),
+                1,
+                20586,
+                (runtime, particle_mode, ExtraRewardMode::Simulate),
+                inputs,
+                |simulation| {
                     let world = simulation.physics_world();
                     digest.update(world.progress().time_seconds.to_bits().to_le_bytes());
                     digest.update(world.progress().psi_steps.to_le_bytes());
@@ -652,10 +656,11 @@ fn rust_sr01_matches_the_complete_original_replay() {
                         .observation()
                         .and_then(|frame| frame.world.as_ref()?.level.as_ref())
                         .map(|level| (level.score, level.lives));
+                    let clock = simulation.runtime_state().score_timer();
                     let energy = (
                         energy_table,
-                        scene.toolbox_timer.running,
-                        scene.toolbox_timer.elapsed_ms.to_bits(),
+                        clock.running,
+                        clock.elapsed_ms.to_bits(),
                         simulation.hooks().timer_state(),
                     );
                     if runtime == GameplayRuntime::Virtools {
@@ -693,7 +698,7 @@ fn rust_sr01_matches_the_complete_original_replay() {
                                 "{stats:?}"
                             );
                             assert!(stats.energy_frames > 20_000, "{stats:?}");
-                            assert_eq!(stats.map_objects_loaded, 356, "{stats:?}");
+                            assert_eq!(stats.map_objects_loaded, SR01_MAP_OBJECTS, "{stats:?}");
                         }
                         saw_hud_binding |=
                             scene
@@ -744,9 +749,10 @@ fn rust_sr01_matches_the_complete_original_replay() {
                         }
                     }
                 },
-            ) else {
-                return;
-            };
+            )
+        else {
+            return;
+        };
         assert_eq!(checkpoints, [7826, 11765, 14239], "{runtime:?}");
         assert_eq!(finish, Some(20586), "{runtime:?}");
         if runtime == GameplayRuntime::Virtools {
@@ -839,8 +845,7 @@ fn rust_sr01_energy_preserves_pause_and_resume_order() {
                 .as_ref()
                 .and_then(|world| world.level.as_ref())
                 .map(|level| level.score);
-            let scene = simulation.runtime_state().scene();
-            let clock = &scene.borrow().toolbox_timer;
+            let clock = simulation.runtime_state().score_timer();
             let sample = (
                 score,
                 clock.running,
@@ -954,8 +959,8 @@ fn rust_sr01_reward_satellite_pickup_matches_virtools() {
             if index == 7_360 {
                 // Place a live piece within the original pickup threshold.
                 let (player, satellite) = selected.unwrap();
-                let scene = simulation.runtime_state().scene();
-                let mut scene = scene.borrow_mut();
+                let mut edit = simulation.runtime_state_mut().edit_world();
+                let scene = &mut edit.scene;
                 let mut matrix = scene.matrix(satellite).unwrap();
                 matrix[3] = scene.matrix(player).unwrap()[3];
                 scene.set_matrix(satellite, matrix, true).unwrap();
@@ -1176,8 +1181,8 @@ fn rust_sr01_energy_life_gain_and_loss_follow_the_original_graph() {
                     .unwrap()
                     .ball_entity
                     .unwrap();
-                let scene = simulation.runtime_state().scene();
-                let mut scene = scene.borrow_mut();
+                let mut edit = simulation.runtime_state_mut().edit_world();
+                let scene = &mut edit.scene;
                 let group = scene.find_global(b"DepthTestCubes", 23).unwrap();
                 let cube = scene.object(group).unwrap().group[0];
                 let position = scene.matrix(ball).unwrap()[3];
@@ -1191,9 +1196,9 @@ fn rust_sr01_energy_life_gain_and_loss_follow_the_original_graph() {
             } else if index == 1_510 {
                 let (cube, matrix) = original_box_pose.take().unwrap();
                 simulation
-                    .runtime_state()
-                    .scene()
-                    .borrow_mut()
+                    .runtime_state_mut()
+                    .edit_world()
+                    .scene
                     .set_matrix(cube, matrix, false)
                     .unwrap();
             }

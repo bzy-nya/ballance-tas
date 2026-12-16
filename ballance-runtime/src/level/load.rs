@@ -83,13 +83,9 @@ impl MapLoad {
             return Ok(false);
         };
         let mut scene = game.scene.borrow_mut();
-        let map = game
-            .resources
-            .definition(&scene.resources[&key].source)?
-            .map
-            .as_ref()
-            .ok_or_else(|| Error("selected level has no map layout".into()))?;
-        game.resources.map = Some(map.instantiate(&scene, &key)?.into());
+        if !game.loaded_map().is_some_and(|map| map.key == key) {
+            return Err(Error("selected level has no map layout".into()));
+        }
         let group = scene.create(23, b"All_Level".to_vec(), game.key, true)?;
         let kind = p.read_with(self.group, |v| Ok(v.guid))?;
         let value = Value::object(kind, Some(group));

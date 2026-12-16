@@ -1,6 +1,6 @@
 //! Object names that a loaded game resource resolves when it is initialized.
 use crate::runtime::ActionHost;
-use crate::{Error, Result, host::Host};
+use crate::{Result, host::Host};
 use ballance_host::{
     assets::{parameter::Value, scene::SceneResource},
     scene::{SceneContext, parameters::ParameterView, value::is_child_class},
@@ -103,18 +103,11 @@ impl ObjectReferences {
             r.bind(p, &scene)?;
         }
         if let Some(ball) = &self.ball {
-            let Some(table) = p.read_with(ball.level_table, Value::object_id)? else {
+            if p.read_with(ball.level_table, Value::object_id)?.is_none() {
                 return Ok(());
-            };
-            let table = scene
-                .tables
-                .get(&table)
-                .ok_or_else(|| Error("missing CurrentLevel table".into()))?;
-            let Some(value) = table.cell_value(0, 2, game.parameters)? else {
-                return Ok(());
-            };
+            }
             let kind = p.read_with(ball.output, |v| Ok(v.guid))?;
-            let object = value.object_id()?.filter(|&id| {
+            let object = game.level().ball_frame.filter(|&id| {
                 scene
                     .object(id)
                     .is_ok_and(|v| is_child_class(v.class, ball.class))

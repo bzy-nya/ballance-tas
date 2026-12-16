@@ -203,8 +203,9 @@ fn shared_resources_have_independent_variables_objects_physics_and_clocks() {
     );
     b.step(&input(4.0)).unwrap();
     let p = a.hooks().parameter.unwrap();
-    a.runtime_state()
-        .parameters()
+    a.runtime_state_mut()
+        .edit_world()
+        .parameters
         .write(p, Value::integer(99))
         .unwrap();
     assert_eq!(
@@ -293,12 +294,16 @@ fn borrowed_observation_reuses_body_storage_and_owned_history_stays_independent(
 fn hook_events_are_per_frame_and_failed_steps_publish_no_partial_observation() {
     struct Events;
     impl SimulationHooks for Events {
-        fn observe(&mut self, o: &mut ballance_core::observation::Observation) -> Result<()> {
+        fn finish_frame(
+            &mut self,
+            frame: u64,
+            o: &mut ballance_core::observation::FrameOutput,
+        ) -> Result<()> {
             o.events.push(ballance_core::observation::GameEvent {
                 name: "event".into(),
-                data: o.frame.to_string(),
+                data: frame.to_string(),
             });
-            if o.frame == 2 {
+            if frame == 2 {
                 return Err(Error("failed observation hook".into()));
             }
             Ok(())
@@ -314,6 +319,8 @@ fn hook_events_are_per_frame_and_failed_steps_publish_no_partial_observation() {
     assert_eq!(second.events.as_ptr(), events_storage);
     assert!(simulation.step(&input(0.)).is_err());
     assert!(simulation.observation().is_none());
+    assert!(simulation.events().is_empty());
+    assert!(simulation.sample_gameplay().is_err());
     assert!(
         simulation
             .step(&input(0.))
@@ -321,4 +328,106 @@ fn hook_events_are_per_frame_and_failed_steps_publish_no_partial_observation() {
             .0
             .contains("invalid")
     );
+}
+
+#[test]
+fn external_commands_keep_their_delivery_boundary_without_a_queue_hint() {
+    use ballance_host::{
+        host::Command,
+        scene::{Message, Recipient},
+    };
+
+    #[derive(Default, Clone)]
+    struct External {
+        target: Option<u32>,
+        group: Option<u32>,
+        sent: bool,
+    }
+
+    impl SimulationHooks for External {
+        fn before_scripts(&mut self, frame: FrameContext<'_>) -> Result<()> {
+            if self.target.is_none() {
+                let mut scene = frame.scene.borrow_mut();
+                let target = scene.create(41, b"target".to_vec(), "test", true)?;
+                let group = scene.create(23, b"listeners".to_vec(), "test", true)?;
+                scene.insert_group_member(group, target)?;
+                self.target = Some(target);
+                self.group = Some(group);
+            }
+            Ok(())
+        }
+
+        fn commands(&mut self) -> Vec<Command> {
+            if std::mem::replace(&mut self.sent, true) {
+                return Vec::new();
+            }
+            [
+                Recipient::Single(self.target.unwrap()),
+                Recipient::Group(self.group.unwrap()),
+                Recipient::Broadcast(41),
+            ]
+            .map(|recipient| {
+                Command::Send(Message {
+                    kind: b"Refresh".to_vec(),
+                    sender: None,
+                    recipient,
+                    values: vec![],
+                })
+            })
+            .into()
+        }
+    }
+
+    let mut sim = Simulation::with_hooks(resources(), config(), External::default()).unwrap();
+    sim.step_headless(&input(4.0)).unwrap();
+    let id = sim.hooks().target.unwrap();
+    let group = sim.hooks().group.unwrap();
+    assert_eq!(sim.runtime_state().received_kind_count(id, b"Refresh"), 0);
+    let pending = sim.checkpoint().unwrap();
+    for _ in 0..2 {
+        sim.restore_checkpoint(&pending).unwrap();
+        sim.step_headless(&input(4.0)).unwrap();
+        assert_eq!(sim.runtime_state().received_kind_count(id, b"Refresh"), 3);
+        assert_eq!(
+            sim.runtime_state().received_kind_count(group, b"Refresh"),
+            1
+        );
+        assert_eq!(sim.gameplay_runtime_stats().unwrap().class_broadcasts, 1);
+        sim.step_headless(&input(4.0)).unwrap();
+        assert_eq!(sim.runtime_state().received_kind_count(id, b"Refresh"), 0);
+    }
+}
+
+#[test]
+fn output_is_published_once_even_when_a_headless_tick_is_never_sampled() {
+    #[derive(Clone, Default)]
+    struct Counter(u32);
+    impl SimulationHooks for Counter {
+        fn finish_frame(
+            &mut self,
+            _: u64,
+            out: &mut ballance_core::observation::FrameOutput,
+        ) -> Result<()> {
+            self.0 += 1;
+            out.events.push(ballance_core::observation::GameEvent {
+                name: "publish".into(),
+                data: self.0.to_string(),
+            });
+            Ok(())
+        }
+    }
+    let mut sim = Simulation::with_hooks(resources(), config(), Counter::default()).unwrap();
+    let dt = input(4.);
+    assert!(sim.sample_gameplay().is_err());
+    sim.step_headless(&input(17.)).unwrap();
+    sim.step_headless(&dt).unwrap();
+    assert_eq!(sim.sample_gameplay().unwrap().delta, dt.delta);
+    for _ in 0..3 {
+        assert_eq!(sim.sample_gameplay().unwrap().events[0].data, "2");
+    }
+    assert!(sim.observation().is_none());
+    let full = sim.step(&dt).unwrap().clone();
+    assert_eq!(full.events[0].data, "3");
+    assert_eq!(sim.sample_gameplay().unwrap().events, full.events);
+    assert_eq!(sim.observation(), Some(&full));
 }

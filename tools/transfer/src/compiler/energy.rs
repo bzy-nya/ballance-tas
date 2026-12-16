@@ -1,6 +1,5 @@
 //! Score clock and HUD resources.
 use super::SceneResource;
-use ballance_runtime::level::energy::Countdown;
 pub(super) fn scoreboard(
     s: &SceneResource,
 ) -> virtools_runtime::Result<ballance_runtime::level::scoreboard::Scoreboard> {
@@ -27,19 +26,6 @@ pub(super) fn scoreboard(
     };
     Ok(Scoreboard {
         controller: s.find(b"Gameplay_Energy", 8)?,
-        timer: Countdown {
-            elapsed: 4594,
-            deadline: 3774,
-            interval: 3815,
-            table: s.find(b"Energy", 52)?,
-            points: 3810,
-        },
-        initial_values: q
-            .behavior(3821)?
-            .output_parameters
-            .as_slice()
-            .try_into()
-            .map_err(|_| Error("score settings require six columns".into()))?,
         display: display(s, 3843, 3804, 4568, 4539)?,
         life_icons: s.find(b"LifeBalls", 52)?,
         life_group: 3855,

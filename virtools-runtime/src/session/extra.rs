@@ -172,7 +172,7 @@ impl<R: Host> SessionRunner<'_, R> {
                 .children(id)?
                 .first()
                 .and_then(|id| scene.object(*id).ok())
-                .and_then(|o| o.scripts.first())
+                .and_then(|o| o.scripts().first())
                 .copied()
         };
         if let Some(script) = script {
@@ -463,7 +463,13 @@ impl<R: Host> SessionRunner<'_, R> {
                     let frame = self.scene.borrow().object(group)?.group.get(i).copied();
                     if let Some(frame) = frame {
                         self.extra_move(frame, position)?;
-                        let script = self.scene.borrow().object(frame)?.scripts.first().copied();
+                        let script = self
+                            .scene
+                            .borrow()
+                            .object(frame)?
+                            .scripts()
+                            .first()
+                            .copied();
                         if let Some(script) = script {
                             self.request(script, true, true, false)?;
                         }

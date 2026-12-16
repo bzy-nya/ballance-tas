@@ -6,7 +6,7 @@ use crate::{
     error::physics_error,
     input::InputFrame,
     level::host::LevelHost,
-    observation::{Observation, ObservationCache, ObservationMode},
+    observation::{FrameOutput, Observation, ObservationCache, ObservationMode},
     physics::world::{
         BodyDefinition, ConstraintId, JointDefinition, PhysicsDriver, PhysicsWorld, Spring,
         WorldConfig,
@@ -149,15 +149,23 @@ pub trait SimulationHooks {
     fn after_physics(&mut self, _frame: FrameContext<'_>) -> Result<()> {
         Ok(())
     }
+    /// Return false only if draining commands would do nothing. Existing hooks
+    /// that implement just commands() keep their original polling behavior.
+    fn has_commands(&self) -> bool {
+        true
+    }
     fn commands(&mut self) -> Vec<Command> {
         Vec::new()
     }
-    /// Decorate the current frame-end observation, without advancing the engine.
-    fn observe(&mut self, _observation: &mut Observation) -> Result<()> {
+    /// Commit events and phase once per successful tick, regardless of observation mode.
+    fn finish_frame(&mut self, _frame: u64, _output: &mut FrameOutput) -> Result<()> {
         Ok(())
     }
 }
 impl SimulationHooks for () {
+    fn has_commands(&self) -> bool {
+        false
+    }
     fn trace_unbound_flow(&self) -> bool {
         false
     }
@@ -165,7 +173,7 @@ impl SimulationHooks for () {
 
 pub struct FrameContext<'a> {
     pub input: &'a dyn FrameInput,
-    pub scene: &'a RefCell<SceneContext>,
+    pub scene: ballance_host::scene::FrameScene<'a>,
     pub parameters: &'a ParameterGraph,
     pub physics: &'a mut PhysicsWorld,
 }
@@ -409,7 +417,11 @@ impl<H: SimulationHooks> Simulation<H> {
             );
         }
         let entry = entry.to_owned();
-        let mut backend = RuntimeState::new(native)?;
+        let mut backend = RuntimeState::new(
+            native,
+            resources.map_rules.clone(),
+            resources.mechanisms.clone(),
+        )?;
         let session = &mut backend;
         match config.particles {
             ParticleMode::Full => {}
@@ -448,41 +460,41 @@ impl<H: SimulationHooks> Simulation<H> {
         for resource in resources.entries() {
             session.register(resource)?;
         }
+        use ballance_runtime::PresentationSystem;
         if !config.visual_scripts {
-            for (resource, script) in [
-                ("Gameplay", b"Gameplay_Sky".as_slice()),
-                ("Balls", b"Ball_Shadow".as_slice()),
-                ("P_Extra_Life", b"P_Extra_Life Anim Script".as_slice()),
+            if native && config.headless_presentation {
+                session.disable_presentation(PresentationSystem::SceneMotion)?;
+            }
+            for system in [
+                PresentationSystem::Sky,
+                PresentationSystem::Shadow,
+                PresentationSystem::LifeAnimation,
             ] {
-                if session.has_registered_resource(resource) {
-                    session.suppress_script(resource, script)?;
-                }
+                session.disable_presentation(system)?;
             }
             identity
                 .settings
                 .insert("visual_scripts".into(), "skip".into());
         }
-        if session.has_registered_resource("Sound") {
-            if !config.music_manager && session.suppress_script("Sound", b"Music_Manager")? {
-                identity
-                    .settings
-                    .insert("music_manager".into(), "skip".into());
-            }
-            if !config.sound_manager && session.suppress_script_body("Sound", b"Sound_Manager")? {
-                identity
-                    .settings
-                    .insert("sound_manager".into(), "skip".into());
-            }
+        if !config.music_manager && session.disable_presentation(PresentationSystem::Music)? {
+            identity
+                .settings
+                .insert("music_manager".into(), "skip".into());
+        }
+        if !config.sound_manager && session.disable_presentation(PresentationSystem::Sound)? {
+            identity
+                .settings
+                .insert("sound_manager".into(), "skip".into());
         }
         if !config.sound_effects {
             identity
                 .settings
                 .insert("sound_effects".into(), "skip".into());
         }
-        session.scene().borrow_mut().system = config.system;
+        session.edit_world().scene.system = config.system;
         if config.auto_start {
             if resources.resource(&entry)?.lifecycle.level.is_some() {
-                session.scene().borrow_mut().initialize_player_renderer()?;
+                session.edit_world().scene.initialize_player_renderer()?;
             }
             session.load_registered(&entry)?;
         }
@@ -647,12 +659,12 @@ impl<H: SimulationHooks> Simulation<H> {
         }
     }
     /// Last completed frame, borrowed from reusable simulation-owned storage.
-    /// None before the first successful step or after an execution failure.
+    /// None before the first successful step, after step_headless or after an execution failure.
     pub fn observation(&self) -> Option<&Observation> {
         self.valid.then(|| self.observation.get()).flatten()
     }
 
-    /// Executes exactly one CK process frame with this input's unmodified dt.
+    /// Executes exactly one simulation frame with this input's unmodified dt.
     /// First-call lifecycle initialization performs no additional process ticks.
     /// A failure after execution starts invalidates this instance; construct a
     /// fresh simulation rather than continuing a partially advanced world.
@@ -661,40 +673,22 @@ impl<H: SimulationHooks> Simulation<H> {
         self.step_with_observation(input, ObservationMode::Full)
     }
 
-    fn refresh_observation(
-        &mut self,
-        frame: u64,
-        input: &InputFrame,
-        mode: ObservationMode,
-    ) -> Result<()> {
-        let scene = self.backend.scene().borrow();
-        if let Some(progress) = self.backend.level_progress() {
-            return self.observation.refresh_native(
-                progress,
-                &scene,
-                &self.physics.world,
-                frame,
-                input,
-                mode,
-            );
-        }
-        self.observation.refresh(
-            &scene,
-            self.backend.parameters(),
-            &self.physics.world,
-            frame,
-            input,
-            mode,
-        )
-    }
-
-    /// Advance one frame with the same execution order as `step`, collecting
-    /// only the requested observations before invoking the observation hook.
+    /// Advance a frame and borrow a projection of its committed output.
     pub fn step_with_observation(
         &mut self,
         input: &InputFrame,
         mode: ObservationMode,
     ) -> Result<&Observation> {
+        self.advance_frame(input, Some(mode))?;
+        Ok(self.observation.get().unwrap())
+    }
+
+    /// Advance a frame without building an observation. Hooks still run exactly once.
+    pub fn step_headless(&mut self, input: &InputFrame) -> Result<()> {
+        self.advance_frame(input, None)
+    }
+
+    fn advance_frame(&mut self, input: &InputFrame, mode: Option<ObservationMode>) -> Result<()> {
         self.check_valid()?;
         input.state.validate()?;
         self.valid = false;
@@ -707,39 +701,84 @@ impl<H: SimulationHooks> Simulation<H> {
         let start_entry = self.auto_start && !self.playing;
         self.backend.step(start_entry, input, &mut host)?;
         self.playing |= start_entry;
-        self.refresh_observation(frame, input, mode)?;
-        self.hooks.observe(self.observation.get_mut())?;
-        self.valid = true;
-        Ok(self.observation.get().unwrap())
-    }
-    /// Advance one frame identically to `step` without building a frame-end
-    /// `Observation` or invoking `SimulationHooks::observe`. Clears any cached
-    /// observation; call `sample_gameplay` on demand when inspecting state.
-    pub fn step_headless(&mut self, input: &InputFrame) -> Result<()> {
-        self.check_valid()?;
-        input.state.validate()?;
-        self.valid = false;
-        self.observation.clear();
-        let mut host = CombinedHost {
-            physics: &mut self.physics,
-            hooks: &mut self.hooks,
-            sound_effects: self.sound_effects,
-        };
-        let start_entry = self.auto_start && !self.playing;
-        self.backend.step(start_entry, input, &mut host)?;
-        self.playing |= start_entry;
+        self.observation.delta = Some(input.delta);
+        let output = &mut self.observation.output;
+        output.phase = None;
+        output.events.clear();
+        self.hooks.finish_frame(frame, output)?;
+        if let Some(mode) = mode {
+            Self::collect(
+                &mut self.observation,
+                &self.backend,
+                &self.physics,
+                frame,
+                input,
+                mode,
+            )?;
+            self.observation.publish();
+        } else {
+            self.observation.clear();
+        }
         self.valid = true;
         Ok(())
     }
 
-    /// Collect a gameplay observation on demand at the current frame boundary
-    /// (for example after one or more `step_headless` calls).
-    pub fn sample_gameplay(&mut self, last_input: &InputFrame) -> Result<&Observation> {
+    fn collect(
+        cache: &mut ObservationCache,
+        backend: &RuntimeState,
+        physics: &LevelHost,
+        frame: u64,
+        input: &InputFrame,
+        mode: ObservationMode,
+    ) -> Result<()> {
+        let scene = backend.scene().borrow();
+        if let Some(progress) = backend.level_progress() {
+            cache.refresh_native(&progress, &scene, &physics.world, frame, input, mode)
+        } else {
+            cache.refresh(
+                &scene,
+                backend.parameters(),
+                &physics.world,
+                frame,
+                input,
+                mode,
+            )
+        }
+    }
+
+    /// Read the last completed tick without running hooks or replacing a full observation.
+    pub fn sample_gameplay(&self) -> Result<Observation> {
         self.check_valid()?;
-        let frame = self.next_frame().saturating_sub(1);
-        self.refresh_observation(frame, last_input, ObservationMode::Gameplay)?;
-        self.hooks.observe(self.observation.get_mut())?;
-        Ok(self.observation.get().unwrap())
+        let delta = self
+            .observation
+            .delta
+            .ok_or_else(|| Error("no completed frame to sample".into()))?;
+        // Gameplay projections omit device state. Keep just the committed dt.
+        let input = InputFrame {
+            delta,
+            state: Default::default(),
+        };
+        let mut cache = ObservationCache::default();
+        Self::collect(
+            &mut cache,
+            &self.backend,
+            &self.physics,
+            self.next_frame().saturating_sub(1),
+            &input,
+            ObservationMode::Gameplay,
+        )?;
+        let mut sample = cache.into_value();
+        self.observation.output.project(&mut sample);
+        Ok(sample)
+    }
+
+    /// Immutable events produced by the most recent step in either mode.
+    pub fn events(&self) -> &[crate::observation::GameEvent] {
+        if self.valid {
+            &self.observation.output.events
+        } else {
+            &[]
+        }
     }
 
     /// Exactly repeated `step` calls, followed by the sink for every completed
@@ -879,6 +918,9 @@ impl<H: SimulationHooks> ballance_host::host::Services for CombinedHost<'_, H> {
     fn flow(&mut self, point: FlowPoint, r: &RuntimeContext<'_>) -> Result<()> {
         self.hooks.flow(point, r)
     }
+    fn has_commands(&self) -> bool {
+        self.physics.has_commands() || self.hooks.has_commands()
+    }
     fn commands(&mut self) -> Vec<Command> {
         let mut commands = self.physics.commands();
         commands.extend(self.hooks.commands());
@@ -892,7 +934,7 @@ impl<H: SimulationHooks> ballance_host::host::Services for CombinedHost<'_, H> {
     ) -> Result<()> {
         self.hooks.before_scripts(FrameContext {
             input,
-            scene,
+            scene: ballance_host::scene::FrameScene::new(scene),
             parameters,
             physics: &mut self.physics.world,
         })
@@ -905,14 +947,14 @@ impl<H: SimulationHooks> ballance_host::host::Services for CombinedHost<'_, H> {
     ) -> Result<()> {
         self.hooks.before_physics(FrameContext {
             input,
-            scene,
+            scene: ballance_host::scene::FrameScene::new(scene),
             parameters,
             physics: &mut self.physics.world,
         })?;
         self.physics.postprocess(input, scene, parameters)?;
         self.hooks.after_physics(FrameContext {
             input,
-            scene,
+            scene: ballance_host::scene::FrameScene::new(scene),
             parameters,
             physics: &mut self.physics.world,
         })

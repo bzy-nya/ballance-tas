@@ -73,7 +73,11 @@ pub enum Joint {
 }
 
 impl Joint {
-    pub fn channels(self) -> Vec<u32> {
+    pub fn channels(mut self) -> Vec<u32> {
+        self.channels_mut().into_iter().map(|id| *id).collect()
+    }
+
+    pub fn channels_mut(&mut self) -> Vec<&mut u32> {
         match self {
             Self::Ball {
                 other,

@@ -1,4 +1,6 @@
 //! Sector fixtures, checkpoints and the lights on the start platform.
+mod active;
+pub(crate) use active::ActiveMechanism;
 pub mod bridge;
 mod checkpoint;
 pub mod ending;
@@ -17,25 +19,10 @@ pub use checkpoint::Checkpoint;
 pub(crate) use checkpoint::CheckpointState;
 pub use start_flames::StartFlames;
 
-use crate::{Error, Result, host::Host, runtime::ActionHost};
-use ballance_host::{assets::parameter::Value, scene::parameters::ParameterView};
+use crate::{Result, host::Host, runtime::ActionHost};
 use proximity::Trigger;
 
 impl<H: Host> ActionHost<'_, H> {
-    fn flames_enabled(&self, params: &ParameterView<'_>, level_table: u32) -> Result<bool> {
-        let table = params
-            .read_with(level_table, Value::object_id)?
-            .ok_or_else(|| Error("missing level state for flames".into()))?;
-        let scene = self.scene.borrow();
-        let table = scene
-            .tables
-            .get(&table)
-            .ok_or_else(|| Error("missing level table for flames".into()))?;
-        table
-            .cell_value(0, 4, self.parameters)?
-            .ok_or_else(|| Error("missing level activation flag".into()))?
-            .boolean()
-    }
     fn update_flames<const N: usize>(
         &mut self,
         scripts: [u32; N],

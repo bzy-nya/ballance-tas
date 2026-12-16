@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     Error, Result,
-    host::{Host, Lifecycle, Movement, RuntimeContext},
+    host::{Host, Lifecycle, Movement, MovementTarget, RuntimeContext},
     runtime::ActionHost,
 };
 use ballance_host::{
@@ -241,21 +241,7 @@ impl FixtureState {
         };
         let start = std::mem::take(&mut self.start);
         if start {
-            let table = p
-                .read_with(def.level, Value::object_id)?
-                .ok_or_else(|| Error("missing fixture level table".into()))?;
-            let flag = game
-                .scene
-                .borrow()
-                .tables
-                .get(&table)
-                .ok_or_else(|| Error("missing fixture level table".into()))?
-                .cell_value(0, 4, game.parameters)?;
-            let Some(flag) = flag else {
-                self.active = false;
-                return Ok(false);
-            };
-            let enabled = flag.boolean()?;
+            let enabled = game.level().fixtures_enabled;
             let kind = p.read_with(def.sector_active, |v| Ok(v.guid))?;
             p.write(def.sector_active, Value::word(kind, u32::from(enabled)))?;
             if !enabled {
@@ -358,7 +344,7 @@ impl FixtureState {
                     game.host.movement(
                         Movement::Wake {
                             handle: r.global(area.handle)?,
-                            ball: r.global(area.entity)?,
+                            target: MovementTarget::Binding(r.global(area.entity)?),
                         },
                         game.scene,
                         game.parameters,

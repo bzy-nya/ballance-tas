@@ -4,7 +4,7 @@ use super::{
     proximity::{DistanceRule, Sensor, Trigger},
 };
 use ballance_host::{
-    Error, Result,
+    Result,
     assets::{parameter::Value, scene::SceneResource},
     host::RuntimeContext,
     scene::{media::WaveTimeline, parameters::ParameterView},
@@ -51,15 +51,9 @@ impl Breakaway {
             return Ok(false);
         }
         let scene = r.scene.borrow();
-        let table = params
-            .read_with(self.level, Value::object_id)?
-            .and_then(|id| scene.tables.get(&id))
-            .ok_or_else(|| Error("missing level table for bridge".into()))?;
-        let Some(value) = table.cell_value(0, 1, r.parameters)? else {
-            return Ok(false);
-        };
-        let ball = value.object_id()?;
-        params.write(self.ball_kind, value)?;
+        let ball = r.parameters.level().active_ball;
+        let kind = params.read_with(self.ball_kind, |v| Ok(v.guid))?;
+        params.write(self.ball_kind, Value::object(kind, ball))?;
         let Some(ball) = ball else { return Ok(false) };
         let name = &scene.object(ball)?.name;
         params.read_with(self.required_name, |v| Ok(v.string()? == name))

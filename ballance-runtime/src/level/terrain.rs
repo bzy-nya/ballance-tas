@@ -1,7 +1,7 @@
 //! Install the track's collision meshes, surface sounds, sky material and initial respawn point.
 use crate::runtime::ActionHost;
 use crate::{
-    Error, Result,
+    Result,
     host::{Host, RuntimeContext},
 };
 use ballance_host::{
@@ -130,20 +130,9 @@ impl Terrain {
             self.shadow_attribute,
             &p.read(self.shadow_value)?,
         )?;
-        let Some(level) = p.read_with(self.current_level, Value::object_id)? else {
-            return Ok(false);
-        };
-        let reset = r.global(self.reset_points)?;
-        let mut scene = r.scene.borrow_mut();
-        let Some(matrix) = scene.tables[&reset].cell_value(self.start_reset, 0, r.parameters)?
-        else {
-            return Ok(false);
-        };
-        scene
-            .tables
-            .get_mut(&level)
-            .ok_or_else(|| Error("missing current level table".into()))?
-            .set_cell(0, 3, &matrix, r.parameters)
+        let matrix = game.run.respawn(self.start_reset)?;
+        game.update_level(|level| level.respawn = matrix);
+        Ok(true)
     }
 
     fn tag_group(

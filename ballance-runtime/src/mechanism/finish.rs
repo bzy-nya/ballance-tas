@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     Error, Result,
-    host::{Host, Lifecycle, Movement, RuntimeContext},
+    host::{Host, Lifecycle, Movement, MovementTarget, RuntimeContext},
     runtime::ActionHost,
 };
 use ballance_host::{
@@ -203,24 +203,9 @@ impl BalloonState {
             scene: game.scene,
             parameters: game.parameters,
         };
-        let flag = |col| -> Result<Option<Value>> {
-            let table = p
-                .read_with(def.level, Value::object_id)?
-                .ok_or_else(|| Error("missing finish level data".into()))?;
-            r.scene
-                .borrow()
-                .tables
-                .get(&table)
-                .ok_or_else(|| Error("missing finish level table".into()))?
-                .cell_value(0, col, r.parameters)
-        };
         let start = std::mem::take(&mut self.start);
         if start {
-            let Some(enabled) = flag(4)? else {
-                self.active = false;
-                return Ok(false);
-            };
-            let enabled = enabled.boolean()?;
+            let enabled = game.level().fixtures_enabled;
             if enabled {
                 def.parts(true, p, game)?;
             }
@@ -249,7 +234,7 @@ impl BalloonState {
             game.host.movement(
                 Movement::Wake {
                     handle: r.global(def.wake_handle)?,
-                    ball: r.global(def.platform_channel)?,
+                    target: MovementTarget::Binding(r.global(def.platform_channel)?),
                 },
                 game.scene,
                 game.parameters,
@@ -272,22 +257,21 @@ impl BalloonState {
                 )? == Some(Trigger::Enter) =>
             {
                 game.host.mechanism_force(def.departure, true, &r)?;
-                for dest in def.receivers {
-                    if let Some(id) = p.read_with(dest, Value::object_id)? {
-                        game.send_to(crate::Signal::LevelFinish, id);
-                    }
-                }
+                game.trigger(
+                    crate::MechanismTrigger::FinishBoarded,
+                    game.run.finish_id(),
+                    [
+                        p.read_with(def.receivers[0], Value::object_id)?,
+                        p.read_with(def.receivers[1], Value::object_id)?,
+                    ],
+                );
                 let last = def.mounts.last().expect("balloon bridge joint");
                 game.host
                     .mechanism_joint(last.handle, last.entity, None, &r)?;
                 self.phase = Phase::CheckEnding;
             }
             Phase::CheckEnding => {
-                self.phase = if flag(0)?
-                    .map(|v| v.as_int())
-                    .transpose()?
-                    .is_some_and(|n| n >= 12)
-                {
+                self.phase = if game.level().level_id >= 12 {
                     Phase::StartEnding
                 } else {
                     Phase::Idle

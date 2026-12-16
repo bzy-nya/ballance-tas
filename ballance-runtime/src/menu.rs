@@ -74,25 +74,10 @@ impl Menu {
     fn select_level(
         &self,
         level: i32,
-        sender: Option<u32>,
-        scene: &mut SceneContext,
         params: &ParameterView<'_>,
         game: &mut ActionHost<'_, impl Host>,
     ) -> Result<()> {
-        let Some(table) = params.read_with(self.navigation.current_level, Value::object_id)? else {
-            return Ok(());
-        };
-        let value = Value::integer(level);
-        if !scene
-            .tables
-            .get_mut(&table)
-            .unwrap()
-            .set_cell(0, 0, &value, game.parameters)?
-        {
-            return Ok(());
-        }
-        game.progress.on_table_write(table, 0, 0, &value);
-        let _ = sender;
+        game.update_level(|state| state.level_id = level);
         if !game.host.select_menu_level(level)
             && let Some(target) = params.read_with(self.navigation.level, Value::object_id)?
         {
@@ -127,17 +112,6 @@ impl Menu {
             && self.score.valid(s)
             && self.name_entry.valid(s)
             && self.dialogs.valid(s)
-    }
-}
-
-fn menu_message(
-    game: &mut ActionHost<'_, impl Host>,
-    _sender: Option<u32>,
-    dest: Option<u32>,
-    kind: &[u8],
-) {
-    if let (Some(target), Some(signal)) = (dest, crate::Signal::from_bytes(kind)) {
-        game.send_to(signal, target);
     }
 }
 
@@ -302,7 +276,6 @@ impl MenuSetup {
                 {
                     return Ok(Scores::Idle);
                 }
-                game.settings.on_table_write(dest, 0, slot, &v);
             }
         }
         for &(row, label) in &self.labels.labels {

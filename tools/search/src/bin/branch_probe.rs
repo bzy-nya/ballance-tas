@@ -19,7 +19,7 @@ use ballance_core::{
 };
 use ballance_tas::{
     environment::parse_level_number,
-    replay::{self, LevelFinish},
+    replay::{self, FinishFrames},
     tas::{Buttons, KeyBindings, KeyboardSemantics, Recording},
 };
 use rayon::prelude::*;
@@ -81,8 +81,6 @@ enum Command {
 }
 
 struct SharedPrefix {
-    level: u8,
-    rewards: ExtraRewardMode,
     recording: Recording,
     controls: Vec<InputFrame>,
 }
@@ -153,7 +151,7 @@ impl SharedPrefix {
             previous = b;
         }
         let mut omitted = candidate.omit.into_iter().peekable();
-        let mut result_state = LevelFinish::for_level(self.level);
+        let mut result_state = FinishFrames::default();
         let mut steps = 0;
         let mut checkpoint = None;
         let mut checkpoint_resources = None;
@@ -186,7 +184,6 @@ impl SharedPrefix {
             || candidate.gate_after_checkpoint.is_some();
 
         let mut input = self.controls[0].clone();
-        let mut last_input = input.clone();
         for ((frame, index), bits) in frames[start..end].iter().zip(start..end).zip(keys) {
             if let Some(&[a, b]) = omitted.peek() {
                 if index >= a {
@@ -200,7 +197,6 @@ impl SharedPrefix {
             // and all four injected non-directional keys survive the edit.
             input.clone_from(&self.controls[usize::from(bits)]);
             input.delta = frame.delta;
-            last_input.clone_from(&input);
 
             if needs_per_frame_observation {
                 sim.step_with_observation(&input, ObservationMode::Gameplay)?;
@@ -256,7 +252,11 @@ impl SharedPrefix {
                     gate_frame = Some(start + steps - 1);
                     break;
                 }
-                if result_state.observe_flags(start + steps - 1, events, self.rewards)
+                if result_state.record_flags(start + steps - 1, events)
+                    || sim
+                        .runtime_state()
+                        .level_progress()
+                        .is_some_and(|p| p.result.is_some())
                     || (candidate.stop_at_finish && result_state.finish.is_some())
                 {
                     break;
@@ -278,7 +278,7 @@ impl SharedPrefix {
                     && events.contains(FrameEventFlags::POST_CHECKPOINT)
                 {
                     checkpoint = Some(start + steps - 1);
-                    let obs = sim.sample_gameplay(&last_input)?;
+                    let obs = sim.sample_gameplay()?;
                     checkpoint_resources = obs
                         .world
                         .as_ref()
@@ -286,7 +286,11 @@ impl SharedPrefix {
                         .map(|l| [l.score, l.lives]);
                     break;
                 }
-                if result_state.observe_flags(start + steps - 1, events, self.rewards)
+                if result_state.record_flags(start + steps - 1, events)
+                    || sim
+                        .runtime_state()
+                        .level_progress()
+                        .is_some_and(|p| p.result.is_some())
                     || (candidate.stop_at_finish && result_state.finish.is_some())
                 {
                     break;
@@ -296,7 +300,7 @@ impl SharedPrefix {
 
         let obs = match sim.observation() {
             Some(obs) => obs.clone(),
-            None => sim.sample_gameplay(&last_input)?.clone(),
+            None => sim.sample_gameplay()?,
         };
         let level = obs
             .world
@@ -309,7 +313,7 @@ impl SharedPrefix {
             "counter_stop": result_state.counter_stop,
             "energy": level.score,
             "lives": level.lives,
-            "score": result_state.score(level.score, level.lives),
+            "score": sim.runtime_state().level_progress().and_then(|state| state.result).map(|result| result.total()),
             "sr_ms": sim.hooks().timer_state().sr_api_ms
         });
         if candidate.pose {
@@ -475,8 +479,6 @@ fn main() -> Result<()> {
             .collect(),
     )?;
     let shared = SharedPrefix {
-        level: level_number,
-        rewards,
         recording,
         controls: palette.inputs(bindings, semantics).collect(),
     };

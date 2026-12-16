@@ -382,6 +382,10 @@ impl BmlCompatibility {
     }
 }
 impl SimulationHooks for BmlCompatibility {
+    fn has_commands(&self) -> bool {
+        !self.commands.is_empty()
+    }
+
     fn allow_sound_instance(&mut self) -> bool {
         if self.play_minion_mode == PlayMinionMode::Intercept {
             self.suppressed_sound_calls += 1;
@@ -653,11 +657,13 @@ impl SimulationHooks for BmlCompatibility {
         self.timer.on_hud_process(delta);
         Ok(())
     }
-    fn observe(&mut self, observation: &mut Observation) -> Result<()> {
-        if let Some(level) = observation.world.as_mut().and_then(|w| w.level.as_mut()) {
-            level.phase = self.phase;
-        }
-        observation.events.extend(std::mem::take(&mut self.events));
+    fn finish_frame(
+        &mut self,
+        _frame: u64,
+        output: &mut crate::observation::FrameOutput,
+    ) -> Result<()> {
+        output.phase = self.phase;
+        std::mem::swap(&mut self.events, &mut output.events);
         Ok(())
     }
 }

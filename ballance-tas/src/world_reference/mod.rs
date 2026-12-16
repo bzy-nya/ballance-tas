@@ -8,7 +8,7 @@ use crate::{
     tas::{KeyBindings, KeyboardSemantics, Recording},
 };
 pub use archive::Error;
-use ballance_core::Simulation;
+use ballance_core::{Simulation, runtime::GameplayRuntime};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -43,7 +43,15 @@ pub fn compare_pack(
     matrices: bool,
     keep_going: bool,
 ) -> Result<Value, Error> {
-    compare_pack_with_addresses(assets, path, limit, matrices, keep_going, false)
+    compare_pack_with_addresses(
+        assets,
+        path,
+        limit,
+        matrices,
+        keep_going,
+        false,
+        GameplayRuntime::default(),
+    )
 }
 fn compare_pack_with_addresses(
     assets: &Path,
@@ -52,6 +60,7 @@ fn compare_pack_with_addresses(
     matrices: bool,
     keep_going: bool,
     native_addresses: bool,
+    gameplay: GameplayRuntime,
 ) -> Result<Value, Error> {
     let manifest = metadata(path, "manifest.json")?;
     if manifest["schema"] != "ballance-original-reference-pack-v1"
@@ -87,17 +96,20 @@ fn compare_pack_with_addresses(
     let level = manifest["level"]
         .as_u64()
         .ok_or("missing reference level")? as u8;
-    let (mut resources, mut config) = crate::environment::load(assets, b"..")?;
+    let (mut resources, mut config) =
+        crate::environment::load_for_headless_runtime(assets, b"..", level, gameplay)?;
     for resource in resources.entries() {
         if manifest["resources"][&resource.path] != resource.sha256 {
             return Err(format!("reference resource mismatch: {}", resource.path).into());
         }
     }
-    crate::environment::apply_reference_environment(
-        &mut resources,
-        &mut config,
-        manifest["environment"].as_str(),
-    )?;
+    if gameplay == GameplayRuntime::Virtools {
+        crate::environment::apply_reference_environment(
+            &mut resources,
+            &mut config,
+            manifest["environment"].as_str(),
+        )?;
+    }
     let expected_hash = manifest["recording"]["sha256"]
         .as_str()
         .ok_or("missing reference input hash")?;
@@ -116,7 +128,8 @@ fn compare_pack_with_addresses(
     let mut sim = Simulation::with_hooks(
         resources,
         config,
-        BmlCompatibility::with_tas_startup(SrTimerVersion::BmlPlus034, level)?,
+        BmlCompatibility::with_tas_startup(SrTimerVersion::BmlPlus034, level)?
+            .with_gameplay_runtime(gameplay)?,
     )?;
     let startup = crate::compat::advance_to_tas_start(
         &mut sim,
@@ -211,7 +224,7 @@ fn compare_pack_with_addresses(
         "matched_reference_run"
     };
     Ok(
-        json!({"schema":"ballance-world-comparison-v1","reference":path,"level":level,
+        json!({"schema":"ballance-world-comparison-v1","gameplay_runtime":gameplay,"reference":path,"level":level,
             "recording_sha256":expected_hash,"physics_rt_sha256":RETAIL_SHA256,"startup_frames":startup,
             "status":status,"matched_frames":compared,"processed_inputs":processed,"matched_prefix_frames":first.as_ref().map_or(processed,|d|d["input_index"].as_u64().unwrap() as usize),"compared_body_samples":compared_bodies,"peak_physical_bodies":peak_bodies,
             "first_difference":first,"first_differences_by_field":field_first.into_values().collect::<Vec<_>>(),"keep_going":keep_going,"runtime_error":run_error,"events":events,
@@ -229,9 +242,10 @@ fn compare_pack_with_addresses(
 
 /// CLI also accepts a directory for a serial corpus run; each failure is kept.
 pub fn command(args: &[String]) -> Result<bool, Error> {
-    const USAGE: &str = "usage: ballance-tas compare-world ASSETS REFERENCE.tar.gz|DIRECTORY [--frames N] [--matrices] [--native-sphere-addresses] [--keep-going] [--out REPORT.json]";
+    const USAGE: &str = "usage: ballance-tas compare-world ASSETS REFERENCE.tar.gz|DIRECTORY [--frames N] [--matrices] [--ballance-runtime] [--native-sphere-addresses] [--keep-going] [--out REPORT.json]";
     let mut limit = usize::MAX;
     let mut native_addresses = false;
+    let mut gameplay = GameplayRuntime::default();
     let mut matrices = false;
     let mut keep_going = false;
     let mut output: Option<&String> = None;
@@ -251,6 +265,7 @@ pub fn command(args: &[String]) -> Result<bool, Error> {
                 }
             }
             "--matrices" => matrices = true,
+            "--ballance-runtime" => gameplay = GameplayRuntime::Rules,
             "--native-sphere-addresses" => native_addresses = true,
             "--keep-going" => keep_going = true,
             "--out" => {
@@ -293,6 +308,7 @@ pub fn command(args: &[String]) -> Result<bool, Error> {
                     matrices,
                     keep_going,
                     native_addresses,
+                    gameplay,
                 ) {
                     Ok(r) => r,
                     Err(e) => {
@@ -310,6 +326,7 @@ pub fn command(args: &[String]) -> Result<bool, Error> {
             matrices,
             keep_going,
             native_addresses,
+            gameplay,
         )?
     };
     let executable = std::env::current_exe()?;

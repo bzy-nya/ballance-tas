@@ -23,6 +23,72 @@ fn next_layout_epoch() -> u64 {
 fn next_resources_epoch() -> u64 {
     NEXT_RESOURCES_EPOCH.fetch_add(1, Ordering::Relaxed)
 }
+/// Inspection never grants access to the context's mutable borrow.
+#[derive(Clone, Copy)]
+pub struct WorldView<'a>(&'a RefCell<SceneContext>);
+
+impl<'a> WorldView<'a> {
+    pub fn new(scene: &'a RefCell<SceneContext>) -> Self {
+        Self(scene)
+    }
+    pub fn borrow(self) -> Ref<'a, SceneContext> {
+        self.0.borrow()
+    }
+}
+
+/// Only execution hooks and exclusive editors can open a mutable scene.
+/// Dropping the guard covers direct field writes by compatibility clients.
+#[derive(Clone, Copy)]
+pub struct FrameScene<'a>(&'a RefCell<SceneContext>);
+
+impl<'a> FrameScene<'a> {
+    pub fn new(scene: &'a RefCell<SceneContext>) -> Self {
+        Self(scene)
+    }
+    pub fn borrow(self) -> Ref<'a, SceneContext> {
+        self.0.borrow()
+    }
+    pub fn borrow_mut(self) -> SceneEdit<'a> {
+        SceneEdit(self.0.borrow_mut())
+    }
+}
+
+pub struct SceneEdit<'a>(std::cell::RefMut<'a, SceneContext>);
+impl std::ops::Deref for SceneEdit<'_> {
+    type Target = SceneContext;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for SceneEdit<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+impl Drop for SceneEdit<'_> {
+    fn drop(&mut self) {
+        self.0.invalidate_layout();
+    }
+}
+
+/// Exclusive frame-boundary edits for the desktop menu and compatibility tools.
+/// A change can affect several indices even when the object count stays constant.
+pub struct WorldEdit<'a> {
+    pub scene: SceneEdit<'a>,
+    pub parameters: &'a parameters::ParameterGraph,
+}
+impl<'a> WorldEdit<'a> {
+    pub fn new(
+        scene: &'a RefCell<SceneContext>,
+        parameters: &'a parameters::ParameterGraph,
+    ) -> Self {
+        Self {
+            scene: FrameScene::new(scene).borrow_mut(),
+            parameters,
+        }
+    }
+}
+
 pub type SharedScene = Rc<RefCell<SceneContext>>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Recipient {
@@ -45,6 +111,7 @@ pub mod operation;
 mod order;
 pub mod parameters;
 pub mod particles;
+pub mod progress;
 pub(crate) mod slots;
 pub mod system;
 pub mod table;
@@ -97,7 +164,7 @@ pub struct ContextObject {
     pub matrix: Option<Matrix>,
     pub initial: Option<Matrix>,
     pub group: Vec<u32>,
-    pub scripts: Vec<u32>,
+    pub(crate) scripts: Vec<u32>,
     pub priority: i32,
     pub current_mesh: Option<u32>,
     pub activity: u32,
@@ -110,8 +177,12 @@ pub struct ContextObject {
 }
 
 impl ContextObject {
+    pub fn scripts(&self) -> &[u32] {
+        &self.scripts
+    }
+
     /// Restore fields in place without reallocating unchanged Strings, Vecs, or BTrees.
-    pub fn restore_from(&mut self, src: &Self) {
+    pub(crate) fn restore_from(&mut self, src: &Self) {
         self.id = src.id;
         self.ck_id = src.ck_id;
         if self.resource != src.resource {
@@ -919,6 +990,29 @@ impl SceneContext {
         placement: Option<Matrix>,
         policy: LoadPolicy,
     ) -> Result<()> {
+        self.load_with_slot_ids(key, resource, placement, policy)
+            .map(drop)
+    }
+    /// Reserve both the monotonically increasing handle and the recyclable identity
+    /// for an allocation eliminated by the native level compiler.
+    pub fn reserve_identity(&mut self) -> Result<u32> {
+        Ok(Arc::make_mut(&mut self.object_ids).register()?.1)
+    }
+    /// Return a complete source-order batch of anonymous identities, without
+    /// scanning live objects or invoking deletion callbacks.
+    pub fn recycle_identities(&mut self, ids: &[u32]) {
+        if !ids.is_empty() {
+            Arc::make_mut(&mut self.object_ids).release_batch(ids.iter().map(|&id| (id, true)));
+        }
+    }
+    /// Native maps need the original CK identity of vacant file slots as well.
+    pub fn load_with_slot_ids(
+        &mut self,
+        key: &str,
+        resource: Arc<SceneResource>,
+        placement: Option<Matrix>,
+        policy: LoadPolicy,
+    ) -> Result<Vec<u32>> {
         if self.resources.contains_key(key) {
             return Err(Error("resource namespace already loaded".into()));
         }
@@ -1103,7 +1197,7 @@ impl SceneContext {
                 message_mapping,
             },
         );
-        Ok(())
+        Ok(ck_ids)
     }
     pub fn resolve(&self, resource: &str, local: u32) -> Result<u32> {
         self.resources
@@ -1885,6 +1979,29 @@ impl SceneContext {
             .map(|&(id, _)| id)
     }
 
+    /// Detach the root and retire cached owner and activation information together.
+    pub fn detach_script(&mut self, owner: u32, script: u32) -> Result<()> {
+        let object = self.object_mut(owner)?;
+        if !object.scripts.contains(&script) {
+            return Err(Error(format!("script {script} is not attached to {owner}")));
+        }
+        object.scripts.retain(|&id| id != script);
+        self.invalidate_layout();
+        Ok(())
+    }
+
+    fn invalidate_layout(&mut self) {
+        self.object_lookup_epoch = next_layout_epoch();
+        self.object_lookup_revision = self.object_lookup_revision.wrapping_add(1);
+        self.data_array_binding_revision = self.data_array_binding_revision.wrapping_add(1);
+    }
+
+    /// The epoch is unique to a layout, including divergent branches with
+    /// the same number of changes. It never participates in gameplay order.
+    pub fn activation_layout_epoch(&self) -> u64 {
+        self.object_lookup_epoch
+    }
+
     pub fn activation_layout_revision(&self) -> u64 {
         self.object_lookup_revision
     }
@@ -2059,6 +2176,18 @@ impl SceneContext {
         }
         Ok(())
     }
+
+    /// Read only the translation of a live entity, including hidden instances.
+    #[inline]
+    pub fn world_position(&self, id: u32) -> Result<[f32; 3]> {
+        let [x, y, z, _] = self
+            .object(id)?
+            .matrix
+            .as_ref()
+            .ok_or_else(|| Error("object has no entity transform".into()))?[3];
+        Ok([x, y, z])
+    }
+
     pub fn matrix(&self, id: u32) -> Result<Matrix> {
         self.object(id)?
             .matrix
@@ -2186,6 +2315,60 @@ impl SceneContext {
             self.cache_local_matrix(child)?;
         }
         Ok(true)
+    }
+
+    /// Propagate a small moving hierarchy in one pass. In headless mode the
+    /// control axes still need the exact per-parent matrix products, but no
+    /// renderer consumes a list of dirty descendants.
+    pub fn set_tracking_frame(&mut self, id: u32, matrix: Matrix) -> Result<()> {
+        // The stock target has two children and one grandchild. Read the
+        // live hierarchy each tick and fall back for larger or uncached rigs.
+        if !self.headless_presentation || matrix.iter().flatten().any(|v| !v.is_finite()) {
+            return self.set_matrix(id, matrix, true);
+        }
+        let root = self.object(id)?;
+        if root.matrix.is_none() || self.children.get(&id).is_none_or(|v| v.is_empty()) {
+            return self.set_matrix(id, matrix, true);
+        }
+        // Finish the read pass before publishing any pose. An uncached local
+        // transform must be inferred from its parent's previous world pose.
+        let mut frames = [(id, matrix); 4];
+        let mut count = 1;
+        let mut next = 0;
+        while next < count {
+            let (node, world) = frames[next];
+            if let Some(children) = self.children.get(&node) {
+                if children.len() > frames.len() - count {
+                    return self.set_matrix(id, matrix, true);
+                }
+                for &child in children {
+                    let Some(&local) = self.local_matrices.get(&child) else {
+                        return self.set_matrix(id, matrix, true);
+                    };
+                    frames[count] = (child, multiply(local, world));
+                    count += 1;
+                }
+            }
+            next += 1;
+        }
+        let local = match root.parent {
+            Some(parent) => multiply(
+                matrix,
+                self.cached_matrix_inverse(parent, self.matrix(parent)?)?,
+            ),
+            None => matrix,
+        };
+        self.local_matrices.insert(id, local);
+        let frames = &frames[..count];
+        self.objects
+            .update_batch(frames, |object, world| {
+                Arc::make_mut(object).matrix = Some(*world);
+            })
+            .map_err(|node| Error(format!("unknown runtime object {node}")))?;
+        for &(node, _) in frames {
+            self.note_visual_dirty(node);
+        }
+        Ok(())
     }
 
     /// Reuse an inverse from the same live parent frame when moving siblings.
@@ -2712,4 +2895,51 @@ fn resource_reuse_only_sees_existing_objects_of_the_same_class() {
     assert_eq!(scene.resolve("second", 0).unwrap(), second);
     assert_eq!(scene.resolve("second", 1).unwrap(), second);
     assert_eq!(scene.resolve("second", 2).unwrap(), material);
+}
+
+#[cfg(test)]
+#[test]
+fn tracking_frame_matches_generic_propagation_across_reparenting_and_fallbacks() {
+    let mut scene = SceneContext::default();
+    scene.set_headless_presentation(true).unwrap();
+    let [base, target, orient, reference, camera, extra] = std::array::from_fn(|i| {
+        let id = scene.create(33, vec![i as u8], "rig", true).unwrap();
+        let mut m = identity();
+        m[3] = [i as f32 * 0.3, -7.25, 0.5, 1.0];
+        scene.set_matrix(id, m, true).unwrap();
+        id
+    });
+    for (child, parent) in [(orient, target), (reference, target), (camera, orient)] {
+        scene.set_parent(child, Some(parent)).unwrap();
+    }
+    for case in 0..5 {
+        match case {
+            1 => scene.set_parent(target, Some(base)).unwrap(),
+            2 => {
+                scene.local_matrices.remove(&camera);
+            }
+            3 => scene.set_parent(extra, Some(reference)).unwrap(),
+            4 => scene.set_parent(orient, None).unwrap(),
+            _ => {}
+        }
+        let mut expected = scene.clone();
+        let mut next = identity();
+        next[0] = [0.8, 0.0, -0.6, 0.0];
+        next[2] = [0.6, 0.0, 0.8, 0.0];
+        next[3] = [-10.2, 1.0, case as f32 * 0.73, 1.0];
+        scene.set_tracking_frame(target, next).unwrap();
+        expected.set_matrix(target, next, true).unwrap();
+        let bits = |m: Matrix| m.map(|row| row.map(f32::to_bits));
+        for id in [target, orient, reference, camera, extra] {
+            assert_eq!(
+                bits(scene.matrix(id).unwrap()),
+                bits(expected.matrix(id).unwrap())
+            );
+            assert_eq!(
+                bits(scene.local_matrix(id).unwrap()),
+                bits(expected.local_matrix(id).unwrap())
+            );
+        }
+        assert_eq!(scene.visual_revision(), expected.visual_revision());
+    }
 }

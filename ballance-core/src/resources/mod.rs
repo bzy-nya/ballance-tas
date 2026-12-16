@@ -4,7 +4,10 @@ use crate::{
     runtime::{GameplayRuntime, RuntimeIdentity},
 };
 use ballance_host::{assets::scene::SceneResource, scene::system::VirtualSystem};
-#[cfg(feature = "virtools")]
+pub use ballance_runtime::{
+    FixtureId, GameplayAction, MapRule, Mechanism, MechanismContext, MechanismEvent,
+    MechanismRegistration, MechanismSpec, MechanismTrigger,
+};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
@@ -191,6 +194,8 @@ enum ResourceBackend {
     Native {
         scene: Arc<ballance_runtime::scene::NativeScene>,
         variants: Arc<BTreeMap<u8, native::Prepared>>,
+        // Arbitrary edits have no pack variant ID. Cache the resulting data once.
+        prepared_sha256: Option<String>,
     },
 }
 impl Resource {
@@ -244,6 +249,8 @@ pub struct ResourcePack {
     resources: BTreeMap<String, Resource>,
     native_sha256: Option<String>,
     native_preparations: u8,
+    pub(crate) map_rules: Arc<[MapRule]>,
+    pub(crate) mechanisms: Arc<[MechanismRegistration]>,
     _shared_catalog: Option<Arc<BTreeMap<String, Resource>>>,
     pub(crate) inertia_cache: Arc<crate::physics::world::InertiaCache>,
     pub(crate) surface_cache: Option<Arc<native::surfaces::SurfaceCache>>,
@@ -268,6 +275,7 @@ impl ResourcePack {
                     backend: ResourceBackend::Native {
                         scene: empty.clone(),
                         variants: variants.clone(),
+                        prepared_sha256: None,
                     },
                     preparations: Vec::new(),
                 },
@@ -277,6 +285,8 @@ impl ResourcePack {
             resources,
             native_sha256: Some("0".repeat(64)),
             native_preparations: 0,
+            map_rules: Arc::default(),
+            mechanisms: Arc::default(),
             _shared_catalog: None,
             inertia_cache: Arc::default(),
             surface_cache: None,
@@ -479,6 +489,8 @@ impl ResourcePack {
             resources,
             native_sha256: None,
             native_preparations: 0,
+            map_rules: Arc::default(),
+            mechanisms: Arc::default(),
             _shared_catalog: None,
             inertia_cache: Default::default(),
             surface_cache: None,
@@ -551,19 +563,57 @@ impl ResourcePack {
             ResourceBackend::Original(_) => {
                 self.prepare_original(name, description, |source| transform(source))
             }
-            ResourceBackend::Native { scene, .. } => {
-                Arc::make_mut(scene).prepare(transform)?;
+            ResourceBackend::Native {
+                scene,
+                prepared_sha256,
+                ..
+            } => {
+                // Both steps are fallible. Publish only a fully identified scene.
+                let mut next = (**scene).clone();
+                next.prepare(transform)?;
+                let digest = native::prepared_scene_sha256(next.scene())?;
+                *scene = Arc::new(next);
+                *prepared_sha256 = Some(digest);
                 entry.preparations.push(description.into());
                 Ok(())
             }
         }
     }
+    /// Attach ordered, deterministic map rules before constructing a simulation.
+    /// Hosts can load these from map data or add them in prepare_resources().
+    pub fn extend_map_rules(&mut self, rules: impl IntoIterator<Item = MapRule>) -> Result<()> {
+        if self.native_sha256.is_none() {
+            return Err(Error("map rules require a native resource pack".into()));
+        }
+        let mut ordered = self.map_rules.to_vec();
+        ordered.extend(rules);
+        self.map_rules = ordered.into();
+        Ok(())
+    }
+
+    /// Register trusted deterministic Rust code before creating the simulation.
+    pub fn register_mechanism<M: Mechanism>(&mut self, spec: MechanismSpec) -> Result<()> {
+        if self.native_sha256.is_none() {
+            return Err(Error("mechanisms require a native resource pack".into()));
+        }
+        if spec.key.trim().is_empty() || self.mechanisms.iter().any(|m| m.key() == spec.key) {
+            return Err(Error(format!(
+                "empty or duplicate mechanism key {:?}",
+                spec.key
+            )));
+        }
+        let mut ordered = self.mechanisms.to_vec();
+        ordered.push(MechanismRegistration::new::<M>(spec));
+        self.mechanisms = ordered.into();
+        Ok(())
+    }
+
     pub fn native_sha256(&self) -> Option<&str> {
         self.native_sha256.as_deref()
     }
 
     pub fn identity(&self, profile: &str, floating_point_environment: &str) -> RuntimeIdentity {
-        RuntimeIdentity {
+        let mut identity = RuntimeIdentity {
             profile: profile.into(),
             components: Vec::new(),
             assets: self
@@ -583,7 +633,34 @@ impl ResourcePack {
                 })
                 .collect(),
             floating_point_environment: floating_point_environment.into(),
+        };
+        for entry in self.resources.values() {
+            if let ResourceBackend::Native {
+                prepared_sha256: Some(hash),
+                ..
+            } = &entry.backend
+            {
+                identity.settings.insert(
+                    format!("prepared_scene_sha256:{}", entry.namespace),
+                    hash.clone(),
+                );
+            }
         }
+        if !self.mechanisms.is_empty() {
+            let bytes = serde_json::to_vec(&self.mechanisms[..]).expect("serializable mechanisms");
+            identity.settings.insert(
+                "mechanisms_sha256".into(),
+                format!("{:x}", Sha256::digest(bytes)),
+            );
+        }
+        if !self.map_rules.is_empty() {
+            let bytes = serde_json::to_vec(&self.map_rules[..]).expect("serializable map rules");
+            identity.settings.insert(
+                "map_rules_sha256".into(),
+                format!("{:x}", Sha256::digest(bytes)),
+            );
+        }
+        identity
     }
 }
 

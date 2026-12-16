@@ -160,6 +160,9 @@ fn transfer(source: &ResourcePack, level: u8) -> Result<Archive> {
     }
     for entry in entries.values_mut() {
         level_values::reduce(entry)?;
+        if entry.scene.gameplay.menu_background.is_some() {
+            compile_backdrop(&mut entry.scene)?;
+        }
     }
     Ok(Archive {
         version: VERSION,
@@ -168,6 +171,43 @@ fn transfer(source: &ResourcePack, level: u8) -> Result<Archive> {
         surfaces: SurfaceImage::default(),
         scenes: entries.into_values().collect(),
     })
+}
+
+/// Compute the release permutation on the fully bound native menu, including
+/// structured parameter members. The headless player needs only the numbering.
+fn compile_backdrop(scene: &mut Scene) -> Result<()> {
+    use ballance_host::{
+        assets::lifecycle::Dependencies,
+        scene::{LoadPolicy, SceneContext, parameters::ParameterGraph},
+    };
+    let native = scene.clone().load()?;
+    let mut context = SceneContext::default();
+    let key = "MenuLevel";
+    context.load_with_policy(
+        key,
+        native.scene().clone(),
+        None,
+        LoadPolicy {
+            dynamic: true,
+            ..Default::default()
+        },
+    )?;
+    context.bind_structured_parameters(key, &ParameterGraph::indexed())?;
+    let background = std::sync::Arc::make_mut(scene.gameplay.menu_background.as_mut().unwrap());
+    let owner = context.resolve(key, background.group)?;
+    let first = context
+        .objects()
+        .map(|o| o.id)
+        .min()
+        .ok_or_else(|| Error("empty menu background".into()))?;
+    let order = context.deletion_order(owner, &Dependencies::Full)?;
+    if order.len() != context.objects().count() {
+        return Err(Error(
+            "menu background has objects outside its owner".into(),
+        ));
+    }
+    background.release_order = order.into_iter().map(|id| id - first).collect();
+    Ok(())
 }
 
 fn capture_startup(
@@ -228,7 +268,7 @@ fn capture(name: &str, source: &SceneResource, resources: &ResourcePack) -> Resu
             },
         });
     }
-    Ok(Scene {
+    let mut scene = Scene {
         slots,
         meshes: source.meshes.clone(),
         entities: source.entities.clone(),
@@ -236,14 +276,7 @@ fn capture(name: &str, source: &SceneResource, resources: &ResourcePack) -> Resu
         tables: source.tables.clone(),
         parameters: source.parameters.clone(),
         structures: source.structures.clone(),
-        layout: if name.to_ascii_lowercase().starts_with("level_") {
-            Some(ballance_transfer::compiler::map_load::layout(
-                source,
-                resources.original_resource("Levelinit")?.as_ref(),
-            )?)
-        } else {
-            None
-        },
+        layout: None,
         gameplay,
         descriptors: source.lifecycle.descriptors.clone(),
         settings: source.lifecycle.settings,
@@ -253,7 +286,15 @@ fn capture(name: &str, source: &SceneResource, resources: &ResourcePack) -> Resu
         attribute_types: source.attribute_types.clone(),
         messages: source.messages.clone(),
         presentation: source.presentation.clone(),
-    })
+    };
+    if name.to_ascii_lowercase().starts_with("level_") {
+        ballance_transfer::compiler::map_load::compile_layout(
+            source,
+            resources.original_resource("Levelinit")?.as_ref(),
+            &mut scene,
+        )?;
+    }
+    Ok(scene)
 }
 
 fn gameplay(name: &str, source: &SceneResource) -> Result<Gameplay> {

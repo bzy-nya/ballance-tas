@@ -1,14 +1,13 @@
-//! Map-local sector groups and numbered respawn markers, in level file order.
+//! Compiled sector placements. Map markers never become live scene objects.
 use crate::runtime::ActionHost;
 use crate::{Error, Result, host::Host};
 use ballance_host::{
     assets::{
-        lifecycle::Dependencies,
-        parameter::{MATRIX, OBJECT, Value},
+        parameter::Value,
         scene::SceneResource,
-        table::Cell,
+        table::{Cell, Table},
     },
-    scene::{SceneContext, parameters::ParameterView},
+    scene::{Matrix, parameters::ParameterView},
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -16,11 +15,22 @@ use std::sync::Arc;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MapLayout {
-    pub sectors: Vec<u32>,
-    /// Marker, zero-based respawn index. The group order determines object release order.
-    pub respawns: Vec<(u32, u32)>,
-    /// Template groups in catalog order. Members retain the source map's group order.
+    /// Live sector members, in attribute allocation order. An empty slot reserves
+    /// the identity of a sector parameter that never escapes the source loader.
+    pub sectors: Vec<Vec<Option<u32>>>,
+    /// Absent in older maps. These are compiled once during attachment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<FixtureProgram>,
+    pub respawns: Vec<Matrix>,
     pub fixtures: Vec<FixturePool>,
+    /// Final PH rows, including the original ordering of equal sector keys.
+    pub placements: Vec<Placement>,
+    pub checkpoints: Option<Platforms>,
+    pub start: Option<Platforms>,
+    pub finish: Option<Platforms>,
+    /// Local identity slots returned at placement, checkpoint, start and finish.
+    /// Slots after the file end identify anonymous sector parameters.
+    pub recycle: [Vec<u32>; 4],
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -28,87 +38,306 @@ pub struct MapLayout {
 pub struct FixturePool {
     pub name: String,
     pub capacity: u32,
-    /// Marker and one-based sector.
-    pub markers: Vec<(u32, u32)>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Placement {
+    pub sector: u32,
+    pub pool: u32,
+    pub instance: u32,
+    pub matrix: Matrix,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Platforms {
+    pub template: String,
+    pub matrices: Vec<Matrix>,
+}
+
+/// The lifecycle of a pool is independent of its model and placement.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Enter {
+    Controller,
+    Convex,
+    Sphere,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Leave {
+    Hide,
+    Controller,
+    RemoveBody,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Lifecycle {
+    pub enter: Enter,
+    pub leave: Leave,
+}
+
+impl Lifecycle {
+    pub(super) const PLATFORM: Self = Self {
+        enter: Enter::Controller,
+        leave: Leave::Controller,
+    };
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum DepthSource {
+    Pool(u32),
+    Group(Vec<u8>),
+}
+
+/// Sector row order, including start/finish rows *after* normal placements.
+/// This makes switching sectors linear in just the participating fixtures.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FixtureProgram {
+    pub pools: Vec<Lifecycle>,
+    pub sectors: Vec<Vec<u32>>,
+    pub depth: Vec<DepthSource>,
+}
+
+impl FixtureProgram {
+    fn sector_rows(layout: &MapLayout) -> Result<Vec<Vec<u32>>> {
+        let mut sectors = vec![vec![]; layout.sectors.len()];
+        for (i, placement) in layout.placements.iter().enumerate() {
+            let Some(sector) = placement
+                .sector
+                .checked_sub(1)
+                .and_then(|n| sectors.get_mut(n as usize))
+            else {
+                return Err(Error("invalid placement sector".into()));
+            };
+            sector.push(i as u32);
+        }
+        let mut next = layout.placements.len() as u32;
+        if layout.start.is_some() {
+            sectors
+                .first_mut()
+                .ok_or_else(|| Error("start has no sector".into()))?
+                .push(next);
+            next += 1;
+        }
+        if layout.finish.is_some() {
+            sectors
+                .last_mut()
+                .ok_or_else(|| Error("finish has no sector".into()))?
+                .push(next);
+        }
+        Ok(sectors)
+    }
+
+    /// The exporter and the legacy reader use the same lowering rules.
+    pub fn compile(layout: &MapLayout, catalog: &Table, depth_groups: &Table) -> Result<Self> {
+        let pools = layout
+            .fixtures
+            .iter()
+            .map(|pool| {
+                let row = catalog.rows.iter().find(|row|
+                matches!(row.first(), Some(Cell::String(name)) if name == pool.name.as_bytes()));
+                let Some([_, _, Cell::Integer(enter), Cell::Integer(leave), ..]) =
+                    row.map(Vec::as_slice)
+                else {
+                    return Err(Error(format!(
+                        "missing fixture lifecycle for {}",
+                        pool.name
+                    )));
+                };
+                let enter = match *enter {
+                    1 => Enter::Controller,
+                    2 => Enter::Convex,
+                    3 => Enter::Sphere,
+                    n => {
+                        return Err(Error(format!(
+                            "unsupported activation {n} for {}",
+                            pool.name
+                        )));
+                    }
+                };
+                let leave = match *leave {
+                    0 => Leave::Hide,
+                    1 => Leave::Controller,
+                    2 => Leave::RemoveBody,
+                    n => return Err(Error(format!("unsupported reset {n} for {}", pool.name))),
+                };
+                Ok(Lifecycle { enter, leave })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let depth = depth_groups
+            .rows
+            .iter()
+            .map(|row| {
+                let Some(Cell::String(name)) = row.first() else {
+                    return Err(Error("invalid depth group".into()));
+                };
+                Ok(
+                    match layout
+                        .fixtures
+                        .iter()
+                        .position(|f| f.name.as_bytes() == name)
+                    {
+                        Some(index) => DepthSource::Pool(index as u32),
+                        None => DepthSource::Group(name.clone()),
+                    },
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            pools,
+            sectors: Self::sector_rows(layout)?,
+            depth,
+        })
+    }
+
+    fn valid(&self, layout: &MapLayout) -> bool {
+        self.pools.len() == layout.fixtures.len()
+            && self.depth.iter().all(|d| match d {
+                DepthSource::Pool(i) => (*i as usize) < self.pools.len(),
+                DepthSource::Group(name) => !name.is_empty(),
+            })
+            && Self::sector_rows(layout).is_ok_and(|rows| self.sectors == rows)
+    }
+}
+
+fn finite(m: &Matrix) -> bool {
+    m.iter().flatten().all(|v| v.is_finite())
 }
 
 impl MapLayout {
     pub(crate) fn valid(&self, map: &SceneResource) -> bool {
-        for (index, id) in self.sectors.iter().enumerate() {
-            if !map.groups.contains_key(id) || self.sectors[..index].contains(id) {
+        let n = map.objects.len();
+        let gaps = self
+            .sectors
+            .iter()
+            .flatten()
+            .filter(|v| v.is_none())
+            .count();
+        let mut ids = std::collections::BTreeSet::new();
+        for &slot in self.recycle.iter().flatten() {
+            let i = slot as usize;
+            if !ids.insert(slot)
+                || i >= n + gaps
+                || (i < n && (map.objects[i].class != 0 || !map.objects[i].name.is_empty()))
+            {
                 return false;
             }
         }
-        for pool in &self.fixtures {
-            let mut counts = vec![0; self.sectors.len()];
-            for &(entity, sector) in &pool.markers {
-                let Some(index) = sector.checked_sub(1) else {
-                    return false;
-                };
-                let Some(count) = counts.get_mut(index as usize) else {
-                    return false;
-                };
-                if !map.entities.contains_key(&entity)
-                    || !map.groups[&self.sectors[index as usize]].contains(&entity)
-                {
-                    return false;
-                }
-                *count += 1;
-            }
-            if counts.into_iter().max().unwrap_or(0) != pool.capacity {
-                return false;
-            }
-        }
-        let mut occupied = vec![false; self.respawns.len()];
-        for &(entity, row) in &self.respawns {
-            let Some(used) = occupied.get_mut(row as usize) else {
-                return false;
-            };
-            if *used || !map.entities.contains_key(&entity) {
-                return false;
-            }
-            *used = true;
-        }
-        true
-    }
-
-    pub(super) fn instantiate(&self, scene: &SceneContext, key: &str) -> Result<Self> {
-        let resolve = |rows: &[(u32, u32)]| {
-            rows.iter()
-                .map(|&(id, value)| Ok((scene.resolve(key, id)?, value)))
-                .collect::<Result<_>>()
-        };
-        Ok(Self {
-            sectors: self
+        if map.groups.values().flatten().any(|i| ids.contains(i))
+            || map
+                .entities
+                .keys()
+                .chain(map.meshes.keys())
+                .chain(map.groups.keys())
+                .any(|i| ids.contains(i))
+            || self.placements.len() != gaps
+            || !(n..n + gaps).all(|i| ids.contains(&(i as u32)))
+            || self.sectors.is_empty()
+            || self.respawns.is_empty()
+            || self
+                .program
+                .as_ref()
+                .is_some_and(|program| !program.valid(self))
+            || self
                 .sectors
                 .iter()
-                .map(|&id| scene.resolve(key, id))
-                .collect::<Result<_>>()?,
-            respawns: resolve(&self.respawns)?,
-            fixtures: self
-                .fixtures
-                .iter()
-                .map(|pool| {
-                    Ok(FixturePool {
-                        name: pool.name.clone(),
-                        capacity: pool.capacity,
-                        markers: resolve(&pool.markers)?,
-                    })
+                .flatten()
+                .flatten()
+                .any(|id| !map.entities.contains_key(id))
+            || !self.respawns.iter().all(finite)
+            || [&self.checkpoints, &self.start, &self.finish]
+                .into_iter()
+                .flatten()
+                .any(|p| {
+                    p.template.is_empty() || p.matrices.is_empty() || !p.matrices.iter().all(finite)
                 })
-                .collect::<Result<_>>()?,
+            || [&self.start, &self.finish]
+                .into_iter()
+                .flatten()
+                .any(|p| p.matrices.len() != 1)
+        {
+            return false;
+        }
+        let mut used = std::collections::BTreeSet::new();
+        let mut capacity = vec![0; self.fixtures.len()];
+        let mut counts = vec![0; self.fixtures.len()];
+        let mut sector = 0;
+        for row in &self.placements {
+            let i = row.pool as usize;
+            let Some(pool) = self.fixtures.get(i) else {
+                return false;
+            };
+            if row.sector == 0
+                || row.sector < sector
+                || row.sector as usize > self.sectors.len()
+                || row.instance >= pool.capacity
+                || !finite(&row.matrix)
+            {
+                return false;
+            }
+            if row.sector != sector {
+                sector = row.sector;
+                used.clear();
+                counts.fill(0);
+            }
+            if !used.insert((i, row.instance)) {
+                return false;
+            }
+            counts[i] += 1;
+            capacity[i] = capacity[i].max(counts[i]);
+        }
+        let mut names = std::collections::BTreeSet::new();
+        self.fixtures.iter().zip(capacity).all(|(p, count)| {
+            !p.name.is_empty() && names.insert(&p.name) && count > 0 && count == p.capacity
         })
     }
 }
+
+/// Shared map bindings. One model can serve several placements in different
+/// sectors. Keep the ordinal to reproduce the original one-match-per-tick delay.
+pub(crate) struct BoundFixtures {
+    pub finish: Option<u32>,
+    pub rows: Vec<BoundFixture>,
+    pub sectors: Vec<Vec<u32>>,
+    pub pickups: crate::runtime::PickupPlan,
+}
+
+pub(crate) struct BoundFixture {
+    pub lifecycle: Lifecycle,
+    pub entity: u32,
+    pub controller: Option<u32>,
+    pub matrix: Matrix,
+    pub name: Value,
+}
+
+pub(super) fn fixtures(game: &ActionHost<'_, impl Host>) -> Result<Arc<BoundFixtures>> {
+    game.run
+        .fixtures
+        .clone()
+        .ok_or_else(|| Error("missing active fixtures".into()))
+}
+
+/// Only the scene-local identifiers depend on earlier allocations in this session.
+#[derive(Clone)]
+pub(crate) struct LoadedMap {
+    pub layout: Arc<MapLayout>,
+    pub key: String,
+    pub ids: Vec<u32>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MapPlacements {
     pub sector_attribute: u32,
-    /// Read by the finish platform when it is placed in the last sector.
     pub after_last_sector: u32,
     pub table: u32,
     pub groups: u32,
-    pub release_sector: Dependencies,
-    pub release_marker: Dependencies,
+}
+
+pub(super) fn active_map(game: &ActionHost<'_, impl Host>) -> Result<Arc<MapLayout>> {
+    game.loaded_map()
+        .map(|m| m.layout.clone())
+        .ok_or_else(|| Error("missing loaded map layout".into()))
 }
 
 impl MapPlacements {
@@ -132,118 +361,29 @@ impl MapPlacements {
         game: &mut ActionHost<'_, impl Host>,
     ) -> Result<()> {
         let r = game.context();
-        let layout = active_map(game)?;
+        let map = game.edit_map()?;
         let source = r.scene.borrow().resources[r.resource].source.clone();
         let kind = source.attribute_types[self.sector_attribute as usize]
             .as_ref()
             .expect("validated sector attribute");
-        for (index, &group) in layout.sectors.iter().enumerate() {
-            let members = r.scene.borrow().object(group)?.group.clone();
+        let layout = &map.layout;
+        for (index, members) in layout.sectors.iter().enumerate() {
             let sector = Value::integer(index as i32 + 1);
-            for entity in members {
-                r.set_attribute(entity, kind, Some(&sector))?;
+            for &slot in members {
+                if let Some(slot) = slot {
+                    let entity = r.scene.borrow().resolve(&map.key, slot)?;
+                    r.set_attribute(entity, kind, Some(&sector))?;
+                } else {
+                    map.ids.push(r.scene.borrow_mut().reserve_identity()?);
+                }
             }
-            game.retire_object(group, &self.release_sector)?;
         }
         p.write(
             self.after_last_sector,
             Value::integer(layout.sectors.len() as i32 + 1),
         )?;
-
         let table = r.global(self.table)?;
-        {
-            let mut scene = r.scene.borrow_mut();
-            for pool in &layout.fixtures {
-                let kind = Value::text(pool.name.as_bytes());
-                for &(entity, sector) in &pool.markers {
-                    let placement =
-                        Value::floats(MATRIX, scene.matrix(entity)?.into_iter().flatten());
-                    let row = scene.insert_table_row(table, None, r.parameters)? as i32;
-                    let t = scene
-                        .tables
-                        .get_mut(&table)
-                        .expect("validated placement table");
-                    for (col, value) in [
-                        &Value::integer(sector as i32),
-                        &kind,
-                        &placement,
-                        &Value::object(OBJECT, Some(entity)),
-                        &Value::truth(true),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        t.set_cell(row, col as i32, value, r.parameters)?;
-                    }
-                }
-            }
-        }
-        for pool in &layout.fixtures {
-            for &(entity, _) in &pool.markers {
-                game.retire_object(entity, &self.release_marker)?;
-            }
-        }
-        let groups = r.global(self.groups)?;
-        let mut scene = r.scene.borrow_mut();
-        let groups = scene
-            .tables
-            .get_mut(&groups)
-            .expect("validated fixture catalog");
-        for row in &mut groups.rows {
-            let [Cell::String(name), Cell::Integer(capacity), ..] = row.as_mut_slice() else {
-                return Err(Error("invalid fixture group entry".into()));
-            };
-            *capacity = layout
-                .fixtures
-                .iter()
-                .find(|pool| pool.name.as_bytes() == name)
-                .map_or(0, |pool| pool.capacity as i32);
-        }
-        scene
-            .tables
-            .get_mut(&table)
-            .expect("validated placement table")
-            .sort_rows(0, true, r.parameters)
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RespawnMarkers {
-    pub table: u32,
-    pub release: Dependencies,
-}
-impl RespawnMarkers {
-    pub(crate) fn install(&self, game: &mut ActionHost<'_, impl Host>) -> Result<()> {
-        let r = game.context();
-        let table = r.global(self.table)?;
-        let layout = active_map(game)?;
-        {
-            let mut scene = r.scene.borrow_mut();
-            for _ in &layout.respawns {
-                scene.insert_table_row(table, None, r.parameters)?;
-            }
-            for &(entity, row) in &layout.respawns {
-                let matrix = Value::floats(MATRIX, scene.matrix(entity)?.into_iter().flatten());
-                if !scene
-                    .tables
-                    .get_mut(&table)
-                    .expect("validated respawn table")
-                    .set_cell(row as i32, 0, &matrix, r.parameters)?
-                {
-                    return Err(Error("invalid respawn marker row".into()));
-                }
-            }
-        }
-        for &(entity, _) in &layout.respawns {
-            game.retire_object(entity, &self.release)?;
-        }
+        crate::runtime::reserve_rows(&mut r.scene.borrow_mut(), table, layout.placements.len())?;
         Ok(())
     }
-}
-fn active_map(game: &ActionHost<'_, impl Host>) -> Result<Arc<MapLayout>> {
-    game.resources
-        .map
-        .clone()
-        .ok_or_else(|| Error("missing loaded map layout".into()))
 }

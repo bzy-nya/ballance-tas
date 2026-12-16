@@ -393,11 +393,8 @@ impl SoundState {
             }
         }
         self.monitoring_ball |= start;
-        if self.monitoring_ball
-            && let Some(level) = object(p, d.level)?
-            && let Some(v) = s.tables[&level].cell_value(0, 1, r.parameters)?
-        {
-            let ball = v.object_id()?;
+        if self.monitoring_ball {
+            let ball = game.level().active_ball;
             if start || ball != self.current_ball {
                 self.select_ball(d, ball, &s, game.key, game)?;
             }

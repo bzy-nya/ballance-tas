@@ -21,6 +21,9 @@ pub struct PortalLight {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MenuBackground {
+    /// Slot permutation for the compiled headless player. The sky and its
+    /// textures are registered separately after loading the scene.
+    pub release_order: Vec<u32>,
     pub initialize: u32,
     pub roll: u32,
     pub face_camera: u32,
@@ -57,6 +60,20 @@ impl MenuBackground {
         [self.initialize, self.roll, self.face_camera]
     }
     pub(crate) fn valid(&self, s: &SceneResource) -> bool {
+        let slots = s.objects.len()
+            + s.structures
+                .values()
+                .map(|v| v.members.len())
+                .sum::<usize>();
+        let mut seen = vec![false; slots];
+        if self.release_order.len() != slots
+            || !self.release_order.iter().all(|&id| {
+                seen.get_mut(id as usize)
+                    .is_some_and(|v| !std::mem::replace(v, true))
+            })
+        {
+            return false;
+        }
         self.actors()
             .into_iter()
             .chain(self.flames)

@@ -1,7 +1,7 @@
 //! Driven platforms and pendulums apply forces in two alternating directions.
 use crate::{
     Error, Result,
-    host::{Host, Movement, RuntimeContext},
+    host::{Host, Movement, MovementTarget, RuntimeContext},
     runtime::ActionHost,
 };
 use ballance_host::assets::scene::SceneResource;
@@ -74,11 +74,11 @@ impl Swing {
             parameters: game.parameters,
         };
         let stroke = self.strokes[index];
-        let ball = r.global(self.target)?;
+        let target = MovementTarget::Binding(r.global(self.target)?);
         game.host.movement(
             Movement::Push {
                 handle: r.global(stroke.handle)?,
-                ball,
+                target,
                 camera: r.global(stroke.basis)?,
                 strength: r.global(stroke.strength)?,
                 direction: stroke.direction,
@@ -90,7 +90,7 @@ impl Swing {
             game.host.movement(
                 Movement::Wake {
                     handle: r.global(self.wake)?,
-                    ball,
+                    target,
                 },
                 game.scene,
                 game.parameters,

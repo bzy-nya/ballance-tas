@@ -469,6 +469,19 @@ pub(super) fn graphics_choice_hover_material(scene: &SceneContext, id: u32) -> O
     scene.find("Menu", b"M_Button_Up", 30).ok()
 }
 
+pub(super) fn needs_menu_layout(scene: &SceneContext) -> bool {
+    [OPTIONS_BACK, GRAPHICS_BACK].iter().any(|name| {
+        scene
+            .find_global(name, 27)
+            .is_some_and(|id| scene.visible_2d(id).unwrap_or(false))
+    }) || scene
+        .find_global(MENU_BACKDROP, 27)
+        .and_then(|id| scene.object(id).ok())
+        .is_some_and(|o| {
+            o.properties.contains_key("position_2d") || o.properties.contains_key("size_2d")
+        })
+}
+
 pub(super) fn arrange_menu_options(scene: &mut SceneContext) {
     let visible = |name| {
         scene
@@ -1063,7 +1076,8 @@ mod tests {
             })
         };
         let original_choice_offsets = choice_offsets(&shared.borrow());
-        arrange_menu_options(&mut shared.borrow_mut());
+        arrange_menu_options(&mut simulation.runtime_state_mut().edit_world().scene);
+        let shared = simulation.runtime_state().scene();
         let assert_field_label_position = |entry: &Entry| {
             let position =
                 (entry.label_bounds().center().y - entry.bounds.top()) / entry.bounds.height();
@@ -1184,7 +1198,10 @@ mod tests {
             let mut images = Assets::default();
             let overlays = general.overlays(
                 &scene,
-                simulation.runtime_state().parameters(),
+                &ballance_client::player::capture_presentation_parameters(
+                    &scene,
+                    simulation.runtime_state().parameters(),
+                ),
                 &mut view,
                 &mut images,
                 None,
@@ -1222,8 +1239,8 @@ mod tests {
             }
         }
         click(&mut simulation, &mut input, OPTIONS_BUTTONS[0]);
+        arrange_menu_options(&mut simulation.runtime_state_mut().edit_world().scene);
         let shared = simulation.runtime_state().scene();
-        arrange_menu_options(&mut shared.borrow_mut());
         let scene = shared.borrow();
         let graphics = Menu::layout(&scene, &Preferences::default(), false);
         let controls: Vec<_> = graphics.controls().collect();

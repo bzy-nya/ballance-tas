@@ -18,7 +18,7 @@ use ballance_host::{
     FrameInput,
     action::{BlockContext, BlockResult},
     assets::parameter::{FLOAT, Value},
-    host::{Host, Lifecycle, Movement, RejectHost, RuntimeContext, Services},
+    host::{Host, Lifecycle, Movement, MovementTarget, RejectHost, RuntimeContext, Services},
     scene::{SceneContext, parameters::ParameterGraph, point, vector},
 };
 use ballance_physics::compatibility::*;
@@ -425,16 +425,16 @@ impl LevelHost {
             return Ok(true);
         }
         let ball = match command {
-            Movement::Wake { ball, .. } | Movement::Push { ball, .. } => ball,
+            Movement::Wake { target, .. } | Movement::Push { target, .. } => match target {
+                MovementTarget::Player => parameters.level().active_ball,
+                MovementTarget::Binding(id) => parameters.read(id)?.object_id()?,
+            },
             Movement::Release { .. } => {
                 self.clear(handle)?;
                 return Ok(true);
             }
-        };
-        let ball = parameters
-            .read(ball)?
-            .object_id()?
-            .ok_or_else(|| Error("null navigation ball".into()))?;
+        }
+        .ok_or_else(|| Error("null movement target".into()))?;
         if self.world.body(ball).is_err() {
             return Ok(false);
         }

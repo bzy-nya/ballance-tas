@@ -9,13 +9,65 @@ pub(crate) struct ActionHost<'a, R> {
     pub(crate) scene: &'a RefCell<SceneContext>,
     pub(super) schedule: &'a mut Schedule,
     pub(crate) parameters: &'a ParameterGraph,
-    pub(crate) resources: &'a mut Resources,
-    pub(crate) progress: &'a mut crate::game::LevelProgress,
-    pub(crate) settings: &'a mut crate::game::GameSettings,
+    pub(super) resources: &'a mut Resources,
+    pub(super) progress: &'a ballance_host::scene::progress::ProgressStore,
+    pub(crate) run: &'a mut crate::level::run::LevelRun,
     pub(crate) host: &'a mut R,
     pub(crate) stats: &'a mut GameplayRuntimeStats,
 }
 impl<'host, R: Host> ActionHost<'host, R> {
+    pub(super) fn deactivate(&mut self, actor: ControllerId) {
+        Arc::make_mut(&mut self.schedule.active).remove(&actor.0);
+    }
+
+    pub(crate) fn loaded_map(&self) -> Option<&crate::level::placement::LoadedMap> {
+        self.resources.map.as_deref()
+    }
+
+    pub(crate) fn edit_map(&mut self) -> Result<&mut crate::level::placement::LoadedMap> {
+        self.resources
+            .map
+            .as_mut()
+            .map(Arc::make_mut)
+            .ok_or_else(|| Error("missing map".into()))
+    }
+
+    pub(crate) fn clear_map(&mut self) {
+        self.resources.map = None;
+    }
+    pub(crate) fn reward_mode(&self) -> ExtraRewardMode {
+        self.resources.extra_reward_mode
+    }
+    pub(crate) fn skip_view_motion(&self) -> bool {
+        self.resources.skip_view_motion
+    }
+
+    pub(crate) fn level(&self) -> crate::LevelProgress {
+        self.progress.get()
+    }
+
+    pub(crate) fn active_ball(&self) -> Result<u32> {
+        self.level()
+            .active_ball
+            .ok_or_else(|| Error("missing active player ball".into()))
+    }
+
+    pub(crate) fn ball_frame(&self) -> Result<u32> {
+        self.level()
+            .ball_frame
+            .ok_or_else(|| Error("missing ball position frame".into()))
+    }
+
+    pub(crate) fn settled_result(&self) -> Result<crate::LevelResult> {
+        self.level()
+            .result
+            .ok_or_else(|| Error("score requested before settlement".into()))
+    }
+
+    pub(crate) fn update_level(&self, edit: impl FnOnce(&mut crate::LevelProgress)) {
+        self.progress.update(edit);
+    }
+
     pub(crate) fn context(&self) -> RuntimeContext<'host> {
         RuntimeContext {
             resource: self.key,
@@ -65,8 +117,6 @@ impl<'host, R: Host> ActionHost<'host, R> {
             .get_mut(&table)
             .ok_or_else(|| Error(format!("missing scene table {table}")))?
             .set_cell(row, column, value, self.parameters)?;
-        self.progress.on_table_write(table, row, column, value);
-        self.settings.on_table_write(table, row, column, value);
         Ok(())
     }
 
@@ -78,7 +128,7 @@ impl<'host, R: Host> ActionHost<'host, R> {
             parameters: self.parameters,
             resources: self.resources,
             progress: self.progress,
-            settings: self.settings,
+            run: self.run,
             host: self.host,
             stats: self.stats,
         }
@@ -92,13 +142,18 @@ impl<'host, R: Host> ActionHost<'host, R> {
     pub(crate) fn send_signal(&mut self, signal: DispatchedSignal) {
         self.schedule.outgoing.push(signal);
     }
+    pub(crate) fn send_if_bound(&mut self, kind: Signal, target: Option<u32>) {
+        if let Some(target) = target {
+            self.send_to(kind, target);
+        }
+    }
     pub(crate) fn send_to(&mut self, kind: Signal, target: u32) {
         self.schedule
             .outgoing
             .push(DispatchedSignal::single(kind, target));
     }
-    pub(crate) fn change_owner(&mut self, ck_id: u32, handle: u32, delta: i32) {
-        self.schedule.objects.change(ck_id, handle, delta);
+    pub(crate) fn change_owner(&mut self, owner: &ballance_host::scene::ContextObject, delta: i32) {
+        self.schedule.order.change(owner, delta);
     }
     pub(crate) fn instantiate_resource(
         &mut self,
@@ -124,11 +179,19 @@ impl<'host, R: Host> ActionHost<'host, R> {
         }
         {
             let mut scene = self.scene.borrow_mut();
-            scene.load_with_policy(&key, source.scene.clone(), None, policy)?;
+            let ids = scene.load_with_slot_ids(&key, source.scene.clone(), None, policy)?;
+            if let Some(layout) = &source.map {
+                self.resources.map = Some(Arc::new(crate::level::placement::LoadedMap {
+                    layout: layout.clone(),
+                    key: key.clone(),
+                    ids,
+                }));
+            }
             self.resources
                 .suppress_loaded_scripts(&mut scene, &key, self.schedule)?;
         }
         let mapping = self.scene.borrow().resources[&key].mapping.clone();
+        self.schedule.routes.bind(&source, &mapping);
         let mut executor = SceneInstance::from_scene(
             &self.scene.borrow(),
             &key,
@@ -163,7 +226,7 @@ impl<'host, R: Host> ActionHost<'host, R> {
                 if is_child_class(object.class, 19) || [15, 16, 18].contains(&object.class) {
                     loaded.push(id);
                 }
-                if object.class == 8 && source.is_entry(local as u32) {
+                if object.class == 8 && source.dispatch(local as u32).is_some() {
                     loaded.push(id);
                 }
                 // A standalone object's INTERNAL_IC snapshot is taken by
@@ -199,11 +262,7 @@ impl<'host, R: Host> ActionHost<'host, R> {
             scene: self.scene,
             parameters: self.parameters,
         })?;
-        {
-            let scene = self.scene.borrow();
-            self.progress.sync_bindings(&scene, self.parameters);
-            self.settings.sync_bindings(&scene, self.parameters);
-        }
+        crate::game::state::bind_progress(&mut self.scene.borrow_mut(), self.parameters);
         for (id, reset) in start {
             self.request(id, true, reset, false)?;
         }
@@ -220,8 +279,8 @@ impl<'host, R: Host> ActionHost<'host, R> {
         let object = scene.object_mut(id)?;
         if object.activity & 8 != 0 {
             object.activity &= !8;
-            if !object.scripts.is_empty() || is_child_class(object.class, 40) {
-                self.schedule.objects.change(object.ck_id, id, -1);
+            if !object.scripts().is_empty() || is_child_class(object.class, 40) {
+                self.change_owner(object, -1);
             }
         }
         Ok(())
@@ -285,8 +344,8 @@ impl<'host, R: Host> ActionHost<'host, R> {
                 let mut scene = self.scene.borrow_mut();
                 let object = scene.object_mut(id)?;
                 object.activity |= 8;
-                if !object.scripts.is_empty() || is_child_class(class, 40) {
-                    self.schedule.objects.change(object.ck_id, id, 1);
+                if !object.scripts().is_empty() || is_child_class(class, 40) {
+                    self.change_owner(object, 1);
                 }
             } else if class == 8 && attached_script && source_active {
                 self.request(id, true, true, false)?;

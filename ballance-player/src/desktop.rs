@@ -424,9 +424,12 @@ impl Frontend<NoReplay> for PlayerApp {
                 Duration::ZERO
             };
             game.update(delta, &input.state, Duration::from_millis(7));
-            player_settings::arrange_menu_options(
-                &mut game.simulation.runtime_state().scene().borrow_mut(),
-            );
+            if player_settings::needs_menu_layout(&game.simulation.runtime_state().scene().borrow())
+            {
+                player_settings::arrange_menu_options(
+                    &mut game.simulation.runtime_state_mut().edit_world().scene,
+                );
+            }
         }
         self.update_player_menu(g);
         if let Some(game) = &mut self.game {
@@ -470,14 +473,10 @@ impl Frontend<NoReplay> for PlayerApp {
                     &mut self.preferences,
                     &mut self.highscores,
                 );
-                if prefs_changed
-                    && let Some(path) = &self.preference_path
-                {
+                if prefs_changed && let Some(path) = &self.preference_path {
                     self.preferences.save(path)?;
                 }
-                if scores_changed
-                    && let Some(path) = &self.preference_path
-                {
+                if scores_changed && let Some(path) = &self.preference_path {
                     self.highscores.save(path)?;
                 }
             }
@@ -601,9 +600,8 @@ mod tests {
         };
         let mut game =
             Gameplay::new(pack, config, GameplayRuntime::Rules, Entry::Original, 1).unwrap();
-        let shared = game.simulation.runtime_state().scene();
         {
-            let mut scene = shared.borrow_mut();
+            let scene = &mut game.simulation.runtime_state_mut().edit_world().scene;
             let button = scene.create(27, b"button".to_vec(), "test", true).unwrap();
             let material = scene
                 .create(30, b"M_Button_Over".to_vec(), "test", true)
@@ -623,9 +621,9 @@ mod tests {
             ([0.5, 0.5], 1),
         ] {
             game.simulation
-                .runtime_state()
-                .scene()
-                .borrow_mut()
+                .runtime_state_mut()
+                .edit_world()
+                .scene
                 .mouse_position = position;
             update_hover(
                 &mut hovered,

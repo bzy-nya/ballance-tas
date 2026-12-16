@@ -24,7 +24,7 @@ impl StartFlames {
         game: &mut ActionHost<'_, impl Host>,
     ) -> Result<bool> {
         if enter {
-            if !game.flames_enabled(params, self.level_table)? {
+            if !game.level().fixtures_enabled {
                 return Ok(false);
             }
             let texture = game.scene.borrow().find_global(&self.texture_name, 31);

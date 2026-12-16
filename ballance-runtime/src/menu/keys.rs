@@ -1,5 +1,5 @@
 //! Editing the six keyboard bindings and the camera inversion preference.
-use super::{Label, Menu, group_visible, menu_message, set_material};
+use super::{Label, Menu, group_visible, set_material};
 use crate::{Error, FrameInput, Result, host::Host, runtime::ActionHost};
 use ballance_host::{
     assets::{
@@ -127,7 +127,6 @@ impl Controls {
         scene: &mut SceneContext,
         params: &ParameterGraph,
         restore: bool,
-        settings: &mut crate::game::GameSettings,
     ) -> Result<()> {
         for (live, backup) in [self.keys, self.strings].into_iter().zip(self.backups) {
             let (src, dst) = if restore {
@@ -142,7 +141,6 @@ impl Controls {
                         .get_mut(&dst)
                         .unwrap()
                         .set_cell(0, col, &v, params)?;
-                    settings.on_table_write(dst, 0, col, &v);
                 }
             }
         }
@@ -156,7 +154,6 @@ impl Controls {
         original: bool,
         key: &str,
         controller: u32,
-        settings: &mut crate::game::GameSettings,
     ) -> Result<bool> {
         let mut changed = invert != original;
         if changed {
@@ -166,7 +163,6 @@ impl Controls {
                 .get_mut(&self.options)
                 .unwrap()
                 .set_cell(0, 8, &value, params)?;
-            settings.on_table_write(self.options, 0, 8, &value);
         }
         for col in 0..6 {
             let Some(value) = scene.tables[&self.keys].cell_value(0, col, params)? else {
@@ -195,7 +191,6 @@ impl Controls {
         lang: i32,
         s: &mut SceneContext,
         params: &ParameterGraph,
-        settings: &mut crate::game::GameSettings,
     ) -> Result<bool> {
         let Some(previous) = s.tables[&self.keys].cell_value(0, col as i32, params)? else {
             return Ok(false);
@@ -212,12 +207,10 @@ impl Controls {
             .get_mut(&self.keys)
             .unwrap()
             .set_cell(0, col as i32, &value, params)?;
-        settings.on_table_write(self.keys, 0, col as i32, &value);
         s.tables
             .get_mut(&self.strings)
             .unwrap()
             .set_cell(0, col as i32, &name, params)?;
-        settings.on_table_write(self.strings, 0, col as i32, &name);
         Ok(true)
     }
 }
@@ -262,7 +255,6 @@ impl KeysPage {
         let d = &menu.keys;
         let mut s = ctx.scene.borrow_mut();
         let own = s.resolve(game.key, d.controller)?;
-        let owner = s.script_owner(own);
         let group = s.resolve(game.key, d.group)?;
         if matches!(self.mode, InputMode::Hide) {
             group_visible(&mut s, group, false)?;
@@ -287,7 +279,7 @@ impl KeysPage {
             self.original = self.invert;
             material(&mut s, ui.buttons[usize::from(!self.invert)], 0)?;
             material(&mut s, ui.buttons[usize::from(self.invert)], 2)?;
-            ui.backup(&mut s, ctx.parameters, false, game.settings)?;
+            ui.backup(&mut s, ctx.parameters, false)?;
             let [width, height] = s
                 .display_size()
                 .ok_or_else(|| Error("missing keyboard option display mode".into()))?;
@@ -305,7 +297,8 @@ impl KeysPage {
         let held = [208, 200, 28, 1, 203, 205].map(|k| input.key_held(k));
         let pressed: [bool; 6] = std::array::from_fn(|i| held[i] && !self.held[i]);
         let sound = p.read_with(menu.navigation.sounds, Value::object_id)?;
-        let ping = |game: &mut ActionHost<'_, _>| menu_message(game, owner, sound, b"Menu_Click");
+        let ping =
+            |game: &mut ActionHost<'_, _>| game.send_if_bound(crate::Signal::MenuClick, sound);
         let style =
             |s: &mut SceneContext, id, index: usize| set_material(s, id, &p.read(d.styles[index])?);
         let entering_capture = std::mem::take(&mut self.choose_next);
@@ -339,7 +332,7 @@ impl KeysPage {
                 }
                 selected |= pressed[2];
                 if pressed[3] {
-                    ui.backup(&mut s, ctx.parameters, true, game.settings)?;
+                    ui.backup(&mut s, ctx.parameters, true)?;
                     exit = true;
                 }
             }
@@ -382,7 +375,6 @@ impl KeysPage {
                         self.original,
                         game.key,
                         d.controller,
-                        game.settings,
                     )?;
                 }
             }
@@ -425,7 +417,6 @@ impl KeysPage {
                     p.read_with(menu.setup.labels.language, Value::as_int)?,
                     &mut s,
                     ctx.parameters,
-                    game.settings,
                 )?
             } else {
                 false

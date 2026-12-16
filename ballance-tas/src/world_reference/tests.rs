@@ -154,7 +154,8 @@ fn rejects_missing_frames_truncated_payloads_and_unfinished_streams() {
     assert!(reader.next_frame().is_err());
 }
 fn optional_reference_pack(pack: &str) -> Option<std::path::PathBuf> {
-    let default_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/reference");
+    let default_dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/reference");
     let path = super::reference_pack_path(&default_dir, pack);
     if path.is_file() {
         return Some(path);
@@ -166,6 +167,48 @@ fn optional_reference_pack(pack: &str) -> Option<std::path::PathBuf> {
     }
     eprintln!("skipping test: missing reference pack {}", path.display());
     None
+}
+
+fn assert_native_world_prefix(pack: &str, frames: usize) {
+    let Some(path) = optional_reference_pack(pack) else {
+        return;
+    };
+    let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
+    let report = super::compare_pack_with_addresses(
+        &assets,
+        &path,
+        frames,
+        true,
+        false,
+        false,
+        ballance_core::runtime::GameplayRuntime::Rules,
+    )
+    .unwrap();
+    assert_eq!(
+        report["status"], "matched_prefix_to_limit",
+        "{pack}: {}",
+        report["first_difference"]
+    );
+    assert_eq!(report["matched_frames"], frames, "{pack}");
+}
+
+#[test]
+fn native_controller_storage_preserves_initial_mechanism_order() {
+    // At input 136 the two P_Modul_41 mechanisms distinguish a change in
+    // controller-slot allocation even when the player trajectory still matches.
+    assert_native_world_prefix("HS10_965387af7a79-env-A.reference.tar.gz", 150);
+}
+
+#[test]
+fn headless_replay_preserves_pendulum_damping_after_sector_activation() {
+    // Omitting the copied menu material changes activation order. At input 453
+    // the slow-unit damping then affects a different P_Modul_26 rope and sack.
+    for pack in [
+        "HS12_02b04d02b259-env-A.reference.tar.gz",
+        "SR12_9354091d7b91-env-A.reference.tar.gz",
+    ] {
+        assert_native_world_prefix(pack, 500);
+    }
 }
 
 #[test]

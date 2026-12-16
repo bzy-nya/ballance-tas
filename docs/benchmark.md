@@ -26,135 +26,165 @@
 
 | 合成负载 | 每组帧数 | 组数 | 中位吞吐（帧/秒） | 每帧耗时（μs） |
 | --- | ---: | ---: | ---: | ---: |
-| 球与固定三角网格 | 96,000 | 3 | 1,927,628 | 0.52 |
-| 普通凸体 | 96,000 | 3 | 726,047 | 1.38 |
-| 密集凸体 | 96,000 | 3 | 588,556 | 1.70 |
-| 密集凸体长跑 | 160,000 | 5 | 596,898 | 1.68 |
+| 球与固定三角网格 | 96,000 | 3 | 1,857,020 | 0.54 |
+| 普通凸体 | 96,000 | 3 | 710,016 | 1.41 |
+| 密集凸体 | 96,000 | 3 | 575,287 | 1.74 |
+| 密集凸体长跑 | 160,000 | 5 | 573,567 | 1.74 |
 
 #### 实际关卡物理阶段（`physics_benchmark`）
 
-对 Env_A 回放窗口重复测量 3 次，计入物理管理器、碰撞回调与场景姿态同步；脚本、资源加载、起播与观测序列化在计时外。
+使用 `ballance-runtime` 回放 Env_A 输入。每个窗口预热 1 次，再测 4 组，每组 3 次。吞吐和单帧 P95 分别取 12 次测量的中位数。计时包括物理管理器、碰撞回调与场景姿态同步，排除脚本、资源加载、起播和观测序列化。
 
-| 关卡窗口 | 每次输入数 | 每次 PSI 步数 | 中位吞吐（帧/秒） | 单帧 P95（ms） | 最大活跃动态刚体数 |
+| 关卡窗口 | 每次输入数 | 每次 PSI 步数 | 中位吞吐（帧/秒） | 单帧 P95（μs） | 最大活跃动态刚体数 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| HS01（输入 900 起） | 1,600 | 880 | 244,718 | 0.012 | 1 |
-| HS12（输入 33,000 起） | 3,500 | 1,925 | 6,694 | 0.400 | 37 |
+| HS01（输入 900 起） | 1,600 | 880 | 299,127 | 10.60 | 1 |
+| HS12（输入 33,000 起） | 3,500 | 1,925 | 6,733 | 397.88 | 37 |
+
+每个窗口的 12 次观测 SHA-256 均一致，开启 `physics-profile` 后也相同。HS01 的前 16 位为 `d34e4ebe2ac31e1c`，HS12 为 `815edc94bc95f5c6`。
 
 #### 物理组件分项耗时（`physics-profile`）
 
-HS01 窗口（1,600 输入）与 HS12 窗口（3,500 输入）各重复 3 次，下表为同构建下的调用次数与中位累计耗时（各计时点存在包含关系；世界推进分别占物理管理器总耗时的 88.7% 与 98.2%）：
+开启组件计时后，两个窗口各测 3 次，取组件累计耗时的中位数。组件间存在包含关系。
 
 | 物理组件 | HS01 调用次数 | HS01 中位耗时（ms） | HS12 调用次数 | HS12 中位耗时（ms） |
 | --- | ---: | ---: | ---: | ---: |
-| 物理管理器合计 | 1,600 | 6.77 | 3,500 | 524.35 |
-| 世界推进 | 1,600 | 6.02 | 3,500 | 513.76 |
-| 碰撞与持续接触通知 | 1,600 | 0.29 | 3,500 | 3.27 |
-| 场景姿态同步 | 1,600 | 0.34 | 3,500 | 7.05 |
-| PSI 阶段 | 880 | 1.90 | 1,925 | 247.12 |
-| 更新最近距离查询 | 962 | 2.07 | 4,904 | 18.96 |
-| 筛选下一次碰撞事件 | 2,562 | 0.88 | 8,400 | 146.53 |
-| 接触求解合计 | 948 | 1.91 | 4,123 | 280.03 |
-| 接触检测 | 948 | 0.98 | 4,123 | 77.27 |
-| 接触检测后处理（含响应） | 948 | 0.84 | 4,123 | 199.90 |
+| 物理管理器合计 | 1,600 | 5.44 | 3,500 | 519.65 |
+| 世界推进 | 1,600 | 5.05 | 3,500 | 513.73 |
+| 碰撞与持续接触通知 | 1,600 | 0.03 | 3,500 | 0.06 |
+| 场景姿态同步 | 1,600 | 0.24 | 3,500 | 5.59 |
+| PSI 阶段 | 880 | 1.61 | 1,925 | 248.47 |
+| 更新最近距离查询 | 962 | 1.69 | 4,904 | 19.09 |
+| 筛选下一次碰撞事件 | 2,562 | 0.81 | 8,400 | 145.77 |
+| 接触求解合计 | 948 | 1.57 | 4,123 | 279.65 |
+| 接触检测 | 948 | 0.82 | 4,123 | 78.09 |
+| 接触检测后处理（含响应） | 948 | 0.69 | 4,123 | 198.71 |
 
 ---
 
 ### 关卡回放与运行时
 
-#### 无界面整关回放（`level_benchmark`）
+#### 无界面回放（`level-benchmark`）
 
-各预热 1 次后交替测量 5 次；回放循环计入脚本、物理与观测，资源加载、构造与起播在计时外。
+用 `replay-level --skip-opening --until-finish` 回放至终点。每项预热 1 次，再测 8 次，各列取中位数。回放循环包含关卡组装、脚本、物理与观测，资源加载、构造与起播另计。
 
-| 运行方式 | 资源加载（ms） | 回放循环中位数（ms） |  回放吞吐（帧/秒） |
+为对比两个引擎，另用 `--release --features virtools` 构建同一份可执行文件，交替运行 Virtools 与 `ballance-runtime`。
+
+| 录像 | 运行时 | 资源加载（ms） | 构造与起播（ms） | 回放循环（ms） | 吞吐（帧/秒） |
+| --- | --- | ---: | ---: | ---: | ---: |
+| SR01 | Virtools | 217.43 | 58.79 | 1,903.33 | 10,818 |
+| SR01 | `ballance-runtime` | 27.56 | 13.28 | 182.85 | 112,590 |
+
+计时外单独开启 `--trace`。两个引擎导出的 SR01 和 HS01 逐帧轨迹 CSV 各自逐字节一致。
+
+#### 运行时分阶段与入口明细（`runtime-profile`）
+
+SR01 整关开启性能计时后，两个引擎各预热 1 次，再交替测量各 5 次。下表给出每次整关的调用次数与累计耗时均值。
+
+| 帧阶段 | Virtools 次数 | Virtools（ms） | `ballance-runtime` 次数 | `ballance-runtime`（ms） |
 | --- | ---: | ---: | ---: | ---: |
-| Virtools | 214.09 | 1,854.93 |  11,099 |
-| `ballance-runtime` | 28.72 | 197.47 | 104,252 |
+| 帧内资源初始化 | 20,587 | 0.342 | 0 | 0.000 |
+| 设备和媒体采样 | 20,587 | 2.448 | 0 | 0.000 |
+| 状态转移与激活 | 20,587 | 2.474 | 123 | 0.211 |
+| 脚本与机关执行 | 20,587 | 1,681.626 | 20,587 | 30.624 |
+| 消息投递 | 20,587 | 3.568 | 26 | 0.023 |
+| 物理推进与宿主回调 | 20,587 | 179.729 | 20,587 | 154.913 |
+| 应用宿主命令 | 20,587 | 0.602 | 0 | 0.000 |
+| 清理销毁对象 | 20,587 | 8.564 | 0 | 0.000 |
+| **八阶段合计** | — | **1,879.353** | — | **185.771** |
 
-#### 运行时分阶段与入口明细（`runtime-profile`，SR01 整关 5 次均值）
+Virtools 每帧进入八个阶段，调用次数包含空队列检查。原生运行时只在有请求时处理激活、信号、宿主命令或对象销毁。SR01 计时窗口内有 26 帧执行消息投递，共发出 42 条信号、投递 42 次，按类广播 0 次。命令行输出的 `gameplay_runtime_stats` 还包含起播时的 8 次投递，累计为 50 次。
 
-| 帧阶段 | Virtools（ms） | `ballance-runtime`（ms） |
+Virtools 将帧前回调 `preprocess` 计入设备和媒体采样。[`ballance-runtime` 的无头回放](../ballance-runtime/src/runtime/tick.rs) 跳过采样，仍然每帧执行回调。回调、过期信号清空、帧末结算和编号回收计入整关回放循环，八阶段合计不含这些耗时。
+
+下表列出「脚本与机关执行」内各入口的累计耗时均值。同名入口跨实例累加。原生关卡系统共用参数绑定，计时仍按各自的原版入口名归类。
+
+| 入口 | Virtools（ms） | `ballance-runtime`（ms） |
 | --- | ---: | ---: |
-| 帧内资源初始化 | 0.35 | 0.00 |
-| 设备和媒体采样 | 2.51 | 0.41 |
-| 状态转移与激活 | 2.50 | 0.23 |
-| 脚本与机关执行 | 1,751.97 | 42.29 |
-| 消息投递 | 3.41 | 2.42 |
-| 物理推进与宿主回调 | 185.02 | 158.81 |
-| 应用宿主命令 | 0.61 | 0.37 |
-| 清理销毁对象 | 7.92 | 6.70 |
-| **八阶段合计** | **1,954.29** | **211.23** |
+| `Gameplay_Ingame` | 339.17 | 4.63 |
+| `Gameplay_Energy` | 117.40 | 0.65 |
+| `Gameplay_Events` | 66.05 | 0.69 |
+| `Event_handler` | 80.32 | 0.09 |
+| `Levelinit_build` | 74.55 | 13.42 |
+| `Loading_Manager` | 5.66 | 1.43 |
+| `P_Extra_Point_MF Script` | 91.32 | 2.13 |
+| 奖励小球粒子脚本（`Frame1`–`Frame6`） | 228.62 | 0.01 |
+| `Sound_Manager` | 217.98 | 0.00 |
+| `Music_Manager` | 73.85 | 0.00 |
+| `Gameplay_Sky` / `Ball_Shadow` / `P_Extra_Life Anim Script` | 201.34 | 0.00 |
+| `P_Extra_Life_MF Script` / `P_Extra_Life_Init` | 22.04 | 0.26 |
+| 其他顶层入口 | 89.56 | 3.67 |
+| 阶段内其余耗时（查询、派发与登记） | 73.76 | 3.65 |
+| **脚本与机关执行合计** | **1,681.63** | **30.62** |
 
-「脚本与机关执行」入口明细（`ballance-runtime` 中物理推进与宿主回调占总耗时 70.1%）：
-
-| 「脚本与机关执行」明细 | Virtools（ms） | `ballance-runtime`（ms） |
-| --- | ---: | ---: |
-| `Gameplay_Ingame` | 355.47 | 6.88 |
-| `Gameplay_Energy` | 123.39 | 2.75 |
-| `Gameplay_Events` | 68.77 | 0.88 |
-| `Event_handler` | 83.67 | 0.09 |
-| `Levelinit_build` | 75.84 | 15.11 |
-| `Loading_Manager` | 5.43 | 1.89 |
-| `P_Extra_Point_MF Script` | 95.74 | 5.46 |
-| 奖励小球粒子脚本（`Frame1`–`Frame6`） | 237.65 | 0.01 |
-| `Sound_Manager` | 224.87 | 0.00 |
-| `Music_Manager` | 77.35 | 0.00 |
-| `Gameplay_Sky` / `Ball_Shadow` / `P_Extra_Life Anim Script` | 210.09 | 0.00 |
-| 其他顶层入口（各 30 项） | 116.19 | 5.32 |
-| 阶段内其余耗时（查询、派发与登记） | 77.49 | 3.89 |
-| **脚本与机关执行合计** | **1,751.97** | **42.29** |
+[`Gameplay_Ingame`](../ballance-runtime/src/level/ingame.rs) 包含玩家球的生成与重生、掉落检测、变球、相机跟随和方向输入。球与轨道的碰撞求解计入「物理推进与宿主回调」。衡量搜索收益时应另看关闭计时后的回放吞吐。
 
 #### 无头并行搜索与 PGO 构建
 
-以 HS01 `6f53e941c213`（23,250 输入帧）测量原生无头搜索链路：`search_replay rules` 预热 1 轮后连续回放 5 轮取中位数；`branch_probe` 从输入 4,390 的 `SimulationCheckpoint<SearchTracker>` 跨线程并行评估 16 条完整后缀（16 × 18,860 帧）。
+两个构建都只用 `ballance-runtime`。每项在常驻进程中预热 1 批，HS01 测 8 批，HS12 测 6 批。计时从写入请求到读完最后一行结果，包含进程间通信。批耗时和吞吐分别取中位数。
 
-| 测量项 | `--release`（Thin LTO） | `--profile perf` + PGO（Native CPU） |
-| --- | ---: | ---: |
-| `search_replay rules`（5 次中位数，23,250 帧） | 233.9 ms（99,416 帧/秒） | 219.3 ms（106,038 帧/秒） |
-| `branch_probe` 1 线程（16 × 18,860 帧） | 2.449 s（123,238 帧/秒） | 2.218 s（136,044 帧/秒） |
-| `branch_probe` 4 线程（16 × 18,860 帧） | 0.639 s（472,409 帧/秒） | 0.580 s（519,862 帧/秒） |
-| `branch_probe` 8 线程（16 × 18,860 帧） | 0.337 s（894,560 帧/秒） | 0.314 s（961,673 帧/秒） |
+- `search_replay rules` 每次重新创建模拟实例。HS01 `6f53e941c213` 共 23,260 个输入，测试用 `limit=23250` 截至终点，跳过最后 10 帧。
+- `branch_probe` 在 `READY` 后开始测量，排除前缀回放和初始检查点创建。各候选从同一检查点出发，保留原始输入。HS01 从输入 4,390 起，短分支到 4,406，长分支到 23,250。HS12 `02b04d02b259` 从输入 33,000 到 36,500。截止位置均不含在内。
+
+| 场景 | 线程 | 每批候选数 × 每条帧数 | Release（ms） | Release（帧/秒） | Perf + PGO（ms） | Perf + PGO（帧/秒） |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| HS01 `search_replay` | 1 | 1 × 23,250 | 203.54 | 114,226 | 185.76 | 125,159 |
+| HS01 `branch_probe` | 1 | 768 × 16 | 30.22 | 406,565 | 26.46 | 464,333 |
+| HS01 `branch_probe` | 1 | 2 × 18,860 | 275.49 | 136,918 | 251.24 | 150,136 |
+| HS01 `branch_probe` | 1 | 16 × 18,860 | 2,205.28 | 136,835 | 2,013.68 | 149,856 |
+| HS01 `branch_probe` | 4 | 16 × 18,860 | 591.86 | 509,848 | 537.16 | 561,771 |
+| HS01 `branch_probe` | 8 | 16 × 18,860 | 300.19 | 1,005,244 | 277.95 | 1,085,682 |
+| HS12 `branch_probe` | 1 | 1 × 3,500 | 539.13 | 6,492 | 533.01 | 6,566 |
+
+两种构建在上述 7 项测试中返回的结果一致。比较并行扩展性时使用每批 16 条长分支的三行。16 帧短分支只经过起点附近的场景，吞吐受该处物理负载影响。
 
 ---
 
 ### 检查点存储、恢复与保留型内存
 
-使用 `checkpoint_benchmark`（常规 `--release` 构建，`SimulationCheckpoint<SearchTracker>`）在两类代表性关卡状态测量：
-- HS01（Level_01，输入 4,390）：单球常规场景（46 个刚体、1 个活跃动态刚体、26 个持续接触）。
-- HS12（Level_12，输入 34,000）：重度多刚体场景（97 个刚体、28 个活跃动态刚体、84 个持续接触）。
+使用 `--release` 构建的 `checkpoint_benchmark` 测量 `SimulationCheckpoint<SearchTracker>`。每个场景独立运行 4 组，各列取 4 组对应指标的中位数。每组都校验从检查点克隆后推进 200 帧的轨迹，以及并行恢复后推进 1 帧的末态。
 
-#### 单线程存储、恢复与克隆（200 次；长距回滚为推进 200 帧后 50 次恢复）
+| 场景 | 已播放输入数 | 刚体数 | 活跃动态刚体数 | 持续接触数 |
+| --- | ---: | ---: | ---: | ---: |
+| HS01 | 4,390 | 46 | 1 | 26 |
+| HS12 | 34,000 | 97 | 28 | 84 |
 
-| 场景 | 操作 | P50（μs） | P95（μs） | 平均吞吐（次/秒） |
+#### 单线程存储、恢复与克隆
+
+每组每项测 200 次，前进 200 帧再恢复这一项测 50 次。恢复耗时只覆盖 `restore_checkpoint()` 调用，前后推进模拟的时间另计。每组吞吐按该组平均耗时计算。
+
+| 场景 | 操作 | P50（μs） | P95（μs） | 吞吐（次/秒） |
 | --- | --- | ---: | ---: | ---: |
-| HS01（输入 4,390） | 存储检查点 `checkpoint()` | 8.0 | 8.3 | 125,435 |
-| HS01（输入 4,390） | 前进 1 帧后恢复 `restore_checkpoint()` | 8.5 | 9.5 | 115,072 |
-| HS01（输入 4,390） | 前进 200 帧后回滚 `restore_checkpoint()` | 9.7 | 14.3 | 97,064 |
-| HS01（输入 4,390） | 克隆新实例 `clone_simulation()` | 10.5 | 10.8 | 94,736 |
-| HS12（输入 34,000） | 存储检查点 `checkpoint()` | 11.8 | 12.1 | 84,434 |
-| HS12（输入 34,000） | 前进 1 帧后恢复 `restore_checkpoint()` | 17.4 | 18.1 | 57,272 |
-| HS12（输入 34,000） | 前进 200 帧后回滚 `restore_checkpoint()` | 81.7 | 138.0 | 10,568 |
-| HS12（输入 34,000） | 克隆新实例 `clone_simulation()` | 17.1 | 17.6 | 58,104 |
+| HS01 | 保存 `checkpoint()` | 7.85 | 8.29 | 127,248 |
+| HS01 | 前进 1 帧后恢复 | 7.02 | 7.46 | 141,140 |
+| HS01 | 前进 200 帧后恢复 | 8.19 | 11.62 | 115,316 |
+| HS01 | 克隆 `clone_simulation()` | 10.29 | 10.60 | 96,780 |
+| HS12 | 保存 `checkpoint()` | 11.56 | 11.94 | 85,901 |
+| HS12 | 前进 1 帧后恢复 | 15.17 | 19.31 | 62,952 |
+| HS12 | 前进 200 帧后恢复 | 92.42 | 118.29 | 10,823 |
+| HS12 | 克隆 `clone_simulation()` | 16.96 | 17.42 | 58,944 |
 
 #### 保留型检查点内存与保存延迟（同时驻留 200 份，模拟 MCTS / Beam Search 池）
 
-通过全局分配计数器测量同时在内存中保留 200 份 `SimulationCheckpoint<SearchTracker>` 的净堆内存增量（含同状态保留池与每推进 2 步保存 1 份的演化池）：
+用全局分配计数器测量 200 份检查点同时驻留时的净堆内存增量，再除以 200。同状态池重复保存同一状态，步进池每推进 2 帧保存一次。
 
 | 场景 | 保留池类型（200 份驻留） | 堆内存（KiB / 份） | 保存 P50（μs） | 保存 P95（μs） | 保存吞吐（次/秒） |
 | --- | --- | ---: | ---: | ---: | ---: |
-| HS01（输入 4,390） | 同状态保留池（`retained_same_state`） | 23.2 | 9.2 | 10.8 | 104,121 |
-| HS01（输入 4,390） | 步进演化池（`retained_stepped_pool`，步距 2） | 98.8 | 9.1 | 10.9 | 106,378 |
-| HS12（输入 34,000） | 同状态保留池（`retained_same_state`） | 40.0 | 14.0 | 17.2 | 69,844 |
-| HS12（输入 34,000） | 步进演化池（`retained_stepped_pool`，步距 2） | 514.0 | 19.3 | 25.5 | 50,087 |
+| HS01 | 同状态池（`retained_same_state`） | 23.48 | 9.12 | 11.75 | 106,145 |
+| HS01 | 步进池（`retained_stepped_pool`） | 98.55 | 8.95 | 12.10 | 107,847 |
+| HS12 | 同状态池（`retained_same_state`） | 41.03 | 14.02 | 19.85 | 65,479 |
+| HS12 | 步进池（`retained_stepped_pool`） | 514.28 | 19.33 | 25.65 | 49,948 |
 
-#### 多线程并发恢复（合计 800 次 `restore_checkpoint() + step_headless()`）
+#### 恢复后推进一帧
 
-各工作线程预先 `clone_simulation()`，栅栏同步后共享同一只读 `Send + Sync` 检查点：
+原生运行时在[恢复快照时使执行计划失效](../ballance-runtime/src/runtime/tick.rs)，下一帧会重新构建执行计划。短分支搜索需要把这部分成本算进去。
+
+各线程先用 `clone_simulation()` 创建独立实例，共享只读检查点。同步后每组共执行 800 次 `restore_checkpoint() + step_headless()`。表中每次耗时为整组墙钟时间除以 800，反映多线程的聚合吞吐。
 
 | 线程数 | HS01 墙钟耗时（μs/次） | HS01 聚合吞吐（次/秒） | HS12 墙钟耗时（μs/次） | HS12 聚合吞吐（次/秒） |
 | --- | ---: | ---: | ---: | ---: |
-| 1 线程 | 10.4 | 95,986 | 190.4 | 5,253 |
-| 4 线程 | 3.0 | 330,215 | 51.1 | 19,578 |
-| 8 线程 | 2.0 | 503,633 | 26.4 | 37,924 |
+| 1 线程 | 9.80 | 102,089 | 185.95 | 5,378 |
+| 4 线程 | 2.97 | 336,701 | 49.18 | 20,336 |
+| 8 线程 | 2.12 | 471,826 | 25.88 | 38,648 |
 
 ---
 
@@ -166,17 +196,17 @@ HS01 输入 900 起以 60 Hz 驱动默认 `ballance-runtime` 回放（约 4 输�
 
 | 组件 | P50（ms） | P95（ms） |
 | --- | ---: | ---: |
-| 场景与网格同步 | 0.012 | 0.014 |
-| Sprite | 0.010 | 0.011 |
-| 粒子 | 0.007 | 0.009 |
-| UI（egui） | 0.002 | 0.002 |
-| 天空 | 0.001 | 0.001 |
-| 灯光 | 0.001 | 0.001 |
-| 音频状态同步 | 0.001 | 0.001 |
+| 场景与网格同步 | 0.013 | 0.016 |
+| Sprite | 0.014 | 0.016 |
+| 粒子 | 0.010 | 0.012 |
+| UI（egui） | 0.002 | 0.003 |
+| 天空 | <0.001 | 0.001 |
+| 灯光 | <0.001 | 0.001 |
+| 音频状态同步 | <0.001 | 0.002 |
 | 相机 | <0.001 | <0.001 |
-| **绘图准备合计（不含模拟）** | **0.034** | **0.039** |
-| 回放模拟（`ballance-runtime`，约 4 输入/帧） | 0.072 | 0.115 |
-| **含模拟总计** | **0.107** | **0.150** |
+| **绘图准备合计（不含模拟）** | **0.043** | **0.049** |
+| 回放模拟（`ballance-runtime`，约 4 输入/帧） | 0.094 | 0.123 |
+| **含模拟总计** | **0.137** | **0.169** |
 
 `profile_startup`（7 ms/帧预算）：HS01 重建实例 1.02 ms，起播阶段单次更新峰值 11.23 ms，起播后前 30 个输入单次更新峰值 12.33 ms。
 
@@ -186,8 +216,8 @@ HS01 输入 900 起以 60 Hz 驱动默认 `ballance-runtime` 回放（约 4 输�
 
 | 关卡与视口 | 运行时 | 同步到提交 P50（ms） | 同步到 GPU 完成 P50（ms） | 连续吞吐（帧/秒） | 单通道 GPU P50（ms） |
 | --- | --- | ---: | ---: | ---: | ---: |
-| HS01，1,280 × 960（4×MSAA） | `ballance-runtime` | 0.815 | 2.175 | 1,130.5 | 0.096 |
-| HS01，2,560 × 1,920（4×MSAA） | `ballance-runtime` | 0.819 | 2.172 | 1,135.9 | 0.080 |
+| HS01，1,280 × 960（4×MSAA） | `ballance-runtime` | 1.071 | 2.459 | 1,016.5 | 0.102 |
+| HS01，2,560 × 1,920（4×MSAA） | `ballance-runtime` | 0.933 | 2.301 | 891.4 | 0.126 |
 
 1,280 × 960 开启 `BALLANCE_GPU_BENCH_TRACE`：主线程 `frame`（含 `PostUpdate`）P50 0.139 ms；渲染线程合计 P50 0.514 ms（`render_assets` 0.061 ms + `render_prepare` 0.309 ms + `render_submit` 0.144 ms）；首帧与首次粒子/半透明帧峰值 ≤ 9.8 ms。
 
@@ -197,14 +227,14 @@ HS01 输入 900 起以 60 Hz 驱动默认 `ballance-runtime` 回放（约 4 输�
 
 | 区段 | Mean（ms） | P50（ms） | P95（ms） |
 | --- | ---: | ---: | ---: |
-| 画面帧间隔（`frame_interval`） | 2.133 | 1.528 | 7.049 |
-| 主线程帧耗时（`frame`，含 `PostUpdate`） | 0.165 | 0.146 | 0.302 |
-| 渲染资产准备（`render_assets`） | 0.076 | 0.057 | 0.205 |
-| 渲染队列与准备（`render_prepare`） | 0.227 | 0.217 | 0.323 |
-| 渲染提交区段（`render_submit`） | 0.189 | 0.177 | 0.285 |
-| **渲染线程 CPU 合计** | **0.492** | **0.470** | **0.713** |
-| `Cleanup + ExtractSchedule` 串行屏障 | 0.083 | 0.054 | 0.245 |
-| 获取交换链图像（`surface_acquire`） | 1.515 | 0.938 | 6.375 |
+| 画面帧间隔（`frame_interval`） | 5.344 | 1.635 | 18.069 |
+| 主线程帧耗时（`frame`，含 `PostUpdate`） | 0.331 | 0.165 | 0.929 |
+| 渲染资产准备（`render_assets`） | 0.187 | 0.086 | 0.631 |
+| 渲染队列与准备（`render_prepare`） | 0.577 | 0.288 | 1.730 |
+| 渲染提交区段（`render_submit`） | 0.542 | 0.251 | 1.726 |
+| **渲染线程 CPU 合计** | **1.306** | **0.617** | **3.744** |
+| `Cleanup + ExtractSchedule` 串行屏障 | 0.242 | 0.125 | 0.702 |
+| 获取交换链图像（`surface_acquire`） | 3.805 | 0.970 | 14.506 |
 
 客户端流水线关键路径（渲染线程 CPU 合计 + 串行屏障）P50 为 0.524 ms；窗口帧间隔其余耗时主要来自系统交换链回收等待（`CAMetalLayer::nextDrawable`）。
 
@@ -221,38 +251,51 @@ cargo bench --offline -p ballance-tas --bench world_benchmark -- 96000 sphere
 cargo bench --offline -p ballance-tas --bench world_benchmark -- 160000 dense-convex
 
 # 实际关卡物理窗口
-cargo bench --offline -p ballance-tas --features virtools --bench physics_benchmark -- \
-  Level_01 fixtures/tas/HS01_37c3b04d633b.tas 900 1600 3 env-a
-cargo bench --offline -p ballance-tas --features virtools --bench physics_benchmark -- \
-  Level_12 fixtures/tas/HS12_02b04d02b259.tas 33000 3500 3 env-a
+cargo bench --offline -p ballance-tas --bench physics_benchmark -- \
+  Level_01 fixtures/tas/HS01_37c3b04d633b.tas 900 1600 3 env-a --ballance-runtime
+cargo bench --offline -p ballance-tas --bench physics_benchmark -- \
+  Level_12 fixtures/tas/HS12_02b04d02b259.tas 33000 3500 3 env-a --ballance-runtime
 
 # 物理组件分项耗时（physics-profile）
-cargo bench --offline -p ballance-tas --features "virtools,physics-profile" \
+cargo bench --offline -p ballance-tas --features physics-profile \
   --bench physics_benchmark -- \
-  Level_01 fixtures/tas/HS01_37c3b04d633b.tas 900 1600 3 env-a
-cargo bench --offline -p ballance-tas --features "virtools,physics-profile" \
+  Level_01 fixtures/tas/HS01_37c3b04d633b.tas 900 1600 3 env-a --ballance-runtime
+cargo bench --offline -p ballance-tas --features physics-profile \
   --bench physics_benchmark -- \
-  Level_12 fixtures/tas/HS12_02b04d02b259.tas 33000 3500 3 env-a
+  Level_12 fixtures/tas/HS12_02b04d02b259.tas 33000 3500 3 env-a --ballance-runtime
 ```
 
-### 关卡回放、运行时剖析与 PGO 并行搜索
+### 关卡回放与运行时剖析
 
 ```sh
-# 整关无界面回放（默认 ballance-runtime；测 Virtools 加 --features virtools 并去掉 --ballance-runtime）
-cargo run --release --offline -p ballance-tas -- \
-  replay-level assets fixtures/tas/SR01_e51759cef1e6.tas --level 1 --skip-opening --until-finish \
-  --ballance-runtime
+# 启用 virtools 时，默认使用 Virtools，加 --ballance-runtime 切换到原生运行时
+compare_ballance_runtimes() {
+  "$@" && "$@" --ballance-runtime
+}
 
-# 关卡前缀与资源加载（Virtools）
-cargo bench --offline -p ballance-tas --features virtools --bench level_benchmark -- \
-  Level_02 fixtures/tas/SR02_a0c50cf0d1b4.tas 1000 3
+# 默认原生构建与启用 virtools 的同构建对照
+for movie in fixtures/tas/SR01_e51759cef1e6.tas fixtures/tas/HS01_6f53e941c213.tas; do
+  cargo run --release --locked --offline -p ballance-tas -- \
+    replay-level assets "$movie" --level 1 --skip-opening --until-finish --ballance-runtime
+  compare_ballance_runtimes cargo run --release --locked --offline -p ballance-tas --features virtools -- \
+    replay-level assets "$movie" --level 1 --skip-opening --until-finish
+done
 
-# 运行时分阶段与入口耗时（runtime-profile）
-cargo run --release --offline -p ballance-tas --features runtime-profile -- \
-  replay-level assets fixtures/tas/SR01_e51759cef1e6.tas --level 1 --skip-opening --until-finish \
-  --ballance-runtime
+# SR01 分阶段与脚本入口耗时
+compare_ballance_runtimes cargo run --release --locked --offline -p ballance-tas --features virtools,runtime-profile -- \
+  replay-level assets fixtures/tas/SR01_e51759cef1e6.tas --level 1 --skip-opening --until-finish
+
+# 高分回放的原生入口耗时
+cargo run --release --locked --offline -p ballance-tas --features virtools,runtime-profile -- \
+  replay-level assets results/level01-HS4741-25276/HS01-4741-25276.tas --level 1 --skip-opening --until-finish --ballance-runtime
+cargo run --release --locked --offline -p ballance-tas --features virtools,runtime-profile -- \
+  replay-level assets fixtures/tas/HS12_02b04d02b259.tas --level 12 --skip-opening --until-finish --ballance-runtime
+```
+
+### 无头搜索吞吐复现
 
 # PGO + Fat LTO + native CPU 搜索二进制与 8 线程并行分支搜索
+```
 cargo run --offline -p ballance-search --bin build_pgo
 target/perf/branch_probe fixtures/tas/HS01_6f53e941c213.tas 4390 --threads 8
 ```

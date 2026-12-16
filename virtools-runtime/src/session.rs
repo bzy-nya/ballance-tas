@@ -438,7 +438,7 @@ impl Session {
             let mut scene = self.scene.borrow_mut();
             let attached: BTreeSet<_> = scene
                 .objects()
-                .flat_map(|o| o.scripts.iter().copied())
+                .flat_map(|o| o.scripts().iter().copied())
                 .collect();
             let ids: Vec<_> = scene.objects().map(|o| o.id).collect();
             let mut scripts = Vec::new();
@@ -628,7 +628,7 @@ impl Session {
 
     fn run_scripts(&mut self, input: &dyn FrameInput, host: &mut impl Host) -> Result<()> {
         for owner in self.scheduled_objects.clone() {
-            let scripts = self.scene.borrow().object(owner)?.scripts.clone();
+            let scripts = self.scene.borrow().object(owner)?.scripts().to_vec();
             let mut executed = false;
             for id in scripts {
                 if !self.schedule.active.contains(&id) {
@@ -1063,7 +1063,7 @@ impl<R: Host> SessionRunner<'_, R> {
             let mut scene = self.scene.borrow_mut();
             let attached: BTreeSet<_> = scene
                 .objects()
-                .flat_map(|o| o.scripts.iter().copied())
+                .flat_map(|o| o.scripts().iter().copied())
                 .collect();
             for (local, object) in source.objects.iter().enumerate() {
                 let id = mapping[local];
@@ -1358,7 +1358,7 @@ impl<R: Host> BlockRunner for SessionRunner<'_, R> {
                         let mut scene = self.scene.borrow_mut();
                         let object = scene.object_mut(id)?;
                         object.activity |= 8;
-                        if !object.scripts.is_empty() || crate::value::is_child_class(class, 40) {
+                        if !object.scripts().is_empty() || crate::value::is_child_class(class, 40) {
                             self.schedule.objects.change(object.ck_id, id, 1);
                         }
                     } else if class == 8 && attached_script && source_active {
@@ -1458,12 +1458,12 @@ impl<R: Host> BlockRunner for SessionRunner<'_, R> {
                         let active = object.activity & 8 != 0;
                         object.activity |= 8;
                         if !active
-                            && (!object.scripts.is_empty()
+                            && (!object.scripts().is_empty()
                                 || crate::value::is_child_class(object.class, 40))
                         {
                             self.schedule.objects.change(object.ck_id, id, 1);
                         }
-                        object.scripts.clone()
+                        object.scripts().to_vec()
                     };
                     if activate_all {
                         for script in scripts {
@@ -1480,7 +1480,7 @@ impl<R: Host> BlockRunner for SessionRunner<'_, R> {
                     let object = scene.object_mut(id)?;
                     if object.activity & 8 != 0 {
                         object.activity &= !8;
-                        if !object.scripts.is_empty()
+                        if !object.scripts().is_empty()
                             || crate::value::is_child_class(object.class, 40)
                         {
                             self.schedule.objects.change(object.ck_id, id, -1);

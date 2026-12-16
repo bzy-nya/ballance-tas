@@ -237,19 +237,14 @@ impl Navigation {
     }
     fn end_choice(
         &self,
-        kind: &[u8],
+        kind: crate::Signal,
         p: &ParameterView<'_>,
         game: &mut ActionHost<'_, impl Host>,
     ) -> Result<()> {
         let r = game.context();
         let mut s = r.scene.borrow_mut();
         let live = s.resolve(game.key, self.end.controller)?;
-        if let (Some(target), Some(signal)) = (
-            p.read_with(self.level, Value::object_id)?,
-            crate::Signal::from_bytes(kind),
-        ) {
-            game.send_to(signal, target);
-        }
+        game.send_if_bound(kind, p.read_with(self.level, Value::object_id)?);
         let table = s.resolve(game.key, self.end.buttons)?;
         s.restore_initial(table)?;
         let bg = s.resolve(game.key, self.end.background)?;
@@ -266,8 +261,6 @@ impl Navigation {
     ) -> Result<()> {
         let context = game.context();
         let mut scene = context.scene.borrow_mut();
-        let live = scene.resolve(game.key, self.pause.controller)?;
-        let _ = scene.script_owner(live);
         let (kind, dest) = match action {
             GameChoice::Resume => (crate::Signal::UnpauseLevel, self.gameplay),
             GameChoice::Restart => (crate::Signal::ResetLevel, self.balls),
@@ -478,7 +471,7 @@ impl PageState {
             Page::Confirming(action) => {
                 if screen == Screen::End {
                     drop(scene);
-                    navigation.end_choice(b"Reset Level", p, game)?;
+                    navigation.end_choice(crate::Signal::ResetLevel, p, game)?;
                     self.page = Page::Closed;
                     return Ok(true);
                 }
@@ -605,9 +598,9 @@ impl PageState {
                 drop(scene);
                 navigation.end_choice(
                     if choice == 3 {
-                        b"Exit Level"
+                        crate::Signal::ExitLevel
                     } else {
-                        b"Next Level"
+                        crate::Signal::NextLevel
                     },
                     p,
                     game,

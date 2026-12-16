@@ -128,9 +128,13 @@ impl<T> Slots<T> {
             .flat_map(|pages| pages.iter().enumerate())
             .flat_map(|(page, slots)| {
                 slots.iter().flat_map(move |slots| {
-                    slots.slots.iter().enumerate().filter_map(move |(i, value)| {
-                        value.as_ref().map(|v| ((page * PAGE + i) as u32, v))
-                    })
+                    slots
+                        .slots
+                        .iter()
+                        .enumerate()
+                        .filter_map(move |(i, value)| {
+                            value.as_ref().map(|v| ((page * PAGE + i) as u32, v))
+                        })
                 })
             })
             .chain(sparse.iter().map(|(&id, value)| (id, value)))
@@ -146,7 +150,7 @@ fn ensure_unique_page<'a, T: Clone>(
     page: &'a mut Arc<Page<T>>,
     dirty: &mut Vec<(u64, u128)>,
     page_idx: usize,
-    slot_bit: u128,
+    slot_bits: u128,
 ) -> &'a mut Page<T> {
     if dirty.len() <= page_idx {
         dirty.resize(page_idx + 1, (0, 0));
@@ -154,14 +158,42 @@ fn ensure_unique_page<'a, T: Clone>(
     if Arc::get_mut(page).is_none() {
         let origin_id = page.id;
         *page = Arc::new((**page).clone());
-        dirty[page_idx] = (origin_id, slot_bit);
+        dirty[page_idx] = (origin_id, slot_bits);
     } else {
-        dirty[page_idx].1 |= slot_bit;
+        dirty[page_idx].1 |= slot_bits;
     }
     Arc::get_mut(page).expect("uniquely owned page")
 }
 
 impl<T: Clone> Slots<T> {
+    /// Apply a small ordered batch of writes. A compact hierarchy often
+    /// shares one page, so detach it once and track only the affected slots.
+    pub(super) fn update_batch<U>(
+        &mut self,
+        updates: &[(u32, U)],
+        mut write: impl FnMut(&mut T, &U),
+    ) -> Result<(), u32> {
+        if let Self::Indexed { pages, dirty, .. } = self
+            && let Some(&(first, _)) = updates.first()
+            && first < LIMIT
+            && let Some(bits) = updates.iter().try_fold(0u128, |bits, &(id, _)| {
+                (id >> SHIFT == first >> SHIFT).then_some(bits | (1 << (id & MASK)))
+            })
+        {
+            let index = (first >> SHIFT) as usize;
+            let page = pages.get_mut(index).and_then(Option::as_mut).ok_or(first)?;
+            let slots = &mut ensure_unique_page(page, dirty, index, bits).slots;
+            for (id, value) in updates {
+                write(slots[(id & MASK) as usize].as_mut().ok_or(*id)?, value);
+            }
+            return Ok(());
+        }
+        for (id, value) in updates {
+            write(self.get_mut(id).ok_or(*id)?, value);
+        }
+        Ok(())
+    }
+
     pub fn get_mut(&mut self, &id: &u32) -> Option<&mut T> {
         match self {
             Self::Sparse(values) => values.get_mut(&id),
@@ -528,6 +560,30 @@ impl<T> FromIterator<(u32, T)> for Slots<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batched_writes_preserve_checkpoint_and_restore_all_changed_slots() {
+        let mut live = Slots::indexed();
+        for id in [0, 3, 127, 128, LIMIT] {
+            live.insert(id, 1);
+        }
+        let start = live.clone();
+        let add = |v: &mut i32, delta: &i32| *v += delta;
+        for _ in 0..2 {
+            live.update_batch(&[(0, 1), (127, 2), (3, 3), (0, 4)], add)
+                .unwrap();
+            assert_eq!(live.get(&0), Some(&6));
+            let branch = live.clone();
+            live.update_batch(&[(128, 1), (127, 7), (LIMIT, 9)], add)
+                .unwrap();
+            assert_eq!(live.get(&127), Some(&10));
+            live.restore_from(&branch);
+            assert_eq!(live.get(&127), Some(&3));
+            assert_eq!(live.get(&3), Some(&4));
+            live.restore_from(&start);
+            assert!(live.values().all(|v| *v == 1));
+        }
+    }
 
     #[test]
     fn indexed_slots_preserve_sparse_ids_and_iteration_order() {

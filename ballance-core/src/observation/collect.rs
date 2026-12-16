@@ -15,7 +15,7 @@ use ballance_host::{
         parameter::Value,
         table::{Column, Table},
     },
-    scene::{SceneContext, parameters::ParameterGraph},
+    scene::SceneContext,
 };
 
 #[derive(Clone, Default)]
@@ -45,7 +45,7 @@ impl TableBinding {
         &mut self,
         table: &Table,
         name: &'static [u8],
-        parameters: &ParameterGraph,
+        parameters: &dyn ballance_host::scene::parameters::ParameterReader,
     ) -> Result<Value> {
         let column = if let Some(&column) = self.columns.get(name) {
             column
@@ -73,6 +73,8 @@ impl TableBinding {
 
 #[derive(Clone, Default)]
 pub(crate) struct ObservationCache {
+    pub output: super::FrameOutput,
+    pub delta: Option<crate::physics::DeltaTime>,
     revision: Option<u64>,
     current: TableBinding,
     energy: TableBinding,
@@ -83,7 +85,11 @@ pub(crate) struct ObservationCache {
 }
 impl ObservationCache {
     pub fn restore_from(&mut self, source: &Self) {
-        if self.revision != source.revision || self.revision.is_none() {
+        self.output.clone_from(&source.output);
+        self.delta = source.delta;
+        // Two branches can each edit a different table at the same revision.
+        // Native observations do not use table bindings.
+        if self.revision.is_some() || source.revision.is_some() {
             self.revision = source.revision;
             self.current.clone_from(&source.current);
             self.energy.clone_from(&source.energy);
@@ -101,10 +107,16 @@ impl ObservationCache {
     pub fn get(&self) -> Option<&Observation> {
         self.value.as_ref()
     }
-    pub fn get_mut(&mut self) -> &mut Observation {
-        self.value
-            .as_mut()
-            .expect("observation refreshed before hooks")
+    pub fn publish(&mut self) {
+        self.output.project(
+            self.value
+                .as_mut()
+                .expect("observation refreshed before publish"),
+        );
+    }
+
+    pub fn into_value(self) -> Observation {
+        self.value.expect("observation refreshed before sampling")
     }
     pub fn clear(&mut self) {
         self.value = None;
@@ -167,7 +179,7 @@ impl ObservationCache {
     pub fn refresh(
         &mut self,
         scene: &SceneContext,
-        parameters: &ParameterGraph,
+        parameters: &dyn ballance_host::scene::parameters::ParameterReader,
         physics: &PhysicsWorld,
         frame: u64,
         input: &InputFrame,

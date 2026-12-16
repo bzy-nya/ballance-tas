@@ -2,24 +2,26 @@
 use super::{
     LevelGameplay,
     camera::{Camera, follow},
-    checks::{LevelCheck, Outcome},
+    checks::{GroupScan, LossDetector},
     setup::request,
-    tutorial::message,
 };
-use crate::runtime::ActionHost;
 use crate::{
     Error, FrameInput, Result,
-    host::{Host, Movement},
+    host::{Host, Movement, MovementTarget},
     player::{ControlBindings, PlayerController},
+};
+use crate::{
+    Signal,
+    runtime::{ActionHost, Controller, Role},
 };
 use ballance_host::{
     assets::{
         curve::Curve,
-        parameter::{ENTITY_3D, FLOAT, OBJECT, Value},
+        parameter::{ENTITY_3D, FLOAT, Value},
         scene::SceneResource,
     },
     rigid_body::{CollisionShape, RigidBody},
-    scene::{Matrix, parameters::ParameterView},
+    scene::{SceneContext, parameters::ParameterView},
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -29,29 +31,15 @@ use std::sync::Arc;
 pub struct Ingame {
     pub controller: u32,
     pub movement: Arc<ControlBindings>,
-    pub fall: LevelCheck,
-    pub ball_loss: LevelCheck,
-    pub fall_group: u32,
-    pub loss_group: u32,
-    pub limit: u32,
+    pub ball_loss: LossDetector,
     pub ball_frame: u32,
     pub material_attribute: u32,
     pub turn_curve: Curve,
 }
 impl Ingame {
     pub(super) fn valid(&self, s: &SceneResource) -> bool {
-        let parameter = |id| s.parameters.entries.contains_key(&id);
         self.movement.valid(s)
-            && self.fall.valid(parameter)
-            && self.ball_loss.valid(parameter)
-            && [
-                self.fall_group,
-                self.loss_group,
-                self.limit,
-                self.ball_frame,
-            ]
-            .into_iter()
-            .all(parameter)
+            && s.parameters.entries.contains_key(&self.ball_frame)
             && s.attribute_types
                 .get(self.material_attribute as usize)
                 .is_some_and(Option::is_some)
@@ -107,30 +95,16 @@ pub(super) struct PlayState {
     camera_waiting_for_off: bool,
     start_navigation: bool,
     tutorial_ready: bool,
-    ball: u32,
-    frame: u32,
-    depth_restart: bool,
-    contact_restart: bool,
-    fall_check: super::checks::CheckState,
-    loss_check: super::checks::CheckState,
-    pads: Vec<u32>,
+    fall_limit: f32,
+    fall_check: GroupScan,
+    loss_check: GroupScan,
+    pads: Arc<[u32]>,
     transformation: Transformation,
     pull_position: Option<[f32; 3]>,
 }
 
 fn object(p: &mut ParameterView<'_>, slot: u32, id: Option<u32>) -> Result<()> {
     p.write(slot, Value::object(p.read(slot)?.guid, id))
-}
-fn read_matrix(v: &Value) -> Result<Matrix> {
-    let values = v.float_values()?;
-    let (rows, tail) = values.as_chunks::<4>();
-    Matrix::try_from(rows)
-        .ok()
-        .filter(|_| tail.is_empty())
-        .ok_or_else(|| Error("invalid ball respawn matrix".into()))
-}
-fn flag(game: &mut ActionHost<'_, impl Host>, name: &[u8], col: i32, v: Value) -> Result<()> {
-    game.set_table_cell(game.required_object(name, 52)?, 0, col, &v)
 }
 fn restore(game: &ActionHost<'_, impl Host>, name: &[u8], hierarchy: bool) -> Result<()> {
     let id = game.scene.borrow().find_global(name, 33);
@@ -149,6 +123,33 @@ fn named_visibility(game: &ActionHost<'_, impl Host>, name: &[u8], hierarchy: bo
     }
     Ok(())
 }
+/// Keep the original iteration order for ties and test the rounded square
+/// root at the boundary. All pads keep live poses across sector transitions.
+#[inline]
+fn nearby_pad(scene: &SceneContext, ids: &[u32], pos: [f32; 3]) -> Option<u32> {
+    const RADIUS: f32 = 4.3;
+    let mut minimum = RADIUS * RADIUS;
+    let mut closest = None;
+    for &id in ids {
+        let Ok([x, y, z]) = scene.world_position(id) else {
+            continue;
+        };
+        let dx = x - pos[0];
+        let xx = dx * dx;
+        if xx >= minimum {
+            continue;
+        }
+        let dy = y - pos[1];
+        let dz = z - pos[2];
+        let squared = (xx + dy * dy) + dz * dz;
+        if squared < minimum {
+            closest = Some(id);
+            minimum = squared;
+        }
+    }
+    closest.filter(|_| minimum.sqrt() < RADIUS)
+}
+
 impl PlayState {
     pub fn activate(&mut self, on: bool, reset: bool) {
         if reset {
@@ -184,41 +185,25 @@ impl PlayState {
         p: &mut ParameterView<'_>,
         game: &mut ActionHost<'_, impl Host>,
     ) -> Result<()> {
-        let current = game.required_object(b"CurrentLevel", 52)?;
         let catalog = game.required_object(b"AllLevel", 52)?;
-        let row = game.table_cell(current, 0, 0)?.as_int()? - 1;
+        let row = game.level().level_id - 1;
         let reset = game.table_cell(catalog, row, 2)?.as_int()?;
-        let matrix = game.table_cell(game.required_object(b"ResetPoints", 52)?, reset, 0)?;
+        let transform = game.run.respawn(reset)?;
+        let bonus = game.table_cell(catalog, row, 6)?.as_int()?;
         let kind = game.table_cell(catalog, row, 1)?;
-        self.ball = game.required_object(kind.string()?, 41)?;
-        self.frame = game
-            .table_cell(current, 0, 2)?
-            .object_id()?
-            .ok_or_else(|| Error("missing ball position frame".into()))?;
-        game.set_table_cell(current, 0, 3, &matrix)?;
-        game.set_table_cell(current, 0, 1, &Value::object(ENTITY_3D, Some(self.ball)))?;
-        let sector = game.required_object(b"IngameParameter", 52)?;
-        for col in [1, 2] {
-            game.set_table_cell(sector, 0, col, &Value::integer(1))?;
-        }
+        let ball = game.required_object(kind.string()?, 41)?;
+        let frame = game.ball_frame()?;
+        game.update_level(|level| level.begin(ball, transform, bonus));
         let loss = game.scene.borrow().find_global(b"DepthTestCubes", 23);
-        self.loss_check.group = loss;
-        self.loss_check.ball = Some(self.ball);
-        object(p, d.ingame.loss_group, loss)?;
-        object(p, d.ingame.ball_frame, Some(self.frame))?;
-        object(p, d.controls.ball, Some(self.ball))?;
-        let energy = game.required_object(b"Energy", 52)?;
-        for (col, initial) in [(0, 2), (1, 3)] {
-            game.set_table_cell(energy, 0, col, &game.table_cell(energy, 0, initial)?)?;
-        }
-        let transform = read_matrix(&matrix)?;
+        self.loss_check.reset(loss);
+        object(p, d.ingame.ball_frame, Some(frame))?;
         {
             let mut s = game.scene.borrow_mut();
-            s.set_matrix(self.ball, transform, true)?;
-            s.set_matrix(self.frame, transform, true)?;
-            s.set_parent(self.frame, Some(self.ball))?;
+            s.set_matrix(ball, transform, true)?;
+            s.set_matrix(frame, transform, true)?;
+            s.set_parent(frame, Some(ball))?;
         }
-        request(game, b"Music_Manager")?;
+        game.start_controller(Controller::Music)?;
         self.movement = Some(PlayerController::new(d.ingame.movement.clone()));
         Ok(())
     }
@@ -228,13 +213,15 @@ impl PlayState {
         p: &mut ParameterView<'_>,
         game: &mut ActionHost<'_, impl Host>,
     ) -> Result<u32> {
-        message(game, d.events.owner, b"Start Music", b"All_Sound")?;
+        game.notify(Role::Sound, Signal::StartMusic);
         for id in [d.controls.freeze, d.events.disable_pause] {
             p.write(id, Value::truth(false))?;
         }
-        flag(game, b"CurrentLevel", 4, Value::truth(true))?;
-        flag(game, b"IngameParameter", 4, Value::truth(true))?;
-        request(game, b"Gameplay_Refresh")?;
+        game.update_level(|level| {
+            level.fixtures_enabled = true;
+            level.rolling_sound = true;
+        });
+        game.start_controller(Controller::Controls)?;
         game.host.set_physics_globals(d.controls.gravity, 2.)?;
         let r = game.context();
         let source = r.scene.borrow().resources[game.key].source.clone();
@@ -252,7 +239,7 @@ impl PlayState {
             .scene
             .borrow_mut()
             .create(23, b"Trafos".to_vec(), game.key, true)?;
-        for &id in &self.pads {
+        for &id in self.pads.iter() {
             r.scene.borrow_mut().insert_group_member(group, id)?;
         }
         for (name, material) in [
@@ -267,7 +254,7 @@ impl PlayState {
         for name in [b"Cam_Pos".as_slice(), b"InGameCam", b"Light_Ingame"] {
             restore(game, name, false)?;
         }
-        request(game, b"Gameplay_SectorManager")?
+        game.start_controller(Controller::Sectors)?
             .ok_or_else(|| Error("missing sector controller".into()))
     }
     fn begin(
@@ -276,25 +263,19 @@ impl PlayState {
         p: &mut ParameterView<'_>,
         game: &mut ActionHost<'_, impl Host>,
     ) -> Result<Phase> {
-        request(game, b"Gameplay_Sky")?;
-        if game
-            .table_cell(game.required_object(b"CurrentLevel", 52)?, 0, 0)?
-            .as_int()?
-            == 12
-        {
-            request(game, b"Gameplay_Blitz")?;
+        game.start_controller(Controller::Sky)?;
+        if game.level().level_id == 12 {
+            game.start_controller(Controller::Storm)?;
         }
-        request(game, b"Gameplay_Events")?;
-        request(game, b"Gameplay_Energy")?;
+        game.start_controller(Controller::Events)?;
+        game.start_controller(Controller::Scoreboard)?;
         named_visibility(game, b"InGameCam", true)?;
         named_visibility(game, b"HUD_sprites", true)?;
         p.write(d.events.was_paused, Value::truth(false))?;
-        p.write(d.events.checkpoint, Value::integer(1))?;
-        flag(game, b"IngameParameter", 3, Value::truth(true))?;
-        message(game, d.events.owner, b"Blend FadeOut", b"Level")?;
+        game.update_level(|level| level.tutorial_active = true);
+        game.notify(Role::Game, Signal::BlendFadeOut);
         let depth = game.scene.borrow().find_global(b"DepthTest", 23);
-        self.fall_check.group = depth;
-        object(p, d.ingame.fall_group, depth)?;
+        self.fall_check.reset(depth);
         let mut lowest = 0.0f32;
         {
             let s = game.scene.borrow();
@@ -302,10 +283,8 @@ impl PlayState {
                 lowest = lowest.min(s.bounding_box(id, false)?[4]);
             }
         }
-        self.fall_check.limit = lowest - 200.;
-        p.write(d.ingame.limit, Value::real(FLOAT, lowest - 200.))?;
-        self.depth_restart = true;
-        self.contact_restart = true;
+        self.fall_limit = lowest - 200.;
+        self.loss_check.restart();
         self.camera_running = true;
         self.camera_delayed = true;
         self.camera.enabled = true;
@@ -314,45 +293,38 @@ impl PlayState {
             .borrow_mut()
             .environment
             .insert("active_camera".into(), Value::object(ENTITY_3D, cam));
-        self.spawn(d, p, game)
+        self.spawn(game)
     }
-    fn spawn(
-        &mut self,
-        d: &LevelGameplay,
-        p: &ParameterView<'_>,
-        game: &mut ActionHost<'_, impl Host>,
-    ) -> Result<Phase> {
-        let current = game.required_object(b"CurrentLevel", 52)?;
-        let m = read_matrix(&game.table_cell(current, 0, 3)?)?;
-        game.scene.borrow_mut().set_matrix(self.ball, m, true)?;
+    fn spawn(&mut self, game: &mut ActionHost<'_, impl Host>) -> Result<Phase> {
+        let m = game.level().respawn;
+        game.scene
+            .borrow_mut()
+            .set_matrix(game.active_ball()?, m, true)?;
         let pivot = game.required_object(b"Cam_MF", 33)?;
         {
             let mut s = game.scene.borrow_mut();
             s.restore_initial_hierarchy(pivot, true)?;
             s.set_matrix(pivot, m, true)?;
         }
-        let tutorial = game.table_cell(current, 0, 0)?.as_int()? == 1
+        let tutorial = game.level().level_id == 1
             && game
                 .table_cell(game.required_object(b"GameSettings", 52)?, 0, 12)?
                 .as_word()?
                 != 0
-            && game
-                .table_cell(game.required_object(b"IngameParameter", 52)?, 0, 3)?
-                .as_word()?
-                != 0
-            && p.read_with(d.events.checkpoint, Value::as_int)? == 1;
-        self.contact_restart = true;
+            && game.level().tutorial_active
+            && game.level().sector == 1;
+        self.loss_check.restart();
         if tutorial {
-            request(game, b"Gameplay_Tutorial")?;
+            game.start_controller(Controller::Tutorial)?;
             Ok(Phase::Tutorial)
         } else {
-            self.lightning(d, game)
+            self.lightning(game)
         }
     }
-    fn lightning(&self, d: &LevelGameplay, game: &mut ActionHost<'_, impl Host>) -> Result<Phase> {
-        message(game, d.events.owner, b"CamNav activate", b"All_Gameplay")?;
-        message(game, d.events.owner, b"Ball_Lightning", b"All_Sound")?;
-        request(game, b"Ball_LightningSphere")?;
+    fn lightning(&self, game: &mut ActionHost<'_, impl Host>) -> Result<Phase> {
+        game.notify(Role::Gameplay, Signal::CamNavActivate);
+        game.notify(Role::Sound, Signal::BallLightning);
+        game.start_controller(Controller::Lightning)?;
         Ok(Phase::Lightning(0.))
     }
     fn install(
@@ -361,8 +333,9 @@ impl PlayState {
         p: &mut ParameterView<'_>,
         game: &mut ActionHost<'_, impl Host>,
     ) -> Result<()> {
+        let ball = game.active_ball()?;
         let table = game.required_object(b"Physicalize_GameBall", 52)?;
-        let name = game.scene.borrow().object(self.ball)?.name.clone();
+        let name = game.scene.borrow().object(ball)?.name.clone();
         let row = game.scene.borrow().tables[&table]
             .find_row(0, 1, &Value::text(&name), 0, game.parameters)?
             .ok_or_else(|| Error("missing player ball material".into()))? as i32;
@@ -388,46 +361,30 @@ impl PlayState {
             },
         };
         game.host
-            .mechanism_body(self.ball, Some(&body), &game.context())?;
-        game.scene
-            .borrow_mut()
-            .set_visibility(self.ball, true, false)
+            .mechanism_body(ball, Some(&body), &game.context())?;
+        game.scene.borrow_mut().set_visibility(ball, true, false)
     }
     fn wake(&self, d: &LevelGameplay, game: &mut ActionHost<'_, impl Host>) -> Result<()> {
         let r = game.context();
         game.host.movement(
             Movement::Wake {
                 handle: r.global(d.ingame.movement.wake_handle)?,
-                ball: r.global(d.controls.ball)?,
+                target: MovementTarget::Player,
             },
             game.scene,
             game.parameters,
         )
     }
-    fn loss(&mut self, d: &LevelGameplay, game: &mut ActionHost<'_, impl Host>) -> Result<()> {
-        for (kind, group) in [
-            (b"Counter inactive".as_slice(), b"All_Gameplay".as_slice()),
-            (b"BallNav deactivate", b"All_Gameplay"),
-            (b"BallNav deactivate", b"All_Sound"),
-            (b"CamNav deactivate", b"All_Gameplay"),
-            (b"Ball Off", b"All_Gameplay"),
-            (b"Ball Off", b"All_Sound"),
-        ] {
-            message(game, d.events.owner, kind, group)?;
-        }
-        Ok(())
+    fn loss(&mut self, game: &mut ActionHost<'_, impl Host>) {
+        game.notify(Role::Gameplay, Signal::CounterInactive);
+        game.notify(Role::Gameplay, Signal::BallNavDeactivate);
+        game.notify(Role::Sound, Signal::BallNavDeactivate);
+        game.notify(Role::Gameplay, Signal::CamNavDeactivate);
+        game.notify(Role::Gameplay, Signal::BallOff);
+        game.notify(Role::Sound, Signal::BallOff);
     }
-    fn depth(
-        &mut self,
-        d: &Ingame,
-        p: &mut ParameterView<'_>,
-        game: &mut ActionHost<'_, impl Host>,
-    ) -> Result<()> {
-        let result = d
-            .fall
-            .poll(&mut self.fall_check, self.depth_restart, p, game)?;
-        self.depth_restart = matches!(result, None | Some(Outcome::End));
-        if let Some(Outcome::Hit(id)) = result {
+    fn depth(&mut self, game: &mut ActionHost<'_, impl Host>) -> Result<()> {
+        if let Some(id) = self.fall_check.below_depth(self.fall_limit, game)? {
             game.host.mechanism_body(id, None, &game.context())?;
             let mut s = game.scene.borrow_mut();
             s.set_visibility(id, false, false)?;
@@ -444,7 +401,7 @@ impl PlayState {
         p: &mut ParameterView<'_>,
         game: &mut ActionHost<'_, impl Host>,
     ) -> Result<()> {
-        self.phase = match self.phase.clone() {
+        self.phase = match self.phase {
             Phase::Initialize => {
                 self.initialize(d, p, game)?;
                 Phase::Prepare(2)
@@ -453,57 +410,38 @@ impl PlayState {
             Phase::Prepare(n) => Phase::Prepare(n - 1),
             Phase::Sector(actor) if !game.is_scheduled(actor) => self.begin(d, p, game)?,
             Phase::Tutorial if std::mem::take(&mut self.tutorial_ready) => {
-                flag(game, b"IngameParameter", 4, Value::truth(true))?;
-                self.lightning(d, game)?
+                game.update_level(|level| level.rolling_sound = true);
+                self.lightning(game)?
             }
             Phase::Wake => {
                 self.wake(d, game)?;
-                request(game, b"Ball_Shadow")?;
-                for (kind, dest) in [
-                    (b"Counter active".as_slice(), b"All_Gameplay".as_slice()),
-                    (b"BallNav activate", b"All_Gameplay"),
-                    (b"BallNav activate", b"All_Sound"),
-                ] {
-                    message(game, d.events.owner, kind, dest)?;
-                }
+                game.start_controller(Controller::Shadow)?;
+                game.notify(Role::Gameplay, Signal::CounterActive);
+                game.notify(Role::Gameplay, Signal::BallNavActivate);
+                game.notify(Role::Sound, Signal::BallNavActivate);
                 Phase::Playing
             }
             Phase::BallOff(1) => {
-                let lives = game
-                    .table_cell(game.required_object(b"Energy", 52)?, 0, 1)?
-                    .as_int()?;
+                let lives = game.level().lives;
                 if lives <= 0 {
-                    message(game, d.events.owner, b"Game Over", b"All_Gameplay")?;
+                    game.notify(Role::Gameplay, Signal::GameOver);
                     Phase::GameOver
                 } else {
-                    for name in [
-                        b"Ball_ResetPieces_Paper".as_slice(),
-                        b"Ball_ResetPieces_Wood",
-                        b"Ball_ResetPieces_Stone",
-                    ] {
-                        request(game, name)?;
-                    }
+                    game.reset_pieces()?;
                     Phase::Remove(dt)
                 }
             }
             Phase::BallOff(n) => Phase::BallOff(n - 1),
             Phase::Remove(time) if time + dt >= 1000. => {
-                game.host.mechanism_body(self.ball, None, &game.context())?;
+                game.host
+                    .mechanism_body(game.active_ball()?, None, &game.context())?;
                 game.scene
                     .borrow_mut()
-                    .set_visibility(self.ball, false, false)?;
-                let energy = game.required_object(b"Energy", 52)?;
-                game.set_table_cell(
-                    energy,
-                    0,
-                    1,
-                    &Value::integer(game.table_cell(energy, 0, 1)?.as_int()?.wrapping_sub(1)),
-                )?;
-                let sector = d.events.checkpoint;
-                let index = p.read_with(sector, Value::as_int)?;
-                for col in [1, 2] {
-                    flag(game, b"IngameParameter", col, Value::integer(index))?;
-                }
+                    .set_visibility(game.active_ball()?, false, false)?;
+                game.update_level(|level| {
+                    level.lose_life();
+                    level.previous_sector = level.sector;
+                });
                 let id = game.context().global(d.sectors.controller)?;
                 game.request(id, true, true, true)?;
                 Phase::Reset(id)
@@ -513,7 +451,7 @@ impl PlayState {
                 self.camera.reset_follow();
                 Phase::Respawn
             }
-            Phase::Respawn => self.spawn(d, p, game)?,
+            Phase::Respawn => self.spawn(game)?,
             other => other,
         };
         if let Phase::Lightning(time) = &mut self.phase {
@@ -522,16 +460,13 @@ impl PlayState {
                 self.install(d, p, game)?;
                 self.phase = Phase::Wake;
             }
-        } else if matches!(self.phase, Phase::Playing) {
-            let result =
-                d.ingame
-                    .ball_loss
-                    .poll(&mut self.loss_check, self.contact_restart, p, game)?;
-            self.contact_restart = matches!(result, None | Some(Outcome::End));
-            if matches!(result, Some(Outcome::Hit(_))) {
-                self.loss(d, game)?;
-                self.phase = Phase::BallOff(2);
-            }
+        } else if matches!(self.phase, Phase::Playing)
+            && self
+                .loss_check
+                .touches_ball(d.ingame.ball_loss, game.active_ball()?, game)?
+        {
+            self.loss(game);
+            self.phase = Phase::BallOff(2);
         }
         Ok(())
     }
@@ -543,21 +478,14 @@ impl PlayState {
         dt: f32,
         game: &mut ActionHost<'_, impl Host>,
     ) -> Result<()> {
-        self.transformation = match self.transformation.clone() {
+        let ball = game.active_ball()?;
+        self.transformation = match self.transformation {
             Transformation::Ready => {
                 let scene = game.scene.borrow();
-                let pos = scene.matrix(self.ball)?[3];
-                let mut closest = None;
-                let mut minimum = f32::MAX;
-                for &id in &self.pads {
-                    if let Ok(m) = scene.matrix(id) {
-                        let distance = (0..3).map(|i| (m[3][i] - pos[i]).powi(2)).sum::<f32>();
-                        if distance < minimum {
-                            minimum = distance;
-                            closest = Some(id);
-                        }
-                    }
-                }
+                let pos = scene.world_position(ball)?;
+                let Some(pad) = nearby_pad(&scene, &self.pads, pos) else {
+                    return Ok(());
+                };
                 let material = |id| -> Result<Option<Value>> {
                     scene
                         .object(id)?
@@ -568,36 +496,26 @@ impl PlayState {
                         .map(|v| game.parameters.read(v))
                         .transpose()
                 };
-                let pad = closest.filter(|_| minimum.sqrt() < 4.3);
-                let change = if let Some(id) = pad {
-                    material(id)? != material(self.ball)?
-                } else {
-                    false
-                };
+                let change = material(pad)? != material(ball)?;
                 drop(scene);
-                if let Some(pad) = pad.filter(|_| change) {
+                if change {
                     p.write(d.events.disable_pause, Value::truth(true))?;
-                    message(game, d.events.owner, b"BallNav deactivate", b"All_Gameplay")?;
-                    message(game, d.events.owner, b"BallNav deactivate", b"All_Sound")?;
-                    message(game, d.events.owner, b"Trafo", b"All_Sound")?;
+                    game.notify(Role::Gameplay, Signal::BallNavDeactivate);
+                    game.notify(Role::Sound, Signal::BallNavDeactivate);
+                    game.notify(Role::Sound, Signal::Trafo);
                     Transformation::Start(2, pad)
                 } else {
                     Transformation::Ready
                 }
             }
             Transformation::Start(1, pad) => {
-                flag(
-                    game,
-                    b"IngameParameter",
-                    0,
-                    Value::object(OBJECT, Some(pad)),
-                )?;
+                game.update_level(|level| level.transform_pad = Some(pad));
                 request(game, b"AnimTrafo_MF Script")?;
-                game.host.mechanism_body(self.ball, None, &game.context())?;
+                game.host.mechanism_body(ball, None, &game.context())?;
                 self.pull_position = None;
                 follow(
                     &mut game.scene.borrow_mut(),
-                    self.ball,
+                    ball,
                     pad,
                     &mut self.pull_position,
                     Some(pad),
@@ -612,7 +530,7 @@ impl PlayState {
             Transformation::Draw { pad, elapsed } => {
                 follow(
                     &mut game.scene.borrow_mut(),
-                    self.ball,
+                    ball,
                     pad,
                     &mut self.pull_position,
                     Some(pad),
@@ -624,7 +542,7 @@ impl PlayState {
                 if elapsed + dt >= 1350. {
                     follow(
                         &mut game.scene.borrow_mut(),
-                        self.ball,
+                        ball,
                         pad,
                         &mut self.pull_position,
                         Some(pad),
@@ -642,7 +560,7 @@ impl PlayState {
                 }
             }
             Transformation::Explosion { pad, elapsed } if elapsed + dt >= 1000. => {
-                let name = game.scene.borrow().object(self.ball)?.name.clone();
+                let name = game.scene.borrow().object(ball)?.name.clone();
                 let actor = [b"Ball_Explosion_".as_slice(), &name[5..]].concat();
                 request(game, b"BallParticle_Frame script")?;
                 request(game, &actor)?;
@@ -653,7 +571,7 @@ impl PlayState {
                 elapsed: elapsed + dt,
             },
             Transformation::Replace { pad, elapsed } if elapsed + dt >= 150. => {
-                let m = game.scene.borrow().matrix(self.ball)?;
+                let m = game.scene.borrow().matrix(ball)?;
                 let material = game.scene.borrow().object(pad)?.attributes[b"TrafoType".as_slice()]
                     .ok_or_else(|| Error("missing transformer type".into()))?;
                 let v = game.parameters.read(material)?;
@@ -663,26 +581,17 @@ impl PlayState {
                     _ => b"Ball_Wood",
                 };
                 let new = game.required_object(name, 41)?;
-                game.scene
-                    .borrow_mut()
-                    .set_visibility(self.ball, false, true)?;
+                game.scene.borrow_mut().set_visibility(ball, false, true)?;
                 named_visibility(game, b"Ball_Particle_Frame", false)?;
-                self.ball = new;
-                self.loss_check.ball = Some(new);
-                object(p, d.controls.ball, Some(new))?;
-                flag(
-                    game,
-                    b"CurrentLevel",
-                    1,
-                    Value::object(ENTITY_3D, Some(new)),
-                )?;
+                let frame = game.ball_frame()?;
+                game.update_level(|level| level.active_ball = Some(new));
                 {
                     let mut s = game.scene.borrow_mut();
                     s.set_matrix(new, m, true)?;
-                    s.set_matrix(self.frame, m, true)?;
-                    s.set_parent(self.frame, Some(new))?;
+                    s.set_matrix(frame, m, true)?;
+                    s.set_parent(frame, Some(new))?;
                 }
-                request(game, b"Gameplay_Refresh")?;
+                game.start_controller(Controller::Controls)?;
                 Transformation::Install(1)
             }
             Transformation::Replace { pad, elapsed } => Transformation::Replace {
@@ -692,8 +601,8 @@ impl PlayState {
             Transformation::Install(1) => {
                 self.install(d, p, game)?;
                 self.wake(d, game)?;
-                message(game, d.events.owner, b"BallNav activate", b"All_Gameplay")?;
-                message(game, d.events.owner, b"BallNav activate", b"All_Sound")?;
+                game.notify(Role::Gameplay, Signal::BallNavActivate);
+                game.notify(Role::Sound, Signal::BallNavActivate);
                 Transformation::Cooldown(2)
             }
             Transformation::Install(n) => Transformation::Install(n - 1),
@@ -714,12 +623,13 @@ impl PlayState {
         p: &mut ParameterView<'_>,
         game: &mut ActionHost<'_, impl Host>,
     ) -> Result<bool> {
-        self.run_ball(d, input.delta_millis(), p, game)?;
+        let dt = input.delta_millis();
+        self.run_ball(d, dt, p, game)?;
         if !self.camera_running {
             return Ok(true);
         }
-        self.depth(&d.ingame, p, game)?;
-        self.transform(d, p, input.delta_millis(), game)?;
+        self.depth(game)?;
+        self.transform(d, p, dt, game)?;
         if let Some(enabled) = self.camera_message.take() {
             self.camera.enabled = enabled;
         }
@@ -727,8 +637,15 @@ impl PlayState {
         let (modifier, changed, finished_turn) = if delayed {
             (false, false, false)
         } else {
-            self.camera
-                .update(&mut game.scene.borrow_mut(), input, p, d, self.frame)?
+            self.camera.update(
+                &mut game.scene.borrow_mut(),
+                input,
+                p,
+                d,
+                game.ball_frame()?,
+                !game.skip_view_motion(),
+                dt,
+            )?
         };
         let signal = self.nav_message.take();
         if let Some(value) = signal {
@@ -746,4 +663,31 @@ impl PlayState {
             .sample(start, stop, input, p, game)?;
         Ok(true)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn nearest_pad_uses_live_poses_group_order_and_strict_rounded_radius() {
+    let mut scene = SceneContext::default();
+    let mut pad = |x: f32, y: f32| {
+        let id = scene.create(33, vec![], "pads", true).unwrap();
+        let mut matrix = ballance_host::scene::identity();
+        matrix[3] = [x, y, 0., 1.];
+        scene.set_matrix(id, matrix, true).unwrap();
+        id
+    };
+    let a = pad(3., 3.);
+    let b = pad(-3., 3.);
+    let edge = pad(4.3, 0.);
+    let outside = pad(3., 3.1);
+    let origin = [0.; 3];
+    scene.object_mut(b).unwrap().hidden = true;
+    assert_eq!(nearby_pad(&scene, &[a, b], origin), Some(a));
+    assert_eq!(nearby_pad(&scene, &[u32::MAX, b, a], origin), Some(b));
+    assert_eq!(nearby_pad(&scene, &[edge, outside], origin), None);
+    let mut matrix = scene.matrix(edge).unwrap();
+    matrix[3][0] = 4.3f32.next_down();
+    scene.set_matrix(edge, matrix, true).unwrap();
+    assert_eq!(nearby_pad(&scene, &[edge, outside], origin), Some(edge));
+    assert_eq!(nearby_pad(&scene, &[edge, b], origin), Some(b));
 }

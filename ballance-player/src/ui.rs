@@ -50,7 +50,11 @@ impl PlayerApp {
         };
         let shared = game.simulation.runtime_state().scene();
         let scene = shared.borrow();
-        let parameters = game.simulation.runtime_state().parameters();
+        let display = ballance_client::player::capture_presentation_parameters(
+            &scene,
+            game.simulation.runtime_state().parameters(),
+        );
+        let parameters = display.graph();
         let settings = self.settings_menu();
         let view = g.scene_view_mut();
         let mut overlays = overlay::collect_with_material_override(
@@ -168,8 +172,7 @@ fn level_timer_overlays(
     )
 }
 
-const BUNDLED_CJK_FONT: &[u8] =
-    include_bytes!("../../assets/desktop/locales/player-cjk.otf");
+const BUNDLED_CJK_FONT: &[u8] = include_bytes!("../../assets/desktop/locales/player-cjk.otf");
 
 fn install_player_fonts(ctx: &egui::Context, assets: &std::path::Path) {
     let mut fonts = egui::FontDefinitions::default();
@@ -251,7 +254,10 @@ mod tests {
             let mut images = Assets::default();
             let overlays = level_timer_overlays(
                 &scene,
-                simulation.runtime_state().parameters(),
+                &ballance_client::player::capture_presentation_parameters(
+                    &scene,
+                    simulation.runtime_state().parameters(),
+                ),
                 &mut view,
                 &mut images,
                 4321.,

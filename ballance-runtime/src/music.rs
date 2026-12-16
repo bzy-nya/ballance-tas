@@ -245,37 +245,22 @@ impl MusicState {
         }
     }
 
-    fn start(
-        &mut self,
-        d: &Music,
-        p: &ParameterView<'_>,
-        game: &ActionHost<'_, impl Host>,
-    ) -> Result<bool> {
-        let scene = game.scene.borrow();
-        let (Some(current), Some(placements)) = (object(p, d.level)?, object(p, d.placements)?)
+    fn start(&mut self, game: &ActionHost<'_, impl Host>) -> bool {
+        let Some(goal) = game
+            .run
+            .fixtures
+            .as_ref()
+            .and_then(|fixtures| fixtures.finish)
         else {
-            return Ok(false);
+            return false;
         };
-        let Some(ball) = scene.tables[&current].cell_value(0, 2, game.parameters)? else {
-            return Ok(false);
-        };
-        let placement = &scene.tables[&placements];
-        let Some(row) =
-            placement.find_row(1, 1, &Value::text(b"PE_Levelende"), 0, game.parameters)?
-        else {
-            return Ok(false);
-        };
-        self.player = ball.object_id()?;
-        self.goal = placement
-            .cell_value(row as i32, 3, game.parameters)?
-            .map(|v| v.object_id())
-            .transpose()?
-            .flatten();
+        self.player = game.level().ball_frame;
+        self.goal = Some(goal);
         self.theme_delay = Some(0.);
         self.ambient.enabled = true;
         self.ambient.state = TrackState::ChooseDelay;
         self.last_checkpoint = Notification::Waiting;
-        Ok(true)
+        true
     }
 
     fn fade(
@@ -328,7 +313,7 @@ impl MusicState {
         p: &ParameterView<'_>,
         game: &mut ActionHost<'_, impl Host>,
     ) -> Result<bool> {
-        if std::mem::take(&mut self.initialize) && !self.start(d, p, game)? {
+        if std::mem::take(&mut self.initialize) && !self.start(game) {
             self.active = false;
             return Ok(false);
         }
@@ -451,13 +436,11 @@ impl MusicState {
         if finish {
             play(&mut s, track, true);
             self.fade_after_play = Some(d.finish_fade_ms);
-            if let Some(level) = object(p, d.level)?
-                && let Some(v) = s.tables[&level].cell_value(0, 0, r.parameters)?
-            {
-                self.finale_next =
-                    object(p, d.finale_tracks[usize::from(v.as_int()? >= d.last_level)])?;
-                stop(&mut s, self.finale_next, 0.);
-            }
+            self.finale_next = object(
+                p,
+                d.finale_tracks[usize::from(game.level().level_id >= d.last_level)],
+            )?;
+            stop(&mut s, self.finale_next, 0.);
         }
         Ok(true)
     }

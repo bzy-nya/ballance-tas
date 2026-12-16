@@ -17,8 +17,13 @@ pub mod scene;
 mod sky;
 pub mod sound;
 pub mod world;
+pub use ballance_host::scene::progress::LevelResult;
+pub use game::extensions::{Mechanism, MechanismContext, MechanismRegistration, MechanismSpec};
+pub use game::rules::{GameplayAction, MapRule, MechanismEvent, MechanismTrigger};
 pub use game::{GameSettings, LevelProgress};
+pub use level::run::FixtureId;
 pub use runtime::{
-    DispatchedSignal, Runtime, RuntimeSnapshot, SceneInstance, Signal, SignalTarget,
+    DispatchedSignal, PresentationSystem, Runtime, RuntimeSnapshot, SceneInstance, Signal,
+    SignalTarget,
 };
 pub use world::{NativeWorld, WorldSnapshot};

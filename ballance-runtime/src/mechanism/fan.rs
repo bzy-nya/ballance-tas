@@ -2,7 +2,7 @@
 use super::proximity::{DistanceRule, Sensor, Trigger};
 use crate::{
     Error, FrameInput, Result,
-    host::{Host, Lifecycle, Movement, RuntimeContext},
+    host::{Host, Lifecycle, Movement, MovementTarget, RuntimeContext},
     particles::{ParticleSource, SourceState},
     runtime::ActionHost,
 };
@@ -265,11 +265,7 @@ impl FanState {
         let mut scene = r.scene.borrow_mut();
         let level = scene.find_global(b"CurrentLevel", 52);
         write_object(p, def.level_output, level)?;
-        let Some(level) = level else { return Ok(()) };
-        let Some(ball) = scene.tables[&level].cell_value(0, 2, r.parameters)? else {
-            return Ok(());
-        };
-        write_object(p, def.position_output, ball.object_id()?)?;
+        write_object(p, def.position_output, r.parameters.level().ball_frame)?;
         let pool = object(p, def.sound_pool)?;
         let pool = scene
             .tables
@@ -329,13 +325,7 @@ impl FanState {
             }
         }
         if start {
-            let id = object(p, def.level)?;
-            let flag = game.scene.borrow().tables[&id].cell_value(0, 4, game.parameters)?;
-            self.watching = flag
-                .as_ref()
-                .map(Value::boolean)
-                .transpose()?
-                .unwrap_or(false);
+            self.watching = game.level().fixtures_enabled;
             if !self.watching {
                 game.request(r.global(def.controller)?, false, false, false)?;
                 game.request(r.global(def.blades)?, false, false, false)?;
@@ -382,12 +372,7 @@ impl FanState {
             &r,
         )? {
             Some(Trigger::Enter) => {
-                let level = object(p, def.level)?;
-                if let Some(v) =
-                    game.scene.borrow().tables[&level].cell_value(0, 1, game.parameters)?
-                {
-                    write_object(p, def.ball_output, v.object_id()?)?;
-                }
+                write_object(p, def.ball_output, game.level().active_ball)?;
             }
             Some(Trigger::Inside) => {
                 if let Some(ball) = p.read_with(def.ball_output, Value::object_id)? {
@@ -435,7 +420,7 @@ impl FanState {
         let movement = if lifting {
             Movement::Push {
                 handle,
-                ball: r.global(def.ball_output)?,
+                target: MovementTarget::Binding(r.global(def.ball_output)?),
                 camera: r.global(def.basis)?,
                 strength: r.global(def.strength)?,
                 direction: def.direction,

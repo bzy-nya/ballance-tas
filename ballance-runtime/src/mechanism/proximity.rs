@@ -293,6 +293,90 @@ impl Sensor {
     }
 }
 
+/// Nested player triggers. The two sensors keep independent cooldowns even
+/// when hidden or suspended. Only the armed sensors age while asleep.
+#[derive(Clone, Default)]
+pub(super) struct ContactZone {
+    approach: Sensor,
+    contact: Sensor,
+    pub near: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ContactPriority {
+    Approach,
+    Touch,
+}
+
+pub(super) struct PlayerZone {
+    pub player: u32,
+    pub approach: (u32, DistanceRule),
+    pub contact: (u32, DistanceRule),
+    pub priority: ContactPriority,
+}
+
+impl ContactZone {
+    pub fn sleep_frames(&self) -> u32 {
+        if self.near {
+            self.approach
+                .sleep_frames()
+                .min(self.contact.sleep_frames())
+        } else {
+            self.approach.sleep_frames()
+        }
+    }
+
+    pub fn fast_forward(&mut self, frames: u32) {
+        self.approach.fast_forward(frames);
+        if self.near {
+            self.contact.fast_forward(frames);
+        }
+    }
+
+    /// Return the approach edge and contact independently. A checkpoint
+    /// accepts an existing touch even on the frame the outer zone is left.
+    pub fn sample(
+        &mut self,
+        start: bool,
+        def: PlayerZone,
+        p: &ballance_host::scene::parameters::ParameterView<'_>,
+        game: &mut crate::runtime::ActionHost<'_, impl crate::host::Host>,
+    ) -> Result<(Option<Trigger>, bool)> {
+        let (target, rule) = def.contact;
+        let touch_first = def.priority == ContactPriority::Touch;
+        if touch_first
+            && self.near
+            && self
+                .contact
+                .tick_player(false, rule, def.player, target, p, game)?
+                == Some(Trigger::Enter)
+        {
+            return Ok((None, true));
+        }
+        let edge = self.approach.tick_player(
+            start,
+            def.approach.1,
+            def.player,
+            def.approach.0,
+            p,
+            game,
+        )?;
+        let entered = edge == Some(Trigger::Enter);
+        match edge {
+            Some(Trigger::Enter) => self.near = true,
+            Some(Trigger::Leave) => self.near = false,
+            _ => {}
+        }
+        let touched = self.near
+            && (entered || !touch_first)
+            && self
+                .contact
+                .tick_player(entered, rule, def.player, target, p, game)?
+                == Some(Trigger::Enter);
+        Ok((edge, touched))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

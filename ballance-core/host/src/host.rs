@@ -13,6 +13,10 @@ pub struct GameplayRuntimeStats {
     pub key_polls: u64,
     pub key_wakes: u64,
     pub bound_key_polls: u64,
+    /// Native signal count before and after explicit group/compatibility routing.
+    pub signals_sent: u64,
+    pub signal_deliveries: u64,
+    pub class_broadcasts: u64,
     pub message_checks: u64,
     pub message_wakes: u64,
     pub music_fade_batches: u64,
@@ -83,6 +87,14 @@ pub enum Command {
     ActivateOutput { behavior: u32, slot: usize },
 }
 
+/// Pending movement follows the current player across a material change.
+/// Mechanism forces instead follow the target of that particular fixture.
+#[derive(Clone, Copy, Debug)]
+pub enum MovementTarget {
+    Player,
+    Binding(u32),
+}
+
 /// Navigation commands use live scene bindings so a pending force can be
 /// applied after the ball has been physicalized, at the original physics phase.
 #[derive(Clone, Copy, Debug)]
@@ -92,11 +104,11 @@ pub enum Movement {
     },
     Wake {
         handle: u32,
-        ball: u32,
+        target: MovementTarget,
     },
     Push {
         handle: u32,
-        ball: u32,
+        target: MovementTarget,
         camera: u32,
         strength: u32,
         direction: [f32; 3],

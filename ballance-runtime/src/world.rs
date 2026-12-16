@@ -1,8 +1,11 @@
 //! Owned, `Send` native simulation world without `Rc` or Virtools graph environments.
-use crate::{Error, Result};
+use crate::{
+    Error, Result,
+    game::state::{GameSnapshot, GameState},
+};
 use ballance_host::scene::{
     PresentationSnapshot, SceneContext, SceneSnapshot,
-    parameters::{ParameterGraph, ParameterGraphSnapshot},
+    parameters::{ParameterDataSnapshot, ParameterGraph},
 };
 use std::cell::RefCell;
 
@@ -13,13 +16,15 @@ use std::cell::RefCell;
 pub struct NativeWorld {
     pub(crate) scene: RefCell<SceneContext>,
     pub(crate) values: ParameterGraph,
+    pub(crate) game: GameState,
 }
 
 /// Thread-safe, `RefCell`-free snapshot of `NativeWorld` for cross-thread checkpoints.
 #[derive(Clone)]
 pub struct WorldSnapshot {
     pub(crate) scene: SceneSnapshot,
-    pub(crate) values: ParameterGraphSnapshot,
+    pub(crate) values: ParameterDataSnapshot,
+    game: GameSnapshot,
 }
 
 const _: fn() = || {
@@ -31,24 +36,30 @@ const _: fn() = || {
 
 impl Default for NativeWorld {
     fn default() -> Self {
+        let game = GameState::default();
         Self {
             scene: RefCell::new(SceneContext::default()),
-            values: ParameterGraph::indexed(),
+            values: ParameterGraph::projecting(&game.progress),
+            game,
         }
     }
 }
 
 impl NativeWorld {
-    pub fn scene(&self) -> &RefCell<SceneContext> {
-        &self.scene
+    pub fn scene(&self) -> ballance_host::scene::WorldView<'_> {
+        ballance_host::scene::WorldView::new(&self.scene)
     }
 
-    pub fn scene_mut(&mut self) -> &mut SceneContext {
+    pub(crate) fn scene_mut(&mut self) -> &mut SceneContext {
         self.scene.get_mut()
     }
 
-    pub fn values(&self) -> &ParameterGraph {
+    pub fn values(&self) -> &dyn ballance_host::scene::parameters::ParameterReader {
         &self.values
+    }
+
+    pub fn edit(&mut self) -> ballance_host::scene::WorldEdit<'_> {
+        ballance_host::scene::WorldEdit::new(&self.scene, &self.values)
     }
 
     pub fn set_headless_presentation(&mut self, enabled: bool) -> Result<()> {
@@ -70,14 +81,17 @@ impl NativeWorld {
             .map_err(|_| Error("native checkpoint requires an idle scene".into()))?;
         Ok(WorldSnapshot {
             scene: scene.snapshot(),
-            values: self.values.snapshot(),
+            values: self.values.snapshot_data(),
+            game: self.game.snapshot(),
         })
     }
 
     pub fn from_snapshot(snapshot: WorldSnapshot) -> Self {
+        let game = GameState::from_snapshot(snapshot.game);
         Self {
             scene: RefCell::new(snapshot.scene.into_scene()),
-            values: ParameterGraph::from_snapshot(snapshot.values),
+            values: ParameterGraph::from_data(snapshot.values, &game.progress),
+            game,
         }
     }
 
@@ -88,7 +102,8 @@ impl NativeWorld {
             .map_err(|_| Error("native checkpoint restore requires an idle scene".into()))?;
         scene.restore_snapshot(&snapshot.scene);
         drop(scene);
-        self.values.restore_snapshot(&snapshot.values);
+        self.values.restore_data(&snapshot.values);
+        self.game.restore(&snapshot.game);
         Ok(())
     }
 }

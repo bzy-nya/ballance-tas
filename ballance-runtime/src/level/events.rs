@@ -1,7 +1,7 @@
 //! Checkpoint handoff, the pause key, and the transitions to death or settlement.
 use crate::runtime::{ActionHost, Notification};
 use crate::{
-    Error, FrameInput, Result,
+    FrameInput, Result,
     host::{Host, LevelEvent},
 };
 use ballance_host::{
@@ -9,10 +9,7 @@ use ballance_host::{
         parameter::{COLOR, FLOAT, Value},
         scene::SceneResource,
     },
-    scene::{
-        Matrix, SceneContext,
-        parameters::{ParameterGraph, ParameterView},
-    },
+    scene::{Matrix, SceneContext, parameters::ParameterView},
 };
 use serde::{Deserialize, Serialize};
 
@@ -26,14 +23,12 @@ pub struct LevelEvents {
     pub sector_manager: u32,
     pub checkpoints: u32,
     pub reset_points: u32,
-    pub checkpoint: u32,
     pub disable_pause: u32,
     pub was_paused: u32,
     pub god_mode: u32,
     pub level_manager: u32,
     pub sounds: u32,
     pub balls: u32,
-    pub ball: u32,
     pub camera_frame: u32,
     pub camera: u32,
     pub cloud: u32,
@@ -54,14 +49,12 @@ impl LevelEvents {
             && [
                 self.checkpoints,
                 self.reset_points,
-                self.checkpoint,
                 self.disable_pause,
                 self.was_paused,
                 self.god_mode,
                 self.level_manager,
                 self.sounds,
                 self.balls,
-                self.ball,
                 self.camera_frame,
                 self.camera,
                 self.cloud,
@@ -147,55 +140,8 @@ impl EventState {
 fn object(p: &ParameterView<'_>, binding: u32) -> Result<Option<u32>> {
     p.read_with(binding, Value::object_id)
 }
-fn set_cell(
-    scene: &mut SceneContext,
-    table: u32,
-    row: i32,
-    column: i32,
-    value: &Value,
-    params: &ParameterGraph,
-) -> Result<bool> {
-    scene
-        .tables
-        .get_mut(&table)
-        .ok_or_else(|| Error("missing level event table".into()))?
-        .set_cell(row, column, value, params)
-}
-fn checkpoint(
-    scene: &SceneContext,
-    table: Option<u32>,
-    row: i32,
-    values: &ParameterGraph,
-) -> Result<Option<(u32, Matrix)>> {
-    let Some(table) = table.and_then(|id| scene.tables.get(&id)) else {
-        return Ok(None);
-    };
-    let Some(matrix) = table.cell_value(row, 0, values)? else {
-        return Ok(None);
-    };
-    let Some(entity) = table
-        .cell_value(row, 1, values)?
-        .map(|v| v.object_id())
-        .transpose()?
-        .flatten()
-    else {
-        return Ok(None);
-    };
-    let array = matrix.float_values()?;
-    let (rows, rest) = array.as_chunks::<4>();
-    let matrix = Matrix::try_from(rows)
-        .ok()
-        .filter(|_| rest.is_empty())
-        .ok_or_else(|| Error("invalid checkpoint matrix".into()))?;
-    Ok(Some((entity, matrix)))
-}
 fn first_controller(scene: &SceneContext, entity: u32) -> Result<Option<u32>> {
-    Ok(scene.object(entity)?.scripts.first().copied())
-}
-fn send(game: &mut ActionHost<'_, impl Host>, _owner: u32, target: Option<u32>, kind: &[u8]) {
-    if let (Some(to), Some(signal)) = (target, crate::Signal::from_bytes(kind)) {
-        game.send_to(signal, to);
-    }
+    Ok(scene.object(entity)?.scripts().first().copied())
 }
 impl EventState {
     pub(crate) fn advance(
@@ -216,13 +162,7 @@ impl EventState {
         };
         if !self.initialized {
             self.initialized = true;
-            p.write(d.checkpoint, Value::integer(1))?;
-            let placement = checkpoint(
-                &r.scene.borrow(),
-                object(p, d.checkpoints)?,
-                0,
-                r.parameters,
-            )?;
+            let placement = game.run.checkpoints.first().copied();
             let Some((entity, matrix)) = placement else {
                 self.active = false;
                 return Ok(false);
@@ -253,23 +193,23 @@ impl EventState {
         if self.pause_enabled && escape && !self.escape_held {
             let sound_group = object(p, d.sounds)?;
             let level_manager = object(p, d.level_manager)?;
-            send(game, owner, sound_group, b"Menu_Click");
-            send(game, owner, Some(owner), b"BallNav deactivate");
-            send(game, owner, sound_group, b"BallNav deactivate");
-            send(game, owner, level_manager, b"Pause Level");
-            send(game, owner, Some(owner), b"Pause Level");
-            send(game, owner, sound_group, b"Pause Level");
+            game.send_if_bound(crate::Signal::MenuClick, sound_group);
+            game.send_to(crate::Signal::BallNavDeactivate, owner);
+            game.send_if_bound(crate::Signal::BallNavDeactivate, sound_group);
+            game.send_if_bound(crate::Signal::PauseLevel, level_manager);
+            game.send_to(crate::Signal::PauseLevel, owner);
+            game.send_if_bound(crate::Signal::PauseLevel, sound_group);
             self.pause_next_frame = true;
         }
         self.escape_held = escape;
         if self.cheat_finish && input.key_held(4) {
             self.cheat_finish = false;
-            send(game, owner, Some(owner), b"Level_Finish");
+            game.send_to(crate::Signal::LevelFinish, owner);
         }
         if self.cheat_life {
             let cheat_down = input.key_held(3);
             if cheat_down && !self.cheat_life_held {
-                send(game, owner, Some(owner), b"Life_Up");
+                game.send_to(crate::Signal::LifeUp, owner);
             }
             self.cheat_life_held = cheat_down;
         }
@@ -280,9 +220,9 @@ impl EventState {
         if !reached {
             self.checkpoint_reached = Notification::Waiting;
         }
-        self.advance_checkpoint(d, owner, p, game)?;
+        self.advance_checkpoint(d, p, game)?;
         if reached {
-            self.reach_checkpoint(d, p, game)?;
+            self.reach_checkpoint(d, game)?;
         }
         self.advance_ending(d, owner, input, p, game)?;
         self.advance_loss(d, owner, input.delta_millis(), p, game)?;
@@ -294,11 +234,14 @@ impl EventState {
                 continue;
             }
             game.host.level_event(event, &r)?;
-            send(game, owner, Some(owner), b"CamNav deactivate");
-            send(game, owner, Some(owner), b"BallNav deactivate");
-            send(game, owner, object(p, d.sounds)?, b"BallNav deactivate");
+            game.send_to(crate::Signal::CamNavDeactivate, owner);
+            game.send_to(crate::Signal::BallNavDeactivate, owner);
+            game.send_if_bound(crate::Signal::BallNavDeactivate, object(p, d.sounds)?);
             match event {
-                LevelEvent::FinishReached => self.ending = Ending::StopCounter(2),
+                LevelEvent::FinishReached => {
+                    game.run.finish_reached();
+                    self.ending = Ending::StopCounter(2);
+                }
                 _ => self.loss = GameOver::StopCounter(2),
             }
         }
@@ -307,37 +250,17 @@ impl EventState {
     fn reach_checkpoint(
         &mut self,
         d: &LevelEvents,
-        p: &mut ParameterView<'_>,
         game: &mut ActionHost<'_, impl Host>,
     ) -> Result<()> {
         let r = game.context();
         game.host.level_event(LevelEvent::CheckpointReached, &r)?;
-        let index = p.read_with(d.checkpoint, Value::as_int)?;
-        let resets = object(p, d.reset_points)?;
-        let level = r.global(d.level)?;
-        let sectors = r.global(d.sectors)?;
+        let index = game.level().sector;
+        let respawn = game.run.respawn(index)?;
         let manager = r.global(d.sector_manager)?;
-        let mut scene = r.scene.borrow_mut();
-        let Some(table) = resets.and_then(|id| scene.tables.get(&id)) else {
-            return Ok(());
-        };
-        let Some(matrix) = table.cell_value(index, 0, r.parameters)? else {
-            return Ok(());
-        };
-        set_cell(&mut scene, level, 0, 3, &matrix, r.parameters)?;
-        set_cell(
-            &mut scene,
-            sectors,
-            0,
-            2,
-            &Value::integer(index),
-            r.parameters,
-        )?;
-        let next = Value::integer(index.wrapping_add(1));
-        p.write(d.checkpoint, next.clone())?;
-        set_cell(&mut scene, sectors, 0, 1, &next, r.parameters)?;
-        game.progress.on_table_write(sectors, 0, 1, &next);
-        drop(scene);
+        game.update_level(|level| {
+            level.respawn = respawn;
+            level.change_sector(index.wrapping_add(1));
+        });
         game.request(manager, true, true, true)?;
         self.checkpoint = CheckpointTransition::WaitingForSector(manager);
         Ok(())
@@ -345,7 +268,6 @@ impl EventState {
     fn advance_checkpoint(
         &mut self,
         d: &LevelEvents,
-        owner: u32,
         p: &ParameterView<'_>,
         game: &mut ActionHost<'_, impl Host>,
     ) -> Result<()> {
@@ -362,19 +284,11 @@ impl EventState {
                 if *frames != 0 {
                     return Ok(());
                 }
-                let row = p.read_with(d.checkpoint, Value::as_int)?.wrapping_sub(1);
-                let placement = checkpoint(
-                    &r.scene.borrow(),
-                    object(p, d.checkpoints)?,
-                    row,
-                    r.parameters,
-                )?;
+                let row = game.level().sector.wrapping_sub(1);
+                let placement = game.run.checkpoints.get(row as usize).copied();
                 if let Some((entity, matrix)) = placement {
-                    let level = r.global(d.level)?;
-                    let mut scene = r.scene.borrow_mut();
-                    set_cell(&mut scene, level, 0, 4, &Value::integer(0), r.parameters)?;
-                    let script = first_controller(&scene, entity)?;
-                    drop(scene);
+                    game.update_level(|level| level.fixtures_enabled = false);
+                    let script = first_controller(&r.scene.borrow(), entity)?;
                     if let Some(script) = script {
                         game.request(script, true, true, true)?;
                     }
@@ -384,12 +298,7 @@ impl EventState {
                         matrix,
                     };
                 } else {
-                    send(
-                        game,
-                        owner,
-                        object(p, d.sounds)?,
-                        b"last Checkpoint reached",
-                    );
+                    game.send_if_bound(crate::Signal::LastCheckpointReached, object(p, d.sounds)?);
                     game.host.level_event(LevelEvent::CheckpointReady, &r)?;
                     self.checkpoint = CheckpointTransition::Idle;
                 }
@@ -403,11 +312,10 @@ impl EventState {
                 if *frames != 0 {
                     return Ok(());
                 }
-                let level = r.global(d.level)?;
                 let mut scene = r.scene.borrow_mut();
                 scene.set_matrix(*entity, *matrix, true)?;
                 scene.set_visibility(*entity, true, true)?;
-                set_cell(&mut scene, level, 0, 4, &Value::integer(1), r.parameters)?;
+                game.update_level(|level| level.fixtures_enabled = true);
                 let script = first_controller(&scene, *entity)?;
                 drop(scene);
                 if let Some(script) = script {
@@ -433,7 +341,7 @@ impl EventState {
                 return Ok(());
             }
             p.write(d.disable_pause, Value::truth(true))?;
-            send(game, owner, Some(owner), b"Counter inactive");
+            game.send_to(crate::Signal::CounterInactive, owner);
             self.loss = GameOver::Waiting(0.);
         }
         if let GameOver::Waiting(elapsed) = &mut self.loss {
@@ -442,7 +350,7 @@ impl EventState {
                 if let Some(frame) = object(p, d.camera_frame)? {
                     game.scene.borrow_mut().set_parent(frame, None)?;
                 }
-                send(game, owner, object(p, d.level_manager)?, b"Dead");
+                game.send_if_bound(crate::Signal::Dead, object(p, d.level_manager)?);
                 self.loss = GameOver::Idle;
             }
         }
@@ -464,8 +372,7 @@ impl EventState {
                 return Ok(());
             }
             p.write(d.disable_pause, Value::truth(true))?;
-            send(game, owner, Some(owner), b"Counter inactive");
-            let level = r.global(d.level)?;
+            game.send_to(crate::Signal::CounterInactive, owner);
             let mut scene = r.scene.borrow_mut();
             if let Some(frame) = object(p, d.camera_frame)? {
                 scene.set_parent(frame, None)?;
@@ -482,13 +389,9 @@ impl EventState {
                 .properties
                 .insert("camera_far".into(), Value::real(FLOAT, d.clip[1]));
             self.cloud_fade = object(p, d.cloud)?.map(|entity| (entity, 0.));
-            let quest = scene.tables[&level]
-                .cell_value(0, 0, r.parameters)?
-                .ok_or_else(|| Error("missing finish level".into()))?
-                .as_int()?;
             self.ending = Ending::Waiting {
                 elapsed: 0.,
-                duration: d.finish_ms[usize::from(quest >= 12)],
+                duration: d.finish_ms[usize::from(game.level().level_id >= 12)],
                 held: [false; 3],
             };
         }
@@ -526,21 +429,18 @@ impl EventState {
                 *held = keys;
                 if *elapsed >= *duration || skip {
                     if skip {
-                        send(game, owner, object(p, d.sounds)?, b"Menu_Click");
+                        game.send_if_bound(crate::Signal::MenuClick, object(p, d.sounds)?);
                     }
-                    send(game, owner, object(p, d.level_manager)?, b"End Level");
-                    send(game, owner, object(p, d.balls)?, b"End Level");
+                    game.send_if_bound(crate::Signal::EndLevel, object(p, d.level_manager)?);
+                    game.send_if_bound(crate::Signal::EndLevel, object(p, d.balls)?);
                     self.ending = Ending::Settled(dt);
                 }
             }
             Ending::Settled(elapsed) => {
                 *elapsed += dt;
                 if *elapsed >= d.restore_ms {
-                    let level = r.global(d.level)?;
-                    let mut scene = r.scene.borrow_mut();
-                    set_cell(&mut scene, level, 0, 4, &Value::integer(0), r.parameters)?;
-                    let balloon = scene.find_global(b"PE_Balloon Script", 8);
-                    drop(scene);
+                    game.update_level(|level| level.fixtures_enabled = false);
+                    let balloon = r.scene.borrow().find_global(b"PE_Balloon Script", 8);
                     if let Some(id) = balloon {
                         game.request(id, true, true, true)?;
                     }
@@ -548,22 +448,14 @@ impl EventState {
                 }
             }
             Ending::RemoveBall => {
-                if let Some(ball) = object(p, d.ball)? {
+                if let Some(ball) = game.level().active_ball {
                     game.host.mechanism_body(ball, None, &r)?;
                     r.scene.borrow_mut().restore_initial(ball)?;
                 }
                 self.ending = Ending::RestoreLevel;
             }
             Ending::RestoreLevel => {
-                let level = r.global(d.level)?;
-                set_cell(
-                    &mut r.scene.borrow_mut(),
-                    level,
-                    0,
-                    4,
-                    &Value::integer(1),
-                    r.parameters,
-                )?;
+                game.update_level(|level| level.fixtures_enabled = true);
                 self.ending = Ending::Playing;
             }
             _ => {}

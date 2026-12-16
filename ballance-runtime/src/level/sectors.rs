@@ -1,16 +1,13 @@
 //! Retire the previous sector, allow its mechanisms to reset, then place
 //! and activate the objects belonging to the new sector in level-table order.
+use super::placement::{BoundFixture, Enter, Leave, fixtures};
 use crate::runtime::ActionHost;
 use crate::{
     Error, Result,
     host::{Host, RuntimeContext},
 };
 use ballance_host::{
-    assets::{
-        parameter::{BOOL, Value},
-        scene::SceneResource,
-        table::Table,
-    },
+    assets::{parameter::Value, scene::SceneResource, table::Table},
     rigid_body::{CollisionShape, RigidBody},
     scene::{
         SceneContext,
@@ -84,16 +81,10 @@ impl SectorState {
         game: &mut ActionHost<'_, impl Host>,
     ) -> Result<bool> {
         if std::mem::take(&mut self.start) {
-            let (new, old) = {
-                let scene = game.scene.borrow();
-                let selection = table(&scene, object(p, def.selection)?)?;
-                (
-                    cell(selection, 0, 1, game.parameters)?.as_int()?,
-                    cell(selection, 0, 2, game.parameters)?.as_int()?,
-                )
-            };
-            self.next = new;
-            def.set_enabled(false, p, game)?;
+            let old = game.level().previous_sector;
+            // Capture the destination once. Activation can follow several ticks later.
+            self.next = game.level().sector;
+            game.update_level(|level| level.fixtures_enabled = false);
             self.remaining = if def.switch(old, false, p, game)? {
                 def.transition_frames
             } else {
@@ -102,7 +93,7 @@ impl SectorState {
         } else if self.remaining > 0 {
             self.remaining -= 1;
             if self.remaining == 0 {
-                def.set_enabled(true, p, game)?;
+                game.update_level(|level| level.fixtures_enabled = true);
                 def.switch(self.next, true, p, game)?;
             }
         }
@@ -131,22 +122,6 @@ impl Sectors {
             .all(|slot| scene.parameters.entries.contains_key(&slot))
     }
 
-    fn set_enabled(
-        &self,
-        on: bool,
-        p: &ParameterView<'_>,
-        game: &ActionHost<'_, impl Host>,
-    ) -> Result<()> {
-        let id = object(p, self.level)?;
-        game.scene
-            .borrow_mut()
-            .tables
-            .get_mut(&id)
-            .ok_or_else(|| Error("missing current level table".into()))?
-            .set_cell(0, 4, &Value::word(BOOL, u32::from(on)), game.parameters)?;
-        Ok(())
-    }
-
     fn switch(
         &self,
         sector: i32,
@@ -154,97 +129,22 @@ impl Sectors {
         p: &mut ParameterView<'_>,
         game: &mut ActionHost<'_, impl Host>,
     ) -> Result<bool> {
-        if sector == 0 {
+        if sector <= 0 {
             return Ok(true);
         }
-        let layout = object(p, self.placements)?;
-        let groups = object(p, self.groups)?;
-        let mut from = 0;
-        loop {
-            let data = {
-                let scene = game.scene.borrow();
-                let placements = table(&scene, layout)?;
-                let Some(index) =
-                    placements.find_row(0, 1, &Value::integer(sector), from, game.parameters)?
-                else {
-                    return Ok(true);
-                };
-                from = index as i32 + 1;
-                let column = |col| cell(placements, index as i32, col, game.parameters);
-                let name = column(1)?;
-                let kind = match name.string()? {
-                    b"PS_Levelstart" | b"PE_Levelende" => 1,
-                    _ => {
-                        let groups = table(&scene, groups)?;
-                        let Some(row) =
-                            groups.find_row(groups.key_column, 1, &name, 0, game.parameters)?
-                        else {
-                            return Ok(false);
-                        };
-                        cell(groups, row as i32, if on { 2 } else { 3 }, game.parameters)?
-                            .as_int()?
-                    }
-                };
-                if on && (!(1..=3).contains(&kind) || column(4)?.as_word()? != 1) {
-                    continue;
-                }
-                let Some(entity) = column(3)?.object_id()? else {
-                    continue;
-                };
-                (
-                    entity,
-                    kind,
-                    name,
-                    if on {
-                        Some(column(2)?.float_values()?)
-                    } else {
-                        None
-                    },
-                )
-            };
-            let (entity, kind, name, placement) = data;
-            if let Some(values) = placement {
-                let matrix = values.as_chunks::<4>();
-                let matrix = <[[f32; 4]; 4]>::try_from(matrix.0)
-                    .ok()
-                    .filter(|_| matrix.1.is_empty())
-                    .ok_or_else(|| Error("invalid sector placement".into()))?;
-                let mut scene = game.scene.borrow_mut();
-                scene.set_matrix(entity, matrix, true)?;
-                scene.set_visibility(entity, true, true)?;
+        let fixtures = fixtures(game)?;
+        let Some(rows) = fixtures.sectors.get((sector - 1) as usize) else {
+            return Ok(true);
+        };
+        for &index in rows {
+            if on && game.run.collected(crate::FixtureId(index)) {
+                continue;
             }
-            if kind == 1 {
-                let actor = game.scene.borrow().object(entity)?.scripts.first().copied();
-                if let Some(actor) = actor {
-                    game.request(actor, true, true, true)?;
-                }
-            } else if on {
-                let sphere = kind == 3;
-                let table = object(
-                    p,
-                    if sphere {
-                        self.sphere_bodies
-                    } else {
-                        self.convex_bodies
-                    },
-                )?;
-                if !Self::install_body(entity, sphere, &name, table, self.convex_mesh, p, game)? {
-                    return Ok(false);
-                }
-            } else {
-                if kind == 2 {
-                    let r = RuntimeContext {
-                        resource: game.key,
-                        scene: game.scene,
-                        parameters: game.parameters,
-                    };
-                    game.host.mechanism_body(entity, None, &r)?;
-                }
-                game.scene
-                    .borrow_mut()
-                    .set_visibility(entity, false, true)?;
+            if !fixtures.rows[index as usize].switch(on, Some(self), self.convex_mesh, p, game)? {
+                return Ok(false);
             }
         }
+        Ok(true)
     }
 
     pub(super) fn install_body(
@@ -305,6 +205,70 @@ impl Sectors {
             parameters: game.parameters,
         };
         game.host.mechanism_body(entity, Some(&def), &r)?;
+        Ok(true)
+    }
+}
+
+impl BoundFixture {
+    /// Setup and subsequent sector changes execute the same bound operations.
+    /// Only the material tables are supplied by different scene instances.
+    pub(super) fn switch(
+        &self,
+        on: bool,
+        sector: Option<&Sectors>,
+        convex_mesh: u32,
+        p: &mut ParameterView<'_>,
+        game: &mut ActionHost<'_, impl Host>,
+    ) -> Result<bool> {
+        if on {
+            {
+                let mut scene = game.scene.borrow_mut();
+                scene.set_matrix(self.entity, self.matrix, true)?;
+                scene.set_visibility(self.entity, true, true)?;
+            }
+            if self.lifecycle.enter != Enter::Controller {
+                let sphere = self.lifecycle.enter == Enter::Sphere;
+                let table = match sector {
+                    Some(d) => object(
+                        p,
+                        if sphere {
+                            d.sphere_bodies
+                        } else {
+                            d.convex_bodies
+                        },
+                    )?,
+                    None => game.required_object(
+                        if sphere {
+                            b"Physicalize_Balls"
+                        } else {
+                            b"Physicalize_Convex"
+                        },
+                        52,
+                    )?,
+                };
+                return Sectors::install_body(
+                    self.entity,
+                    sphere,
+                    &self.name,
+                    table,
+                    convex_mesh,
+                    p,
+                    game,
+                );
+            }
+        } else if self.lifecycle.leave != Leave::Controller {
+            if self.lifecycle.leave == Leave::RemoveBody {
+                game.host
+                    .mechanism_body(self.entity, None, &game.context())?;
+            }
+            game.scene
+                .borrow_mut()
+                .set_visibility(self.entity, false, true)?;
+            return Ok(true);
+        }
+        if let Some(actor) = self.controller {
+            game.request(actor, true, true, true)?;
+        }
         Ok(true)
     }
 }

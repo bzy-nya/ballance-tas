@@ -9,6 +9,7 @@ pub mod events;
 pub mod ingame;
 pub mod load;
 pub mod placement;
+pub(crate) mod run;
 pub mod scoreboard;
 pub mod sectors;
 pub mod setup;
@@ -59,12 +60,27 @@ impl LevelGameplay {
     }
 }
 
+/// Fixed gameplay operations. The active sequence is compiled when the
+/// level changes, with authored priority and intervening mechanisms intact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LevelSystem {
+    Player,
+    Tutorial,
+    Score,
+    Events,
+    Sectors,
+    Controls,
+    Sky,
+    Storm,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct LevelState {
     events: events::EventState,
     ingame: ingame::PlayState,
     tutorial: tutorial::LessonState,
-    score: scoreboard::ScoreState,
+    energy: energy::EnergyState,
+    hud: scoreboard::ScoreHud,
     sectors: sectors::SectorState,
     weather: weather::WeatherState,
     controls_active: bool,
@@ -82,7 +98,7 @@ impl LevelState {
         }
         self.ingame.receive(kind);
         self.tutorial.receive(kind);
-        if self.score.receive(kind) {
+        if self.energy.receive(kind) {
             return Some(d.scoreboard.controller);
         }
         if kind == crate::Signal::Refresh {
@@ -104,7 +120,7 @@ impl LevelState {
             return Some(self.tutorial.active);
         }
         if id == d.scoreboard.controller {
-            return Some(self.score.active);
+            return Some(self.energy.active);
         }
         if id == d.events.controller {
             Some(self.events.active)
@@ -129,7 +145,10 @@ impl LevelState {
         } else if id == d.tutorial.controller {
             self.tutorial.activate(active, reset);
         } else if id == d.scoreboard.controller {
-            self.score.activate(active, reset);
+            if reset {
+                self.hud = Default::default();
+            }
+            self.energy.activate(active, reset);
         } else if id == d.events.controller {
             self.events.activate(active, reset);
         } else if id == d.sectors.controller {
@@ -141,72 +160,40 @@ impl LevelState {
             self.weather.activate(&d.weather, id, active, reset, scene);
         }
     }
-    pub(crate) fn advance_ingame(
+    pub(crate) fn advance(
         &mut self,
+        system: LevelSystem,
         d: &LevelGameplay,
         input: &dyn FrameInput,
         p: &mut ParameterView<'_>,
         game: &mut ActionHost<'_, impl Host>,
     ) -> Result<bool> {
-        self.ingame.advance(d, input, p, game)
-    }
-    pub(crate) fn advance_tutorial(
-        &mut self,
-        d: &LevelGameplay,
-        input: &dyn FrameInput,
-        p: &mut ParameterView<'_>,
-        game: &mut ActionHost<'_, impl Host>,
-    ) -> Result<bool> {
-        self.tutorial.advance(d, input, p, game)
-    }
-    pub(crate) fn advance_scoreboard(
-        &mut self,
-        d: &LevelGameplay,
-        input: &dyn FrameInput,
-        p: &mut ParameterView<'_>,
-        game: &mut ActionHost<'_, impl Host>,
-    ) -> Result<bool> {
-        self.score.advance(&d.scoreboard, input, p, game)
-    }
-    pub(crate) fn advance_events(
-        &mut self,
-        d: &LevelGameplay,
-        input: &dyn FrameInput,
-        p: &mut ParameterView<'_>,
-        game: &mut ActionHost<'_, impl Host>,
-    ) -> Result<bool> {
-        self.events.advance(&d.events, input, p, game)
-    }
-    pub(crate) fn advance_sectors(
-        &mut self,
-        d: &LevelGameplay,
-        p: &mut ParameterView<'_>,
-        game: &mut ActionHost<'_, impl Host>,
-    ) -> Result<bool> {
-        self.sectors.advance(&d.sectors, p, game)
-    }
-    pub(crate) fn advance_controls(
-        &mut self,
-        d: &LevelGameplay,
-        p: &mut ParameterView<'_>,
-        game: &mut ActionHost<'_, impl Host>,
-    ) -> Result<bool> {
-        if std::mem::take(&mut self.controls_requested) {
-            d.controls
-                .refresh(game.context().global(d.events.owner)?, p, game)?;
+        use LevelSystem::*;
+        match system {
+            Player => self.ingame.advance(d, input, p, game),
+            Score => self.energy.advance(input, game, |game, effect| {
+                self.hud.apply(effect, &d.scoreboard, p, game)
+            }),
+            Events => self.events.advance(&d.events, input, p, game),
+            Sectors => self.sectors.advance(&d.sectors, p, game),
+            Tutorial => self.tutorial.advance(d, input, p, game),
+            Controls => {
+                if std::mem::take(&mut self.controls_requested) {
+                    d.controls
+                        .refresh(game.context().global(d.events.owner)?, p, game)?;
+                }
+                self.controls_active = false;
+                Ok(false)
+            }
+            Sky | Storm => {
+                let id = if system == Sky {
+                    d.weather.sky
+                } else {
+                    d.weather.storm
+                };
+                self.weather
+                    .advance(&d.weather, id, input.delta_millis(), p, game)
+            }
         }
-        self.controls_active = false;
-        Ok(false)
-    }
-    pub(crate) fn advance_weather(
-        &mut self,
-        d: &LevelGameplay,
-        id: u32,
-        input: &dyn FrameInput,
-        p: &mut ParameterView<'_>,
-        game: &mut ActionHost<'_, impl Host>,
-    ) -> Result<bool> {
-        self.weather
-            .advance(&d.weather, id, input.delta_millis(), p, game)
     }
 }
