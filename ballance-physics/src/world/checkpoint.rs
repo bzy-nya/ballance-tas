@@ -569,7 +569,7 @@ impl PhysicsWorld {
             broadphase: self.broadphase.clone(),
             proximity_serial: self.proximity_serial,
             failed_convex_events: self.failed_convex_events.clone(),
-            caches: super::QueryCaches {
+            caches: Box::new(super::QueryCaches {
                 sphere_compounds: self.caches.sphere_compounds.clone(),
                 convex_compounds: self.caches.convex_compounds.clone(),
                 convex_walks: super::polyhedron::ConvexWalks::default(),
@@ -577,7 +577,7 @@ impl PhysicsWorld {
                 invalid_convex: self.caches.invalid_convex.clone(),
                 poly_features: self.caches.poly_features.clone(),
                 poly_serial: self.caches.poly_serial,
-            },
+            }),
             body_snap_cache: std::sync::Mutex::new(Vec::new()),
         })
     }

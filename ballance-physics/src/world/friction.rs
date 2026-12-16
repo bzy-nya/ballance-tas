@@ -5,10 +5,10 @@ use super::ccd::inverse_sqrt as inverse_sqrt_wide;
 use super::{Body, Contact, ContactKey, collision::Triangle, math::*};
 use crate::numerics::Extended as E;
 use crate::numerics::{
-    SplitExtended, add, add_mul_to_double, add_single, add_to_double, certify_double_sum,
-    certify_single, cross2_to_double, div_to_double, exact_mul_ok, load, load_single, mul,
-    mul_single, multiply_to_double, spill_double, spill_single, square_root, store_double,
-    store_single, sub, sub_double, sub_to_double, two_sum,
+    add, add_mul_to_double, add_single, add_to_double, certify_double_sum, certify_single,
+    cross2_to_double, div_to_double, exact_mul_ok, load, load_single, mul, mul_single,
+    multiply_to_double, spill_double, spill_single, square_root, store_double, store_single, sub,
+    sub_double, sub_to_double, two_sum,
 };
 type F = [f32; 3];
 fn f(v: f32) -> E {
@@ -1210,7 +1210,7 @@ fn edge_contact(
         if square < load(1e-19) || square.is_nan() {
             return direction;
         }
-        let inverse = SplitExtended::new(inverse_sqrt_wide(square, 3));
+        let inverse = inverse_sqrt_wide(square, 3);
         direction.map(|v| inverse.mul_to_double(v))
     };
     let kv = normalize_edge(k);
@@ -6418,11 +6418,10 @@ pub(super) fn solve_normal_system(
         max_desired
     };
     let desired_scale = div_to_double(1., max_desired);
-    let scale_split = SplitExtended::new(scale);
-    let result_scale = scale_split.mul_to_double(max_desired);
+    let result_scale = scale.mul_to_double(max_desired);
     // Both normalization multipliers are positive or +0. The retail
     // FMUL/FSTP loops (0x10036285 and 0x100362aa) keep either sign of zero.
-    matrix.normalize_and_index(scale_split);
+    matrix.normalize_and_index(scale);
     for v in desired.iter_mut() {
         if *v != 0. {
             *v = multiply_to_double(*v, desired_scale);

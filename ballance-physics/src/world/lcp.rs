@@ -1,7 +1,7 @@
 //! Feasible principal pivots for coupled unilateral contact constraints.
 use crate::numerics::{
-    CertifiedDot, Extended, SplitExtended, add as wide_add, div_to_double, load, mul,
-    multiply_to_double, store_double, sub as wide_sub,
+    CertifiedDot, Extended, add as wide_add, div_to_double, load, mul, multiply_to_double,
+    store_double, sub as wide_sub,
 };
 
 mod incremental;
@@ -31,7 +31,7 @@ impl FlatMatrix {
     }
 
     #[inline(never)]
-    pub(super) fn normalize_and_index(&mut self, scale: SplitExtended) {
+    pub(super) fn normalize_and_index(&mut self, scale: Extended) {
         let n = self.stride;
         let total = n * n;
         if n < 24 {

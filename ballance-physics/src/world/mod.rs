@@ -109,7 +109,7 @@ pub struct PhysicsWorld {
     next_body_serial: u64,
     pending_revivals: Vec<u32>,
     bounds_cache: FastMap<u32, (BoundsPose, Aabb)>,
-    collider_bounds: OnceLock<Arc<[(u32, Aabb)]>>,
+    collider_bounds: OnceLock<Arc<contacts::FixedColliders>>,
     movable_ids: Arc<Vec<u32>>,
     fixed_states_valid: bool,
     fixed_query_stamps_dirty: bool,
@@ -120,7 +120,7 @@ pub struct PhysicsWorld {
     broadphase: broadphase::Broadphase,
     proximity_serial: u64,
     failed_convex_events: Vec<polyhedron::LedgePair>,
-    caches: QueryCaches,
+    caches: Box<QueryCaches>,
     body_snap_cache: std::sync::Mutex<Vec<Arc<checkpoint::BodySnapshot>>>,
 }
 
@@ -219,7 +219,7 @@ impl PhysicsWorld {
             broadphase: Default::default(),
             proximity_serial: 0,
             failed_convex_events: Vec::new(),
-            caches: QueryCaches::default(),
+            caches: Box::default(),
             body_snap_cache: std::sync::Mutex::new(Vec::new()),
         })
     }

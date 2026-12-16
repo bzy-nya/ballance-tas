@@ -8,9 +8,96 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const CONTACT_RANGE: f64 = 0.045;
 
+// Sphere contact refreshes only need registered triangle meshes that
+// already have a contact. Keep all other fixed shapes in the prefix.
+pub(super) struct FixedColliders {
+    bounds: Vec<(u32, Aabb)>,
+    mesh_start: usize,
+}
+
+impl FixedColliders {
+    fn new(bodies: &BodyMap) -> Self {
+        let mut bounds = Vec::new();
+        let mut mesh_start = 0;
+        for body in bodies.values() {
+            if let Some(aabb) = body.fixed_contact_bounds {
+                let i = bounds.len();
+                bounds.push((body.id, aabb));
+                if !matches!(body.shape, Shape::TriangleMesh(_)) {
+                    bounds.swap(i, mesh_start);
+                    mesh_start += 1;
+                }
+            }
+        }
+        Self { bounds, mesh_start }
+    }
+}
+
+// Both runs are in ContactKey order. Keep the left run first on ties
+// because ContactMap retains the last row for each key. Moving the full
+// friction state through an insertion sort is costly for interleaved runs.
+fn merge_contact_runs(rows: &mut Vec<Contact>, mid: usize, merged: &mut Vec<Contact>) {
+    debug_assert!(merged.is_empty());
+    if mid == 0 || mid == rows.len() || rows[mid - 1].key <= rows[mid].key {
+        return;
+    }
+    let (left, right) = rows.split_at(mid);
+    debug_assert!(left.is_sorted_by_key(|row| row.key));
+    debug_assert!(right.is_sorted_by_key(|row| row.key));
+    merged.reserve(rows.len());
+    let mut i = 0;
+    let mut j = 0;
+    while i < left.len() && j < right.len() {
+        if left[i].key <= right[j].key {
+            merged.push(left[i].clone());
+            i += 1;
+        } else {
+            merged.push(right[j].clone());
+            j += 1;
+        }
+    }
+    merged.extend_from_slice(&left[i..]);
+    merged.extend_from_slice(&right[j..]);
+    std::mem::swap(rows, merged);
+    merged.clear();
+}
+
+#[test]
+fn merging_contact_runs_preserves_duplicate_priority_and_reuses_scratch() {
+    let mut scratch = Vec::new();
+    for (features, mid) in [
+        (&[1, 3, 3, 6, 0, 3, 4, 6][..], 4),
+        (&[4, 5, 1, 2], 2),
+        (&[1, 2, 2, 3], 2),
+        (&[1, 2], 0),
+        (&[1, 2], 2),
+        (&[], 0),
+    ] {
+        let mut rows: Vec<_> = features
+            .iter()
+            .enumerate()
+            .map(|(i, &feature)| {
+                let key = ContactKey {
+                    a: 1,
+                    b: 2,
+                    feature,
+                    region: ContactRegion::Face,
+                };
+                Contact::from_driver(key, [0.; 3], [0., 1., 0.], i as f64)
+            })
+            .collect();
+        let signature = |row: &Contact| (row.key, row.first_seen);
+        let mut expected: Vec<_> = rows.iter().map(signature).collect();
+        expected.sort_by_key(|r| r.0);
+        merge_contact_runs(&mut rows, mid, &mut scratch);
+        assert!(rows.iter().map(signature).eq(expected));
+        assert!(scratch.is_empty());
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum BodyFilter<'a> {
-    Island(&'a FastSet<u32>),
+    Island(&'a FastSet<u32>, &'a [(u64, u32, u32)]),
     Scope(&'a BTreeSet<u32>),
 }
 
@@ -18,7 +105,7 @@ impl BodyFilter<'_> {
     #[inline]
     fn contains(&self, id: &u32) -> bool {
         match self {
-            Self::Island(set) => set.contains(id),
+            Self::Island(set, _) => set.contains(id),
             Self::Scope(set) => set.contains(id),
         }
     }
@@ -26,7 +113,7 @@ impl BodyFilter<'_> {
     #[inline]
     fn for_each(&self, mut f: impl FnMut(u32)) {
         match self {
-            Self::Island(set) => {
+            Self::Island(set, _) => {
                 for &id in *set {
                     f(id);
                 }
@@ -85,6 +172,22 @@ impl PhysicsWorld {
             }
         }
     }
+    // ContactMap stays unchanged between overlap detection and assembly of
+    // the impact system. Retain its row ranges for both passes.
+    fn collect_island_spans(&self, ids: &FastSet<u32>, spans: &mut Vec<(u64, u32, u32)>) {
+        spans.clear();
+        spans.extend(
+            self.contacts
+                .pair_spans()
+                .iter()
+                .copied()
+                .filter(|&(packed, _, _)| {
+                    let (a, b) = ContactMap::unpack_pair(packed);
+                    ids.contains(&a) || ids.contains(&b)
+                }),
+        );
+    }
+
     pub(super) fn detect_contacts(
         &mut self,
         scheduled: Option<ContactKey>,
@@ -123,36 +226,35 @@ impl PhysicsWorld {
             });
         }
         let mut contacts = std::mem::take(&mut self.contact_rows);
-        let mut pair_ids = std::mem::take(&mut self.contact_response_scratch.detect_pairs);
-        let mut movable_entries = std::mem::take(&mut self.contact_response_scratch.detect_movable);
+        let pair_ids = &mut self.contact_response_scratch.detect_pairs;
+        let movable_entries = &mut self.contact_response_scratch.detect_movable;
         pair_ids.clear();
         movable_entries.clear();
         if let Some(trigger) = scheduled {
-            // Only an existing pair or the trigger itself can contribute
-            // rows at impact. Reuse the island's contact adjacency to avoid
-            // scanning unrelated contacts and restore the original ID order.
-            let mut add_pair = |a: u32, b: u32| {
-                pair_ids.push((a.min(b), a.max(b)));
+            // The map already groups each pair once in key order. Preserve
+            // that order when inserting the pair that triggered the impact.
+            let (spans, filter) = match affected {
+                Some(BodyFilter::Island(_, spans)) => (spans, None),
+                _ => (self.contacts.pair_spans(), affected),
             };
-            if let Some(ids) = affected {
-                for &(packed, _, _) in self.contacts.pair_spans() {
-                    let (a, b) = ContactMap::unpack_pair(packed);
-                    if ids.contains(&a) || ids.contains(&b) {
-                        add_pair(a, b);
-                    }
+            let mut reversed = false;
+            for &(packed, _, _) in spans {
+                let (a, b) = ContactMap::unpack_pair(packed);
+                if filter.is_some_and(|ids| !ids.contains(&a) && !ids.contains(&b)) {
+                    continue;
                 }
-            } else {
-                for &(packed, _, _) in self.contacts.pair_spans() {
-                    let (a, b) = ContactMap::unpack_pair(packed);
-                    add_pair(a, b);
-                }
+                reversed |= a > b;
+                pair_ids.push((a.min(b), a.max(b)));
             }
-            if affected.is_none_or(|ids| ids.contains(&trigger.a) || ids.contains(&trigger.b)) {
-                add_pair(trigger.a, trigger.b);
-            }
-            if pair_ids.len() > 1 {
+            if reversed {
                 pair_ids.sort_unstable();
                 pair_ids.dedup();
+            }
+            let pair = (trigger.a.min(trigger.b), trigger.a.max(trigger.b));
+            if affected.is_none_or(|ids| ids.contains(&trigger.a) || ids.contains(&trigger.b))
+                && let Err(i) = pair_ids.binary_search(&pair)
+            {
+                pair_ids.insert(i, pair);
             }
         }
         let mut bounds_for = |body: &Body| {
@@ -182,24 +284,28 @@ impl PhysicsWorld {
                         .overlaps(bounds_for(b))
             });
         } else {
-            let fixed = self.collider_bounds.get_or_init(|| {
-                self.bodies
-                    .values()
-                    .filter_map(|body| body.fixed_contact_bounds.map(|bounds| (body.id, bounds)))
-                    .collect::<Vec<_>>()
-                    .into()
-            });
+            let fixed = self
+                .collider_bounds
+                .get_or_init(|| Arc::new(FixedColliders::new(&self.bodies)));
             let movable_slots = self.bodies.movable_slots();
             let mut moving = movable_slots
                 .iter()
                 .map(|&slot| self.bodies.by_slot(slot))
                 .filter(|b| b.collision_enabled && !b.sleeping);
             let Some(one) = moving.next() else {
-                self.contact_response_scratch.detect_pairs = pair_ids;
-                self.contact_response_scratch.detect_movable = movable_entries;
                 return contacts;
             };
             if moving.next().is_none() {
+                let spans = self.contacts.pair_spans();
+                let refresh_meshes = matches!(one.shape, Shape::Sphere(_))
+                    && spans.len() < fixed.bounds.len() - fixed.mesh_start;
+                if refresh_meshes
+                    && spans.is_empty()
+                    && fixed.mesh_start == 0
+                    && movable_slots.len() == 1
+                {
+                    return contacts;
+                }
                 let bounds = bounds_for(one);
                 let expanded = bounds.expanded(CONTACT_RANGE);
                 let mut include = |id, other_bounds: Aabb| {
@@ -224,7 +330,27 @@ impl PhysicsWorld {
                         (id, one.id)
                     });
                 };
-                for &(id, bounds) in fixed.iter() {
+                let mut fixed_bounds = fixed.bounds.as_slice();
+                if refresh_meshes {
+                    // mesh_contacts cannot create a sphere/mesh row outside a
+                    // scheduled impact. Keep the same bounds and group tests
+                    // for the existing pairs, including each mesh only once.
+                    fixed_bounds = &fixed_bounds[..fixed.mesh_start];
+                    for &(packed, _, _) in spans {
+                        let (a, b) = ContactMap::unpack_pair(packed);
+                        if a > b || (a != one.id && b != one.id) {
+                            continue;
+                        }
+                        let id = if a == one.id { b } else { a };
+                        let other = &self.bodies[&id];
+                        if let Some(bounds) = other.fixed_contact_bounds
+                            && matches!(other.shape, Shape::TriangleMesh(_))
+                        {
+                            include(id, bounds);
+                        }
+                    }
+                }
+                for &(id, bounds) in fixed_bounds {
                     include(id, bounds);
                 }
                 for &slot in movable_slots {
@@ -250,7 +376,7 @@ impl PhysicsWorld {
                     }
                     let a = &self.bodies[&aid];
                     let a_expanded = a_bounds.expanded(CONTACT_RANGE);
-                    for &(fid, f_bounds) in fixed.iter() {
+                    for &(fid, f_bounds) in &fixed.bounds {
                         let overlaps = if aid < fid {
                             a_expanded.overlaps(f_bounds)
                         } else {
@@ -294,13 +420,16 @@ impl PhysicsWorld {
                 }
             }
         }
-        let mut caches = std::mem::take(&mut self.caches);
-        let early_return = {
+        if pair_ids.is_empty() {
+            return contacts;
+        }
+        let mut pair_ids = std::mem::take(pair_ids);
+        let early_return = self.with_query_caches(|world, caches| {
             let mut aa = Vec::new();
             let mut bb = Vec::new();
             let mut solve_pair = |(aid, bid): (u32, u32), out: &mut Vec<Contact>| {
-                let a = &self.bodies[&aid];
-                let b = &self.bodies[&bid];
+                let a = &world.bodies[&aid];
+                let b = &world.bodies[&bid];
                 match (&a.shape, &b.shape) {
                     (Shape::Compound(_), _) | (_, Shape::Compound(_)) => {
                         aa.clear();
@@ -320,7 +449,7 @@ impl PhysicsWorld {
                             .unwrap_or(1);
                         // Compound bounds include the empty space between leaves.
                         // Keep the original indices for contact keys and ordering.
-                        let time = self.clock.time_seconds;
+                        let time = world.clock.time_seconds;
                         let mut poses = None;
                         for (i, sa) in aa.iter().enumerate() {
                             let mut a_bounds = None;
@@ -340,52 +469,26 @@ impl PhysicsWorld {
                                     }
                                     let pair =
                                         polyhedron::LedgePair::from_leaves([a.id, b.id], [sa, sb]);
-                                    self.convex_pair_contacts(
-                                        &mut caches,
-                                        a,
-                                        ma,
-                                        b,
-                                        mb,
-                                        pair,
-                                        offset,
-                                        scheduled,
-                                        prepared,
+                                    world.convex_pair_contacts(
+                                        caches, a, ma, b, mb, pair, offset, scheduled, prepared,
                                         out,
                                     );
                                     continue;
                                 }
-                                self.append_leaf_contacts(
-                                    &mut caches,
-                                    a,
-                                    sa,
-                                    b,
-                                    sb,
-                                    scheduled,
-                                    offset,
-                                    prepared,
-                                    out,
+                                world.append_leaf_contacts(
+                                    caches, a, sa, b, sb, scheduled, offset, prepared, out,
                                 );
                             }
                         }
                     }
-                    _ => self.append_leaf_contacts(
-                        &mut caches,
-                        a,
-                        &a.shape,
-                        b,
-                        &b.shape,
-                        scheduled,
-                        0,
-                        prepared,
-                        out,
+                    _ => world.append_leaf_contacts(
+                        caches, a, &a.shape, b, &b.shape, scheduled, 0, prepared, out,
                     ),
                 }
             };
             let mut early = false;
             if let Some(trigger) = scheduled
-                && let Some(index) = pair_ids
-                    .iter()
-                    .position(|&(aid, bid)| (aid, bid) == (trigger.a, trigger.b))
+                && let Ok(index) = pair_ids.binary_search(&(trigger.a, trigger.b))
             {
                 solve_pair(pair_ids.remove(index), &mut contacts);
                 // An out-of-range trigger cannot build an impact system.
@@ -409,10 +512,8 @@ impl PhysicsWorld {
                 }
             }
             early
-        };
-        self.caches = caches;
+        });
         self.contact_response_scratch.detect_pairs = pair_ids;
-        self.contact_response_scratch.detect_movable = movable_entries;
         if early_return {
             return contacts;
         }
@@ -677,115 +778,117 @@ impl PhysicsWorld {
         scheduled: Option<ContactKey>,
         out: &mut Vec<Contact>,
     ) {
-        let matrix = mesh_body.orientation_basis();
-        let origin = mesh_body.origin();
-        let sphere_origin = sphere.origin();
-        let center = inverse(matrix, sub(sphere_origin, origin));
         let pair_ab = (sphere.id.min(mesh_body.id), sphere.id.max(mesh_body.id));
         let (pair_keys, pair_vals) = self.contacts.pair_slice(pair_ab);
         let is_fixed_mesh = mesh_body.fixed && matches!(mesh_body.shape, Shape::TriangleMesh(_));
         let is_convex_leaf = matches!(mesh_shape, Shape::Convex(_));
+        // A bulk PSI can only refresh existing rows on a static mesh.
+        // New triangles need a queued impact, even when already penetrating.
+        let refresh_only = is_fixed_mesh && !is_convex_leaf && scheduled.is_none();
+        if refresh_only && pair_keys.is_empty() {
+            return;
+        }
+        let matrix = mesh_body.orientation_basis();
+        let origin = mesh_body.origin();
+        let sphere_origin = sphere.origin();
+        let center = inverse(matrix, sub(sphere_origin, origin));
         let max_dist = radius + CONTACT_RANGE;
         let max_dist_sq_guard = (max_dist + 1e-12) * (max_dist + 1e-12);
         if is_fixed_mesh && !is_convex_leaf {
-            let unscheduled = scheduled.is_none();
-            let radius_sq_guard = (radius + 1e-12) * (radius + 1e-12);
-            let query_dist = if unscheduled && pair_keys.is_empty() {
-                radius + 1e-12
-            } else {
-                max_dist
-            };
             let mut query_tracked = None;
-            mesh.query_each(
-                Aabb::point(center).expanded(query_dist),
-                &mut |triangle| {
-                    let (q, region) = triangle.closest_feature(center);
-                    let d = sub(center, q);
-                    let dist_sq = dot(d, d);
-                    if dist_sq > max_dist_sq_guard {
-                        return;
-                    }
-                    let feat = u64::from(triangle.feature) + feature_offset;
-                    if unscheduled && dist_sq > radius_sq_guard {
-                        if pair_keys.is_empty() || !pair_keys.iter().any(|k| k.feature == feat) {
-                            return;
-                        }
-                    }
-                    let distance = dist_sq.sqrt();
-                    if distance > max_dist {
-                        return;
-                    }
-                    let key = ContactKey {
-                        a: pair_ab.0,
-                        b: pair_ab.1,
-                        feature: feat,
-                        region: region.into(),
-                    };
-                    let existing = if pair_keys.is_empty() {
-                        None
+            let bounds = Aabb::point(center).expanded(max_dist);
+            let mut visit = |triangle: &collision::Triangle| {
+                let feat = u64::from(triangle.feature) + feature_offset;
+                let (q, region) = triangle.closest_feature(center);
+                let d = sub(center, q);
+                let dist_sq = dot(d, d);
+                if dist_sq > max_dist_sq_guard {
+                    return;
+                }
+                let distance = dist_sq.sqrt();
+                if distance > max_dist {
+                    return;
+                }
+                let key = ContactKey {
+                    a: pair_ab.0,
+                    b: pair_ab.1,
+                    feature: feat,
+                    region: region.into(),
+                };
+                let existing = if pair_keys.is_empty() {
+                    None
+                } else {
+                    ContactMap::find_in_pair(pair_keys, pair_vals, &key)
+                };
+                // The closest region can change on an existing triangle.
+                if refresh_only && existing.is_none() {
+                    return;
+                }
+                let normal = transform(
+                    matrix,
+                    if distance > 1e-12 {
+                        scale(d, 1.0 / distance)
                     } else {
-                        ContactMap::find_in_pair(pair_keys, pair_vals, &key)
-                    };
-                    // At a bulk PSI the static triangle manifold only
-                    // refreshes existing friction rows. Even a newly
-                    // overlapping ledge needs its own queued impact.
-                    if unscheduled && existing.is_none() {
-                        return;
+                        triangle.normal()
+                    },
+                );
+                let point = sub(
+                    sphere_origin,
+                    scale(normal.map(|v| f64::from(v as f32)), radius),
+                );
+                let mut contact = if reverse {
+                    self.contact_with_key_existing(
+                        mesh_body,
+                        sphere,
+                        key,
+                        point,
+                        scale(normal, -1.0),
+                        radius - distance,
+                        existing,
+                    )
+                } else {
+                    self.contact_with_key_existing(
+                        sphere,
+                        mesh_body,
+                        key,
+                        point,
+                        normal,
+                        radius - distance,
+                        existing,
+                    )
+                };
+                if contact.friction.is_none() {
+                    let tracked = *query_tracked.get_or_insert_with(|| {
+                        self.sphere_queries
+                            .get(&(sphere.id, mesh_body.id))
+                            .map(|q| &q.tracked)
+                    });
+                    let hint = tracked
+                        .and_then(|map| map.get(&triangle.feature))
+                        .map(|p| p.feature);
+                    contact.friction = Some(friction::Friction::triangle(
+                        triangle,
+                        mesh_body,
+                        sphere,
+                        normal,
+                        self.clock.time_seconds,
+                        hint,
+                    ));
+                }
+                out.push(contact);
+            };
+            if refresh_only {
+                // Rows for different regions of one triangle share a query.
+                for group in pair_keys.chunk_by(|a, b| a.feature == b.feature) {
+                    if let Some(feature) = group[0].feature.checked_sub(feature_offset)
+                        && let Ok(feature) = u32::try_from(feature)
+                    {
+                        mesh.query_feature(bounds, feature, &mut visit);
                     }
-                    let normal = transform(
-                        matrix,
-                        if distance > 1e-12 {
-                            scale(d, 1.0 / distance)
-                        } else {
-                            triangle.normal()
-                        },
-                    );
-                    let point = sub(
-                        sphere_origin,
-                        scale(normal.map(|v| f64::from(v as f32)), radius),
-                    );
-                    let mut contact = if reverse {
-                        self.contact_with_key_existing(
-                            mesh_body,
-                            sphere,
-                            key,
-                            point,
-                            scale(normal, -1.0),
-                            radius - distance,
-                            existing,
-                        )
-                    } else {
-                        self.contact_with_key_existing(
-                            sphere,
-                            mesh_body,
-                            key,
-                            point,
-                            normal,
-                            radius - distance,
-                            existing,
-                        )
-                    };
-                    if contact.friction.is_none() {
-                        let tracked = *query_tracked.get_or_insert_with(|| {
-                            self.sphere_queries
-                                .get(&(sphere.id, mesh_body.id))
-                                .map(|q| &q.tracked)
-                        });
-                        let hint = tracked
-                            .and_then(|map| map.get(&triangle.feature))
-                            .map(|p| p.feature);
-                        contact.friction = Some(friction::Friction::triangle(
-                            triangle,
-                            mesh_body,
-                            sphere,
-                            normal,
-                            self.clock.time_seconds,
-                            hint,
-                        ));
-                    }
-                    out.push(contact);
-                },
-            );
+                }
+            } else {
+                mesh.query_each(bounds, &mut visit);
+            }
             return;
         }
         let query_tracked = self
@@ -1081,18 +1184,18 @@ impl PhysicsWorld {
         let impact = scheduled.is_some();
         let mut impact_island_buf;
         let mut impact_pending_buf;
-        let mut island_pairs;
+        let mut island_spans;
         let has_impact_bodies = if let Some(key) = scheduled {
             impact_island_buf = std::mem::take(&mut self.contact_response_scratch.impact_island);
             impact_pending_buf =
                 std::mem::take(&mut self.contact_response_scratch.impact_island_pending);
-            island_pairs = std::mem::take(&mut self.contact_response_scratch.island_pairs);
+            island_spans = std::mem::take(&mut self.contact_response_scratch.island_spans);
             self.impact_island_into(key, &mut impact_island_buf, &mut impact_pending_buf);
             true
         } else {
             impact_island_buf = FastSet::default();
             impact_pending_buf = Vec::new();
-            island_pairs = Vec::new();
+            island_spans = Vec::new();
             false
         };
         let all_friction = self.contacts.all_have_friction();
@@ -1122,7 +1225,8 @@ impl PhysicsWorld {
                 }
             }
             let affected_filter = if has_impact_bodies {
-                Some(BodyFilter::Island(&impact_island_buf))
+                self.collect_island_spans(&impact_island_buf, &mut island_spans);
+                Some(BodyFilter::Island(&impact_island_buf, &island_spans))
             } else {
                 scope.map(BodyFilter::Scope)
             };
@@ -1130,7 +1234,9 @@ impl PhysicsWorld {
             let unit_contact = scheduled
                 .and_then(|trigger| self.grow_unit_contact(trigger, &contacts))
                 .map(|(row, id)| {
-                    impact_island_buf.insert(id);
+                    if impact_island_buf.insert(id) {
+                        self.collect_island_spans(&impact_island_buf, &mut island_spans);
+                    }
                     let key = row.key;
                     contacts.push(row);
                     contacts.sort_by_key(|row| row.key);
@@ -1242,16 +1348,11 @@ impl PhysicsWorld {
                 Some(_) => outside_island(key),
                 None => inactive(key.a) && inactive(key.b),
             };
-            island_pairs.clear();
-            let dormant_count = if let Some(ids) = island {
-                let mut inside_count = 0usize;
-                for &(packed, start, end) in self.contacts.pair_spans() {
-                    let (a, b) = ContactMap::unpack_pair(packed);
-                    if ids.contains(&a) || ids.contains(&b) {
-                        island_pairs.push((a, b));
-                        inside_count += (end - start) as usize;
-                    }
-                }
+            let dormant_count = if island.is_some() {
+                let inside_count = island_spans
+                    .iter()
+                    .map(|&(_, start, end)| (end - start) as usize)
+                    .sum::<usize>();
                 let dormant = self.contacts.len() - inside_count;
                 debug_assert_eq!(
                     dormant,
@@ -1271,15 +1372,18 @@ impl PhysicsWorld {
                 }
                 dormant
             } else {
+                let active = contacts.len();
                 contacts.extend(
                     self.contacts
                         .values()
                         .filter(|c| sleeping_row(c.key))
                         .cloned(),
                 );
-                if contacts.len() > 1 {
-                    contacts.sort_by_key(|c| c.key);
-                }
+                merge_contact_runs(
+                    &mut contacts,
+                    active,
+                    &mut self.contact_response_scratch.merged_contacts,
+                );
                 0
             };
             let unaffected = scope.map(|_| {
@@ -1363,9 +1467,9 @@ impl PhysicsWorld {
             let detected = contacts.len();
             let mut det_idx = 0;
             if island.is_some() {
-                for &pair in &island_pairs {
-                    let (_, pvals) = self.contacts.pair_slice(pair);
-                    for contact in pvals {
+                let rows = self.contacts.values_slice();
+                for &(_, start, end) in &island_spans {
+                    for contact in &rows[start as usize..end as usize] {
                         while det_idx < detected && contacts[det_idx].key < contact.key {
                             det_idx += 1;
                         }
@@ -1427,16 +1531,21 @@ impl PhysicsWorld {
                 self.contact_rows = contacts;
                 return Ok(true);
             }
-            if impact {
+            merge_contact_runs(
+                &mut contacts,
+                detected,
+                &mut self.contact_response_scratch.merged_contacts,
+            );
+            if let Some(trigger) = scheduled {
                 // The queued mindist starts the impact system. Other approaching
                 // contacts are processed after that trigger, including triangles
                 // sharing its edge; their geometric feature numbers are not an
                 // impact priority.
-                if contacts.len() > 1 {
-                    contacts.sort_by_key(|c| (scheduled != Some(c.key), c.key));
+                let start = contacts.partition_point(|c| c.key < trigger);
+                if start > 0 {
+                    let count = contacts[start..].partition_point(|c| c.key == trigger);
+                    contacts[..start + count].rotate_right(count);
                 }
-            } else if contacts.len() != detected && contacts.len() > 1 {
-                contacts.sort_by_key(|c| c.key);
             }
             let mut scratch = std::mem::take(&mut self.contact_response_scratch);
             let impact_bodies = &impact_island_buf;
@@ -2754,6 +2863,7 @@ impl PhysicsWorld {
                     return Ok(true);
                 }
             } else {
+                let active = contacts.len();
                 if dormant_count != 0 {
                     contacts.extend(
                         self.contacts
@@ -2809,10 +2919,15 @@ impl PhysicsWorld {
                 self.merge_contact_units(new_links_set);
                 // PSI cleanup follows tangent processing. Impact cleanup expires
                 // invalid finite faces immediately, like the retail contact list.
-                contacts.retain(|c| !friction::broken(c));
-                if contacts.len() > 1 {
-                    contacts.sort_by_key(|c| c.key);
+                if active > 1 {
+                    contacts[..active].sort_by_key(|c| c.key);
                 }
+                merge_contact_runs(
+                    &mut contacts,
+                    active,
+                    &mut self.contact_response_scratch.merged_contacts,
+                );
+                contacts.retain(|c| !friction::broken(c));
                 // Deleting a friction point restarts both freeze timers for its
                 // partners, even when other contacts in the same system survive.
                 let mut surviving = contacts.iter().peekable();
@@ -2985,7 +3100,7 @@ impl PhysicsWorld {
         if has_impact_bodies {
             self.contact_response_scratch.impact_island = impact_island_buf;
             self.contact_response_scratch.impact_island_pending = impact_pending_buf;
-            self.contact_response_scratch.island_pairs = island_pairs;
+            self.contact_response_scratch.island_spans = island_spans;
         }
         result
     }
