@@ -1301,25 +1301,28 @@ impl PhysicsWorld {
                     }
                     let in_existing =
                         cm_idx < existing_keys.len() && existing_keys[cm_idx] == contact.key;
-                    if contact.penetration >= 0. || in_existing {
+                    if in_existing {
                         return true;
                     }
                     let key = contact.key;
                     let a = &self.bodies[&key.a];
                     let b = &self.bodies[&key.b];
+                    if matches!(
+                        (&a.shape, &b.shape),
+                        (Shape::Sphere(_), Shape::Convex(_)) | (Shape::Convex(_), Shape::Sphere(_))
+                    ) {
+                        // A sphere and a terminal ledge gain their first friction
+                        // row at impact. A PSI can refresh an existing row, but
+                        // triangles still overlapping after an intrusion do not
+                        // each produce a new contact as the two bodies separate.
+                        return false;
+                    }
+                    if contact.penetration >= 0. {
+                        return true;
+                    }
                     if matches!((&a.shape, &b.shape), (Shape::Sphere(_), Shape::Sphere(_))) {
                         // A separated pair only gains a friction row when its
                         // timed mindist reaches the impact path (0x100181fe).
-                        return false;
-                    }
-                    if matches!(
-                        (&a.shape, &b.shape),
-                        (Shape::Sphere(_), Shape::Convex(_))
-                            | (Shape::Convex(_), Shape::Sphere(_))
-                    ) {
-                        // A separated terminal ledge gains its first friction
-                        // row at impact, even when both cores are awake. A
-                        // bulk PSI may only refresh an existing separated row.
                         return false;
                     }
                     let query = match (&a.shape, &b.shape) {

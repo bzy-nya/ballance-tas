@@ -61,6 +61,80 @@ fn ball() -> BodyDefinition {
 }
 
 #[test]
+fn queued_force_callbacks_keep_separate_controllers_across_restore() {
+    let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+    world.insert(ball()).unwrap();
+    let first = ForceController::from_direction(99, [0.; 3], [1., 0., 0.], 1.).unwrap();
+    let next = ForceController::from_direction(99, [0.; 3], [0., 0., 1.], 1.).unwrap();
+    world.force(2, first).unwrap();
+    world.force(2, first).unwrap();
+    assert_eq!(&world.bodies[&2].forces[..], &[first]);
+    world.attach_force(2, next).unwrap();
+    let saved = world.checkpoint().unwrap();
+    world.remove_force(2, 99).unwrap();
+    assert_eq!(&world.bodies[&2].forces[..], &[first]);
+    world.restore_checkpoint(&saved).unwrap();
+    assert_eq!(&world.bodies[&2].forces[..], &[first, next]);
+}
+
+#[test]
+fn sphere_inside_a_movable_hull_waits_for_a_separating_recheck() {
+    for [sphere, hull] in [[1, 2], [2, 1]] {
+        let mut world = PhysicsWorld::new(WorldConfig {
+            gravity: [0., -20., 0.],
+            ..Default::default()
+        })
+        .unwrap();
+        let mut box_body = cube(hull, 1.);
+        box_body.fixed = false;
+        let mut point = ball();
+        point.id = sphere;
+        point.body.position = [0.18, 0.24, 0.32];
+        for definition in [box_body, point] {
+            let id = definition.id;
+            world.insert(definition).unwrap();
+            world.bodies.get_mut(&id).unwrap().sleeping = false;
+            world.broadphase.queue_revival(id);
+        }
+        world.refresh_proximities(world.psi);
+        let key =
+            polyhedron::LedgePair::sphere_convex(&world.bodies[&sphere], &world.bodies[&hull]);
+        assert!(world.caches.invalid_convex.contains_key(&key));
+        let pending =
+            |w: &PhysicsWorld| [sphere, hull].map(|id| w.bodies[&id].motion.impact_velocity_change);
+        let pushes = pending(&world);
+        assert!(pushes[0][2] > 0. && pushes[1][2] < 0.);
+        // Rebuilding other pairs during the same PSI must not apply the
+        // initial correction to the intruding sphere a second time.
+        world.refresh_proximities(world.psi);
+        assert_eq!(pending(&world), pushes);
+        assert!(world.first_event(world.psi).is_none());
+        let saved = world.checkpoint().unwrap();
+        world.remove(sphere).unwrap();
+        assert!(world.caches.invalid_convex.is_empty());
+        world.restore_checkpoint(&saved).unwrap();
+        assert!(world.caches.invalid_convex.contains_key(&key));
+        assert_eq!(pending(&world), pushes);
+
+        // The center has left the hull but the sphere's surface still
+        // overlaps it. The queued query recovers without a bulk impulse.
+        let body = world.bodies.get_mut(&sphere).unwrap();
+        body.position = [0.18, 0.24, 1.15];
+        body.reset_mass_center_motion();
+        polyhedron::recheck_invalid_convex(&mut world, key).unwrap();
+        assert!(world.caches.invalid_convex.is_empty());
+        assert!(
+            world
+                .detect_contacts(None, None, &[])
+                .iter()
+                .any(|c| c.penetration > 0.)
+        );
+        world.solve_contacts(None).unwrap();
+        assert!(world.contacts().next().is_none());
+    }
+}
+
+#[test]
 fn checkpoint_restores_an_active_contact_and_can_be_reused() {
     let mut continuous = PhysicsWorld::new(WorldConfig::default()).unwrap();
     continuous.insert(cube(1, 1.)).unwrap();

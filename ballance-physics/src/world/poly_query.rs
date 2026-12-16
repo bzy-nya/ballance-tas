@@ -1877,6 +1877,17 @@ pub(super) fn point_convex(
     previous: Option<[Handle; 2]>,
     time: f64,
 ) -> Option<(Closest, [Handle; 2])> {
+    point_convex_query(point, body, hull, previous, time, false).ok()
+}
+
+pub(super) fn point_convex_query(
+    point: &Body,
+    body: &Body,
+    hull: &CollisionMesh,
+    previous: Option<[Handle; 2]>,
+    time: f64,
+    invalid: bool,
+) -> Result<(Closest, [Handle; 2]), QueryFailure> {
     const POINT: TopologyView<'static> = TopologyView {
         points: &[[0.; 3]],
         edges: &[(0, 0, 0)],
@@ -1888,10 +1899,9 @@ pub(super) fn point_convex(
         [POINT, hull.topology()],
         [point, body].map(|body| body.query_pose(time, false)),
         previous,
-        false,
+        invalid,
         walk_trace_origin(point, 0),
     )
-    .ok()
 }
 fn ordered_handles(features: [(Edge, u8); 2]) -> [Handle; 2] {
     let [(first, first_kind), (second, second_kind)] = features;

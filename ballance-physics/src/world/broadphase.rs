@@ -106,9 +106,9 @@ fn range(body: &Body, psi: f64, speed: f64) -> f64 {
     store_double(distance)
 }
 // A retail overlap node spans two cells per axis. Sibling nodes can
-// overlap, so reuse an enclosing node before creating another parent.
-// Only the ordering of fixed proxies is needed here. Sphere intersection
-// and actual overlap lifetime remain the responsibility of recheck().
+// overlap. Initial listener ties depend on the first enclosing child,
+// and on how the root grew during insertion. Actual intersections and
+// overlap lifetimes remain the responsibility of recheck().
 #[derive(Default)]
 struct WatchNode {
     level: i32,
@@ -131,22 +131,80 @@ impl WatchNode {
         }
     }
 
-    fn insert(nodes: &mut Vec<Self>, level: i32, cell: [i64; 3], top: i32) -> usize {
-        if let Some(idx) = nodes.iter().position(|n| n.level == level && n.cell == cell) {
-            return idx;
+    fn contains(&self, level: i32, cell: [i64; 3]) -> bool {
+        if level > self.level {
+            return false;
         }
-        let parent = (level < top).then(|| {
-            nodes.iter().position(|n| {
-                n.level == level + 1 && (0..3).all(|i| {
-                    let offset = i128::from(cell[i]) - 2 * i128::from(n.cell[i]);
-                    (0..=2).contains(&offset)
-                })
-            }).unwrap_or_else(|| Self::insert(nodes, level + 1, cell.map(|x| x >> 1), top))
+        let shift = (self.level - level).min(64);
+        (0..3).all(|i| {
+            let low = i128::from(cell[i]);
+            let base = i128::from(self.cell[i]);
+            (low >> shift) >= base && ((low + 1) >> shift) <= base + 1
+        })
+    }
+
+    // An even coordinate admits two parents. Extend toward the incoming
+    // node, keeping the existing root as the first child of its parent.
+    fn grow(&self, level: i32, cell: [i64; 3]) -> Self {
+        let next = self.level + 1;
+        let parent = std::array::from_fn(|i| {
+            let x = i128::from(self.cell[i]);
+            let target = i128::from(cell[i]);
+            let desired = if level > next {
+                target << (level - next).min(64)
+            } else {
+                target >> (next - level).min(64)
+            };
+            desired.clamp((x - 1) >> 1, x >> 1) as i64
         });
-        let idx = nodes.len();
-        nodes.push(Self { level, cell, ..Self::default() });
-        if let Some(p) = parent {
-            nodes[p].children.push(idx);
+        Self {
+            level: next,
+            cell: parent,
+            ..Self::default()
+        }
+    }
+
+    fn insert(nodes: &mut Vec<Self>, root: &mut usize, level: i32, cell: [i64; 3]) -> usize {
+        if nodes.is_empty() {
+            nodes.push(Self {
+                level,
+                cell,
+                ..Self::default()
+            });
+            return 0;
+        }
+        while !nodes[*root].contains(level, cell) {
+            let mut parent = nodes[*root].grow(level, cell);
+            parent.children.push(*root);
+            *root = nodes.len();
+            nodes.push(parent);
+        }
+        let mut idx = *root;
+        while nodes[idx].level > level {
+            if let Some(&child) = nodes[idx]
+                .children
+                .iter()
+                .find(|&&c| nodes[c].contains(level, cell))
+            {
+                idx = child;
+                continue;
+            }
+            // Round down within this branch. An upper-bound cell must
+            // move back one step so both of its cells fit in the parent.
+            let next = nodes[idx].level - 1;
+            let child = std::array::from_fn(|i| {
+                let base = 2 * i128::from(nodes[idx].cell[i]);
+                let low = i128::from(cell[i]) >> (next - level).min(64);
+                low.clamp(base, base + 2) as i64
+            });
+            let slot = nodes.len();
+            nodes[idx].children.push(slot);
+            nodes.push(Self {
+                level: next,
+                cell: child,
+                ..Self::default()
+            });
+            idx = slot;
         }
         idx
     }
@@ -164,17 +222,15 @@ impl WatchNode {
 
     fn order(mut input: Vec<(u64, u32, i32, [i64; 3])>) -> FastMap<u32, u32> {
         let mut order = FastMap::default();
-        let Some(top) = input.iter().map(|t| t.2 + 1).max() else { return order };
         input.sort_unstable();
         let mut nodes = Vec::new();
+        let mut root = 0;
         for (_, id, level, cell) in input {
-            let index = Self::insert(&mut nodes, level, cell, top);
+            let index = Self::insert(&mut nodes, &mut root, level, cell);
             nodes[index].members.push(id);
         }
-        for i in (0..nodes.len()).rev() {
-            if nodes[i].level == top {
-                Self::visit(&nodes, i, &mut order);
-            }
+        if !nodes.is_empty() {
+            Self::visit(&nodes, root, &mut order);
         }
         order
     }
@@ -186,16 +242,22 @@ impl Broadphase {
     }
 
     fn rebuild_watch_order(&mut self, bodies: &BodyMap) {
-        let input = self.proxies.iter().filter_map(|(&id, proxy)| {
-            let body = &bodies[&id];
-            if !body.fixed || !proxy.radius.is_finite() || proxy.radius <= 0.
-                || !proxy.center.iter().all(|v| v.is_finite())
-            {
-                return None;
-            }
-            let (level, cell) = WatchNode::bounds(proxy.center, proxy.radius);
-            Some((body.creation_epoch, id, level, cell))
-        }).collect();
+        // Moving proxies can create the branch later used by a fixed mesh.
+        let input = self
+            .proxies
+            .iter()
+            .filter_map(|(&id, proxy)| {
+                let body = &bodies[&id];
+                if !proxy.radius.is_finite()
+                    || proxy.radius <= 0.
+                    || !proxy.center.iter().all(|v| v.is_finite())
+                {
+                    return None;
+                }
+                let (level, cell) = WatchNode::bounds(proxy.center, proxy.radius);
+                Some((body.creation_epoch, id, level, cell))
+            })
+            .collect();
         self.fixed_watch_order = Arc::new(WatchNode::order(input));
     }
 
@@ -612,8 +674,8 @@ impl Broadphase {
             let overlap_due = p.key < p.clock.next();
             if overlap_due && !b.sleeping {
                 // Broadphase geometry is refreshed eagerly. Retain its
-                // slot in the sphere's listener queue until it is served.
-                if matches!(b.shape, super::Shape::Sphere(_)) {
+                // slot in the body's listener queue until it is served.
+                if matches!(b.shape, super::Shape::Sphere(_) | super::Shape::Convex(_)) {
                     p.overlap_dispatch.get_or_insert(p.key);
                 }
                 let ids = this.hull_event_ids.get_mut().unwrap();
@@ -624,7 +686,17 @@ impl Broadphase {
             }
             if mobility_changed || overlap_due {
                 let revived_at = (mobility_changed && !b.sleeping).then_some(now);
-                this.recheck(id, bodies, psi, speed, revived_at);
+                // On revival the overlap scan precedes the impulse. Its
+                // distance uses the resting core, even though the clock above
+                // already tracks motion over the remainder of this PSI.
+                // Expiry, including an expiry on the same step, uses the
+                // current speed.
+                let scan_speed = if revived_at.is_some() && !overlap_due {
+                    0.
+                } else {
+                    speed
+                };
+                this.recheck(id, bodies, psi, scan_speed, revived_at);
             }
             if mobility_changed && b.sleeping {
                 // stop_physical_movement clears hull progress without
@@ -706,6 +778,38 @@ mod tests {
         assert_eq!([1, 4, 5, 2].map(|id| order[&id]), [0, 1, 2, 3]);
         // A cell aligned at the origin can share its existing parent.
         assert_eq!(WatchNode::bounds([1.25, -1., 0.], 1.), (1, [0, -1, -1]));
+    }
+
+    #[test]
+    fn watch_root_grows_toward_the_incoming_proxy() {
+        let mut nodes = Vec::new();
+        let mut root = 0;
+        WatchNode::insert(&mut nodes, &mut root, 6, [-20, -1, 14]);
+        let index = WatchNode::insert(&mut nodes, &mut root, 9, [-3, -1, 1]);
+        assert_eq!(index, root);
+        assert_eq!(nodes[root].cell, [-3, -1, 1]);
+        let branch = &nodes[nodes[root].children[0]];
+        assert_eq!(branch.cell, [-6, -1, 2]);
+        assert_eq!(nodes[branch.children[0]].cell, [-11, -1, 6]);
+
+        WatchNode::insert(&mut nodes, &mut root, 9, [-3, -1, 0]);
+        assert_eq!(nodes[root].cell, [-2, -1, 0]);
+        let index = WatchNode::insert(&mut nodes, &mut root, 11, [-1, -1, -1]);
+        assert_eq!(index, root);
+        assert_eq!(nodes[root].cell, [-1, -1, -1]);
+    }
+
+    #[test]
+    fn watch_tree_descends_into_the_first_enclosing_branch() {
+        // The final leaf fits under either child. Scanning the more recent
+        // branch first would put the leaf ahead of both existing proxies.
+        let order = WatchNode::order(vec![
+            (1, 9, 2, [-1, -1, -1]),
+            (2, 8, 1, [-1, -1, -1]),
+            (3, 7, 1, [0, -1, -1]),
+            (4, 6, 0, [0, -1, -1]),
+        ]);
+        assert_eq!([7, 6, 8, 9].map(|id| order[&id]), [0, 1, 2, 3]);
     }
 
     #[test]

@@ -344,7 +344,10 @@ impl Feature {
                     let next = if p0 > 0. && p1 > 0. {
                         let g0 = p0 / length(v0);
                         let g1 = p1 / length(v1);
-                        if g1 > g0 { c1 } else { c0 }
+                        // A symmetric vertex must keep the incoming half-edge
+                        // when both projections tie. The selected face edge also
+                        // determines the tangent basis used by friction.
+                        if g1 >= g0 { c1 } else { c0 }
                     } else if p0 > 0. {
                         c0
                     } else if p1 > 0. {
@@ -667,7 +670,54 @@ impl PhysicsWorld {
         }
     }
 
+    pub(super) fn recheck_invalid_sphere(
+        &mut self,
+        pair: super::polyhedron::LedgePair,
+        sphere: u32,
+        hull: u32,
+    ) -> crate::Result<()> {
+        let point = &self.bodies[&sphere];
+        let body = &self.bodies[&hull];
+        let (Shape::Sphere(radius), Shape::Convex(mesh)) = (&point.shape, &body.shape) else {
+            return Ok(());
+        };
+        let Some(query) = self.sphere_queries.get_mut(&(sphere, hull)) else {
+            return Ok(());
+        };
+        let time = self.clock.time_seconds;
+        match super::poly_query::point_convex_query(
+            point,
+            body,
+            mesh,
+            query.convex_handles,
+            time,
+            true,
+        ) {
+            Ok((mut closest, handles)) => {
+                closest.distance -= *radius;
+                closest.plane = Some(unit(sub(closest.points[0], closest.points[1])));
+                query.convex_handles = Some(handles);
+                query.convex_event_base = time;
+                query.convex_lifecycle.promote_invalid_terminal(closest);
+                query.convex_recheck = true;
+                self.caches.invalid_convex.remove(&pair);
+                self.event_queue.mark_dirty(sphere, hull);
+            }
+            Err(super::poly_query::QueryFailure::Intrusion(handles)) => {
+                query.convex_handles = handles.or(query.convex_handles);
+                super::polyhedron::queue_movable_rescue(self, pair)?;
+            }
+            Err(super::poly_query::QueryFailure::Backside) => {}
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(super) fn refresh_proximities(&mut self, _dt: f64) {
+        self.try_refresh_proximities().unwrap();
+    }
+
+    pub(super) fn try_refresh_proximities(&mut self) -> crate::Result<()> {
         #[cfg(feature = "physics-profile")]
         let _span = super::profiling::span(super::profiling::Component::RefreshProximities);
         let refresh_stamp = |body: &mut super::Body| -> bool {
@@ -752,6 +802,7 @@ impl PhysicsWorld {
             .is_some_and(|start| now >= start && now < start + 100.);
         // Only registered collision proxies participate in overlap
         // dispatch (enable_collision_detection_for_object, 0x10017749).
+        let mut invalidated = Vec::new();
         let mut retired_overlaps = Vec::new();
         for id in self.broadphase.spheres() {
             let sphere = &self.bodies[&id];
@@ -763,7 +814,7 @@ impl PhysicsWorld {
             // can reach a stationary sphere within this PSI.
             let mut neighbors = self.broadphase.neighbors(sphere.id);
             let overlap = self.broadphase.overlap_dispatch(sphere.id);
-            let mut dispatch = super::mindist::SphereDispatch::new(overlap);
+            let mut dispatch = super::mindist::HullDispatch::new(overlap);
             while let Some(id) = neighbors.next().or_else(|| dispatch.next_mesh()) {
                 let mesh = &self.bodies[&id];
                 if ((sphere.fixed || sphere.sleeping) && (mesh.fixed || mesh.sleeping))
@@ -834,6 +885,11 @@ impl PhysicsWorld {
                 let mut local_pose: Option<(M, V)> = None;
                 let mut threshold: Option<f64> = None;
                 if is_convex {
+                    let pair = super::polyhedron::LedgePair::sphere_convex(sphere, mesh);
+                    if self.caches.invalid_convex.contains_key(&pair) {
+                        continue;
+                    }
+                    let mut intrusion = false;
                     // The directed closest feature belongs to the entire ledge.
                     // A hull-queued mindist retains it until the listener runs.
                     queries.convex_lifecycle.update_terminal_for_pair(
@@ -844,13 +900,24 @@ impl PhysicsWorld {
                         mesh,
                         true,
                         || {
-                            let (mut closest, handles) = super::poly_query::point_convex(
+                            let (mut closest, handles) = match super::poly_query::point_convex_query(
                                 sphere,
                                 mesh,
                                 surface,
                                 queries.convex_handles,
                                 now,
-                            )?;
+                                false,
+                            ) {
+                                Ok(result) => result,
+                                Err(super::poly_query::QueryFailure::Intrusion(handles)) => {
+                                    if !mesh.fixed && !sphere.fixed {
+                                        queries.convex_handles = handles.or(queries.convex_handles);
+                                        intrusion = true;
+                                    }
+                                    return None;
+                                }
+                                Err(super::poly_query::QueryFailure::Backside) => return None,
+                            };
                             queries.convex_handles = Some(handles);
                             queries.convex_event_base = now;
                             closest.distance -= radius;
@@ -858,6 +925,13 @@ impl PhysicsWorld {
                             Some(closest)
                         },
                     );
+                    if intrusion {
+                        let serial = self.caches.next_serial();
+                        self.caches.invalid_convex.insert(pair, serial);
+                        invalidated.push(pair);
+                        self.event_queue.mark_dirty(sphere.id, mesh.id);
+                        continue;
+                    }
                 }
                 queries.convex_recheck = false;
                 if let (Some(sc), Some(mc)) = (sphere_clock, mesh_clock) {
@@ -1164,6 +1238,10 @@ impl PhysicsWorld {
         for id in retired_overlaps {
             self.broadphase.retire_overlap_dispatch(id);
         }
+        for pair in invalidated {
+            super::polyhedron::queue_movable_rescue(self, pair)?;
+        }
+        Ok(())
     }
     pub(super) fn exact_sphere_triangles(
         &self,
@@ -1208,5 +1286,22 @@ impl PhysicsWorld {
                 .binary_search_by_key(&feature, |&(f, _, _)| f)
                 .is_ok()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Feature, Triangle};
+
+    #[test]
+    fn symmetric_vertex_walk_selects_the_incoming_edge_on_a_tie() {
+        let triangle = Triangle {
+            vertices: [[0., 0., 0.], [2., -1., 0.], [2., 1., 0.]],
+            feature: 0,
+        };
+        let face = |y| Feature::Vertex(0).advance(&triangle, [1., y, 2.]);
+        assert_eq!(face(-0.01), Feature::Face(0));
+        assert_eq!(face(0.), Feature::Face(2));
+        assert_eq!(face(0.01), Feature::Face(2));
     }
 }

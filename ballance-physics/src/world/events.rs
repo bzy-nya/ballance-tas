@@ -65,6 +65,8 @@ pub(super) struct QueryCaches {
     pub(super) invalid_convex: BTreeMap<polyhedron::LedgePair, u64>,
     pub(super) poly_features: polyhedron::PolyFeatureMap,
     pub(super) poly_serial: u64,
+    // All convex surfaces share the same exact-list insertion order.
+    pub(super) surface_serial: u64,
 }
 
 impl Default for QueryCaches {
@@ -77,6 +79,7 @@ impl Default for QueryCaches {
             invalid_convex: BTreeMap::new(),
             poly_features: Default::default(),
             poly_serial: 1,
+            surface_serial: 0,
         }
     }
 }
@@ -350,6 +353,54 @@ impl EventQueue {
     }
 }
 
+// Due hull callbacks from all fixed surfaces attached to one moving
+// convex body compete for the same slots, just as for a sphere. The
+// initial sweep refreshes exact contacts and queues the next listener
+// on each surface. Subsequent sweeps only drain those listeners.
+#[derive(Default)]
+struct SurfaceDispatch {
+    bodies: Vec<(u32, mindist::HullDispatch)>,
+    cursor: usize,
+}
+
+impl SurfaceDispatch {
+    fn queue(
+        &mut self,
+        id: u32,
+        broadphase: &broadphase::Broadphase,
+    ) -> &mut mindist::HullDispatch {
+        let index = self
+            .bodies
+            .iter()
+            .position(|(body, _)| *body == id)
+            .unwrap_or_else(|| {
+                let overlap = broadphase.overlap_dispatch(id);
+                self.bodies.push((id, mindist::HullDispatch::new(overlap)));
+                self.bodies.len() - 1
+            });
+        &mut self.bodies[index].1
+    }
+
+    fn next_pair(&mut self) -> Option<(u32, u32)> {
+        while let Some((id, dispatch)) = self.bodies.get_mut(self.cursor) {
+            if let Some(mesh) = dispatch.next_mesh() {
+                let id = *id;
+                return Some((id.min(mesh), id.max(mesh)));
+            }
+            self.cursor += 1;
+        }
+        None
+    }
+
+    fn finish(self, broadphase: &mut broadphase::Broadphase) {
+        for (id, dispatch) in self.bodies {
+            if !dispatch.overlap_pending() {
+                broadphase.retire_overlap_dispatch(id);
+            }
+        }
+    }
+}
+
 impl PhysicsWorld {
     pub(super) fn query_context(&self) -> QueryContext<'_> {
         QueryContext {
@@ -470,7 +521,7 @@ impl PhysicsWorld {
         self.event_queue.compact_heap();
     }
 
-    pub(super) fn evaluate_bucket_a_pair<'s>(
+    fn evaluate_bucket_a_pair<'s>(
         ctx: QueryContext<'_>,
         caches: &mut QueryCaches,
         a: &'s Body,
@@ -479,6 +530,7 @@ impl PhysicsWorld {
         aa: &mut Vec<&'s Shape>,
         bb: &mut Vec<&'s Shape>,
         rescues: &mut Vec<(u32, [f32; 3])>,
+        dispatch: Option<&mut SurfaceDispatch>,
     ) -> Option<ScheduledEvent> {
         if !is_compound {
             return match (&a.shape, &b.shape) {
@@ -491,10 +543,36 @@ impl PhysicsWorld {
                     f64::INFINITY,
                 ),
                 (Shape::Convex(hull), Shape::TriangleMesh(surface)) => {
-                    polyhedron::sweep(ctx, caches, a, hull, b, surface, f64::INFINITY, rescues)
+                    let queue = dispatch
+                        .filter(|_| b.fixed)
+                        .map(|batch| batch.queue(a.id, ctx.broadphase));
+                    polyhedron::sweep(
+                        ctx,
+                        caches,
+                        a,
+                        hull,
+                        b,
+                        surface,
+                        f64::INFINITY,
+                        rescues,
+                        queue,
+                    )
                 }
                 (Shape::TriangleMesh(surface), Shape::Convex(hull)) => {
-                    polyhedron::sweep(ctx, caches, b, hull, a, surface, f64::INFINITY, rescues)
+                    let queue = dispatch
+                        .filter(|_| a.fixed)
+                        .map(|batch| batch.queue(b.id, ctx.broadphase));
+                    polyhedron::sweep(
+                        ctx,
+                        caches,
+                        b,
+                        hull,
+                        a,
+                        surface,
+                        f64::INFINITY,
+                        rescues,
+                        queue,
+                    )
                 }
                 (Shape::Convex(hull_a), Shape::Convex(hull_b)) => {
                     polyhedron::sweep_convex(ctx, caches, a, hull_a, b, hull_b, f64::INFINITY)
@@ -606,12 +684,28 @@ impl PhysicsWorld {
                     }
                 }
                 let candidate = match (aa[i], bb[j]) {
-                    (Shape::Convex(hull), Shape::TriangleMesh(surface)) => {
-                        polyhedron::sweep(ctx, caches, a, hull, b, surface, f64::INFINITY, rescues)
-                    }
-                    (Shape::TriangleMesh(surface), Shape::Convex(hull)) => {
-                        polyhedron::sweep(ctx, caches, b, hull, a, surface, f64::INFINITY, rescues)
-                    }
+                    (Shape::Convex(hull), Shape::TriangleMesh(surface)) => polyhedron::sweep(
+                        ctx,
+                        caches,
+                        a,
+                        hull,
+                        b,
+                        surface,
+                        f64::INFINITY,
+                        rescues,
+                        None,
+                    ),
+                    (Shape::TriangleMesh(surface), Shape::Convex(hull)) => polyhedron::sweep(
+                        ctx,
+                        caches,
+                        b,
+                        hull,
+                        a,
+                        surface,
+                        f64::INFINITY,
+                        rescues,
+                        None,
+                    ),
                     (Shape::Convex(hull_a), Shape::Convex(hull_b)) => {
                         polyhedron::sweep_convex(ctx, caches, a, hull_a, b, hull_b, f64::INFINITY)
                     }
@@ -682,11 +776,21 @@ impl PhysicsWorld {
                 dirty_slots.clear();
                 eq.cached_pairs.len()
             };
-            for iter_idx in 0..slot_count {
-                let slot_idx = if same_psi_window {
-                    dirty_slots[iter_idx]
+            let mut dispatch = SurfaceDispatch::default();
+            let mut slots = (0..slot_count).map(|idx| {
+                if same_psi_window {
+                    dirty_slots[idx]
                 } else {
-                    iter_idx
+                    idx
+                }
+            });
+            loop {
+                let (slot_idx, resuming) = if let Some(idx) = slots.next() {
+                    (idx, false)
+                } else if let Some(pair) = dispatch.next_pair() {
+                    (eq.pair_to_slot[&pair], true)
+                } else {
+                    break;
                 };
                 let (aid, bid, is_compound) = {
                     let slot = &eq.cached_pairs[slot_idx];
@@ -708,7 +812,7 @@ impl PhysicsWorld {
                     }
                     continue;
                 }
-                let is_clean = !psi_changed && {
+                let is_clean = !resuming && !psi_changed && {
                     let slot = &eq.cached_pairs[slot_idx];
                     !slot.dirty
                         && slot.stamp.last_psi == last_psi_bits
@@ -730,6 +834,7 @@ impl PhysicsWorld {
                     &mut aa,
                     &mut bb,
                     rescues,
+                    Some(&mut dispatch),
                 );
                 let revival = ctx.broadphase.pair_revived_at(aid, bid).map(f64::to_bits);
                 eq.next_generation = eq.next_generation.wrapping_add(1).max(1);
@@ -752,6 +857,7 @@ impl PhysicsWorld {
                         .push(HeapEntry::from_event(slot_idx, (aid, bid), generation, e));
                 }
             }
+            dispatch.finish(&mut self.broadphase);
             dirty_slots.clear();
             eq.dirty_slots = dirty_slots;
             eq.any_dirty = false;
@@ -803,6 +909,7 @@ impl PhysicsWorld {
                     &mut aa,
                     &mut bb,
                     rescues,
+                    None,
                 );
                 let generation = self.event_queue.alloc_generation();
                 let entry_event = event.map(|e| (last_psi + f64::from(e.queued), e));
@@ -1182,10 +1289,10 @@ impl PhysicsWorld {
                 moving_sweep,
             ),
             (Shape::Convex(hull), Shape::TriangleMesh(surface)) => {
-                best = polyhedron::sweep(ctx, caches, a, hull, b, surface, time, rescues)
+                best = polyhedron::sweep(ctx, caches, a, hull, b, surface, time, rescues, None)
             }
             (Shape::TriangleMesh(surface), Shape::Convex(hull)) => {
-                best = polyhedron::sweep(ctx, caches, b, hull, a, surface, time, rescues)
+                best = polyhedron::sweep(ctx, caches, b, hull, a, surface, time, rescues, None)
             }
             (Shape::Convex(hull_a), Shape::Convex(hull_b)) => {
                 best = polyhedron::sweep_convex(ctx, caches, a, hull_a, b, hull_b, time)
@@ -1618,6 +1725,15 @@ fn mesh_sweep(
     caches: &mut QueryCaches,
     moving_sweep: &mut MovingSweepCache,
 ) {
+    if !caches.invalid_convex.is_empty()
+        && matches!(body.shape, Shape::Convex(_))
+        && matches!(sphere.shape, Shape::Sphere(_))
+        && caches
+            .invalid_convex
+            .contains_key(&polyhedron::LedgePair::sphere_convex(sphere, body))
+    {
+        return;
+    }
     let origin = body.origin();
     let local_motion = std::cell::OnceCell::new();
     let local_motion = || {
@@ -1690,10 +1806,10 @@ fn mesh_sweep(
         };
         // next_event_B_POLY dispatches from the retained synapse. A vertex on
         // one terminal hull can move into an incident edge on another face of
-        // that same hull before it collides (0x1002d4d0 → 0x1002c260).
+        // that same hull before it collides (0x1002d4d0 → 0x1002c260). Sleeping
+        // bodies still use the convex query, including its original event base.
         if exact_hull
             && !body.fixed
-            && !body.sleeping
             && let Some(vertex) = hull_feature.filter(|(handle, _)| handle.kind == 0)
         {
             if let Some(event) =

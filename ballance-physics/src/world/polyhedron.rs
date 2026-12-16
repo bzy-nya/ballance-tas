@@ -449,6 +449,15 @@ impl LedgePair {
     pub(super) fn new(a: &Body, b: &Body) -> Self {
         Self::from_leaves([a.id, b.id], [&a.shape, &b.shape])
     }
+    pub(super) fn sphere_convex(sphere: &Body, hull: &Body) -> Self {
+        let pair = if sphere.id < hull.id {
+            [sphere, hull]
+        } else {
+            [hull, sphere]
+        };
+        Self::from_leaves(pair.map(|body| body.id), pair.map(|body| &body.shape))
+    }
+
     pub(super) fn from_leaves(bodies: [u32; 2], leaves: [&Shape; 2]) -> Self {
         let address = |leaf: &Shape| match leaf {
             Shape::Convex(mesh) | Shape::TriangleMesh(mesh) => {
@@ -1804,7 +1813,7 @@ fn find_convex_ledge(shape: &Shape, wanted: usize) -> Option<&CollisionMesh> {
     }
 }
 
-fn queue_movable_rescue(world: &mut PhysicsWorld, pair: LedgePair) -> crate::Result<()> {
+pub(super) fn queue_movable_rescue(world: &mut PhysicsWorld, pair: LedgePair) -> crate::Result<()> {
     let [a, b] = pair.bodies.map(|id| &world.bodies[&id]);
     let sides = if world.broadphase.pair_owner(a.id, b.id) == Some(b.id) {
         [b, a]
@@ -1999,7 +2008,7 @@ pub(super) fn recheck_failed_convex_after_impact(
     // Each first visit stamps that core, then walks exact synapses newest
     // first. The other endpoint skips the pair once both stamps match
     // (0x1000d93f, 0x10009635–0x10009647).
-    world.refresh_proximities((world.next_psi_nominal - world.clock.time_seconds).max(0.));
+    world.try_refresh_proximities()?;
     for (_, _, pair) in pending {
         if !world.caches.poly_queue.contains_key(&pair) {
             continue;
@@ -2039,6 +2048,14 @@ pub(super) fn recheck_invalid_convex(
     let [a, b] = pair.bodies.map(|id| &world.bodies[&id]);
     if !(a.collision_enabled && b.collision_enabled && world.broadphase.contains(a.id, b.id)) {
         return Ok(());
+    }
+    if pair.ledges.contains(&0) {
+        let [sphere, hull] = if pair.ledges[0] == 0 {
+            [a.id, b.id]
+        } else {
+            [b.id, a.id]
+        };
+        return world.recheck_invalid_sphere(pair, sphere, hull);
     }
     let hull_a =
         find_convex_ledge(&a.shape, pair.ledges[0]).expect("invalid query lost its first ledge");
@@ -2332,19 +2349,26 @@ pub(super) fn sweep(
     surface: &CollisionMesh,
     limit: f64,
     rescues: &mut Vec<(u32, [f32; 3])>,
+    dispatch: Option<&mut super::mindist::HullDispatch>,
 ) -> Option<ScheduledEvent> {
+    let resuming = dispatch.as_ref().is_some_and(|d| d.resuming);
     let stamp = stamp(ctx, a, b);
     let pair = LedgePair::from_meshes([a.id, b.id], [Some(hull), Some(surface)]);
     let QueryCaches {
         poly_queue,
         poly_features,
         poly_serial,
+        surface_serial,
         ..
     } = caches;
     let revival = ctx.broadphase.pair_revived_at(a.id, b.id);
     if let Some(queue) = poly_queue.get(&pair) {
         let revival_changed = revival.is_some() && queue.revival != revival;
-        if !revival_changed && queue.stamp.as_ref() == Some(&stamp) && queue.rechecks.is_empty() {
+        if !resuming
+            && !revival_changed
+            && queue.stamp.as_ref() == Some(&stamp)
+            && queue.rechecks.is_empty()
+        {
             return surface_event_in_window(queue, ctx.time_seconds, limit);
         }
     }
@@ -2361,7 +2385,7 @@ pub(super) fn sweep(
         queue.stamp = None;
         *lifecycle = super::mindist::Lifecycle::reviving();
     }
-    if queue.stamp.as_ref() != Some(&stamp) {
+    if resuming || queue.stamp.as_ref() != Some(&stamp) {
         queue.stamp = Some(stamp);
         queue.rechecks.clear();
         let mut keep_events = Vec::new();
@@ -2369,6 +2393,7 @@ pub(super) fn sweep(
             ctx,
             poly_features,
             poly_serial,
+            surface_serial,
             a,
             hull,
             b,
@@ -2378,6 +2403,7 @@ pub(super) fn sweep(
             None,
             rescues,
             &mut keep_events,
+            dispatch,
         )
         .into_iter()
         .map(|event| (ctx.last_psi_seconds + f64::from(event.queued), event))
@@ -2386,6 +2412,14 @@ pub(super) fn sweep(
             next.extend(queue.events.iter().copied().filter(|(at, event)| {
                 *at >= ctx.time_seconds && keep_events.contains(&event.key.feature)
             }));
+        }
+        if resuming {
+            // The first pass has already updated exact contacts. Keep their
+            // events unless a parent scan removed the underlying triangle.
+            next.extend(queue.events.iter().copied().filter(|(at, event)| {
+                *at >= ctx.time_seconds && lifecycle.is_exact(event.key.feature as u32)
+            }));
+            next.sort_by_key(|(_, event)| std::cmp::Reverse(event.priority));
         }
         queue.events = next;
     } else {
@@ -2398,6 +2432,7 @@ pub(super) fn sweep(
                     ctx,
                     poly_features,
                     poly_serial,
+                    surface_serial,
                     a,
                     hull,
                     b,
@@ -2407,6 +2442,7 @@ pub(super) fn sweep(
                     Some(feature),
                     rescues,
                     &mut Vec::new(),
+                    None,
                 )
                 .into_iter()
                 .map(|event| (ctx.last_psi_seconds + f64::from(event.queued), event)),
@@ -2454,6 +2490,7 @@ fn predictions(
     ctx: QueryContext<'_>,
     poly_features: &mut PolyFeatureMap,
     poly_serial: &mut u64,
+    surface_serial: &mut u64,
     a: &Body,
     hull: &CollisionMesh,
     b: &Body,
@@ -2463,6 +2500,7 @@ fn predictions(
     only: Option<u64>,
     rescues: &mut Vec<(u32, [f32; 3])>,
     keep_events: &mut Vec<u64>,
+    dispatch: Option<&mut super::mindist::HullDispatch>,
 ) -> Vec<ScheduledEvent> {
     let start = ctx.time_seconds;
     let sa = a.collision_speeds();
@@ -2480,6 +2518,7 @@ fn predictions(
         ctx,
         poly_features,
         poly_serial,
+        surface_serial,
         a,
         hull,
         b,
@@ -2487,6 +2526,7 @@ fn predictions(
         only,
         rescues,
         keep_events,
+        dispatch,
     ) {
         let reverse = Triangle {
             vertices: [

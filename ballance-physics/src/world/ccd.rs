@@ -507,6 +507,13 @@ fn vertex_sector_root(
             selected = time;
         }
     }
+    // update_exact_mindist_events applies BIG_DELAY to a near-immediate
+    // sector change, even during the bulk PSI update. The retained vertex
+    // supplies the gap. The new edge solver starts at the delayed queue key.
+    if selected < end && selected - start < f64::from(1e-6_f32) {
+        let margin = sub(load_single(distance), load_single(0.001_f32));
+        selected = collision_retry(start, clock.psi, margin, load(speed), false);
+    }
     (selected < end).then_some(selected)
 }
 
@@ -2658,7 +2665,7 @@ mod tests {
         assert!(root > 0.5);
     }
 
-    fn sphere_on_mesh(triangle: &Triangle, position: V) -> PhysicsWorld {
+    fn sphere_on_mesh(triangle: &Triangle, position: V, velocity: [f32; 3]) -> PhysicsWorld {
         let mut world = PhysicsWorld::new(WorldConfig {
             gravity: [0.; 3],
             ..Default::default()
@@ -2683,7 +2690,7 @@ mod tests {
                 id: 2,
                 body: BodyParameters {
                     position,
-                    velocity: [0., -0.4, 0.],
+                    velocity,
                     ..Default::default()
                 },
                 shape: Shape::Sphere(2.),
@@ -2695,6 +2702,57 @@ mod tests {
             })
             .unwrap();
         world
+    }
+
+    #[test]
+    fn immediate_vertex_crossing_delays_the_edge_solver_until_the_native_queue_key() {
+        use super::super::proximity::Feature;
+
+        // HS13, 264 Hz. The vertex crossing is less than a microsecond into
+        // this PSI. Both keys were read from the original time manager.
+        let triangle = Triangle {
+            vertices: [
+                [3.120486259460449, 27.795516967773438, 3.2768993377685547],
+                [2.3581414222717285, 27.89551544189453, 3.8160018920898438],
+                [3.210141897201538, 27.898094177246094, 3.3831963539123535],
+            ],
+            feature: 0,
+        };
+        let origin = [340.2337341308594, -657.1228637695313, -613.765869140625];
+        let position = [342.7101819270051, -627.818269122068, -611.6796275711629];
+        let mut world = sphere_on_mesh(&triangle, position, [-9.322622, 1.6297189, 9.63011]);
+        // A newly inserted core stays asleep until the first PSI.
+        world.bodies.get_mut(&2).unwrap().sleeping = false;
+        world.next_psi_nominal = world.psi;
+        let mesh = world.bodies.get(&1).unwrap();
+        let sphere = world.bodies.get(&2).unwrap();
+        let surface = StaticSurface::new(mesh, sphere, origin);
+        let clock = SweepClock::from_world(&world);
+        let mut tracked = Tracked {
+            feature: Feature::Vertex(0),
+            serial: 0,
+            event_base: 0.,
+            sector_recheck: false,
+            last_collision: None,
+            collision_roots: None,
+            static_root: None,
+            face_sector: None,
+            geometry: None,
+        };
+        for cache in [false, true] {
+            let mut access = TrackedAccess::Mut(&mut tracked);
+            let crossing =
+                vertex_transition(clock, &surface, &triangle, &mut access, clock.psi, cache)
+                    .expect("vertex sector transition");
+            assert_eq!((crossing as f32).to_bits(), 0x3aff_146b);
+        }
+        tracked.feature = Feature::Edge(4);
+        tracked.event_base = clock.queued_time(tracked.static_root.unwrap().unwrap());
+        tracked.invalidate_predictions();
+        let mut access = TrackedAccess::Mut(&mut tracked);
+        let hit = feature_event(clock, &surface, &triangle, Some(&mut access), clock.psi, true)
+            .expect("edge collision");
+        assert_eq!((hit as f32).to_bits(), 0x3c40_66da);
     }
 
     #[test]
@@ -2728,7 +2786,7 @@ mod tests {
             psi,
             next_psi_nominal: start + psi,
         };
-        let world = sphere_on_mesh(&triangle, anchor.position);
+        let world = sphere_on_mesh(&triangle, anchor.position, [0., -0.4, 0.]);
         let mesh = world.bodies.get(&1).unwrap();
         let sphere = world.bodies.get(&2).unwrap();
         let mut surface = StaticSurface::new(mesh, sphere, origin);
@@ -2745,7 +2803,7 @@ mod tests {
             vertices: [[-4., 0., -4.], [0., 0., 4.], [4., 0., -4.]],
             feature: 0,
         };
-        let mut world = sphere_on_mesh(&triangle, [0., 1.99, 0.]);
+        let mut world = sphere_on_mesh(&triangle, [0., 1.99, 0.], [0., -0.4, 0.]);
         world.wake(2).unwrap();
         assert!(!world.body(2).unwrap().sleeping);
         let key = super::super::ContactKey {
