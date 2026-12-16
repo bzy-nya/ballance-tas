@@ -158,7 +158,7 @@ impl Movement {
 }
 
 impl PhysicsWorld {
-    fn connected_units(&self) -> &[Vec<u32>] {
+    pub(super) fn connected_units(&self) -> &[Vec<u32>] {
         self.unit_components
             .get_or_init(|| self.build_connected_units())
     }

@@ -285,6 +285,15 @@ impl Motion {
     pub fn core_matrix(&self) -> M {
         self.rotation.cached_matrix()
     }
+    pub(super) fn cache_fixed_basis(&mut self, orientation: [f64; 4]) -> Result<()> {
+        // update_cache_object takes the interpolation path when environment
+        // time has advanced past the core's creation anchor (0x10018b0e).
+        // Equal anchors eliminate the time term, but not the normalisation
+        // in set_interpolate_smoothly. Keep the unmodified core orientation.
+        let sample = self.rotation.sample_with_f64_elapsed(0., self.inverse_duration)?;
+        self.cache_publication_basis(orientation, crate::rotation::matrix(sample));
+        Ok(())
+    }
     pub(super) fn cache_publication_basis(&mut self, orientation: [f64; 4], basis: M) {
         self.publication_basis = Some((orientation.map(f64::to_bits), basis));
     }

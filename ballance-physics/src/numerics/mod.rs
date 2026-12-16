@@ -33,6 +33,12 @@ pub(super) fn friction_energy_damping(delta: f64) -> f32 {
     store_single(exp(logarithm * load(delta)))
 }
 
+#[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
+pub(super) use x87::{retail_acos, retail_asin};
+
+#[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
+pub(super) use libm::{acos as retail_acos, asin as retail_asin};
+
 pub(super) fn sine(value: Extended) -> Extended {
     let bits = value.to_bits();
     let exponent = (bits >> 64) as u32 & 0x7fff;

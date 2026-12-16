@@ -6,7 +6,8 @@
 //! instructions (`FLD`/`FSTP`/`FADD`/`FSUB`/`FMUL`/`FDIV`/`FSQRT`) with the
 //! FPU control word set to PC64 nearest-even (`0x037f`). Transcendentals
 //! (`sine`, `cosine`, `exp`) remain on the portable integer polynomial paths
-//! so results stay bit-identical across Intel and AMD CPUs.
+//! so results stay bit-identical across Intel and AMD CPUs. The MSVCRT
+//! inverse trig operations below match the local 32-bit x87 math runtime.
 #![cfg(all(target_arch = "x86_64", feature = "x87-native"))]
 
 use super::extended::Extended;
@@ -102,6 +103,61 @@ fn ensure_pc64() {
             ensure_pc64_slow();
         }
     });
+}
+
+/// 32-bit MSVCRT _CIacos stores the result at binary64 precision.
+/// Form the radicand as (1-x)*(1+x) in PC64. Computing 1-x*x loses
+/// significant bits for the small angles used in spherical interpolation.
+#[inline]
+pub(crate) fn retail_acos(x: f64) -> f64 {
+    ensure_pc64();
+    let mut angle: f64 = 0.0;
+    // SAFETY: All operands are live f64 values. The sequence pushes at
+    // most two operands and balances the x87 stack before returning.
+    unsafe {
+        asm!(
+            "fld1",
+            "fsub qword ptr [{x}]",
+            "fld1",
+            "fadd qword ptr [{x}]",
+            "fmulp st(1), st(0)",
+            "fsqrt",
+            "fld qword ptr [{x}]",
+            "fpatan",
+            "fstp qword ptr [{angle}]",
+            x = in(reg) &x,
+            angle = in(reg) &mut angle,
+            options(nostack, preserves_flags),
+        );
+    }
+    angle
+}
+
+/// _CIasin uses the opposite order for FPATAN and rounds to binary64
+/// before the caller scales the result to compute angular velocity.
+#[inline]
+pub(crate) fn retail_asin(x: f64) -> f64 {
+    ensure_pc64();
+    let mut angle: f64 = 0.0;
+    // SAFETY: The live f64 buffers remain valid throughout the sequence.
+    // Three pushes are balanced by FMULP, FPATAN, and FSTP.
+    unsafe {
+        asm!(
+            "fld qword ptr [{x}]",
+            "fld1",
+            "fsub qword ptr [{x}]",
+            "fld1",
+            "fadd qword ptr [{x}]",
+            "fmulp st(1), st(0)",
+            "fsqrt",
+            "fpatan",
+            "fstp qword ptr [{angle}]",
+            x = in(reg) &x,
+            angle = in(reg) &mut angle,
+            options(nostack, preserves_flags),
+        );
+    }
+    angle
 }
 
 #[inline]

@@ -181,6 +181,9 @@ pub(super) struct Queries {
     convex_handles: Option<[super::poly_query::Handle; 2]>,
     convex_event_base: f64,
     convex_recheck: bool,
+    // A sector crossing can change the triangle that owns the closest edge.
+    // The short retry belongs to the convex ledge, not to the old triangle.
+    pub(super) convex_sector_time: Option<f64>,
     pub dirty: Vec<u32>,
 }
 
@@ -201,6 +204,7 @@ impl Queries {
         self.convex_handles = src.convex_handles;
         self.convex_event_base = src.convex_event_base;
         self.convex_recheck = src.convex_recheck;
+        self.convex_sector_time = src.convex_sector_time;
         if !self.dirty.is_empty() || !src.dirty.is_empty() {
             self.dirty.clone_from(&src.dirty);
         }
@@ -212,6 +216,7 @@ impl Queries {
         self.lifecycle.rebase_clock(old_time);
         self.convex_lifecycle.rebase_clock(old_time);
         self.convex_event_base = (self.convex_event_base - old_time).min(0.);
+        self.convex_sector_time = self.convex_sector_time.map(|t| (t - old_time).min(0.));
         self.sweep_cache.invalidate();
         for tracked in self.tracked.values_mut() {
             tracked.invalidate_predictions();
@@ -237,6 +242,7 @@ impl Clone for Queries {
             convex_handles: self.convex_handles,
             convex_event_base: self.convex_event_base,
             convex_recheck: self.convex_recheck,
+            convex_sector_time: self.convex_sector_time,
             dirty: self.dirty.clone(),
         }
     }
@@ -506,9 +512,10 @@ impl PhysicsWorld {
         }
     }
 
-    pub(super) fn recheck_sphere_hull(&mut self, [sphere, hull]: [u32; 2]) {
+    pub(super) fn recheck_sphere_hull(&mut self, [sphere, hull]: [u32; 2], sector: bool) {
         if let Some(query) = self.sphere_queries.get_mut(&(sphere, hull)) {
             query.convex_recheck = true;
+            query.convex_sector_time = sector.then_some(self.clock.time_seconds);
         }
     }
 
@@ -541,7 +548,9 @@ impl PhysicsWorld {
             return None;
         }
         let (current, _) = self.sphere_hull_feature(sphere, hull, mesh)?;
-        (current.kind == 2).then_some((current.edge / 3) as u64)
+        // A face event can arrive after the nearest feature walked through
+        // that face to an edge on the neighboring triangle of the same hull.
+        Some((current.edge / 3) as u64)
     }
 
     pub(super) fn sphere_hull_feature(
@@ -743,6 +752,7 @@ impl PhysicsWorld {
             .is_some_and(|start| now >= start && now < start + 100.);
         // Only registered collision proxies participate in overlap
         // dispatch (enable_collision_detection_for_object, 0x10017749).
+        let mut retired_overlaps = Vec::new();
         for id in self.broadphase.spheres() {
             let sphere = &self.bodies[&id];
             let Shape::Sphere(radius) = sphere.shape else {
@@ -751,7 +761,10 @@ impl PhysicsWorld {
             let sphere_clock = self.broadphase.clock_ref(sphere.id);
             // Visit the overlap delegators in body-ID order. A moving mesh
             // can reach a stationary sphere within this PSI.
-            for id in self.broadphase.neighbors(sphere.id) {
+            let mut neighbors = self.broadphase.neighbors(sphere.id);
+            let overlap = self.broadphase.overlap_dispatch(sphere.id);
+            let mut dispatch = super::mindist::SphereDispatch::new(overlap);
+            while let Some(id) = neighbors.next().or_else(|| dispatch.next_mesh()) {
                 let mesh = &self.bodies[&id];
                 if ((sphere.fixed || sphere.sleeping) && (mesh.fixed || mesh.sleeping))
                     || !mesh.collision_enabled
@@ -773,7 +786,11 @@ impl PhysicsWorld {
                 let mut pair_stamp = None;
                 if let Some(existing) = self.sphere_queries.get(&(sphere.id, mesh.id)) {
                     let revival_changed = revival.is_some() && existing.revival != revival;
-                    if !revival_changed && !existing.convex_recheck && existing.dirty.is_empty() {
+                    if !dispatch.resuming
+                        && !revival_changed
+                        && !existing.convex_recheck
+                        && existing.dirty.is_empty()
+                    {
                         if existing.exact.is_empty()
                             && let (Some(sc), Some(mc)) = (sphere_clock, mesh_clock)
                             && existing.lifecycle.is_hull_quiet([sc, mc])
@@ -803,7 +820,7 @@ impl PhysicsWorld {
                         ..Queries::default()
                     };
                 }
-                let changed = queries.stamp.as_ref() != Some(&stamp);
+                let changed = dispatch.resuming || queries.stamp.as_ref() != Some(&stamp);
                 if !changed && !queries.convex_recheck && queries.dirty.is_empty() {
                     continue;
                 }
@@ -875,6 +892,7 @@ impl PhysicsWorld {
                         only,
                         None,
                         Some(&self.broadphase),
+                        &mut dispatch,
                         &mut exact,
                         |triangle, origin| {
                             let (rotation, center) = *local_pose.get_or_insert_with(|| {
@@ -1043,7 +1061,7 @@ impl PhysicsWorld {
                             super::mindist::QueryUpdate::Closest(distance, Some(normal), ())
                         },
                     );
-                    if bulk_psi && only.is_none() {
+                    if bulk_psi && only.is_none() && !dispatch.resuming {
                         // On bulk PSI refreshes, `exact` is already sorted by
                         // `triangle.feature` and contains the complete exact set.
                         let unchanged = queries.exact.len() == exact.len()
@@ -1139,6 +1157,12 @@ impl PhysicsWorld {
                 dirty.clear();
                 queries.dirty = dirty;
             }
+            if overlap.is_some() && !dispatch.overlap_pending() {
+                retired_overlaps.push(sphere.id);
+            }
+        }
+        for id in retired_overlaps {
+            self.broadphase.retire_overlap_dispatch(id);
         }
     }
     pub(super) fn exact_sphere_triangles(
