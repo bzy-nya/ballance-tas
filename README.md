@@ -18,8 +18,6 @@
 
 </div>
 
-> **本分支采用 v38 的原版回放修复。** 参见[构建、逐帧对照和已知限制](docs/reproducibility.md)。目标环境是启用 BallanceContactStabilizer 的 Windows 原版 Player。下文的 Env_A 和性能数据来自上游。
-
 > 覆盖原版 Level 1–13 全部关卡，从刚体物理到关卡逻辑全栈 Rust 重写。
 
 | 原版对齐 | 物理阶段 | 原生运行时 | 检查点与搜索 | 原生渲染 |
@@ -150,7 +148,7 @@ flowchart LR
 
 - 使用与客户端：[Ballance Player](ballance-player/README.md) · [TAS Studio 与 CLI](ballance-tas/README.md) · [共享桌面客户端](ballance-client/README.md)
 - 架构与开发接入：[Core API 接入指南](docs/core-api.md) · [ballance-runtime 架构](docs/ballance-runtime.md) · [物理模拟](docs/physics.md) · [virtools-runtime](virtools-runtime/README.md)
-- 验证、性能与成果：[与原版的一致性](docs/consistency.md) · [性能基准与检查点内存](docs/benchmark.md) · [HS01 首次 4741（25276）](results/level01-HS4741-25276/README.md) · [4742 路线报告（24996）](results/level01-HS4742-24996/README.md)
+- 验证、性能与成果：[与原版的一致性](docs/consistency.md) · [固定接触顺序的回放对照](docs/reproducibility.md) · [性能基准与检查点内存](docs/benchmark.md) · [HS01 首次 4741（25276）](results/level01-HS4741-25276/README.md) · [4742 路线报告（24996）](results/level01-HS4742-24996/README.md)
 - 资产、语料与逆向归档：[游戏资产](assets/README.md) · [原生关卡包](assets/runtime/README.md) · [公开 TAS 集](fixtures/tas/README.md) · [原版参考包](fixtures/reference/README.md) · [Physics_RT 汇编分析](docs/physics-rt-analysis.md)
 
 ---

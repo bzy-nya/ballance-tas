@@ -3,7 +3,8 @@ use ballance_core::{
     observation::ObservationMode, runtime::GameplayRuntime, tas_support::PlayMinionMode,
 };
 use ballance_tas::{
-    compat::player_hotfix, environment, replay,
+    compat::player_hotfix,
+    environment, replay,
     tas::{KeyBindings, KeyboardSemantics, Recording},
 };
 use std::{
@@ -24,21 +25,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut assets, cfg) =
         environment::load_for_headless_runtime(Path::new("assets"), b"..", level, mode)?;
     player_hotfix::skip_opening(&mut assets)?;
-    let (mut sim, _) = replay::bootstrap_headless_loaded(
-        assets, cfg, level, mode, PlayMinionMode::Original,
-    )?;
+    let (mut sim, _) =
+        replay::bootstrap_headless_loaded(assets, cfg, level, mode, PlayMinionMode::Original)?;
     let mut body_log = BufWriter::new(File::create(&args[2])?);
     let mut schedule_log = BufWriter::new(File::create(&args[3])?);
     let mut poses = BufWriter::new(File::create(&args[4])?);
     let inputs = movie.inputs(KeyBindings::default(), KeyboardSemantics::LegacyHeldOnly);
     for (i, input) in inputs.take(limit).enumerate() {
         let obs = sim.step_with_observation(&input, ObservationMode::Gameplay)?;
-        let player = obs.world.as_ref().and_then(|w| w.level.as_ref()).and_then(|l| l.ball_entity);
+        let player = obs
+            .world
+            .as_ref()
+            .and_then(|w| w.level.as_ref())
+            .and_then(|l| l.ball_entity);
         let world = sim.physics_world();
         let p = world.progress();
         let (checks, seed) = world.movement_schedule();
         writeln!(
-            schedule_log, "{i} {:?} {checks} {seed:08x} {} {:?}",
+            schedule_log,
+            "{i} {:?} {checks} {seed:08x} {} {:?}",
             p.last_psi_seconds, p.psi_steps, p.time_seconds
         )?;
         let scene = sim.runtime_state().scene();
@@ -55,18 +60,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let Ok(body) = world.body(id) else { continue };
         let name = String::from_utf8_lossy(&scene.object(id)?.name);
         let m = body.integration_state();
-        write!(body_log, "{i},{name},{id},{},{}", p.psi_steps, body.sleeping)?;
+        write!(
+            body_log,
+            "{i},{name},{id},{},{}",
+            p.psi_steps, body.sleeping
+        )?;
         for x in m.last_psi_position {
             write!(body_log, ",{x:?}")?;
         }
         for v in [
-            m.velocity, m.velocity_change, m.angular_velocity_core, m.angular_velocity_change_core,
+            m.velocity,
+            m.velocity_change,
+            m.angular_velocity_core,
+            m.angular_velocity_change_core,
         ] {
             for x in v {
                 write!(body_log, ",{x:?}")?;
             }
         }
-        write!(body_log, ",{:?},{:?}", m.last_psi_time, m.inverse_interpolation_duration)?;
+        write!(
+            body_log,
+            ",{:?},{:?}",
+            m.last_psi_time, m.inverse_interpolation_duration
+        )?;
         for x in m.interpolation_velocity {
             write!(body_log, ",{x:?}")?;
         }

@@ -6,7 +6,7 @@ import json
 import subprocess
 import sys
 import tempfile
-import psutil
+from repro_host import fast_binary, pin_cpu
 from compare_trace import FIELDS, compare
 
 ROOT = Path(__file__).resolve().parent
@@ -29,14 +29,14 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("cases", nargs="*", help="Case names or group/name from results.csv, default all completed cases")
     ap.add_argument("--group", choices=["main", "recent", "course", "full", "settlement", "experiments"])
-    ap.add_argument("--cpu", type=int, default=psutil.Process().cpu_affinity()[0])
+    ap.add_argument("--cpu", type=int)
     ap.add_argument("--workspace", type=Path, required=True)
     ap.add_argument("--assets", type=Path, default=ROOT.parents[1])
-    ap.add_argument("--binary", type=Path, default=ROOT.parents[1] / "target/fast/hs13_trace.exe")
+    ap.add_argument("--binary", type=Path, default=fast_binary("hs13_trace"))
     ap.add_argument("--archive-only", action="store_true", help="Only check input and original CSV hashes")
     ap.add_argument("--manifest", type=Path, required=True, help="Path to the local validation.json case manifest")
     args = ap.parse_args()
-    psutil.Process().cpu_affinity([args.cpu])
+    pin_cpu(args.cpu)
     doc = json.loads(args.manifest.read_text(encoding="utf-8"))
     group = [r for r in doc["cases"] if not args.group or r["group"] == args.group]
     names = set(args.cases)

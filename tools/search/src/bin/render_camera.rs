@@ -41,13 +41,23 @@ pub struct TargetCamera {
     pending: Option<Basis>,
 }
 impl TargetCamera {
-    pub fn update(&mut self, basis: Basis, eye: Vector, target: Vector, draw: bool) -> (Basis, Basis) {
+    pub fn update(
+        &mut self,
+        basis: Basis,
+        eye: Vector,
+        target: Vector,
+        draw: bool,
+    ) -> (Basis, Basis) {
         let sampled = if self.last == Some(basis) {
             self.pending.unwrap_or(basis)
         } else {
             basis
         };
-        let drawn = if draw { look_at(sampled, eye, target) } else { sampled };
+        let drawn = if draw {
+            look_at(sampled, eye, target)
+        } else {
+            sampled
+        };
         self.last = Some(basis);
         self.pending = Some(drawn);
         (sampled, drawn)

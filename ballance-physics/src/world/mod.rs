@@ -929,6 +929,11 @@ impl PhysicsWorld {
         self.time_factor = factor;
         Ok(())
     }
+    /// Inspect the rest-check countdown and its generator without advancing either.
+    #[cfg(feature = "physics-trace")]
+    pub fn movement_schedule(&self) -> (u16, u32) {
+        (self.checks, self.random_seed)
+    }
     /// Restore the pending movement checks and random sequence at a replay anchor.
     pub fn set_movement_schedule(&mut self, checks_remaining: u16, random_seed: u32) {
         self.checks = checks_remaining;

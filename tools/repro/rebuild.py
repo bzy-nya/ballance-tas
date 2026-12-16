@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 from io import BytesIO
 
-import psutil
+from repro_host import pin_cpu
 
 BASE = "25384f93de3c2b680fa62d6397e30717149b8acf"
 ROOTS = [
@@ -121,12 +121,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repo", type=Path, help="Local upstream Git checkout containing the pinned commit")
     parser.add_argument("output", type=Path, help="New directory for the patched source tree")
-    parser.add_argument("--cpu", type=int, default=psutil.Process().cpu_affinity()[0], help="Run on one available logical CPU")
+    parser.add_argument("--cpu", type=int, help="Run on one available logical CPU")
     parser.add_argument("--source-only", action="store_true", help="Apply the patch without compiling")
     parser.add_argument("--allow-download", action="store_true", help="Allow Cargo to obtain missing dependencies")
     parser.add_argument("--release", type=Path, required=True, help="Local v38 patch bundle including validation.json")
     args = parser.parse_args()
-    psutil.Process().cpu_affinity([args.cpu])
+    if os.name != "nt" and not args.source_only:
+        parser.error("The v38 build requires MSVC on Windows. Use --source-only to extract the source.")
+    pin_cpu(args.cpu)
     files = checked_inputs(args.release)
     out = args.output.resolve()
     prepare(args.repo.resolve(strict=True), out, files)

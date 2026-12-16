@@ -5,7 +5,7 @@ import hashlib
 import json
 import re
 import sys
-import psutil
+from repro_host import pin_cpu
 
 ROOT = Path(__file__).resolve().parent
 ASSETS = ROOT.parents[1]
@@ -67,13 +67,13 @@ def check(source, assets, logger, level=None, root=ROOT):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--cpu", type=int, default=psutil.Process().cpu_affinity()[0])
+    p.add_argument("--cpu", type=int)
     p.add_argument("--source", type=Path, required=True)
     p.add_argument("--assets", type=Path, default=ASSETS)
     p.add_argument("--logger", type=Path, required=True)
     p.add_argument("--level", type=int, choices=range(1, 14))
     a = p.parse_args()
-    psutil.Process().cpu_affinity([a.cpu])
+    pin_cpu(a.cpu)
     result = check(a.source, a.assets, a.logger, a.level)
     print(json.dumps(result, indent=2))
     return 0 if result["passed"] else (1 if result["problems"] else 2)

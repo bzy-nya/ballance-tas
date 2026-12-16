@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import zlib
 
-import psutil
+from repro_host import fast_binary, pin_cpu
 
 ROOT = Path(__file__).resolve().parent
 
@@ -88,12 +88,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("movie", type=Path)
     parser.add_argument("--level", type=int, default=13)
-    parser.add_argument("--cpu", type=int, default=psutil.Process().cpu_affinity()[0])
+    parser.add_argument("--cpu", type=int)
     parser.add_argument("--assets", type=Path, default=ROOT.parents[1])
-    parser.add_argument("--binary", type=Path, default=ROOT.parents[1] / "target/fast/score_trace.exe")
+    parser.add_argument("--binary", type=Path, default=fast_binary("score_trace"))
     parser.add_argument("--recorded-only", action="store_true", help="Do not try a temporary neutral tail")
     a = parser.parse_args()
-    psutil.Process().cpu_affinity([a.cpu])
+    pin_cpu(a.cpu)
     result = evaluate(a.movie.resolve(strict=True), a.level, a.assets.resolve(strict=True),
                       a.binary.resolve(strict=True), not a.recorded_only)
     print(json.dumps(result, indent=2, allow_nan=False))

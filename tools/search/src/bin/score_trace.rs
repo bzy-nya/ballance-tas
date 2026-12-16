@@ -3,7 +3,8 @@ use ballance_core::{
     observation::ObservationMode, runtime::GameplayRuntime, tas_support::PlayMinionMode,
 };
 use ballance_tas::{
-    compat::player_hotfix, environment, replay,
+    compat::player_hotfix,
+    environment, replay,
     tas::{KeyBindings, KeyboardSemantics, Recording},
 };
 use std::{
@@ -25,7 +26,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         environment::load_for_headless_runtime(Path::new("assets"), b"..", level, runtime)?;
     player_hotfix::skip_opening(&mut resources)?;
     let (mut sim, _) = replay::bootstrap_headless_loaded(
-        resources, config, level, runtime, PlayMinionMode::Original,
+        resources,
+        config,
+        level,
+        runtime,
+        PlayMinionMode::Original,
     )?;
     let mut out = BufWriter::new(File::create(&args[2])?);
     writeln!(out, "frame,sr_ms,running,hs,energy,lives,events")?;
@@ -34,7 +39,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let obs = sim.step_with_observation(&input, ObservationMode::Gameplay)?;
         let state = obs.world.as_ref().and_then(|w| w.level.as_ref());
         let (points, lives) = state.map(|l| (l.score, l.lives)).unwrap_or_default();
-        let events = obs.events.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join("|");
+        let events = obs
+            .events
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>()
+            .join("|");
         let clock = sim.hooks().timer_state();
         // BML's in-level GetHSScore excludes the level bonus.
         let hs = points + 200 * lives;

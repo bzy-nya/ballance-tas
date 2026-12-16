@@ -1,9 +1,12 @@
 //! Run from the bzy-nya workspace root, with its assets/ directory present.
 use ballance_core::{
-    observation::ObservationMode, runtime::GameplayRuntime, tas_support::{FrameEventFlags as F, PlayMinionMode},
+    observation::ObservationMode,
+    runtime::GameplayRuntime,
+    tas_support::{FrameEventFlags as F, PlayMinionMode},
 };
 use ballance_tas::{
-    compat::player_hotfix, environment, replay,
+    compat::player_hotfix,
+    environment, replay,
     tas::{Buttons, KeyBindings, KeyboardSemantics, Recording},
 };
 use std::{
@@ -19,11 +22,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("snapshot_trace.exe RECORD.tas OUT.csv [LIMIT] [LEVEL]".into());
     }
-    let level = args.get(4)
+    let level = args
+        .get(4)
         .map(|s| s.to_string_lossy().parse::<u8>())
         .transpose()?
         .unwrap_or(13);
-    let limit = args.get(3)
+    let limit = args
+        .get(3)
         .map(|s| s.to_string_lossy().parse::<usize>())
         .transpose()?
         .unwrap_or(usize::MAX);
@@ -32,22 +37,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut assets, cfg) =
         environment::load_for_headless_runtime(Path::new("assets"), b"..", level, runtime)?;
     player_hotfix::skip_opening(&mut assets)?;
-    let (boot, _) = replay::bootstrap_headless_loaded(
-        assets, cfg, level, runtime, PlayMinionMode::Original,
-    )?;
+    let (boot, _) =
+        replay::bootstrap_headless_loaded(assets, cfg, level, runtime, PlayMinionMode::Original)?;
     let mut sim = boot.into_search()?;
     let mut trials = 0usize;
     let mut checkpoint_due = false;
     let altered = Recording::new(
-        movie.frames().iter().map(|f| {
-            let mut f = *f;
-            f.keys = Buttons(if f.keys.0 & 8 != 0 { 5 } else { 10 });
-            f
-        }).collect()
+        movie
+            .frames()
+            .iter()
+            .map(|f| {
+                let mut f = *f;
+                f.keys = Buttons(if f.keys.0 & 8 != 0 { 5 } else { 10 });
+                f
+            })
+            .collect(),
     )?;
-    let edits: Vec<_> = altered.inputs(KeyBindings::default(), KeyboardSemantics::LegacyHeldOnly).collect();
+    let edits: Vec<_> = altered
+        .inputs(KeyBindings::default(), KeyboardSemantics::LegacyHeldOnly)
+        .collect();
     let mut out = BufWriter::new(File::create(&args[2])?);
-    writeln!(out, "frame,scene_x,scene_y,scene_z,vel_x,vel_y,vel_z,core_x,core_y,core_z,sleeping,sector,energy,lives,events,ang_vel_x,ang_vel_y,ang_vel_z")?;
+    writeln!(
+        out,
+        "frame,scene_x,scene_y,scene_z,vel_x,vel_y,vel_z,core_x,core_y,core_z,sleeping,sector,energy,lives,events,ang_vel_x,ang_vel_y,ang_vel_z"
+    )?;
     let inputs = movie.inputs(KeyBindings::default(), KeyboardSemantics::LegacyHeldOnly);
     for (i, input) in inputs.take(limit).enumerate() {
         // Visit a different suffix around gameplay events. Then either restore
@@ -71,20 +84,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let obs = sim.step_with_observation(&input, ObservationMode::Gameplay)?;
         let level = obs.world.as_ref().and_then(|w| w.level.as_ref());
         let player = level.and_then(|l| l.ball_entity);
-        let (sector, energy, lives) = level.map(|l| (l.sector, l.score, l.lives)).unwrap_or_default();
+        let (sector, energy, lives) = level
+            .map(|l| (l.sector, l.score, l.lives))
+            .unwrap_or_default();
         let ball = obs.ball.clone();
         let flags = sim.hooks().frame_events();
-        checkpoint_due = flags.intersects(F::PRE_CHECKPOINT.union(F::POST_CHECKPOINT)
-            .union(F::PAUSE).union(F::RESUME).union(F::COUNTER_INACTIVE).union(F::COUNTER_ACTIVE));
+        checkpoint_due = flags.intersects(
+            F::PRE_CHECKPOINT
+                .union(F::POST_CHECKPOINT)
+                .union(F::PAUSE)
+                .union(F::RESUME)
+                .union(F::COUNTER_INACTIVE)
+                .union(F::COUNTER_ACTIVE),
+        );
         let mut events = String::new();
         for (flag, label) in [
-            (F::START,"OnStartLevel"), (F::PAUSE,"OnPauseLevel"), (F::RESUME,"OnUnpauseLevel"),
-            (F::COUNTER_ACTIVE,"OnCounterActive"), (F::COUNTER_INACTIVE,"OnCounterInactive"),
-            (F::PRE_CHECKPOINT,"OnPreCheckpointReached"), (F::POST_CHECKPOINT,"OnPostCheckpointReached"),
-            (F::FINISH_REACHED,"OnLevelFinish"), (F::GAME_OVER,"OnGameOver"), (F::PRE_END,"OnPreEndLevel"),
+            (F::PRE_START_MENU, "OnPreStartMenu"),
+            (F::POST_START_MENU, "OnPostStartMenu"),
+            (F::PRE_LOAD, "OnPreLoadLevel"),
+            (F::POST_LOAD, "OnPostLoadLevel"),
+            (F::START, "OnStartLevel"),
+            (F::PAUSE, "OnPauseLevel"),
+            (F::RESUME, "OnUnpauseLevel"),
+            (F::DEAD, "OnDead"),
+            (F::QUIT, "OnExitGame"),
+            (F::PRE_RESET, "OnPreResetLevel"),
+            (F::POST_RESET, "OnPostResetLevel"),
+            (F::PRE_EXIT, "OnPreExitLevel"),
+            (F::POST_EXIT, "OnPostExitLevel"),
+            (F::PRE_NEXT, "OnPreNextLevel"),
+            (F::POST_NEXT, "OnPostNextLevel"),
+            (F::COUNTER_ACTIVE, "OnCounterActive"),
+            (F::COUNTER_INACTIVE, "OnCounterInactive"),
+            (F::PRE_CHECKPOINT, "OnPreCheckpointReached"),
+            (F::POST_CHECKPOINT, "OnPostCheckpointReached"),
+            (F::FINISH_REACHED, "OnLevelFinish"),
+            (F::GAME_OVER, "OnGameOver"),
+            (F::PRE_END, "OnPreEndLevel"),
+            (F::END_MENU.union(F::HIGH_SCORE), "OnPostEndLevel"),
         ] {
-            if flags.contains(flag) {
-                if !events.is_empty() { events.push('|'); }
+            if flags.intersects(flag) {
+                if !events.is_empty() {
+                    events.push('|');
+                }
                 events.push_str(label);
             }
         }
@@ -114,8 +156,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for v in vals {
             write!(out, ",{v:?}")?;
         }
-        writeln!(out, ",{sleeping},{sector},{energy},{lives},{events},{:?},{:?},{:?}",
-                 angular[0], angular[1], angular[2])?;
+        writeln!(
+            out,
+            ",{sleeping},{sector},{energy},{lives},{events},{:?},{:?},{:?}",
+            angular[0], angular[1], angular[2]
+        )?;
         if events.contains("OnPreEndLevel") || events.contains("OnGameOver") {
             break;
         }

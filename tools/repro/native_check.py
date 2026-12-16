@@ -1,7 +1,8 @@
 """Verify an unmodified TAS in a private copy of the patched Windows game."""
 from pathlib import Path
 import argparse, csv, hashlib, json, os, re, shutil, subprocess, sys, tempfile
-import psutil, zlib, struct
+import zlib, struct
+from repro_host import pin_cpu
 
 here = Path(__file__).resolve().parent
 repo = here.parents[1]
@@ -22,7 +23,7 @@ def replay(a):
         raise ValueError('--render-from requires a non-negative frame number')
     if not 1 <= a.level <= 13:
         raise ValueError('Invalid level')
-    psutil.Process().cpu_affinity([a.cpu])
+    pin_cpu(a.cpu)
     source = a.source.resolve(strict=True)
     if out.is_relative_to(source):
         raise ValueError('Choose an output path outside the game directory')
@@ -149,7 +150,7 @@ if __name__=='__main__':
     ap.add_argument('movie',type=Path)
     ap.add_argument('out',type=Path,help='new output directory')
     ap.add_argument('--level',type=int,default=13)
-    ap.add_argument('--cpu',type=int,default=psutil.Process().cpu_affinity()[0])
+    ap.add_argument('--cpu',type=int)
     ap.add_argument('--render-from',type=int,default=999999,
                     help='Resume retail rendering at this input frame (0 for the whole run)')
     ap.add_argument('--matrices',action='store_true',help='Also check the player and six camera transforms (full native CSV)')
@@ -158,4 +159,7 @@ if __name__=='__main__':
     ap.add_argument('--source',type=Path,required=True)
     ap.add_argument('--logger',type=Path,required=True)
     ap.add_argument('--assets',type=Path,default=repo)
-    sys.exit(replay(ap.parse_args()))
+    args = ap.parse_args()
+    if os.name != 'nt':
+        ap.error('The original Player requires Windows')
+    sys.exit(replay(args))
