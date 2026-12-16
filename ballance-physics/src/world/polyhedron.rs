@@ -189,13 +189,13 @@ impl PolyQueueMap {
         pair: LedgePair,
         make: impl FnOnce() -> Queue,
     ) -> &mut Queue {
-        if !self.entries.contains_key(&pair) {
+        self.entries.get_or_insert_with(pair, || {
             std::sync::Arc::make_mut(&mut self.by_bodies)
                 .entry((pair.bodies[0], pair.bodies[1]))
                 .or_default()
                 .push(pair);
-        }
-        self.entries.get_or_insert_with(pair, make)
+            make()
+        })
     }
 
     #[inline]
@@ -358,13 +358,16 @@ impl PolyFeatureMap {
 
     #[inline]
     pub(super) fn insert(&mut self, key: (LedgePair, u32), value: Tracked) -> Option<Tracked> {
-        if !self.entries.contains_key(&key.0) {
-            std::sync::Arc::make_mut(&mut self.by_bodies)
-                .entry((key.0.bodies[0], key.0.bodies[1]))
-                .or_default()
-                .push(key.0);
-        }
-        self.entries.entry_or_default(key.0).insert(key.1, value)
+        let (pair, feature) = key;
+        self.entries
+            .get_or_insert_with(pair, || {
+                std::sync::Arc::make_mut(&mut self.by_bodies)
+                    .entry((pair.bodies[0], pair.bodies[1]))
+                    .or_default()
+                    .push(pair);
+                PolyPairFeatures::default()
+            })
+            .insert(feature, value)
     }
 
     #[inline]
@@ -1716,7 +1719,9 @@ fn query_convex(
             Err(QueryFailure::Intrusion(handles)) if !a.fixed && !b.fixed => handles,
             Err(_) => None,
         };
-        if let Some(handles) = handles {
+        if let Some(handles) = handles
+            && previous != Some(handles)
+        {
             let serial = tracked.map_or_else(
                 || {
                     let s = *poly_serial;
@@ -2250,66 +2255,57 @@ fn terminal_sweep(
             return terminal_event_in_window(queue, ctx.time_seconds, limit);
         }
     }
-    let queue = if poly_queue.contains_key(&pair) {
-        poly_queue.get_mut(&pair).unwrap()
-    } else {
-        poly_queue.get_or_insert_with(pair, || {
-            Queue::new(LedgeLifecycle::Terminal(Default::default()))
-        })
+    let queue = poly_queue.get_or_insert_with(pair, || {
+        Queue::new(LedgeLifecycle::Terminal(Default::default()))
+    });
+    let small = queue.stamp.as_ref() == Some(&current) && queue.recheck_value(0) == Some(true);
+    // The bulk PSI refresh permits exact-to-hull conversion (0x1001777f).
+    // Sector callbacks and updates after impact leave the exact query
+    // attached when it is out of range (0x1001821a and 0x1000965a).
+    let bulk_psi = ctx.time_seconds == ctx.last_psi_seconds
+        && queue.stamp.as_ref().map(|stamp| stamp.last_psi) != Some(current.last_psi);
+    queue.stamp = Some(current);
+    queue.rechecks.clear();
+    queue.events.clear();
+    let LedgeLifecycle::Terminal(lifecycle) = &mut queue.lifecycle else {
+        unreachable!()
     };
-    if queue.invalid_terminal || queue.failed_timed_recheck {
+    let mut intrusion = false;
+    let features = lifecycle.update_terminal(ctx, a, b, bulk_psi, || {
+        match query(poly_features, poly_serial) {
+            Ok(closest) => Some(closest),
+            Err(error) => {
+                intrusion = matches!(error, QueryFailure::Intrusion(_));
+                None
+            }
+        }
+    });
+    if intrusion && !a.fixed && !b.fixed {
+        // insert_invalid_mindist prepends synapses to both objects.
+        let serial = *poly_serial;
+        *poly_serial += 1;
+        invalid_convex.insert(pair, serial);
+        queue.invalid_terminal = true;
+        queue.terminal_exact_order = None;
         return None;
     }
-    if queue.stamp.as_ref() != Some(&current) || !queue.rechecks.is_empty() {
-        let small = queue.stamp.as_ref() == Some(&current) && queue.recheck_value(0) == Some(true);
-        // The bulk PSI refresh permits exact-to-hull conversion (0x1001777f).
-        // Sector callbacks and updates after impact leave the exact query
-        // attached when it is out of range (0x1001821a and 0x1000965a).
-        let bulk_psi = ctx.time_seconds == ctx.last_psi_seconds
-            && queue.stamp.as_ref().map(|stamp| stamp.last_psi) != Some(current.last_psi);
-        queue.stamp = Some(current);
-        queue.rechecks.clear();
-        queue.events.clear();
-        let LedgeLifecycle::Terminal(lifecycle) = &mut queue.lifecycle else {
-            unreachable!()
-        };
-        let mut intrusion = false;
-        let features = lifecycle.update_terminal(ctx, a, b, bulk_psi, || {
-            match query(poly_features, poly_serial) {
-                Ok(closest) => Some(closest),
-                Err(error) => {
-                    intrusion = matches!(error, QueryFailure::Intrusion(_));
-                    None
-                }
-            }
-        });
-        if intrusion && !a.fixed && !b.fixed {
-            // insert_invalid_mindist prepends synapses to both objects.
-            let serial = *poly_serial;
+    // IVP_Synapse_Real::insert_exact_synapse_in_object prepends each
+    // newly admitted exact synapse (ivp_mindist_macros.hxx, 0x10016fc1).
+    if lifecycle.is_exact(0) {
+        queue.terminal_exact_order.get_or_insert_with(|| {
+            let s = *poly_serial;
             *poly_serial += 1;
-            invalid_convex.insert(pair, serial);
-            queue.invalid_terminal = true;
-            queue.terminal_exact_order = None;
-            return None;
-        }
-        // IVP_Synapse_Real::insert_exact_synapse_in_object prepends each
-        // newly admitted exact synapse (ivp_mindist_macros.hxx, 0x10016fc1).
-        if lifecycle.is_exact(0) {
-            queue.terminal_exact_order.get_or_insert_with(|| {
-                let s = *poly_serial;
-                *poly_serial += 1;
-                s
-            });
-        } else {
-            queue.terminal_exact_order = None;
-        }
-        if let Some(event) =
-            features.and_then(|features| predict(poly_features, features, small || bulk_psi))
-        {
-            queue
-                .events
-                .push((ctx.last_psi_seconds + f64::from(event.queued), event));
-        }
+            s
+        });
+    } else {
+        queue.terminal_exact_order = None;
+    }
+    if let Some(event) =
+        features.and_then(|features| predict(poly_features, features, small || bulk_psi))
+    {
+        queue
+            .events
+            .push((ctx.last_psi_seconds + f64::from(event.queued), event));
     }
     terminal_event_in_window(queue, ctx.time_seconds, limit)
 }
@@ -2372,11 +2368,9 @@ pub(super) fn sweep(
             return surface_event_in_window(queue, ctx.time_seconds, limit);
         }
     }
-    let queue = if poly_queue.contains_key(&pair) {
-        poly_queue.get_mut(&pair).unwrap()
-    } else {
-        poly_queue.get_or_insert_with(pair, || Queue::new(LedgeLifecycle::Surface(Default::default())))
-    };
+    let queue = poly_queue.get_or_insert_with(pair, || {
+        Queue::new(LedgeLifecycle::Surface(Default::default()))
+    });
     let LedgeLifecycle::Surface(lifecycle) = &mut queue.lifecycle else {
         unreachable!()
     };
@@ -2505,11 +2499,9 @@ fn predictions(
     let start = ctx.time_seconds;
     let sa = a.collision_speeds();
     let sb = b.collision_speeds();
-    let speed = store_double(wide_add(
-        wide_add(load(f64::from(sb.0)), load(f64::from(sa.0))),
-        wide_add(load(f64::from(sa.2)), load(f64::from(sb.2))),
-    ));
-    if speed <= 0. {
+    // Linear and angular speed bounds are nonnegative. Only their
+    // zero test is needed before updating the per-triangle candidates.
+    if sa.0 == 0. && sb.0 == 0. && sa.2 == 0. && sb.2 == 0. {
         return vec![];
     }
     let mut events = Vec::new();
@@ -2599,13 +2591,6 @@ fn predict_one<'a>(
     let small_delay = small_delay || start == ctx.last_psi_seconds;
     let sa = a.collision_speeds();
     let sb = b.collision_speeds();
-    let speed = store_double(wide_add(
-        wide_add(load(f64::from(sb.0)), load(f64::from(sa.0))),
-        wide_add(load(f64::from(sa.2)), load(f64::from(sb.2))),
-    ));
-    if speed <= 0. {
-        return None;
-    }
     let length = f64::from(features.distance as f32);
     let end = ctx.last_psi_seconds + ctx.psi;
     let normal = features.plane.unwrap_or_else(|| {
@@ -2621,6 +2606,13 @@ fn predict_one<'a>(
                 mul(load(end - start), load(projected)),
             )
     {
+        return None;
+    }
+    let speed = store_double(wide_add(
+        wide_add(load(f64::from(sb.0)), load(f64::from(sa.0))),
+        wide_add(load(f64::from(sa.2)), load(f64::from(sb.2))),
+    ));
+    if speed <= 0. {
         return None;
     }
     // calc_next_event_KK (0x1002b690) prepares both local directions

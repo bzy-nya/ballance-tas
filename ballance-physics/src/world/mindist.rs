@@ -645,7 +645,6 @@ fn f32_total_order_key(x: f32) -> u32 {
 #[derive(Copy, Clone)]
 struct HullListener {
     key_ord: u32,
-    key: f32,
     order: u64,
     feature: u32,
 }
@@ -655,10 +654,20 @@ impl HullListener {
     fn new(feature: u32, key: f32, order: u64) -> Self {
         Self {
             key_ord: f32_total_order_key(key),
-            key,
             order,
             feature,
         }
+    }
+
+    // Keep heap nodes at 16 bytes. Only the head needs its original
+    // distance, including the sign of a zero key.
+    #[inline]
+    fn key(self) -> f32 {
+        f32::from_bits(if self.key_ord & 0x8000_0000 != 0 {
+            self.key_ord ^ 0x8000_0000
+        } else {
+            !self.key_ord
+        })
     }
 }
 
@@ -1275,15 +1284,23 @@ impl<T: Clone> Lifecycle<T> {
     pub fn synchronize(&mut self, clocks: [&HullClock; 2]) {
         self.external = true;
         for side in 0..2 {
-            if self.clocks[side].same_bits(clocks[side]) {
+            let prev = &self.clocks[side];
+            let next = clocks[side];
+            // A new revision needs to be copied even when the numeric values
+            // happen to agree, so subsequent sweeps can reuse the revision.
+            if prev.clock_id != 0 && prev.clock_id == next.clock_id {
+                if prev.rev == next.rev {
+                    continue;
+                }
+            } else if prev.same_bits_slow(next) {
                 continue;
             }
-            let prev_len = self.clocks[side].resets().len();
-            let cur_resets = clocks[side].resets();
+            let prev_len = prev.resets().len();
+            let cur_resets = next.resets();
             if prev_len != cur_resets.len() {
                 self.apply_clock_resets(side, prev_len, cur_resets);
             }
-            self.clocks[side].copy_from(clocks[side]);
+            self.clocks[side].copy_from(next);
         }
     }
 
@@ -1449,6 +1466,7 @@ impl<T: Clone> Lifecycle<T> {
         b: &Body,
         origin: &HalfspaceOrigin<'_>,
         clear_held: bool,
+        replace_top_side: Option<usize>,
     ) -> Option<u64> {
         let hull = self.compute_hull(distance, limit, a, b, origin);
         self.serial += 1;
@@ -1471,7 +1489,7 @@ impl<T: Clone> Lifecycle<T> {
             if was_exact_or_invalid {
                 self.remove_exact_feature(feature);
             }
-            self.queue_listener(feature, keys, None);
+            self.queue_listener(feature, keys, replace_top_side);
             None
         } else {
             entry.hull = None;
@@ -1526,7 +1544,6 @@ impl<T: Clone> Lifecycle<T> {
                         std::collections::binary_heap::PeekMut::pop(top);
                     } else {
                         top.key_ord = f32_total_order_key(key);
-                        top.key = key;
                         top.order = self.serial;
                     }
                     continue;
@@ -1879,20 +1896,16 @@ impl Lifecycle<()> {
         if let Some(clocks) = broadphase.clock_refs(a.id, b.id) {
             self.synchronize(clocks);
         }
-        if let Some(keys) = self.entries.get(&0).and_then(|entry| entry.hull)
-            && (0..2).all(|side| keys[side] >= self.clocks[side].next)
-        {
-            return None;
-        }
-        let (sa, sb) = (a.collision_speeds(), b.collision_speeds());
-        let threshold = exact_threshold(psi, sa, sb);
-        let first = first_hull_synapse(a, b, Some(broadphase));
-        let origin = HalfspaceOrigin::new([&a.position, &b.position], now, first);
-        if self
-            .entries
-            .get(&0)
-            .is_some_and(|entry| entry.hull.is_some())
-        {
+        let make_origin = || {
+            let first = first_hull_synapse(a, b, Some(broadphase));
+            HalfspaceOrigin::new([&a.position, &b.position], now, first)
+        };
+        let pending = if let Some(keys) = self.entries.get(&0).and_then(|entry| entry.hull) {
+            if (0..2).all(|side| keys[side] >= self.clocks[side].next) {
+                return None;
+            }
+            let (sa, sb) = (a.collision_speeds(), b.collision_speeds());
+            let origin = make_origin();
             let bodies = [a, b];
             let sides = hull_callback_sides(a, b, allow_hull_conversion);
             let due = sides.into_iter().any(|side| {
@@ -1906,9 +1919,24 @@ impl Lifecycle<()> {
             if !due {
                 return None;
             }
-        }
-        let retain_exact = !allow_hull_conversion && self.is_exact(0);
+            Some((sa, sb, origin))
+        } else {
+            None
+        };
         let closest = query()?;
+        let gap = f64::from(closest.distance as f32);
+        let was_exact = self.is_exact(0);
+        // The speed term in exact_threshold is nonnegative. An existing
+        // contact inside that minimum gap only renews its plane and order.
+        if was_exact && gap <= super::COLLISION_DISTANCE {
+            self.remember(0, closest.distance, closest.plane);
+            self.serial += 1;
+            self.entries.get_mut(&0).unwrap().order = self.serial;
+            return Some(closest);
+        }
+        let (sa, sb, origin) =
+            pending.unwrap_or_else(|| (a.collision_speeds(), b.collision_speeds(), make_origin()));
+        let threshold = exact_threshold(psi, sa, sb);
         self.entries.ensure_entry(0, || Entry {
             geometry: (),
             hull: None,
@@ -1924,7 +1952,7 @@ impl Lifecycle<()> {
         // update_exact_mindist_events returns without changing list
         // membership when the gap exceeds the hull threshold and the
         // caller disallows conversion (0x1001794d).
-        if retain_exact && f64::from(closest.distance as f32) > threshold {
+        if was_exact && !allow_hull_conversion && gap > threshold {
             return None;
         }
         let exact = self.admit(0, closest.distance, threshold, a, b, &origin);
@@ -2081,6 +2109,21 @@ impl Lifecycle<Triangle> {
         *surface_serial = self.serial;
         events
     }
+    // With no exact children both heap minima are conservative lower
+    // bounds. Stale listeners can only wake us early. Fall back to the
+    // entries if a bound is already due (including a discarded heap).
+    fn quiet_until(&self) -> Option<[f32; 2]> {
+        let parent = self.parent?;
+        if (0..2).all(|s| self.min_hull_key[s] >= self.clocks[s].next) {
+            return Some(std::array::from_fn(|s| parent[s].min(self.min_hull_key[s])));
+        }
+        self.entries.values().try_fold(parent, |keys, entry| {
+            entry
+                .hull
+                .map(|hull| [keys[0].min(hull[0]), keys[1].min(hull[1])])
+        })
+    }
+
     fn next_listener(&mut self, side: usize) -> Option<(f32, u64, u32, Triangle)> {
         let limit = self.clocks[side].next;
         if !(self.min_hull_key[side] < limit) {
@@ -2135,16 +2178,17 @@ impl Lifecycle<Triangle> {
         // Changing a child increments its serial. Old listeners can be
         // discarded when they reach the head, even after a parent rescan.
         while let Some(&listener) = heap.peek() {
-            if !(listener.key < limit) {
-                self.min_hull_key[side] = listener.key;
+            let key = listener.key();
+            if !(key < limit) {
+                self.min_hull_key[side] = key;
                 return None;
             }
             if let Some(e) = entries.get(&listener.feature)
                 && e.order == listener.order
                 && e.hull.is_some()
             {
-                self.min_hull_key[side] = listener.key;
-                return Some((listener.key, e.order, listener.feature, e.geometry));
+                self.min_hull_key[side] = key;
+                return Some((key, e.order, listener.feature, e.geometry));
             }
             Arc::make_mut(heap).pop();
         }
@@ -2169,7 +2213,7 @@ impl Lifecycle<Triangle> {
         reciprocal_hull: Option<&CollisionMesh>,
         halfspace_origin: &HalfspaceOrigin<'_>,
         out: &mut Vec<(Triangle, u64)>,
-        query: &mut impl FnMut(&Triangle, QueryOrigin) -> QueryUpdate<()>,
+        query: &mut impl FnMut(&Triangle, QueryOrigin, f64) -> QueryUpdate<()>,
     ) {
         let quiet = std::mem::take(&mut self.reviving);
         let hold_for_revival = quiet && !bulk_psi;
@@ -2229,7 +2273,7 @@ impl Lifecycle<Triangle> {
                 } else {
                     QueryOrigin::New
                 };
-                let (distance, normal) = match query(&triangle, origin) {
+                let (distance, normal) = match query(&triangle, origin, threshold) {
                     QueryUpdate::Closest(distance, normal, ()) => (distance, normal),
                     QueryUpdate::StayExact => {
                         debug_assert!(false, "StayExact is only valid for Retained queries");
@@ -2350,7 +2394,7 @@ impl Lifecycle<Triangle> {
         broadphase: Option<&Broadphase>,
         dispatch: &mut HullDispatch,
         out: &mut Vec<(Triangle, u64)>,
-        mut query: impl FnMut(&Triangle, QueryOrigin) -> QueryUpdate<()>,
+        mut query: impl FnMut(&Triangle, QueryOrigin, f64) -> QueryUpdate<()>,
     ) {
         out.clear();
         // No exact children and neither hull manager can dispatch a listener.
@@ -2431,7 +2475,7 @@ impl Lifecycle<Triangle> {
                 } else {
                     QueryOrigin::Retained
                 };
-                match query(&triangle, origin) {
+                match query(&triangle, origin, threshold) {
                     QueryUpdate::StayExact => {
                         if bulk_psi && only.is_none() && held_for_revival {
                             self.entries.get_mut(&feature).unwrap().held_for_revival = false;
@@ -2450,6 +2494,7 @@ impl Lifecycle<Triangle> {
                                 b,
                                 &halfspace_origin,
                                 bulk_psi && only.is_none(),
+                                None,
                             ) {
                                 out.push((triangle, new_order));
                             }
@@ -2534,8 +2579,7 @@ impl Lifecycle<Triangle> {
                     if self.defer(feature, side, [sa, sb], psi, &halfspace_origin, Some(side)) {
                         continue;
                     }
-                    self.pop_top_listener(side, feature);
-                    match query(&triangle, QueryOrigin::Retained) {
+                    match query(&triangle, QueryOrigin::Retained, threshold) {
                         QueryUpdate::StayExact => {
                             self.serial += 1;
                             let new_order = self.serial;
@@ -2559,8 +2603,13 @@ impl Lifecycle<Triangle> {
                                 b,
                                 &halfspace_origin,
                                 false,
+                                Some(side),
                             ) {
                                 out.push((triangle, new_order));
+                            } else {
+                                // The renewed listener replaced the old heap
+                                // head in one sift, just like a deferred one.
+                                continue;
                             }
                         }
                         QueryUpdate::Intrusion => {
@@ -2571,6 +2620,7 @@ impl Lifecycle<Triangle> {
                             self.remove_exact_feature(feature);
                         }
                     }
+                    self.pop_top_listener(side, feature);
                 }
                 if checked_hull {
                     if let Some(broadphase) = broadphase {
@@ -2583,13 +2633,7 @@ impl Lifecycle<Triangle> {
             }
         }
         if self.external && only.is_none() && out.is_empty() && self.exact_features.is_empty() {
-            self.earliest_hull = self.parent.and_then(|parent| {
-                self.entries.values().try_fold(parent, |keys, entry| {
-                    entry
-                        .hull
-                        .map(|hull| [keys[0].min(hull[0]), keys[1].min(hull[1])])
-                })
-            });
+            self.earliest_hull = self.quiet_until();
         }
         if out.len() > 1 {
             out.sort_unstable_by_key(|(triangle, _)| triangle.feature);
@@ -2961,13 +3005,7 @@ impl Lifecycle<Triangle> {
             }
         }
         if self.external && only.is_none() && active.is_empty() && self.exact_features.is_empty() {
-            self.earliest_hull = self.parent.and_then(|parent| {
-                self.entries.values().try_fold(parent, |keys, entry| {
-                    entry
-                        .hull
-                        .map(|hull| [keys[0].min(hull[0]), keys[1].min(hull[1])])
-                })
-            });
+            self.earliest_hull = self.quiet_until();
         }
         active.sort_unstable_by_key(|(feature, _, _)| *feature);
         active
@@ -3181,6 +3219,64 @@ mod tests {
             clock.watcher_key(284.6515236347914, 0.8125).to_bits(),
             0x4117_d133
         );
+    }
+
+    #[test]
+    fn terminal_refresh_spills_the_gap_before_deciding_hull_membership() {
+        let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+        for id in [1, 2] {
+            world
+                .insert(BodyDefinition {
+                    id,
+                    body: BodyParameters::default(),
+                    shape: Shape::Sphere(0.5),
+                    material: Material {
+                        friction: 0.5,
+                        elasticity: 0.,
+                    },
+                    fixed: id == 2,
+                    frozen: false,
+                    collision_enabled: true,
+                    group: String::new(),
+                })
+                .unwrap();
+        }
+        let mut terminal = Lifecycle::default();
+        let update = |terminal: &mut Lifecycle<()>, distance, allow, plane| {
+            terminal.update_terminal(
+                world.query_context(),
+                world.body(1).unwrap(),
+                world.body(2).unwrap(),
+                allow,
+                || {
+                    Some(Closest {
+                        a: polyhedron::Feature::Point([0.; 3]),
+                        b: polyhedron::Feature::Point([0.; 3]),
+                        points: [[0.; 3]; 2],
+                        distance,
+                        first: 0,
+                        plane,
+                    })
+                },
+            )
+        };
+        assert!(update(&mut terminal, 0., true, None).is_some());
+        let normal = [0., 1., 0.];
+        let gap = super::super::COLLISION_DISTANCE.next_up();
+        assert!(update(&mut terminal, gap, true, Some(normal)).is_some());
+        assert_eq!(terminal.entries[&0].order, 2);
+        assert_eq!(
+            terminal.entries[&0].halfspace.as_ref().unwrap().normal,
+            normal
+        );
+        assert_eq!(terminal.exact_features, [0]);
+        let outside = f64::from(0.01_f32.next_up());
+        assert!(update(&mut terminal, outside, false, None).is_none());
+        assert_eq!(terminal.entries[&0].order, 2);
+        assert!(terminal.is_exact(0));
+        assert!(update(&mut terminal, outside, true, None).is_none());
+        assert!(terminal.entries[&0].hull.is_some());
+        assert!(terminal.exact_features.is_empty());
     }
 
     #[test]
@@ -3761,6 +3857,7 @@ mod tests {
             f32::INFINITY,
         ];
         for &x in &samples {
+            assert_eq!(HullListener::new(0, x, 0).key().to_bits(), x.to_bits());
             for &y in &samples {
                 assert_eq!(
                     f32_total_order_key(x).cmp(&f32_total_order_key(y)),

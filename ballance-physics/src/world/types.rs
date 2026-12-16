@@ -112,9 +112,11 @@ impl<K, V> Clone for CowFastMap<K, V> {
 impl<K: Eq + std::hash::Hash + Clone, V: Clone> CowFastMap<K, V> {
     #[inline]
     fn note_key_and_make_mut(&mut self, key: &K) -> &mut FastMap<K, Arc<V>> {
-        if Arc::get_mut(&mut self.inner).is_none() {
-            let origin_id = self.inner.id;
-            self.inner = Arc::new((*self.inner).clone());
+        // CowFastInner::clone assigns a fresh id. Detect a fork from that
+        // change without acquiring exclusive access to the Arc twice.
+        let origin_id = self.inner.id;
+        let inner = Arc::make_mut(&mut self.inner);
+        if inner.id != origin_id {
             self.dirty_origin = origin_id;
             self.dirty_keys.clear();
             self.dirty_set.clear();
@@ -141,7 +143,7 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> CowFastMap<K, V> {
                 }
             }
         }
-        &mut Arc::get_mut(&mut self.inner).expect("uniquely owned map").map
+        &mut inner.map
     }
 
     #[inline]
@@ -1360,11 +1362,12 @@ pub(super) struct ImpactRow {
 
 #[derive(Default)]
 pub(super) struct ContactResponseScratch {
+    pub(super) merged_contacts: Vec<Contact>,
     pub(super) detect_pairs: Vec<(u32, u32)>,
     pub(super) detect_movable: Vec<(u32, Aabb, bool)>,
     pub(super) impact_island: FastSet<u32>,
     pub(super) impact_island_pending: Vec<u32>,
-    pub(super) island_pairs: Vec<(u32, u32)>,
+    pub(super) island_spans: Vec<(u64, u32, u32)>,
     pub(super) geom_idx: Vec<u32>,
     pub(super) known: Vec<u32>,
     pub(super) synchronized: FastMap<u32, motion::PreImpactPose>,

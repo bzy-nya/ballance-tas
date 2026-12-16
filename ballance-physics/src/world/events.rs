@@ -285,7 +285,7 @@ pub(super) struct EventQueue {
     rescues: Vec<(u32, [f32; 3])>,
     heap: BinaryHeap<HeapEntry>,
     next_generation: u64,
-    empty_caches: Option<QueryCaches>,
+    empty_caches: Option<Box<QueryCaches>>,
     moving_sweep: MovingSweepCache,
 }
 
@@ -935,6 +935,21 @@ impl PhysicsWorld {
         }
     }
 
+    // Queries borrow the world immutably while updating its detached caches.
+    // Reuse a single empty placeholder and swap pointers, even for compound pairs.
+    #[inline]
+    pub(super) fn with_query_caches<R>(
+        &mut self,
+        f: impl FnOnce(&Self, &mut QueryCaches) -> R,
+    ) -> R {
+        let mut caches = self.event_queue.empty_caches.take().unwrap_or_default();
+        std::mem::swap(&mut self.caches, &mut caches);
+        let result = f(self, &mut caches);
+        std::mem::swap(&mut self.caches, &mut caches);
+        self.event_queue.empty_caches = Some(caches);
+        result
+    }
+
     #[inline(never)]
     fn eval_compound_window_pair(
         &mut self,
@@ -950,20 +965,14 @@ impl PhysicsWorld {
             .moving_sweep
             .sync_psi(last_psi_bits, next_psi_bits);
         let mut moving_sweep = std::mem::take(&mut self.event_queue.moving_sweep);
-        let empty = self
-            .event_queue
-            .empty_caches
-            .take()
-            .unwrap_or_else(QueryCaches::default);
-        let mut caches = std::mem::replace(&mut self.caches, empty);
-        {
-            let a = &self.bodies[&aid];
-            let b = &self.bodies[&bid];
+        self.with_query_caches(|world, caches| {
+            let a = &world.bodies[&aid];
+            let b = &world.bodies[&bid];
             let mut aa = Vec::new();
             let mut bb = Vec::new();
             a.shape.leaves(&mut aa);
             b.shape.leaves(&mut bb);
-            let ctx = self.query_context();
+            let ctx = world.query_context();
             let sphere_and_compound = match (&a.shape, &b.shape) {
                 (Shape::Sphere(_), Shape::Compound(_)) => Some((a, b, &bb)),
                 (Shape::Compound(_), Shape::Sphere(_)) => Some((b, a, &aa)),
@@ -993,8 +1002,8 @@ impl PhysicsWorld {
             let mut pair_best = None;
             for i in 0..aa.len() {
                 for j in 0..bb.len() {
-                    if let Some(mut candidate) = self.leaf_event(
-                        &mut caches,
+                    if let Some(mut candidate) = world.leaf_event(
+                        caches,
                         a,
                         aa[i],
                         b,
@@ -1011,9 +1020,7 @@ impl PhysicsWorld {
             if let Some(candidate) = pair_best {
                 ScheduledEvent::consider_ordered(best, candidate);
             }
-        }
-        let empty = std::mem::replace(&mut self.caches, caches);
-        self.event_queue.empty_caches = Some(empty);
+        });
         self.event_queue.moving_sweep = moving_sweep;
     }
 
@@ -1031,17 +1038,11 @@ impl PhysicsWorld {
             .moving_sweep
             .sync_psi(last_psi_bits, next_psi_bits);
         let mut moving_sweep = std::mem::take(&mut self.event_queue.moving_sweep);
-        let empty = self
-            .event_queue
-            .empty_caches
-            .take()
-            .unwrap_or_else(QueryCaches::default);
-        let mut caches = std::mem::replace(&mut self.caches, empty);
-        let candidate = {
-            let a = &self.bodies[&aid];
-            let b = &self.bodies[&bid];
-            self.leaf_event(
-                &mut caches,
+        let candidate = self.with_query_caches(|world, caches| {
+            let a = &world.bodies[&aid];
+            let b = &world.bodies[&bid];
+            world.leaf_event(
+                caches,
                 a,
                 &a.shape,
                 b,
@@ -1050,9 +1051,7 @@ impl PhysicsWorld {
                 rescues,
                 &mut moving_sweep,
             )
-        };
-        let empty = std::mem::replace(&mut self.caches, caches);
-        self.event_queue.empty_caches = Some(empty);
+        });
         self.event_queue.moving_sweep = moving_sweep;
         candidate
     }

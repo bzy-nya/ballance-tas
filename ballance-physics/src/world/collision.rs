@@ -330,6 +330,20 @@ struct TerminalGeometryTable {
     dense: Vec<u32>,
 }
 
+impl TerminalGeometryTable {
+    #[inline]
+    fn index(&self, feature: u32) -> Option<usize> {
+        if self.dense.is_empty() {
+            self.slots
+                .binary_search_by_key(&feature, |s| s.feature)
+                .ok()
+        } else {
+            let &index = self.dense.get(feature as usize)?;
+            (index != u32::MAX).then_some(index as usize)
+        }
+    }
+}
+
 #[inline]
 fn f32_down(v: f64) -> f32 {
     let f = v as f32;
@@ -795,11 +809,8 @@ impl CollisionMesh {
             .get_or_init(|| super::poly_query::Topology::hull(self))
     }
 
-    pub(super) fn terminal_geometry(
-        &self,
-        triangle: &Triangle,
-    ) -> Option<&super::poly_query::TriangleGeometry> {
-        let table = self.terminal_geometry.get_or_init(|| {
+    fn terminal_table(&self) -> &TerminalGeometryTable {
+        self.terminal_geometry.get_or_init(|| {
             let mut slots = self
                 .triangles
                 .iter()
@@ -823,18 +834,46 @@ impl CollisionMesh {
                 Vec::new()
             };
             TerminalGeometryTable { slots, dense }
-        });
-        let index = if let Some(&slot_idx) = table.dense.get(triangle.feature as usize) {
-            if slot_idx == u32::MAX {
-                return None;
-            }
-            slot_idx as usize
-        } else {
-            table
-                .slots
-                .binary_search_by_key(&triangle.feature, |slot| slot.feature)
-                .ok()?
+        })
+    }
+
+    /// A persistent contact already identifies its triangle. Use the same
+    /// feature index as the convex walker and keep the BVH's leaf AABB test.
+    pub(super) fn query_feature(
+        &self,
+        bounds: Aabb,
+        feature: u32,
+        visit: &mut impl FnMut(&Triangle),
+    ) {
+        let table = self.terminal_table();
+        let Some(index) = table.index(feature) else {
+            return;
         };
+        let slots = &table.slots;
+        if (index > 0 && slots[index - 1].feature == feature)
+            || slots.get(index + 1).is_some_and(|s| s.feature == feature)
+        {
+            // Imported meshes can reuse a feature number. Keep traversal
+            // order for those rows, including ties on the contact key.
+            self.query_each(bounds, &mut |triangle| {
+                if triangle.feature == feature {
+                    visit(triangle);
+                }
+            });
+            return;
+        }
+        let i = slots[index].triangle;
+        if self.triangle_bounds[i].overlaps(bounds) {
+            visit(&self.triangles[i]);
+        }
+    }
+
+    pub(super) fn terminal_geometry(
+        &self,
+        triangle: &Triangle,
+    ) -> Option<&super::poly_query::TriangleGeometry> {
+        let table = self.terminal_table();
+        let index = table.index(triangle.feature)?;
         let slot = &table.slots[index];
         let bits = |vertices: [V; 3]| vertices.map(|p| p.map(f64::to_bits));
         (bits(triangle.vertices) == bits(self.triangles[slot.triangle].vertices)).then(|| {
@@ -1498,6 +1537,38 @@ mod tests {
         };
         assert!(!filter.separates(&triangle(1.145)));
         assert!(filter.separates(&triangle(1.25)));
+    }
+
+    #[test]
+    fn persistent_feature_queries_match_filtered_mesh_traversal() {
+        // Reverse the spatial order so a dense feature id is not a BVH index.
+        let vertices: Vec<V> = (0..16)
+            .rev()
+            .flat_map(|x| {
+                let x = f64::from(x);
+                [[x, 0., 0.], [x, 1., 0.], [x, 0., 1.]]
+            })
+            .collect();
+        let faces: Vec<_> = (0..16).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect();
+        let mesh = CollisionMesh::new(&vertices, &faces).unwrap();
+        let mut image = mesh.image();
+        image.triangles[0].feature = u32::MAX;
+        image.triangles[15].feature = u32::MAX;
+        for mesh in [mesh, CollisionMesh::from_image(image).unwrap()] {
+            for bounds in [mesh.bounds, Aabb::point([0.; 3]).expanded(3.)] {
+                for feature in (0..=16).chain([u32::MAX]) {
+                    let mut expected = Vec::new();
+                    mesh.query_each(bounds, &mut |t| {
+                        if t.feature == feature {
+                            expected.push(t.vertices);
+                        }
+                    });
+                    let mut actual = Vec::new();
+                    mesh.query_feature(bounds, feature, &mut |t| actual.push(t.vertices));
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
     }
 
     #[test]

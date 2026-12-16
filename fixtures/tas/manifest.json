@@ -1,14 +1,14 @@
 {
   "schema_version": 1,
   "summary": {
-    "total_records": 35,
-    "total_frames": 1193200,
-    "total_compressed_bytes": 43600
+    "total_records": 37,
+    "total_frames": 1246909,
+    "total_compressed_bytes": 47109
   },
   "source": [
     {
       "name": "ballance_misc",
-      "url": "https://github.com/misiroqwq/ballance_misc/tree/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files",
+      "url": "https://github.com/misiroqwq/ballance_misc/tree/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files",
       "note": "公开 TAS 记录和回放环境说明，固定上游提交。"
     }
   ],
@@ -34,7 +34,7 @@
       "environment": "A",
       "level": "Level_01",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS01_4736_1.32.258_240_onlyforyou.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/HS01_4736_1.32.258_240_onlyforyou.tas",
       "authors": [
         "onlyforyou"
       ],
@@ -49,7 +49,7 @@
       "environment": "A",
       "level": "Level_01",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS01_4738_1.31.317_240_onlyforyou.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/HS01_4738_1.31.317_240_onlyforyou.tas",
       "authors": [
         "onlyforyou"
       ],
@@ -64,7 +64,7 @@
       "environment": "A",
       "level": "Level_01",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS01_4740_1.30.344_264_%E5%8F%A3%E8%AF%AD%E5%A4%A7%E8%B5%9B_onlyforyou.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/HS01_4740_1.30.344_264_%E5%8F%A3%E8%AF%AD%E5%A4%A7%E8%B5%9B_onlyforyou.tas",
       "authors": [
         "口语大赛",
         "onlyforyou"
@@ -74,13 +74,50 @@
       "frame_rate": 264
     },
     {
+      "file": "HS01_23f405fdf39c.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/HS01_4741_1.29.696_264_onlyforyou.tas",
+      "sha256": "23f405fdf39c98c1235e44df419988140fc134cd64cf9e7c18897e9c20c362a2",
+      "environment": "A",
+      "level": "Level_01",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/HS01_4741_1.29.696_264_onlyforyou.tas",
+      "authors": [
+        "onlyforyou"
+      ],
+      "frames": 25151,
+      "input_duration_ms": 95268.93848538399,
+      "frame_rate": 264,
+      "notes": [
+        "原始输入在触发终点后、停表前结束。用 ballance-runtime 验分时，需在临时副本末尾补 2,640 帧 264 FPS 的空输入。"
+      ]
+    },
+    {
+      "file": "HS01_7f81ee98a30a.tas",
+      "path": "TAS_Resources/TAS_Files/Official_Levels/HS01_4742_1.29.341_264_wertyuilife_CirnoNya.tas",
+      "sha256": "7f81ee98a30a2621baedd5d100c3ef4739474c182df015da9b1ea42b87e2a0f5",
+      "environment": "A",
+      "level": "Level_01",
+      "source": "ballance_misc",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/HS01_4742_1.29.341_264_wertyuilife_CirnoNya.tas",
+      "authors": [
+        "wertyuilife",
+        "CirnoNya"
+      ],
+      "frames": 28558,
+      "input_duration_ms": 108174.24139261246,
+      "frame_rate": 264,
+      "notes": [
+        "与 results/level01-HS4742-24996/HS01-4742-24996.tas 逐字节相同。"
+      ]
+    },
+    {
       "file": "HS02_ded7aefa4c80.tas",
       "path": "TAS_Resources/TAS_Files/Official_Levels/HS02_5874_2.02.751_240_onlyforyou.tas",
       "sha256": "ded7aefa4c803f28727c5556a9472a00d3fa5122f028bb2b99374f5fa8b35675",
       "environment": "A",
       "level": "Level_02",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS02_5874_2.02.751_240_onlyforyou.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/HS02_5874_2.02.751_240_onlyforyou.tas",
       "authors": [
         "onlyforyou"
       ],
@@ -95,7 +132,7 @@
       "environment": "A",
       "level": "Level_02",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS02_5885_1.57.481_264_0x386.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/HS02_5885_1.57.481_264_0x386.tas",
       "authors": [
         "0x386"
       ],
@@ -110,7 +147,7 @@
       "environment": "A",
       "level": "Level_03",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS03_4906_1.56.934_240_onlyforyou.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/HS03_4906_1.56.934_240_onlyforyou.tas",
       "authors": [
         "onlyforyou"
       ],
@@ -125,7 +162,7 @@
       "environment": "A",
       "level": "Level_04",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS04_6925_2.27.295_264_0x386.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/HS04_6925_2.27.295_264_0x386.tas",
       "authors": [
         "0x386"
       ],
@@ -140,7 +177,7 @@
       "environment": "A",
       "level": "Level_05",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS05_5046_2.26.749_240_onlyforyou.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/HS05_5046_2.26.749_240_onlyforyou.tas",
       "authors": [
         "onlyforyou"
       ],
@@ -155,7 +192,7 @@
       "environment": "A",
       "level": "Level_06",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS06_5156_2.31.949_264_fluoresce.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/HS06_5156_2.31.949_264_fluoresce.tas",
       "authors": [
         "fluoresce"
       ],
@@ -170,7 +207,7 @@
       "environment": "A",
       "level": "Level_07",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS07_5008_2.35.802_264_onlyforyou.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/HS07_5008_2.35.802_264_onlyforyou.tas",
       "authors": [
         "onlyforyou"
       ],
@@ -185,7 +222,7 @@
       "environment": "A",
       "level": "Level_08",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS08_5721_3.09.448_264_onlyforyou.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/HS08_5721_3.09.448_264_onlyforyou.tas",
       "authors": [
         "onlyforyou"
       ],
@@ -200,7 +237,7 @@
       "environment": "B",
       "level": "Level_09",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS09_6170_2.04.662_240_onlyforyou.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/HS09_6170_2.04.662_240_onlyforyou.tas",
       "authors": [
         "onlyforyou"
       ],
@@ -218,7 +255,7 @@
       "environment": "A",
       "level": "Level_10",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS10_5523_2.48.443_264_onlyforyou.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/HS10_5523_2.48.443_264_onlyforyou.tas",
       "authors": [
         "onlyforyou"
       ],
@@ -233,7 +270,7 @@
       "environment": "A",
       "level": "Level_11",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS11_6040_2.59.745_264_0x386.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/HS11_6040_2.59.745_264_0x386.tas",
       "authors": [
         "0x386"
       ],
@@ -248,7 +285,7 @@
       "environment": "A",
       "level": "Level_12",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS12_9670_4.24.849_240_onlyforyou.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/HS12_9670_4.24.849_240_onlyforyou.tas",
       "authors": [
         "onlyforyou"
       ],
@@ -263,7 +300,7 @@
       "environment": "Unknown",
       "level": "Level_13",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/HS13_8484_4.17.833_240_onlyforyou.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/HS13_8484_4.17.833_240_onlyforyou.tas",
       "authors": [
         "onlyforyou"
       ],
@@ -281,7 +318,7 @@
       "environment": "A",
       "level": "Level_01",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR01_1.14.457_264_onlyforyou.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/SR01_1.14.457_264_onlyforyou.tas",
       "authors": [
         "onlyforyou"
       ],
@@ -296,7 +333,7 @@
       "environment": "A",
       "level": "Level_01",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR01_1.15.797_240_onlyforyou.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/SR01_1.15.797_240_onlyforyou.tas",
       "authors": [
         "onlyforyou"
       ],
@@ -311,7 +348,7 @@
       "environment": "A",
       "level": "Level_01",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR01_1.16.726_240_Gamepiaynmo.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/SR01_1.16.726_240_Gamepiaynmo.tas",
       "authors": [
         "Gamepiaynmo"
       ],
@@ -326,7 +363,7 @@
       "environment": "A",
       "level": "Level_02",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR02_1.28.992_264_0x386.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/SR02_1.28.992_264_0x386.tas",
       "authors": [
         "0x386"
       ],
@@ -341,7 +378,7 @@
       "environment": "A",
       "level": "Level_02",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR02_1.33.070_240_Entity303%20.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/SR02_1.33.070_240_Entity303%20.tas",
       "authors": [
         "Entity303"
       ],
@@ -356,7 +393,7 @@
       "environment": "A",
       "level": "Level_03",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR03_1.36.884_264_%E5%8F%A3%E8%AF%AD%E5%A4%A7%E8%B5%9B.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/SR03_1.36.884_264_%E5%8F%A3%E8%AF%AD%E5%A4%A7%E8%B5%9B.tas",
       "authors": [
         "口语大赛"
       ],
@@ -371,7 +408,7 @@
       "environment": "A",
       "level": "Level_03",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR03_1.46.066_240_Entity303.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/SR03_1.46.066_240_Entity303.tas",
       "authors": [
         "Entity303"
       ],
@@ -389,7 +426,7 @@
       "environment": "A",
       "level": "Level_03",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR03_1.50.730_264_0x386.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/SR03_1.50.730_264_0x386.tas",
       "authors": [
         "0x386"
       ],
@@ -404,7 +441,7 @@
       "environment": "A",
       "level": "Level_04",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR04_2.04.431_264_fluoresce.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/SR04_2.04.431_264_fluoresce.tas",
       "authors": [
         "fluoresce"
       ],
@@ -419,7 +456,7 @@
       "environment": "A",
       "level": "Level_05",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR05_2.10.850_264_%E5%8F%A3%E8%AF%AD%E5%A4%A7%E8%B5%9B.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/SR05_2.10.850_264_%E5%8F%A3%E8%AF%AD%E5%A4%A7%E8%B5%9B.tas",
       "authors": [
         "口语大赛"
       ],
@@ -434,7 +471,7 @@
       "environment": "A",
       "level": "Level_06",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR06_1.29.838_264_plAer-2_%E5%8F%A3%E8%AF%AD%E5%A4%A7%E8%B5%9B.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/SR06_1.29.838_264_plAer-2_%E5%8F%A3%E8%AF%AD%E5%A4%A7%E8%B5%9B.tas",
       "authors": [
         "plAer-2",
         "口语大赛"
@@ -450,7 +487,7 @@
       "environment": "A",
       "level": "Level_06",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR06_1.36.163_132_%E5%8F%A3%E8%AF%AD%E5%A4%A7%E8%B5%9B_fluoresce.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/SR06_1.36.163_132_%E5%8F%A3%E8%AF%AD%E5%A4%A7%E8%B5%9B_fluoresce.tas",
       "authors": [
         "口语大赛",
         "fluoresce"
@@ -466,7 +503,7 @@
       "environment": "A",
       "level": "Level_06",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR06_1.36.602_132_fluoresce.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/SR06_1.36.602_132_fluoresce.tas",
       "authors": [
         "fluoresce"
       ],
@@ -481,7 +518,7 @@
       "environment": "A",
       "level": "Level_07",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR07_2.05.840_264_0x386_%E5%8F%A3%E8%AF%AD%E5%A4%A7%E8%B5%9B.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/SR07_2.05.840_264_0x386_%E5%8F%A3%E8%AF%AD%E5%A4%A7%E8%B5%9B.tas",
       "authors": [
         "0x386",
         "口语大赛"
@@ -497,7 +534,7 @@
       "environment": "B",
       "level": "Level_08",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR08_1.59.626_264_0x386.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/SR08_1.59.626_264_0x386.tas",
       "authors": [
         "0x386"
       ],
@@ -512,7 +549,7 @@
       "environment": "Unknown",
       "level": "Level_09",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR09_1.29.321_264_0x386.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/SR09_1.29.321_264_0x386.tas",
       "authors": [
         "0x386"
       ],
@@ -530,7 +567,7 @@
       "environment": "A",
       "level": "Level_10",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR10_2.24.432_264_fluoresce.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/SR10_2.24.432_264_fluoresce.tas",
       "authors": [
         "fluoresce"
       ],
@@ -545,7 +582,7 @@
       "environment": "A",
       "level": "Level_11",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR11_2.00.382_132_fluoresce_0x386.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/SR11_2.00.382_132_fluoresce_0x386.tas",
       "authors": [
         "fluoresce",
         "0x386"
@@ -561,7 +598,7 @@
       "environment": "A",
       "level": "Level_12",
       "source": "ballance_misc",
-      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/8e36c8d73099c8eb34977c4b3f06bd068140db46/TAS_Resources/TAS_Files/Official_Levels/SR12_2.12.823_240_Entity303.tas",
+      "source_url": "https://github.com/misiroqwq/ballance_misc/blob/5ac28de4aa47f040a23e89829d194fd30eb59871/TAS_Resources/TAS_Files/Official_Levels/SR12_2.12.823_240_Entity303.tas",
       "authors": [
         "Entity303"
       ],

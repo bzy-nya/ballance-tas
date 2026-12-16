@@ -444,88 +444,6 @@ pub(super) fn div_to_double(a: f64, b: f64) -> f64 {
     }
 }
 
-/// Exact two-double split of a PC64 scalar (`wide == hi + lo` with zero bits
-/// lost when `fast` is true), enabling hardware-certified multiplication of
-/// many `f64` values by a single `Extended` reciprocal or scale factor.
-#[derive(Clone, Copy)]
-pub(super) struct SplitExtended {
-    wide: Extended,
-    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
-    hi: f64,
-    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
-    lo: f64,
-    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
-    fast: bool,
-    #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
-    safe_hi: bool,
-}
-
-impl SplitExtended {
-    #[inline]
-    pub(super) fn new(wide: Extended) -> Self {
-        #[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
-        {
-            Self { wide }
-        }
-        #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
-        {
-            if wide.is_finite() && !wide.is_zero() {
-                let hi = store_double(wide);
-                let hi_exp = hi.abs().to_bits() & 0x7ff0_0000_0000_0000;
-                if (64 << 52..1980 << 52).contains(&hi_exp) {
-                    let lo = store_double(sub(wide, load(hi)));
-                    if lo.is_finite() {
-                        return Self {
-                            wide,
-                            hi,
-                            lo,
-                            fast: true,
-                            safe_hi: safe_f64_for_mul(hi),
-                        };
-                    }
-                }
-            }
-            Self {
-                wide,
-                hi: 0.,
-                lo: 0.,
-                fast: false,
-                safe_hi: false,
-            }
-        }
-    }
-
-    #[inline]
-    pub(super) fn mul_to_double(self, a: f64) -> f64 {
-        #[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
-        {
-            return x87::mul_extended_double_to_double(a, self.wide);
-        }
-        #[cfg(not(all(target_arch = "x86_64", feature = "x87-native")))]
-        {
-            if a == 0. && self.wide.is_finite() && !self.wide.is_zero() {
-                return if a.is_sign_negative() ^ self.wide.is_negative() {
-                    -0.
-                } else {
-                    0.
-                };
-            }
-            if self.fast {
-                let p = a * self.hi;
-                if (self.safe_hi & safe_f64_for_mul(a)) || exact_mul_ok(a, self.hi, p) {
-                    let e = two_prod_err(a, self.hi, p);
-                    let tail = e + a * self.lo;
-                    let uncertainty = p.abs() * 2.0_f64.powi(-62);
-                    if let Some(rounded) = certify_double_sum(p, tail, uncertainty) {
-                        return rounded;
-                    }
-                }
-            }
-            store_double(mul(load(a), self.wide))
-        }
-    }
-}
-
 /// Compensated hardware `Dot2` accumulator that certifies N-term dot products
 /// against sequential PC64 `mul` + `add` accumulation.
 #[derive(Clone, Copy)]
@@ -1888,7 +1806,19 @@ mod tests {
     }
 
     #[test]
-    fn split_extended_matches_pc64_mul_store() {
+    fn extended_product_rounds_to_pc64_before_the_double_store() {
+        // The exact product is 2.5 ulps above 1, plus 2^-104. PC64 rounds it
+        // onto the midpoint, so the subsequent store chooses the even neighbor.
+        let scale = Extended::from_bits(load(1.).to_bits() + (1 << 10));
+        let even = f64::from_bits(1_f64.to_bits() + 2);
+        assert_eq!(scale.mul_to_double(even).to_bits(), even.to_bits());
+        assert_eq!(scale.mul_to_double(-even).to_bits(), (-even).to_bits());
+        let odd = f64::from_bits(1_f64.to_bits() + 1);
+        assert_eq!(scale.mul_to_double(odd).to_bits(), even.to_bits());
+    }
+
+    #[test]
+    fn extended_mul_to_double_matches_pc64_mul_store() {
         let mut seed = 0xd1b5_4a32_d192_ed03_u64;
         let mut next = || {
             seed ^= seed << 13;
@@ -1909,9 +1839,8 @@ mod tests {
         for _ in 0..2000 {
             let d = f64::from_bits(next());
             let recip = load(1.0) / load(d);
-            let split = SplitExtended::new(recip);
             for a in edge_a {
-                let got = split.mul_to_double(a);
+                let got = recip.mul_to_double(a);
                 let expected = store_double(mul(load(a), recip));
                 if expected.is_nan() {
                     assert!(got.is_nan());
@@ -1921,7 +1850,7 @@ mod tests {
             }
             for _ in 0..20 {
                 let a = f64::from_bits(next());
-                let got = split.mul_to_double(a);
+                let got = recip.mul_to_double(a);
                 let expected = store_double(mul(load(a), recip));
                 if expected.is_nan() {
                     assert!(got.is_nan());

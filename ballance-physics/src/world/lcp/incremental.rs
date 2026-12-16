@@ -1,7 +1,5 @@
 //! Incremental active-set pressure solve for changes in the contact basis.
-use crate::numerics::{
-    CertifiedDot, SplitExtended, div_to_double, load, store_double, sub_to_double,
-};
+use crate::numerics::{CertifiedDot, div_to_double, load, store_double, sub_to_double};
 
 pub(super) const EPS: f64 = 1e-7_f32 as f64;
 const LU_EPS: f64 = 10. * EPS;
@@ -378,7 +376,7 @@ impl Basis {
             }
             u[pivot] = 1.;
             if diagonal != 1. {
-                let reciprocal = SplitExtended::new(load(1.) / load(diagonal));
+                let reciprocal = load(1.) / load(diagonal);
                 for value in u.iter_mut() {
                     *value = reciprocal.mul_to_double(*value);
                     if !value.is_finite() {
@@ -466,7 +464,7 @@ impl Basis {
                 return true;
             }
         }
-        let reciprocal = SplitExtended::new(load(1.) / load(diagonal));
+        let reciprocal = load(1.) / load(diagonal);
         let mut l_finite = true;
         if diag_finite && !diag_neg {
             for value in &mut self.left[base..base + self.size] {

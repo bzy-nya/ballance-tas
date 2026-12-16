@@ -944,6 +944,53 @@ fn moving_mesh_predicts_contact_with_a_sleeping_sphere() {
 }
 
 #[test]
+fn static_mesh_refresh_only_visits_persistent_contacts() {
+    let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+    let mut floor = cube(1, 1.);
+    floor.shape = Shape::TriangleMesh(Arc::new(
+        CollisionMesh::new(
+            &[[-8., 0., -8.], [0., 0., 8.], [8., 0., -8.]],
+            &[[0, 1, 2], [0, 1, 2]],
+        )
+        .unwrap(),
+    ));
+    let mut sphere = ball();
+    sphere.body.position = [0., 0.49, 0.];
+    world.insert(floor.clone()).unwrap();
+    world.insert(sphere).unwrap();
+    world.wake(2).unwrap();
+    let trigger = ContactKey {
+        a: 1,
+        b: 2,
+        feature: 1,
+        region: ContactRegion::Face,
+    };
+    assert!(world.detect_contacts(None, None, &[]).is_empty());
+    let mut impact = world.detect_contacts(Some(trigger), None, &[]);
+    assert_eq!(impact.len(), 2);
+    let retained = impact.pop().unwrap();
+    assert_eq!(retained.key, trigger);
+    world.contacts.insert(trigger, retained);
+    let refresh = world.detect_contacts(None, None, &[]);
+    assert_eq!(refresh.len(), 1);
+    assert_eq!(refresh[0].key, trigger);
+
+    // More fixed meshes than contact pairs selects the sparse refresh.
+    // A second overlapping mesh cannot add a row, but a fixed sphere can.
+    floor.id = 3;
+    world.insert(floor).unwrap();
+    let mut obstacle = ball();
+    obstacle.id = 4;
+    obstacle.fixed = true;
+    obstacle.body.position = [0., 1.3, 0.];
+    world.insert(obstacle).unwrap();
+    let refresh = world.detect_contacts(None, None, &[]);
+    assert_eq!(refresh.len(), 2);
+    assert_eq!(refresh[0].key, trigger);
+    assert_eq!((refresh[1].key.a, refresh[1].key.b), (2, 4));
+}
+
+#[test]
 fn two_spheres_can_hit_a_face_at_the_same_queue_time() {
     let mut world = PhysicsWorld::new(WorldConfig {
         gravity: [0.; 3],

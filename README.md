@@ -22,7 +22,7 @@
 
 | 原版对齐 | 物理阶段 | 原生运行时 | 检查点与搜索 | 原生渲染 |
 | :---: | :---: | :---: | :---: | :---: |
-| 与 Env_A 逐位一致<br><sub>31/31 份 tas 97 万+ 帧</sub> | 深入指令集的极致优化 <br><sub>300+k 帧/秒</sub> | Virtools 不使用<br><sub>~50× 提速</sub> | 全方位的多线程搜索支持<br><sub>中间状态仅 20-40KiB</sub> | Win/Linux/MacOS 现代管线三端支持<br><sub>1,100+ FPS</sub> |
+| 与 Env_A 逐位一致<br><sub>37/37 份 tas 100 万+ 帧</sub> | 深入指令集的极致优化 <br><sub>300+k 帧/秒</sub> | Virtools 不使用<br><sub>~50× 提速</sub> | 全方位的多线程搜索支持<br><sub>中间状态仅 20-40KiB</sub> | Win/Linux/MacOS 现代管线三端支持<br><sub>1,100+ FPS</sub> |
 
 ## 核心特性
 
@@ -152,7 +152,7 @@ flowchart LR
 | `ballance-tas/` | `.tas` 编解码、命令行验证工具、`ballance-tas-studio`（TAS Studio）及性能基准（`benchmark/`） | [Studio 与 CLI](ballance-tas/README.md) |
 | `tools/search/` | 高吞吐路线搜索工作进程（`search_replay`、`branch_probe`） | [性能基准](docs/benchmark.md) |
 | `tools/transfer/` | 离线转换器：从原版 NMO/CMO 提取几何、碰撞表面与玩法参数，导出原生关卡包 | [原生关卡包](assets/runtime/README.md) |
-| `assets/` · `fixtures/` · `results/` | 原版游戏资产与原生包、35 份公开 TAS 与 31 份原版参考包、路线搜索成果 | [资源](assets/README.md) · [测试数据](fixtures/README.md) |
+| `assets/` · `fixtures/` · `results/` | 原版游戏资产与原生包、37 份公开 TAS 与 31 份原版参考包、路线搜索成果 | [资源](assets/README.md) · [测试数据](fixtures/README.md) |
 
 ---
 

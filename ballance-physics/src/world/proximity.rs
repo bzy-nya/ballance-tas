@@ -35,18 +35,6 @@ impl TrackedMap {
     }
 
     #[inline]
-    pub(super) fn remove_if_present(&mut self, key: &u32) {
-        if self.0.contains_key(key) {
-            Arc::make_mut(&mut self.0).remove(key);
-        }
-    }
-
-    #[inline]
-    pub(super) fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    #[inline]
     pub(super) fn make_mut(&mut self) -> &mut FastMap<u32, Tracked> {
         Arc::make_mut(&mut self.0)
     }
@@ -417,31 +405,18 @@ fn feature_stationary(current: Feature, nearest: Feature) -> bool {
 }
 
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
 fn sphere_triangle_distance(
     radial: V,
     sq: f64,
     radius: f64,
     is_new: bool,
     tracing: bool,
-    threshold: &mut Option<f64>,
-    psi: f64,
-    sphere: &super::Body,
-    mesh: &super::Body,
+    limit: f64,
 ) -> (f64, V) {
     if !tracing
         && let Some((gap, normal)) =
             super::ccd::rounded_edge_projection(sq, 1., radial.map(|v| -v), radius)
-        && (!is_new || {
-            let limit = *threshold.get_or_insert_with(|| {
-                super::mindist::exact_threshold(
-                    psi,
-                    sphere.collision_speeds(),
-                    mesh.collision_speeds(),
-                )
-            });
-            f64::from(gap.next_down()) > limit || f64::from(gap.next_up()) <= limit
-        })
+        && (!is_new || f64::from(gap.next_down()) > limit || f64::from(gap.next_up()) <= limit)
     {
         return (f64::from(gap), normal);
     }
@@ -883,7 +858,6 @@ impl PhysicsWorld {
                         .remove(&(sphere.id, mesh.id));
                 }
                 let mut local_pose: Option<(M, V)> = None;
-                let mut threshold: Option<f64> = None;
                 if is_convex {
                     let pair = super::polyhedron::LedgePair::sphere_convex(sphere, mesh);
                     if self.caches.invalid_convex.contains_key(&pair) {
@@ -947,7 +921,8 @@ impl PhysicsWorld {
                 let mut exact = std::mem::take(&mut queries.exact_scratch);
                 let mut serial_pending = std::mem::take(&mut queries.serial_scratch);
                 let visit_count = usize::from(changed) + dirty.len();
-                let tracked_store = &mut queries.tracked;
+                // Take the writable map once for the entire mesh dispatch.
+                let tracked_store = queries.tracked.make_mut();
                 let hull_features = &mut queries.hull_features;
                 for visit_idx in 0..visit_count {
                     let only = if changed && visit_idx == 0 {
@@ -968,7 +943,7 @@ impl PhysicsWorld {
                         Some(&self.broadphase),
                         &mut dispatch,
                         &mut exact,
-                        |triangle, origin| {
+                        |triangle, origin, limit| {
                             let (rotation, center) = *local_pose.get_or_insert_with(|| {
                                 let rotation = mesh.orientation_basis();
                                 (rotation, inverse(rotation, sub(sphere.origin(), mesh.origin())))
@@ -992,6 +967,14 @@ impl PhysicsWorld {
                                 face_sector: None,
                                 geometry: None,
                             };
+                            let stays_exact =
+                                if !tracing && origin == super::mindist::QueryOrigin::Retained {
+                                    let bound = radius + limit;
+                                    let safe = bound - (bound * 1e-5).max(limit.abs() * 1e-5);
+                                    safe > 0. && sq.is_finite() && sq <= safe * safe
+                                } else {
+                                    false
+                                };
                             if !origin.is_new()
                                 && let Some(tracked) = tracked_store.get_mut(&triangle.feature)
                             {
@@ -1008,34 +991,11 @@ impl PhysicsWorld {
                                     tracked.sector_recheck = false;
                                 }
                                 tracked.event_base = now;
-                                if !tracing && origin == super::mindist::QueryOrigin::Retained {
-                                    let limit = *threshold.get_or_insert_with(|| {
-                                        super::mindist::exact_threshold(
-                                            psi,
-                                            sphere.collision_speeds(),
-                                            mesh.collision_speeds(),
-                                        )
-                                    });
-                                    let r_plus_lim = radius + limit;
-                                    let margin = (r_plus_lim * 1e-5).max(limit.abs() * 1e-5);
-                                    let safe_bound = r_plus_lim - margin;
-                                    if safe_bound > 0.0
-                                        && sq.is_finite()
-                                        && sq <= safe_bound * safe_bound
-                                    {
-                                        return super::mindist::QueryUpdate::StayExact;
-                                    }
+                                if stays_exact {
+                                    return super::mindist::QueryUpdate::StayExact;
                                 }
                                 let (distance, normal) = sphere_triangle_distance(
-                                    radial,
-                                    sq,
-                                    radius,
-                                    false,
-                                    tracing,
-                                    &mut threshold,
-                                    psi,
-                                    sphere,
-                                    mesh,
+                                    radial, sq, radius, false, tracing, limit,
                                 );
                                 if tracing {
                                     trace_sphere_query(
@@ -1072,27 +1032,10 @@ impl PhysicsWorld {
                                     || nearest_feature,
                                 )
                             };
-                            let limit = *threshold.get_or_insert_with(|| {
-                                super::mindist::exact_threshold(
-                                    psi,
-                                    sphere.collision_speeds(),
-                                    mesh.collision_speeds(),
-                                )
-                            });
-                            if !tracing && origin == super::mindist::QueryOrigin::Retained {
-                                let r_plus_lim = radius + limit;
-                                let margin = (r_plus_lim * 1e-5).max(limit.abs() * 1e-5);
-                                let safe_bound = r_plus_lim - margin;
-                                if safe_bound > 0.0
-                                    && sq.is_finite()
-                                    && sq <= safe_bound * safe_bound
-                                {
-                                    hull_features.remove_if_present(&triangle.feature);
-                                    tracked_store
-                                        .make_mut()
-                                        .insert(triangle.feature, make_tracked(next_feature));
-                                    return super::mindist::QueryUpdate::StayExact;
-                                }
+                            if stays_exact {
+                                hull_features.remove_if_present(&triangle.feature);
+                                tracked_store.insert(triangle.feature, make_tracked(next_feature));
+                                return super::mindist::QueryUpdate::StayExact;
                             }
                             let (distance, normal) = sphere_triangle_distance(
                                 radial,
@@ -1100,10 +1043,7 @@ impl PhysicsWorld {
                                 radius,
                                 origin.is_new(),
                                 tracing,
-                                &mut threshold,
-                                psi,
-                                sphere,
-                                mesh,
+                                limit,
                             );
                             if tracing {
                                 trace_sphere_query(
@@ -1121,15 +1061,14 @@ impl PhysicsWorld {
                                 && distance > (limit + 0.01).max(0.05)
                                 && f64::from(distance as f32) > limit;
                             if far_hull {
-                                tracked_store.remove_if_present(&triangle.feature);
+                                tracked_store.remove(&triangle.feature);
                                 hull_features.insert(triangle.feature, next_feature);
                             } else {
                                 hull_features.remove_if_present(&triangle.feature);
-                                let tracked_map = tracked_store.make_mut();
-                                if tracked_map.is_empty() && changed {
-                                    tracked_map.reserve(surface.triangle_count().min(16));
+                                if tracked_store.is_empty() && changed {
+                                    tracked_store.reserve(surface.triangle_count().min(16));
                                 }
-                                tracked_map.insert(triangle.feature, make_tracked(next_feature));
+                                tracked_store.insert(triangle.feature, make_tracked(next_feature));
                             }
                             let normal = transform(rotation, normal);
                             super::mindist::QueryUpdate::Closest(distance, Some(normal), ())
@@ -1168,10 +1107,10 @@ impl PhysicsWorld {
                                 if serial_pending.len() > 1 {
                                     serial_pending.sort_unstable_by_key(|&(_, order)| order);
                                 }
-                                let tracked_map = tracked_store.make_mut();
                                 for &(f, _) in &serial_pending {
                                     self.proximity_serial += 1;
-                                    tracked_map.get_mut(&f).unwrap().serial = self.proximity_serial;
+                                    tracked_store.get_mut(&f).unwrap().serial =
+                                        self.proximity_serial;
                                 }
                             }
                             queries.exact.clear();
@@ -1208,7 +1147,6 @@ impl PhysicsWorld {
                             if previous != Some(order) {
                                 self.proximity_serial += 1;
                                 tracked_store
-                                    .make_mut()
                                     .get_mut(&triangle.feature)
                                     .unwrap()
                                     .serial = self.proximity_serial;
@@ -1218,7 +1156,7 @@ impl PhysicsWorld {
                 }
                 if tracked_store.len() > queries.lifecycle.len() + 64 {
                     let lifecycle = &queries.lifecycle;
-                    tracked_store.make_mut().retain(|&f, _| lifecycle.contains(f));
+                    tracked_store.retain(|&f, _| lifecycle.contains(f));
                 }
                 if hull_features.len() > queries.lifecycle.len() + 64 {
                     let lifecycle = &queries.lifecycle;
