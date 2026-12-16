@@ -411,6 +411,9 @@ impl PhysicsWorld {
                 }
             }
         }
+        // A removed body can return under the same ID with a different fixed flag.
+        // Restoring its fields in place bypasses BodyMap::insert's slot rebuild.
+        self.bodies.restore_movable_slots(&src.bodies);
         self.contacts.restore_from(&src.contacts);
         self.contact_partners.take();
         restore_fast_map(&mut self.friction_easing, &src.friction_easing);

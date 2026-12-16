@@ -1037,3 +1037,17 @@ fn remove_and_re_enable_proxy_in_same_prepare_retires_old_mindist_caches() {
     // Advancing further must not panic even if the old proxy had accumulated hull resets.
     world.advance(DeltaTime::from_millis(8.0).unwrap()).unwrap();
 }
+
+#[test]
+fn checkpoint_restores_mobility_when_an_id_is_reused() {
+    let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+    world.insert(ball()).unwrap();
+    let movable = world.checkpoint().unwrap();
+    world.remove(2).unwrap();
+    world.insert(cube(2, 1.)).unwrap();
+    let fixed = world.checkpoint().unwrap();
+    world.restore_checkpoint(&movable).unwrap();
+    assert_eq!(world.movable_bodies().next().unwrap().id, 2);
+    world.restore_checkpoint(&fixed).unwrap();
+    assert!(world.movable_bodies().next().is_none());
+}

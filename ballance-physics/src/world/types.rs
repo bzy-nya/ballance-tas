@@ -345,6 +345,12 @@ impl BodyMap {
         &self.movable_slots
     }
 
+    pub(super) fn restore_movable_slots(&mut self, snapshot: &Self) {
+        if !Arc::ptr_eq(&self.movable_slots, &snapshot.movable_slots) {
+            self.movable_slots = Arc::clone(&snapshot.movable_slots);
+        }
+    }
+
     #[inline]
     pub(super) fn by_slot(&self, slot: u32) -> &Body {
         &self.entries[slot as usize]
