@@ -1,7 +1,10 @@
 //! Ballance score, life and clock rules.
 
 pub fn deadline_reached(elapsed_ms: f32, deadline_ms: f32) -> bool {
-    (elapsed_ms - deadline_ms) >= 0.0
+    // The energy counter deducts on the first sample past the deadline.
+    // At 250 Hz, for example, 500 ms is still before the first periodic
+    // deduction. It appears on the following 504 ms sample.
+    elapsed_ms > deadline_ms
 }
 
 /// Deadlines are advanced at most once per input, even on an unusually long
@@ -183,6 +186,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn exact_score_boundaries_do_not_deduct_until_the_next_tick() {
+        let mut score = ScoreClock::default();
+        score.start(500.);
+        assert!(score.tick(4., true, Some(true)));
+        for n in 2..=251 {
+            assert_eq!(score.tick(4., false, None), n == 126 || n == 251, "{n}");
+        }
+    }
+
+    #[test]
     fn score_samples_before_pause_and_deducts_at_most_once_per_tick() {
         let mut score = ScoreClock::default();
         score.start(1000.);
@@ -190,9 +203,9 @@ mod tests {
         assert!(!score.timer.running);
         assert!(!score.tick(4., false, Some(true)));
         assert_eq!(score.timer.elapsed_ms, 4.);
-        assert!(score.tick(996., false, Some(false)));
+        assert!(!score.tick(996., false, Some(false)));
         assert_eq!(score.timer.elapsed_ms, 1000.);
-        assert!(!score.tick(4., false, Some(true)));
+        assert!(score.tick(4., false, Some(true)));
         assert!(score.tick(2010., false, None));
         assert!(score.tick(4., false, None));
         assert!(!score.tick(4., false, None));

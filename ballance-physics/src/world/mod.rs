@@ -120,6 +120,7 @@ pub struct PhysicsWorld {
     broadphase: broadphase::Broadphase,
     proximity_serial: u64,
     failed_convex_events: Vec<polyhedron::LedgePair>,
+    exhausted_impacts: Vec<ContactKey>,
     caches: QueryCaches,
     body_snap_cache: std::sync::Mutex<Vec<Arc<checkpoint::BodySnapshot>>>,
 }
@@ -219,6 +220,7 @@ impl PhysicsWorld {
             broadphase: Default::default(),
             proximity_serial: 0,
             failed_convex_events: Vec::new(),
+            exhausted_impacts: Vec::new(),
             caches: QueryCaches::default(),
             body_snap_cache: std::sync::Mutex::new(Vec::new()),
         })

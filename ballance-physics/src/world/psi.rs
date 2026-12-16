@@ -54,6 +54,7 @@ impl PhysicsWorld {
             let stepped_psi = self.next_psi <= self.clock.time_seconds;
             if stepped_psi {
                 self.flush_all_deferred_orientations()?;
+                self.exhausted_impacts.clear();
                 self.psi()?;
                 self.clock.last_psi_seconds = self.next_psi;
                 self.clock.psi_steps += 1;

@@ -1346,6 +1346,16 @@ impl PhysicsWorld {
                     .find(|c| c.key.a == key.a && c.key.b == key.b && c.key.feature == key.feature)
                     .map_or(key, |c| c.key)
             });
+            // The queue and the actual contact can refer to different
+            // regions. Check the resolved contact key before allowing the
+            // same exhausted impact to start again inside this PSI.
+            if let Some(key) = scheduled
+                && self.exhausted_impacts.contains(&key)
+            {
+                contacts.clear();
+                self.contact_rows = contacts;
+                return Ok(false);
+            }
             if let Some(key) = scheduled
                 && !contacts
                     .iter()
@@ -1672,7 +1682,10 @@ impl PhysicsWorld {
                             .then(i.cmp(&j))
                     });
                 }
-                for _ in 0..5000 {
+                // The trigger is followed by up to 5001 propagated pushes.
+                // A saturated contact records 5002 impacts on the moving core.
+                const LAST_PUSH: usize = 5000;
+                for push_index in 0..=LAST_PUSH {
                     let mut worst = None;
                     let mut distance = 0.01_f32;
                     for &index in impact_order.iter() {
@@ -1734,6 +1747,11 @@ impl PhysicsWorld {
                         count,
                         Some((anchors, addon)),
                     );
+                    if push_index == LAST_PUSH
+                        && let Some(key) = scheduled
+                    {
+                        self.exhausted_impacts.push(key);
+                    }
                     if response.changed {
                         rows[index].resolved = true;
                         resolved.insert(contact.key);
