@@ -95,6 +95,24 @@ pub fn rotation(mut axis: [f32; 3], angle: f32) -> Matrix {
     rotation_from_unit_axis(axis, angle)
 }
 
+/// VxMath SSE rotation normalizes the axis using one unrefined RSQRTSS.
+pub fn sse_rotation(axis: [f32; 3], angle: f32) -> Matrix {
+    let [x, y, z] = axis;
+    let square = (z * z + x * x) + y * y;
+    if square == 0.0 {
+        return rotation_from_unit_axis(axis, angle);
+    }
+    #[cfg(target_arch = "x86_64")]
+    let inv = {
+        use std::arch::x86_64::{_mm_cvtss_f32, _mm_rsqrt_ss, _mm_set_ss};
+        // SAFETY: x86-64 guarantees SSE support.
+        unsafe { _mm_cvtss_f32(_mm_rsqrt_ss(_mm_set_ss(square))) }
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let inv = 1.0 / square.sqrt();
+    rotation_from_unit_axis(axis.map(|v| v * inv), angle)
+}
+
 pub fn rotation_from_unit_axis(axis: [f32; 3], angle: f32) -> Matrix {
     let [x, y, z] = axis.map(load);
     let xx = mul(x, x);

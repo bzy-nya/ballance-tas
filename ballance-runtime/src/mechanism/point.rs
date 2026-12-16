@@ -125,18 +125,19 @@ impl Reward {
         }
     }
 
-    fn enable(&mut self, delta_ms: f32, sample_every: Option<i32>) {
+    fn enable(&mut self, delta_ms: f32) {
         self.sample_seconds = delta_ms * 0.001;
-        if let Some(interval) = sample_every {
-            self.next_sample = interval;
-        }
+        // TT Extra reads a delta on activation and again on the first
+        // motion tick. Only subsequent samples use the configured period.
+        self.next_sample = 1;
     }
 
     fn tick_clock(&mut self, delta_ms: f32, sample_every: Option<i32>) -> f32 {
         if let Some(interval) = sample_every {
             self.next_sample = self.next_sample.wrapping_sub(1);
             if self.next_sample == 0 {
-                self.enable(delta_ms, Some(interval));
+                self.sample_seconds = delta_ms * 0.001;
+                self.next_sample = interval;
             }
         }
         self.sample_seconds
@@ -211,7 +212,19 @@ fn pursue(
 
 #[cfg(test)]
 mod tests {
-    use super::{pursue, scatter};
+    use super::{Reward, pursue, scatter};
+
+    #[test]
+    fn crystal_resamples_on_the_first_motion_tick_after_each_activation() {
+        let mut reward = Reward::new(6, 1000.);
+        for _ in 0..2 {
+            reward.enable(4.);
+            assert_eq!(reward.sample_seconds, 4. * 0.001);
+            assert_eq!(reward.tick_clock(5., Some(2)), 5. * 0.001);
+            assert_eq!(reward.tick_clock(6., Some(2)), 5. * 0.001);
+            assert_eq!(reward.tick_clock(7., Some(2)), 7. * 0.001);
+        }
+    }
 
     #[test]
     fn crystal_piece_motion_matches_recorded_positions() {
@@ -650,7 +663,7 @@ impl PointState {
                     self.running = true;
                     let pieces = self.pieces.as_mut().expect("initialized crystal");
                     if !instant {
-                        pieces.state.enable(delta_ms, def.sample_frames);
+                        pieces.state.enable(delta_ms);
                         game.scene.borrow_mut().object_mut(pieces.center)?.hidden = false;
                         if !self.flying {
                             game.scene.borrow_mut().object_mut(pieces.floor)?.hidden = false;

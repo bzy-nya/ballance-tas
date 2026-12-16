@@ -1,6 +1,6 @@
 //! TT Extra's authored collectible controller, including its satellite scripts.
 use super::*;
-use crate::context::{Matrix, inverse, point, rotation_matrix, vector};
+use crate::context::{Matrix, inverse, point, sse_rotation as rotation_matrix, vector};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
@@ -115,27 +115,21 @@ impl Extra {
                 .get(i)
                 .copied()
                 .unwrap_or(orbit.rotations[0]);
-            // Extra.cpp reads the current position before rotating and
-            // renormalizing it on each tick, including between pickups.
-            let step = |position| {
-                let mut p = vector(rotation, point(orbit.inverse, position));
-                let length = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
-                if length > 0.0 && length != 2.0 {
-                    p.iter_mut().for_each(|v| *v *= (1.0 / length) * 2.0);
-                }
-                point(matrix, p)
-            };
-            {
-                let mut satellite = scene.matrix(ball.id)?;
-                let position = step(satellite[3][..3].try_into().unwrap());
-                satellite[3][..3].copy_from_slice(&position);
-                scene.set_matrix_with_parent_frame(
-                    ball.id,
-                    satellite,
-                    true,
-                    Some((target, &matrix, &orbit.inverse)),
-                )?;
-            }
+            // GetPosition relative to the parent reads its stored local
+            // translation. Inverting the world position rounds differently.
+            let local = scene.local_matrix(ball.id)?[3][..3].try_into().unwrap();
+            let v = vector(rotation, local).map(f64::from);
+            let length = (v[2] * v[2] + v[1] * v[1] + v[0] * v[0]).sqrt();
+            let scale = if length > 0.0 { 2.0 / length } else { 1.0 };
+            let position = point(matrix, v.map(|x| (x * scale) as f32));
+            let mut satellite = scene.matrix(ball.id)?;
+            satellite[3][..3].copy_from_slice(&position);
+            scene.set_matrix_with_parent_frame(
+                ball.id,
+                satellite,
+                true,
+                Some((target, &matrix, &orbit.inverse)),
+            )?;
         }
         Ok(())
     }
@@ -324,7 +318,9 @@ impl<R: Host> SessionRunner<'_, R> {
             if !instant {
                 c.set_local(8, Value::real(FLOAT, c.input.delta_millis() * 0.001))?;
                 if exact {
-                    c.set_local(9, Value::integer(c.input_value(13)?.as_int()?))?;
+                    // The first motion tick refreshes the time sample before
+                    // the regular sampling interval starts.
+                    c.set_local(9, Value::integer(1))?;
                 }
                 self.extra_show(extra.center, true)?;
                 if let Some(floor) = extra.floor
@@ -336,6 +332,9 @@ impl<R: Host> SessionRunner<'_, R> {
                     self.extra_script(ball.id, true)?;
                     self.extra_show(ball.id, true)?;
                 }
+                // On only reveals the crystal. Its orbit starts next frame.
+                self.resources.extras.insert(id, extra);
+                return Ok(BlockResult::ActivateNextFrame);
             }
         }
         if exact {
@@ -491,7 +490,18 @@ fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 fn scatter(p: [f32; 3], last: [f32; 3], origin: [f32; 3], damping: f32, force: f32) -> [f32; 3] {
-    std::array::from_fn(|i| p[i] + (p[i] - last[i]) * damping + (p[i] - origin[i]) * force)
+    // TT Extra spills the Y and Z offsets. X stays in the register, as
+    // do the damped velocity and the sum until the position is published.
+    std::array::from_fn(|i| {
+        let x = f64::from(p[i]);
+        let dx = if i == 0 {
+            x - f64::from(origin[i])
+        } else {
+            f64::from(p[i] - origin[i])
+        };
+        let velocity = (x - f64::from(last[i])) * f64::from(damping);
+        (x + (velocity + dx * f64::from(force))) as f32
+    })
 }
 
 fn pursue(
@@ -502,5 +512,10 @@ fn pursue(
     force: f32,
     dt: f32,
 ) -> [f32; 3] {
-    std::array::from_fn(|i| p[i] + (p[i] - last[i]) * damping + (player[i] - p[i]) * force * dt)
+    std::array::from_fn(|i| {
+        let x = f64::from(p[i]);
+        let pull = (f64::from(player[i]) - x) * f64::from(force) * f64::from(dt);
+        let velocity = (x - f64::from(last[i])) * f64::from(damping);
+        (x + (pull + velocity)) as f32
+    })
 }

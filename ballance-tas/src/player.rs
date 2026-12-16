@@ -124,7 +124,9 @@ impl Player {
         {
             self.generation += 1;
         }
-        let hooks = BmlCompatibility::with_tas_startup(SrTimerVersion::BmlPlus034, self.level)?
+        let version = SrTimerVersion::from_env()?;
+        let hooks = BmlCompatibility::with_tas_startup(version, self.level)?
+            .with_replay_fixes(version.fixes_from_env(self.gameplay_runtime)?)
             .with_gameplay_runtime(self.gameplay_runtime)?;
         #[cfg(feature = "gui")]
         let hooks = hooks.with_physics_timing();

@@ -29,7 +29,29 @@ const INPUT_PARAMETER: u32 = 2;
 const OUTPUT_PARAMETER: u32 = 3;
 const LOCAL_PARAMETER: u32 = 45;
 
-fn register_hook_node(scene: &mut SceneContext, resource: &str) -> Result<()> {
+fn register_hook_node(
+    scene: &mut SceneContext,
+    resource: &str,
+    modern: bool,
+    output: bool,
+) -> Result<()> {
+    if modern {
+        // 0.3.14's HookBlock prototype has a third local, and a terminal
+        // tap can omit the output. These CK objects affect dispatch order.
+        for (class, name) in [
+            (BEHAVIOR, "HookBlock"),
+            (LOCAL_PARAMETER, "Callback Binding"),
+            (LOCAL_PARAMETER, "Argument"),
+            (LOCAL_PARAMETER, "Auto Activate Outputs"),
+            (BEHAVIOR_IO, "In 0"),
+        ] {
+            scene.create(class, name.as_bytes().to_vec(), resource, false)?;
+        }
+        if output {
+            scene.create(BEHAVIOR_IO, b"Out 0".to_vec(), resource, false)?;
+        }
+        return Ok(());
+    }
     // CreateHookBlock initializes the prototype locals before adding In and Out.
     for (class, name) in [
         (BEHAVIOR, b"HookBlock".as_slice()),
@@ -43,27 +65,95 @@ fn register_hook_node(scene: &mut SceneContext, resource: &str) -> Result<()> {
     Ok(())
 }
 
-fn register_hook_block(scene: &mut SceneContext, resource: &str) -> Result<()> {
-    register_hook_node(scene, resource)?;
+fn register_hook_block(
+    scene: &mut SceneContext,
+    resource: &str,
+    modern: bool,
+    output: bool,
+) -> Result<()> {
+    register_hook_node(scene, resource, modern, output)?;
     scene.create(BEHAVIOR_LINK, Vec::new(), resource, false)?;
     Ok(())
 }
 
+/// BML+ 0.3.14 creates objects on load but commits script edits together
+/// before the next script pass. CK IDs feed the behavior manager's owner
+/// buckets. Keep this small, copyable queue in search snapshots as well.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ScriptEdits {
+    pending: u8,
+    button: Option<u32>,
+}
+
+impl ScriptEdits {
+    const RESOURCES: [&'static str; 4] = ["Levelinit", "Gameplay", "Menu", "P_Extra_Life"];
+
+    pub(super) fn after_load(
+        &mut self,
+        r: &RuntimeContext<'_>,
+        modern: bool,
+        tas: bool,
+    ) -> Result<()> {
+        let button = if tas && r.resource.split('#').next() == Some("Menu") {
+            EventHooks::copy_options_button(r)?
+        } else {
+            None
+        };
+        if modern
+            && tas
+            && let Some(index) = Self::RESOURCES.iter().position(|&s| s == r.resource)
+        {
+            if r.resource == "Menu" {
+                self.button = button;
+            }
+            self.pending |= 1 << index;
+            return Ok(());
+        }
+        Self::apply(r, modern, tas, button)
+    }
+
+    pub(super) fn flush(&mut self, frame: &crate::simulation::FrameContext<'_>) -> Result<()> {
+        if self.pending == 0 {
+            return Ok(());
+        }
+        let queued = std::mem::take(self);
+        for (index, resource) in Self::RESOURCES.into_iter().enumerate() {
+            if queued.pending & (1 << index) == 0 {
+                continue;
+            }
+            frame.scene.edit_resource(resource, frame.parameters, |r| {
+                Self::apply(r, true, true, queued.button)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn apply(r: &RuntimeContext<'_>, modern: bool, tas: bool, button: Option<u32>) -> Result<()> {
+        match r.resource.split('#').next() {
+            Some("Gameplay") => EventHooks::register_gameplay_event_blocks(r, modern),
+            Some("Menu") if tas => match button {
+                Some(id) => EventHooks::register_options_menu(r, modern, id),
+                None => Ok(()),
+            },
+            Some("Levelinit") if tas => EventHooks::register_level_loading_branch(r),
+            Some("P_Extra_Life") => EventHooks::fix_extra_life_emitter_inputs(r),
+            _ => Ok(()),
+        }
+    }
+}
+
 impl EventHooks {
-    pub(super) fn register_options_menu(runtime: &RuntimeContext<'_>) -> Result<()> {
+    fn copy_options_button(runtime: &RuntimeContext<'_>) -> Result<Option<u32>> {
         const ENTITY_2D: u32 = 27;
-        const DATA_ARRAY: u32 = 52;
-        const ENTITY_2D_TYPE: [u32; 2] = [0x181671e3, 0x1bdc1503];
         let mut scene = runtime.scene.borrow_mut();
         let resource = runtime.resource;
         if scene.find(resource, b"Menu_Options", BEHAVIOR).is_err() {
-            return Ok(());
+            return Ok(None);
         }
 
         // BMLPlus.dll OnEditScript_Menu_OptionsMenu copies the first button,
         // then inserts its data array row (0x10015e3f and 0x10015eca).
         let source = scene.find(resource, b"M_Options_But_1", ENTITY_2D)?;
-        let array = scene.find(resource, b"Menu_Options_ShowHide", DATA_ARRAY)?;
         // CopyObject receives null options and selects COPY defaults
         // (CK2.dll 0x24034d5c–0x24034d81, 0x2401ccbd). CK2_3D registers
         // mask 3 for CK2dEntity at 0x1005f9cc, including its material.
@@ -71,6 +161,22 @@ impl EventHooks {
         let copy = scene.copy_objects(&[source], &dependencies, false)?;
         let button = copy.mapping[&source];
         scene.set_name(button, b"M_Options_But_4".to_vec())?;
+        Ok(Some(button))
+    }
+
+    fn register_options_menu(
+        runtime: &RuntimeContext<'_>,
+        modern: bool,
+        button: u32,
+    ) -> Result<()> {
+        const DATA_ARRAY: u32 = 52;
+        const ENTITY_2D_TYPE: [u32; 2] = [0x181671e3, 0x1bdc1503];
+        let resource = runtime.resource;
+        let mut scene = runtime.scene.borrow_mut();
+        let array = scene.find(resource, b"Menu_Options_ShowHide", DATA_ARRAY)?;
+        if modern {
+            register_hook_node(&mut scene, resource, true, true)?;
+        }
         let row = scene.insert_table_row(array, Some(3), runtime.parameters)? as i32;
         let table = scene.tables.get_mut(&array).unwrap();
         table.set_cell(
@@ -88,17 +194,21 @@ impl EventHooks {
             }
             Ok(())
         };
-        // Preserve the CK registration order of the selector pins
-        // (0x10015fd1–0x10016093), which outlive this script callback.
-        register(LOCAL_PARAMETER, &["Pin 5"])?;
-        for (name, port) in [
-            ("Pin 5", "Out 5"),
-            ("Pin 5", "Out 5"),
-            ("pIn 4", "In 4"),
-            ("pIn 4", "In 4"),
-        ] {
-            register(INPUT_PARAMETER, &[name])?;
-            register(BEHAVIOR_IO, &[port])?;
+        if modern {
+            register(BEHAVIOR_IO, &["Button 5 Pressed"])?;
+            register(BEHAVIOR_LINK, &[""; 2])?;
+        } else {
+            // 0.3.4 adds both selector outputs before creating the button.
+            register(LOCAL_PARAMETER, &["Pin 5"])?;
+            for (name, port) in [
+                ("Pin 5", "Out 5"),
+                ("Pin 5", "Out 5"),
+                ("pIn 4", "In 4"),
+                ("pIn 4", "In 4"),
+            ] {
+                register(INPUT_PARAMETER, &[name])?;
+                register(BEHAVIOR_IO, &[port])?;
+            }
         }
 
         // CreateBB initializes each prototype's ports and parameters, then
@@ -123,6 +233,9 @@ impl EventHooks {
         register(OUTPUT_PARAMETER, &["Text Extents", "Line Count"])?;
         register(LOCAL_PARAMETER, &["Text Properties"])?;
         register(INPUT_PARAMETER, &["Target"])?;
+        if modern {
+            register(LOCAL_PARAMETER, &["2D Text Target", "Caret Size source"])?;
+        }
 
         register(BEHAVIOR, &["TT PushButton2"])?;
         register(
@@ -131,13 +244,24 @@ impl EventHooks {
         )?;
         register(LOCAL_PARAMETER, &["", ""])?;
         register(INPUT_PARAMETER, &["Target"])?;
+        if modern {
+            // The new menu editor reuses one selector output. Bindings
+            // for the remaining selector inputs own their source locals.
+            register(LOCAL_PARAMETER, &["Pushbutton target", "Back Row"])?;
+            register(BEHAVIOR_IO, &["Out 5", "In 4", "In 4"])?;
+            register(INPUT_PARAMETER, &["Pin 5", "pIn 4", "pIn 4"])?;
+            register(LOCAL_PARAMETER, &["", "", "Text source"])?;
+            register(BEHAVIOR_LINK, &[""; 6])?;
+            register(LOCAL_PARAMETER, &["", ""])?;
+            return Ok(());
+        }
         register(LOCAL_PARAMETER, &["Button", "Text"])?;
         // The first five links attach text rendering and the pushbutton.
         // The sixth uses the added graph output (0x100161ee–0x100162b0).
         register(BEHAVIOR_LINK, &[""; 5])?;
         register(BEHAVIOR_IO, &["Button 5 Pressed"])?;
         register(BEHAVIOR_LINK, &[""])?;
-        register_hook_node(&mut scene, resource)?;
+        register_hook_node(&mut scene, resource, modern, true)?;
         // The Mods Menu hook uses two newly registered links
         // (0x10016319 and 0x1001632c).
         for _ in 0..2 {
@@ -146,7 +270,11 @@ impl EventHooks {
         Ok(())
     }
 
-    pub(super) fn register_level_event_blocks(&self, runtime: &RuntimeContext<'_>) -> Result<()> {
+    pub(super) fn register_level_event_blocks(
+        &self,
+        runtime: &RuntimeContext<'_>,
+        modern: bool,
+    ) -> Result<()> {
         let mut scene = runtime.scene.borrow_mut();
         // OnEditScript_Base_EventHandler installs blocks in this order.
         // Their FlowPoints already execute the callbacks. The CK registry
@@ -179,12 +307,27 @@ impl EventHooks {
                     scene.create(BEHAVIOR_LINK, Vec::new(), runtime.resource, false)?;
                 }
             }
-            register_hook_block(&mut scene, runtime.resource)?;
+            let output = matches!(
+                event,
+                "OnPreStartMenu"
+                    | "OnExitGame"
+                    | "OnPreLoadLevel"
+                    | "OnPreResetLevel"
+                    | "OnPreExitLevel"
+                    | "OnPostExitLevel"
+                    | "OnPreNextLevel"
+                    | "OnPostNextLevel"
+                    | "OnPreEndLevel"
+            );
+            register_hook_block(&mut scene, runtime.resource, modern, output)?;
         }
         Ok(())
     }
 
-    pub(super) fn register_gameplay_event_blocks(runtime: &RuntimeContext<'_>) -> Result<()> {
+    pub(super) fn register_gameplay_event_blocks(
+        runtime: &RuntimeContext<'_>,
+        modern: bool,
+    ) -> Result<()> {
         let mut scene = runtime.scene.borrow_mut();
         // BMLMod::OnLoadScript edits the gameplay scripts in this order.
         // The constructors and links are at 0x1001597e–0x10015a46
@@ -196,8 +339,13 @@ impl EventHooks {
             (b"Gameplay_Events", 4),
         ] {
             if scene.find(runtime.resource, script, BEHAVIOR).is_ok() {
-                for _ in 0..hooks {
-                    register_hook_block(&mut scene, runtime.resource)?;
+                for i in 0..hooks {
+                    let output = match script {
+                        b"Gameplay_Ingame" => false,
+                        b"Gameplay_Energy" => !matches!(i, 3 | 6),
+                        _ => i != 1,
+                    };
+                    register_hook_block(&mut scene, runtime.resource, modern, output)?;
                 }
                 if script == b"Gameplay_Ingame"
                     && scene.resources[runtime.resource]
@@ -205,6 +353,16 @@ impl EventHooks {
                         .game_bindings()
                         .ball_fade
                 {
+                    if modern {
+                        // GameTweaks binds one source here in 0.3.14.
+                        scene.create(
+                            LOCAL_PARAMETER,
+                            b"Ball Fade".to_vec(),
+                            runtime.resource,
+                            false,
+                        )?;
+                        continue;
+                    }
                     // NewBallType's OnLoadScript (0x1001b24e) registers
                     // these locals even when the custom ball list is empty.
                     // The CreateLocalParameter calls precede its loop.

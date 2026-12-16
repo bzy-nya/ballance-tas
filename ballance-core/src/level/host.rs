@@ -430,7 +430,12 @@ impl LevelHost {
                 MovementTarget::Binding(id) => parameters.read(id)?.object_id()?,
             },
             Movement::Release { .. } => {
-                self.clear(handle)?;
+                // SetPhysicsForce can release an installed controller. Until
+                // the body exists there is no controller, and a pending
+                // activation still runs in the physics callback queue.
+                if self.handles.contains_key(&handle) {
+                    self.clear(handle)?;
+                }
                 return Ok(true);
             }
         }
@@ -452,7 +457,9 @@ impl LevelHost {
             let magnitude = parameters.read(strength)?.float()?;
             let force = ForceController::from_direction(handle, [0.; 3], heading, magnitude)
                 .map_err(physics_error)?;
-            self.world.force(ball, force).map_err(physics_error)?;
+            self.world
+                .attach_force(ball, force)
+                .map_err(physics_error)?;
             self.handles.insert(handle, Handle::Force(ball));
         } else {
             self.world
@@ -709,11 +716,12 @@ impl ballance_host::host::Services for LevelHost {
         scene: &RefCell<SceneContext>,
         parameters: &ParameterGraph,
     ) -> Result<()> {
-        if let Movement::Push { handle, .. } = command {
-            self.pending.retain(|c| c.id() != handle);
-            if self.has_handle(handle) {
-                return Ok(());
-            }
+        // A pending activation does not occupy the local handle. Each
+        // additional press still gets its own callback until installation.
+        if let Movement::Push { handle, .. } = command
+            && self.has_handle(handle)
+        {
+            return Ok(());
         }
         if !self.process_movement(command, &scene.borrow(), parameters)? {
             self.pending.push(Pending::Movement(command));

@@ -89,19 +89,13 @@ pub(super) fn send(kind: &[u8], target: u32) -> Command {
     })
 }
 
-pub(super) fn register_bml_on_load(runtime: &RuntimeContext<'_>) -> Result<()> {
-    const PARAMETER_IN: u32 = 2;
-    const PARAMETER_OUT: u32 = 3;
+pub(super) fn register_bml_on_load(runtime: &RuntimeContext<'_>, modern: bool) -> Result<()> {
     const BEHAVIOR: u32 = 8;
-    const PORT: u32 = 9;
     const MATERIAL: u32 = 30;
     const TEXTURE: u32 = 31;
     const LOCAL: u32 = 45;
 
     let mut scene = runtime.scene.borrow_mut();
-    // ExecuteBB::Init (BMLPlus.dll 0x10035c50) attaches callable helpers to
-    // Level_Init. The Rust host implements their operations directly, but
-    // these objects also occupy CK IDs used by the script dispatcher.
     if scene
         .find(runtime.resource, b"Level_Init", BEHAVIOR)
         .is_err()
@@ -115,6 +109,55 @@ pub(super) fn register_bml_on_load(runtime: &RuntimeContext<'_>) -> Result<()> {
         Ok(())
     };
 
+    if modern {
+        // Player registers this working-directory parameter as base.cmo
+        // loads, before the loader's UI textures and the game scripts.
+        register(
+            &mut scene,
+            LOCAL,
+            &[r"CurrentWorking_Directory(Drive:\..\..)"],
+        )?;
+    } else {
+        register_legacy_helpers(runtime, &mut scene, register)?;
+    }
+    // Immediately after ExecuteBB and config initialization, InitGUI calls
+    // Bui::InitTextures and Bui::InitMaterials (0x10014566, 0x1001456e).
+    register(
+        &mut scene,
+        TEXTURE,
+        &[
+            "TEX_Button_Deselect",
+            "TEX_Button_Select",
+            "TEX_Button_Special",
+            "TEX_Font_1",
+        ],
+    )?;
+    register(
+        &mut scene,
+        MATERIAL,
+        &[
+            "MAT_Button_Up",
+            "MAT_Button_Over",
+            "MAT_Button_Inactive",
+            "MAT_Keys_Highlight",
+        ],
+    )?;
+    Ok(())
+}
+
+// ExecuteBB::Init in 0.3.4 attaches callable helpers to Level_Init. The
+// host implements the operations directly, but their CK IDs participate
+// in script dispatch. BML+ 0.3.14 no longer creates these helpers on load.
+fn register_legacy_helpers(
+    runtime: &RuntimeContext<'_>,
+    scene: &mut SceneContext,
+    register: impl Fn(&mut SceneContext, u32, &[&str]) -> Result<()>,
+) -> Result<()> {
+    const PARAMETER_IN: u32 = 2;
+    const PARAMETER_OUT: u32 = 3;
+    const BEHAVIOR: u32 = 8;
+    const PORT: u32 = 9;
+    const LOCAL: u32 = 45;
     // The physicalize prototype (Physics_RT.dll 0x10002130) initially has
     // one convex input. The ball and concave builders invoke SettingsEdited
     // (0x100355f3–0x10035609 and 0x1003574e–0x10035764) before wiring their
@@ -128,14 +171,14 @@ pub(super) fn register_bml_on_load(runtime: &RuntimeContext<'_>) -> Result<()> {
         (&["concave 1"], &["Mesh"]),
     ];
     for (replacement_inputs, sources) in geometries {
-        register(&mut scene, BEHAVIOR, &["Physicalize"])?;
+        register(scene, BEHAVIOR, &["Physicalize"])?;
         register(
-            &mut scene,
+            scene,
             PORT,
             &["Physicalize", "Unphysicalize", "Out1", "Out2"],
         )?;
         register(
-            &mut scene,
+            scene,
             PARAMETER_IN,
             &[
                 "Fixed ?",
@@ -153,7 +196,7 @@ pub(super) fn register_bml_on_load(runtime: &RuntimeContext<'_>) -> Result<()> {
         )?;
         let convex = scene.create(PARAMETER_IN, b"Convex".to_vec(), runtime.resource, false)?;
         register(
-            &mut scene,
+            scene,
             LOCAL,
             &[
                 "Convex Count",
@@ -162,9 +205,9 @@ pub(super) fn register_bml_on_load(runtime: &RuntimeContext<'_>) -> Result<()> {
                 "Shift Mass Center",
             ],
         )?;
-        register(&mut scene, PARAMETER_IN, &["Target"])?;
+        register(scene, PARAMETER_IN, &["Target"])?;
         register(
-            &mut scene,
+            scene,
             LOCAL,
             &[
                 "Target",
@@ -183,9 +226,9 @@ pub(super) fn register_bml_on_load(runtime: &RuntimeContext<'_>) -> Result<()> {
         )?;
         if !replacement_inputs.is_empty() {
             scene.delete(&[convex].into());
-            register(&mut scene, PARAMETER_IN, replacement_inputs)?;
+            register(scene, PARAMETER_IN, replacement_inputs)?;
         }
-        register(&mut scene, LOCAL, sources)?;
+        register(scene, LOCAL, sources)?;
     }
 
     // CKBehavior::InitFromPrototype registers ports, input parameters,
@@ -269,7 +312,7 @@ pub(super) fn register_bml_on_load(runtime: &RuntimeContext<'_>) -> Result<()> {
             &["Target"][..],
         ),
     ] {
-        register(&mut scene, BEHAVIOR, &[name])?;
+        register(scene, BEHAVIOR, &[name])?;
         for (class, names) in [
             (PORT, ports),
             (PARAMETER_IN, inputs),
@@ -278,32 +321,9 @@ pub(super) fn register_bml_on_load(runtime: &RuntimeContext<'_>) -> Result<()> {
             (PARAMETER_IN, targets),
             (LOCAL, sources),
         ] {
-            register(&mut scene, class, names)?;
+            register(scene, class, names)?;
         }
     }
-
-    // Immediately after ExecuteBB and config initialization, InitGUI calls
-    // Bui::InitTextures and Bui::InitMaterials (0x10014566, 0x1001456e).
-    register(
-        &mut scene,
-        TEXTURE,
-        &[
-            "TEX_Button_Deselect",
-            "TEX_Button_Select",
-            "TEX_Button_Special",
-            "TEX_Font_1",
-        ],
-    )?;
-    register(
-        &mut scene,
-        MATERIAL,
-        &[
-            "MAT_Button_Up",
-            "MAT_Button_Over",
-            "MAT_Button_Inactive",
-            "MAT_Keys_Highlight",
-        ],
-    )?;
     Ok(())
 }
 

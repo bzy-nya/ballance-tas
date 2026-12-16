@@ -48,6 +48,22 @@ impl<'a> FrameScene<'a> {
     pub fn borrow(self) -> Ref<'a, SceneContext> {
         self.0.borrow()
     }
+    /// Run a deferred load hook at a frame boundary. As with SceneEdit,
+    /// a partial edit can invalidate layout caches even if the hook fails.
+    pub fn edit_resource(
+        self,
+        resource: &str,
+        parameters: &parameters::ParameterGraph,
+        edit: impl FnOnce(&crate::host::RuntimeContext<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let result = edit(&crate::host::RuntimeContext {
+            resource,
+            scene: self.0,
+            parameters,
+        });
+        self.0.borrow_mut().invalidate_layout();
+        result
+    }
     pub fn borrow_mut(self) -> SceneEdit<'a> {
         SceneEdit(self.0.borrow_mut())
     }
@@ -126,7 +142,7 @@ pub type Matrix = [[f32; 4]; 4];
 mod affine;
 pub use affine::{
     inverse, multiply, orientation as orientation_matrix, rotation as rotation_matrix,
-    rotation_from_unit_axis, update_inverse_origin,
+    rotation_from_unit_axis, sse_rotation, update_inverse_origin,
 };
 mod copy;
 mod intersection;
