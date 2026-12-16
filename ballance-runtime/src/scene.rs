@@ -20,6 +20,21 @@ use ballance_host::{
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 
+pub(crate) fn sse_rotation(axis: [f32; 3], angle: f32) -> ballance_host::scene::Matrix {
+    // The VxMath SSE path normalizes using one unrefined RSQRTSS.
+    let [x, y, z] = axis;
+    let square = (z * z + x * x) + y * y;
+    #[cfg(target_arch = "x86_64")]
+    let inv = {
+        use std::arch::x86_64::{_mm_cvtss_f32, _mm_rsqrt_ss, _mm_set_ss};
+        // SAFETY: x86-64 guarantees SSE support.
+        unsafe { _mm_cvtss_f32(_mm_rsqrt_ss(_mm_set_ss(square))) }
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let inv = 1.0 / square.sqrt();
+    ballance_host::scene::rotation_from_unit_axis(axis.map(|v| v * inv), angle)
+}
+
 /// Bound once per scene definition. Copies and restored simulations share
 /// the same immutable assignment for activation and frame execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -520,6 +535,39 @@ impl Gameplay {
         }
         // Controllers with no dependent template objects still have a scene identity.
         let mut members = self.members;
+        if let Some(Mechanism::MovingFixture(def)) = &self.mechanism
+            && let Some(bridge) = def.wake.and_then(|wake| wake.breakaway)
+        {
+            // The breakaway controller compiles its single Get Name operation
+            // into Rust. Its anonymous operation slot remains in the template,
+            // but legacy packs omit ownership of the two inputs and output.
+            // CK copies all three with the bridge. Keep the slots from the
+            // original resource, without synthesizing objects or changing IDs.
+            let operand = |class, name: &[u8]| {
+                let mut slots =
+                    resource.objects.iter().enumerate().filter_map(|(i, o)| {
+                        (o.class == class && o.name == name).then_some(i as u32)
+                    });
+                let first = slots.next()?;
+                slots.next().is_none().then_some(first)
+            };
+            if let (Some(a), Some(b), Some(out)) = (
+                operand(2, b"Pin 0"),
+                operand(2, b"Pin 1"),
+                operand(3, b"Pout 0"),
+            ) && matches!(
+                resource.parameters.entries.get(&a),
+                Some(ballance_host::assets::parameter::Parameter::Input { source: Some(s), .. })
+                    if *s == bridge.ball_kind
+            ) {
+                let missing = [a, b, out]
+                    .map(|id| (!members.values().any(|v| v.contains(&id))).then_some(id));
+                members
+                    .entry(def.controller)
+                    .or_default()
+                    .extend(missing.into_iter().flatten());
+            }
+        }
         for (slot, target) in dispatch.iter().enumerate() {
             if target.is_some() {
                 members.entry(slot as u32).or_default();

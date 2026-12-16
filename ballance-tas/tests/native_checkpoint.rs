@@ -118,6 +118,45 @@ fn native_checkpoint_restores_the_same_hs01_frames_and_settlement() {
 }
 
 #[test]
+fn hs02_settles_at_5885_with_simulated_crystal_pieces() {
+    use ballance_core::simulation::ExtraRewardMode;
+    use ballance_core::tas_support::{FrameEventFlags, PlayMinionMode};
+
+    // The old orbit and pickup timing lost 40 points on this recording
+    // even though the ball reached the finish on the correct input.
+    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
+    let (bootstrap, _) = ballance_tas::replay::bootstrap_headless(
+        &assets,
+        2,
+        GameplayRuntime::Rules,
+        ExtraRewardMode::Simulate,
+        PlayMinionMode::Original,
+        true,
+    )
+    .unwrap();
+    let mut sim = bootstrap.into_search().unwrap();
+    let movie =
+        Recording::decode(include_bytes!("../../fixtures/tas/HS02_97be8c90eee2.tas")).unwrap();
+    let mut finish = None;
+    for (index, input) in movie
+        .inputs(KeyBindings::default(), KeyboardSemantics::LegacyHeldOnly)
+        .enumerate()
+    {
+        sim.step_headless(&input).unwrap();
+        let flags = sim.hooks().frame_events();
+        if flags.contains(FrameEventFlags::FINISH_REACHED) {
+            finish = Some(index);
+        }
+        if flags.contains(FrameEventFlags::PRE_END) {
+            break;
+        }
+    }
+    let level = sim.runtime_state().level_progress().unwrap();
+    assert_eq!(finish, Some(32503));
+    assert_eq!(level.result.unwrap().total(), 5885);
+}
+
+#[test]
 fn search_tracker_and_rayon_parallel_checkpoints_match_bml_bit_for_bit() {
     use ballance_core::tas_support::FrameEventFlags;
     use rayon::prelude::*;

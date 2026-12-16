@@ -5,6 +5,7 @@ use ballance_host::{
     scene::{LoadPolicy, value::is_child_class},
 };
 pub(crate) struct ActionHost<'a, R> {
+    pub(crate) frame: u64,
     pub(crate) key: &'a str,
     pub(crate) scene: &'a RefCell<SceneContext>,
     pub(super) schedule: &'a mut Schedule,
@@ -122,6 +123,7 @@ impl<'host, R: Host> ActionHost<'host, R> {
 
     fn for_instance<'a>(&'a mut self, key: &'a str) -> ActionHost<'a, R> {
         ActionHost {
+            frame: self.frame,
             key,
             scene: self.scene,
             schedule: self.schedule,
