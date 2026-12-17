@@ -331,7 +331,7 @@ impl HullClock {
     }
 
     #[inline]
-    pub(super) fn same_bits(&self, other: &Self) -> bool {
+    fn same_bits_in_current_world(&self, other: &Self) -> bool {
         if self.clock_id != 0 && self.clock_id == other.clock_id && self.rev == other.rev {
             return true;
         }
@@ -729,12 +729,9 @@ impl<T> Default for Lifecycle<T> {
 
 impl<T: Clone> Lifecycle<T> {
     pub(super) fn restore_from(&mut self, src: &Self) {
-        if !self.clocks[0].same_bits(&src.clocks[0]) {
-            self.clocks[0].copy_from(&src.clocks[0]);
-        }
-        if !self.clocks[1].same_bits(&src.clocks[1]) {
-            self.clocks[1].copy_from(&src.clocks[1]);
-        }
+        // Reused workers can come from a different branch with the same revisions.
+        self.clocks[0].copy_from(&src.clocks[0]);
+        self.clocks[1].copy_from(&src.clocks[1]);
         self.parent = src.parent;
         self.parent_tie = src.parent_tie;
         self.serial = src.serial;
@@ -1837,7 +1834,9 @@ impl Lifecycle<()> {
         let Some(clocks) = ctx.broadphase.clock_refs(a.id, b.id) else {
             return true;
         };
-        (0..2).all(|i| self.clocks[i].same_bits(clocks[i]) && !(keys[i] < clocks[i].next))
+        (0..2).all(|i| {
+            self.clocks[i].same_bits_in_current_world(clocks[i]) && !(keys[i] < clocks[i].next)
+        })
     }
 
     pub fn compound_scan_range(
@@ -3085,6 +3084,26 @@ pub(super) fn range(
 mod tests {
     use super::super::PhysicsWorld;
     use super::*;
+
+    #[test]
+    fn sibling_checkpoint_restores_both_lifecycle_clocks() {
+        let mut saved = Lifecycle::<()>::default();
+        saved.clocks = [HullClock::with_id(1), HullClock::with_id(2)];
+        let mut worker = saved.clone();
+        for side in 0..2 {
+            saved.clocks[side].advance(1., 0.25, 2., 1.);
+            worker.clocks[side].advance(1., 0.25, 8., 4.);
+            assert_eq!(worker.clocks[side].rev, saved.clocks[side].rev);
+        }
+
+        worker.restore_from(&saved);
+        for side in 0..2 {
+            assert_eq!(
+                worker.clocks[side].next.to_bits(),
+                saved.clocks[side].next.to_bits()
+            );
+        }
+    }
 
     #[test]
     fn equal_watcher_keys_use_previous_callback_order_at_the_limit() {
