@@ -1,12 +1,30 @@
 use crate::Options;
 use ballance_core::runtime::GameplayRuntime;
 use ballance_tas::environment::parse_level_number;
+use std::path::Path;
 
 pub(crate) const USAGE: &str = "ballance-tas-studio [--assets DIR] [--tas FILE] [--ref FILE] [--level 1..13|Level_XX] [--ballance-runtime] [--play] [--screenshot FILE.png] [--screenshot-frame FRAME] [--exit-after-screenshot] [--profile OUTPUT.jsonl]";
 
 pub(crate) fn options() -> Result<Option<Options>, String> {
+    let exe = std::env::current_exe().ok();
+    parse(std::env::args().skip(1), exe.as_deref())
+}
+
+fn parse(
+    mut args: impl Iterator<Item = String>,
+    exe: Option<&Path>,
+) -> Result<Option<Options>, String> {
     let mut options = Options::default();
-    let mut args = std::env::args().skip(1);
+    // Portable builds ship the runtime packs next to the executable.
+    // Keep the source-tree default for cargo run and let --assets override both.
+    if let Some(dir) = exe.and_then(Path::parent) {
+        let assets = dir.join("assets");
+        if assets.join("runtime/shared.pack").is_file()
+            && assets.join("runtime/resource.pack").is_file()
+        {
+            options.desktop.assets = assets;
+        }
+    }
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
         match arg.as_str() {
@@ -42,4 +60,30 @@ pub(crate) fn options() -> Result<Option<Options>, String> {
         return Err("--screenshot-frame requires --screenshot FILE.png and --tas FILE".into());
     }
     Ok(Some(options))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portable_assets_follow_the_executable_unless_overridden() {
+        let package = tempfile::tempdir().unwrap();
+        let exe = package.path().join("TAS Studio/ballance-tas-studio");
+        let assets = exe.parent().unwrap().join("assets");
+        let runtime = assets.join("runtime");
+        std::fs::create_dir_all(&runtime).unwrap();
+        let resolve = |args: &[&str]| {
+            parse(args.iter().map(|s| s.to_string()), Some(&exe))
+                .unwrap()
+                .unwrap()
+                .desktop
+                .assets
+        };
+        assert_eq!(resolve(&[]), Options::default().desktop.assets);
+        std::fs::write(runtime.join("shared.pack"), []).unwrap();
+        std::fs::write(runtime.join("resource.pack"), []).unwrap();
+        assert_eq!(resolve(&[]), assets);
+        assert_eq!(resolve(&["--assets", "custom"]), Path::new("custom"));
+    }
 }
