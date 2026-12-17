@@ -572,10 +572,11 @@ pub(super) fn resolve(
     b: &mut Body,
     contact: &mut Contact,
     psi: f64,
+    angular_limit: &crate::rotation::AngularSpeedLimit,
     system: bool,
-    pushes: u32,
-    prepared: Option<([F; 2], f32)>,
+    prepared: Option<([F; 2], f32, u32)>,
 ) -> Impact {
+    let pushes = prepared.map_or(0, |(_, _, count)| count);
     if let Some(friction) = &contact.friction {
         let sphere = if friction.body_id() == a.id { &*a } else { &*b };
         let (normal, point) = friction.surface_contact(sphere);
@@ -603,7 +604,7 @@ pub(super) fn resolve(
         mul(mul(square, square), f(1.0_f32 / 24.)),
     );
     let [first_anchor, second_anchor] =
-        prepared.map_or_else(|| contact_anchors(a, b, contact), |(anchors, _)| anchors);
+        prepared.map_or_else(|| contact_anchors(a, b, contact), |(anchors, _, _)| anchors);
     let points = if swap {
         [second_anchor, first_anchor]
     } else {
@@ -633,7 +634,7 @@ pub(super) fn resolve(
             pushed: [None; 2],
         };
     }
-    let addon = prepared.map_or_else(|| rescue_addon(a, b, contact, psi), |(_, addon)| addon);
+    let addon = prepared.map_or_else(|| rescue_addon(a, b, contact, psi), |(_, addon, _)| addon);
     let rescue = store_single(mul(add(f(0.02), f(addon)), f(1.2)));
     let debug = super::trace::settings()
         .impact
@@ -672,6 +673,14 @@ pub(super) fn resolve(
         ),
     ));
     let allow_delay = solver.run(used, rescue, pushes);
+    // IVP bounds each contact response before delay selection and before
+    // propagating the impulse to the next contact (0x100232d4–0x10023505).
+    for core in &mut solver.cores {
+        if !core.fixed {
+            angular_limit.apply(&mut core.angular);
+            crate::rotation::limit_linear_speed(&mut core.velocity);
+        }
+    }
     let delayed = if allow_delay {
         solver.delayed_core(before, rescue)
     } else {

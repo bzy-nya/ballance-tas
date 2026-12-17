@@ -2002,6 +2002,11 @@ fn exact_threshold_slow(psi: f64, sa: CollisionSpeeds, sb: CollisionSpeeds) -> f
 }
 
 impl Lifecycle<Triangle> {
+    pub(super) fn remove_surface_query(&mut self, feature: u32) {
+        self.entries.remove(&feature);
+        self.remove_exact_feature(feature);
+    }
+
     pub fn exact_triangles(&self) -> impl Iterator<Item = Triangle> + '_ {
         self.exact_features.iter().filter_map(|f| {
             let entry = self.entries.get(f)?;
@@ -3084,6 +3089,25 @@ pub(super) fn range(
 mod tests {
     use super::super::PhysicsWorld;
     use super::*;
+
+    #[test]
+    fn saturated_surface_query_can_be_admitted_again() {
+        let mut queries = Lifecycle::<Triangle>::default();
+        let face = |feature| Triangle {
+            vertices: [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+            feature,
+        };
+        queries.mark_invalid(face(1), 0.);
+        queries.mark_invalid(face(2), 0.);
+        queries.entries.get_mut(&1).unwrap().invalid_at = None;
+        assert!(queries.is_exact(1));
+        queries.remove_surface_query(1);
+        assert!(!queries.contains(1));
+        assert_eq!(queries.exact_features, [2]);
+        queries.mark_invalid(face(1), 1.);
+        assert_eq!(queries.len(), 2);
+        assert_eq!(queries.exact_features, [2, 1]);
+    }
 
     #[test]
     fn sibling_checkpoint_restores_both_lifecycle_clocks() {
