@@ -2,16 +2,20 @@
 use crate::{FrameInput, Result};
 use ballance_host::{
     assets::parameter::Value,
-    scene::{self, SceneContext, parameters::ParameterView, update_inverse_origin},
+    scene::{self, Matrix, SceneContext, parameters::ParameterView, update_inverse_origin},
 };
 
 const TURN_MS: f32 = 250.;
 
 #[derive(Default, Clone)]
 pub(super) struct Camera {
+    pub lossless_turns_264: bool,
     follow: CameraFollow,
     turn: Option<(f32, f32)>,
     finish_turn: bool,
+    turn_axes: Option<Matrix>,
+    snapped: bool,
+    pub finished: bool,
     pub enabled: bool,
     modifier: bool,
     lift_waiting_for_press: bool,
@@ -79,9 +83,89 @@ pub(super) fn follow(
     }
 }
 impl Camera {
-    pub fn reset_follow(&mut self) {
-        self.follow = CameraFollow::default();
+    pub fn set_navigation(&mut self, enabled: bool) {
+        if enabled && !self.enabled {
+            self.modifier = false;
+        }
+        if !enabled {
+            self.arrows_armed = false;
+        }
+        self.enabled = enabled;
     }
+    pub fn reset_follow(&mut self, scene: &SceneContext) -> Result<()> {
+        // The first follow sample uses the newly restored hierarchy.
+        let origin = |id| -> Result<_> {
+            let [x, y, z, _] = scene.matrix(id)?[3];
+            Ok([x, y, z])
+        };
+        self.follow.old_target = self
+            .cached_handles
+            .and_then(|h| h.target)
+            .map(origin)
+            .transpose()?;
+        self.follow.old_camera = self
+            .cached_handles
+            .and_then(|h| h.camera)
+            .map(origin)
+            .transpose()?;
+        self.follow.target_inverse_cached = false;
+        self.snapped = false;
+        self.turn_axes = None;
+        Ok(())
+    }
+    /// BallanceTurnFix samples the basis once per frame. A restored Cam_MF
+    /// starts a fresh sequence, even when its new heading is a quarter turn.
+    pub fn snap_axes(&mut self, scene: &mut SceneContext) -> Result<()> {
+        if self.finished || !self.lossless_turns_264 {
+            return Ok(());
+        }
+        let Some(handles) = self.cached_handles else {
+            return Ok(());
+        };
+        let Some(reference) = handles.reference else {
+            return Ok(());
+        };
+        let mut m = scene.matrix(reference)?;
+        if let Some(prev) = self.turn_axes {
+            let cross = m[2][0] * prev[0][0] + m[2][2] * prev[0][2];
+            if (cross.abs() - 1.).abs() < 0.001 {
+                let sign = cross.signum();
+                for j in 0..3 {
+                    m[0][j] = -sign * prev[2][j];
+                    m[1][j] = prev[1][j];
+                    m[2][j] = sign * prev[0][j];
+                }
+                self.snapped = true;
+            } else if self.snapped {
+                let dot = m[2][0] * prev[2][0] + m[2][2] * prev[2][2];
+                if (dot - 1.).abs() < 0.001 {
+                    for j in 0..3 {
+                        m[j][..3].copy_from_slice(&prev[j][..3]);
+                    }
+                } else {
+                    self.snapped = false;
+                }
+            }
+            if self.snapped {
+                if let Some(parent) = handles.target.filter(|_| self.follow.target_inverse_cached) {
+                    let world = scene.matrix(parent)?;
+                    let mut inverse = scene.cached_matrix_inverse(parent, world)?;
+                    update_inverse_origin(&mut inverse, world[3]);
+                    scene.set_matrix_with_parent_frame(
+                        reference,
+                        m,
+                        false,
+                        Some((parent, &world, &inverse)),
+                    )?;
+                } else {
+                    scene.set_matrix(reference, m, false)?;
+                }
+            }
+        }
+        self.turn_axes = Some(m);
+        Ok(())
+    }
+
     fn arrow_edge(&mut self, modifier: bool, arrows: [bool; 2], turned: bool) -> Option<usize> {
         let changed = modifier != self.modifier;
         if changed {
@@ -91,7 +175,7 @@ impl Camera {
         // When a held modifier is rearmed by a completed turn, its key
         // listener only sees rising edges beginning with the next frame.
         let was_armed = self.arrows_armed;
-        let edge = if modifier && was_armed {
+        let edge = if was_armed {
             let priority = if changed { [1, 0] } else { [0, 1] };
             priority
                 .into_iter()
@@ -99,7 +183,7 @@ impl Camera {
         } else {
             None
         };
-        self.arrows_armed = modifier && edge.is_none() && (was_armed || turned);
+        self.arrows_armed = edge.is_none() && (was_armed || (modifier && turned));
         self.arrows = arrows;
         self.modifier = modifier;
         edge
@@ -114,7 +198,8 @@ impl Camera {
     ) -> Result<()> {
         let (orient, reference, moved_parent) = frame;
         let elapsed = time + dt;
-        let fraction = (elapsed / TURN_MS).min(1.);
+        let duration = if self.lossless_turns_264 { 249. } else { TURN_MS };
+        let fraction = (elapsed / duration).min(1.);
         apply_yaw(
             scene,
             orient,
@@ -140,6 +225,7 @@ impl Camera {
         render: bool,
         before_respawn: bool,
         tutorial_closing: bool,
+        navigation_changed: bool,
     ) -> Result<(bool, bool, bool)> {
         let handles = match self.cached_handles {
             Some(h) => h,
@@ -173,7 +259,9 @@ impl Camera {
             };
             Ok(input.key_held(code))
         };
-        let modifier = self.enabled && key(0)?;
+        // CamNav disables the Shift listener. A turn that was already in
+        // progress can still re-arm the arrow listeners while the ball falls.
+        let modifier = if self.enabled { key(0)? } else { self.modifier };
         let lift = render && self.enabled && key(1)?;
         if lift || !self.enabled {
             self.lift_waiting_for_press = false;
@@ -228,13 +316,15 @@ impl Camera {
             dt,
             before_respawn,
         )?;
-        // Tutorial Ready and Ball_Lightning both activate CamNav. The
-        // running turn gets another tick after the follow callbacks. Do
-        // not sample keys or integrate the follow controller twice.
-        if tutorial_closing {
+        // Both the end of the tutorial and CamNav transitions revisit a
+        // running turn after the follow callbacks. The keys and the follow
+        // controller are sampled only once.
+        if tutorial_closing || navigation_changed {
             if let (Some(orient), Some(reference), Some(turn)) = (orient, reference, self.turn) {
                 self.advance_turn(scene, d, (orient, reference, target), turn, dt)?;
             }
+        }
+        if tutorial_closing {
             // Reactivation arms the key-down listeners for the next tick,
             // leaving both the turn in progress and the active lift intact.
             self.modifier = false;
@@ -346,6 +436,32 @@ mod tests {
         assert_eq!(camera.arrow_edge(true, [false, true], false), Some(1));
         assert_eq!(camera.arrow_edge(false, [false, true], false), None);
         assert_eq!(camera.arrow_edge(true, [false, true], true), Some(1));
+    }
+
+    #[test]
+    fn falling_disarms_the_arrow_listener_until_a_new_shift_press() {
+        let mut camera = Camera::default();
+        camera.set_navigation(true);
+        assert_eq!(camera.arrow_edge(true, [false; 2], false), None);
+        camera.set_navigation(false);
+        assert_eq!(camera.arrow_edge(true, [true, false], false), None);
+        camera.set_navigation(true);
+        assert_eq!(camera.arrow_edge(false, [false, true], false), None);
+        assert_eq!(camera.arrow_edge(true, [false, true], false), Some(1));
+    }
+
+    #[test]
+    fn finishing_a_turn_during_a_fall_rearms_one_arrow_after_rebirth() {
+        let mut camera = Camera::default();
+        camera.set_navigation(true);
+        assert_eq!(camera.arrow_edge(true, [true, false], false), Some(0));
+        camera.set_navigation(false);
+        // The disabled Shift listener retains the previous press.
+        assert_eq!(camera.arrow_edge(true, [false; 2], true), None);
+        camera.set_navigation(true);
+        assert_eq!(camera.arrow_edge(false, [false; 2], false), None);
+        assert_eq!(camera.arrow_edge(false, [false, true], false), Some(1));
+        assert_eq!(camera.arrow_edge(false, [true, false], false), None);
     }
 
     #[test]

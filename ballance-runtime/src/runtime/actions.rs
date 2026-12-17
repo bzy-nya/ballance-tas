@@ -39,6 +39,9 @@ impl<'host, R: Host> ActionHost<'host, R> {
     pub(crate) fn reward_mode(&self) -> ExtraRewardMode {
         self.resources.extra_reward_mode
     }
+    pub(crate) fn replay_fixes(&self) -> crate::ReplayFixes {
+        self.resources.replay_fixes
+    }
     pub(crate) fn skip_view_motion(&self) -> bool {
         self.resources.skip_view_motion
     }

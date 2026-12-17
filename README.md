@@ -85,6 +85,18 @@ cargo run --release --offline -p ballance-tas --features gui --bin ballance-tas-
 
 ### 3. 无 UI 回放、并行搜索与 SDK 接入
 
+无 UI 回放和搜索默认使用 BML+ 0.3.14 的计时与回调顺序。回放旧录像时可按录制环境设置以下变量。
+
+| 环境变量 | 默认值 | 用途 |
+|---|---|---|
+| `BALLANCE_BML_VERSION` | `0.3.14` | 设为 `0.3.4` 可使用旧版 BML+ 行为 |
+| `BALLANCE_RELEASE_HELD_FORCES` | 0.3.14 的 Rules 模式为 `1`，其余为 `0` | 移除球体时清理残留施力，对应 TASSupport 的 `ResetPlayerForces` |
+| `BALLANCE_LOSSLESS_TURN` | `0` | 仅当 264 Hz 录像按 `LosslessTurns264` 规则制作时设为 `1` |
+
+环境变量在创建回放时读取。更改设置后需从原始输入重建检查点。与原版游戏对照时，请使用相同的 BML+ 版本和换向设置，并按 CK 对象 ID 排列接触顺序。表中的 `ResetPlayerForces` 和 `LosslessTurns264` 对应 [TASSupport 稳定回放分支](https://github.com/hzyhhzy/BallanceMods/tree/ff397dd9c016642012ceda61c558b3a77d3f4796/TASSupport)中的设置。依赖其他接触顺序的旧录像可能出现轨迹差异。
+
+在 x86-64 上核对原版轨迹时，建议用 `cargo build -p ballance-search --features x87-native --bin search_replay` 构建回放工具。部分长路线对浮点舍入敏感，默认的软件实现可能产生不同的轨迹。
+
 ```sh
 # 纯原生无 UI 回放（默认构建不含 virtools-runtime 与图形库）
 cargo run --release --offline -p ballance-tas -- \

@@ -1,7 +1,10 @@
 //! Ballance score, life and clock rules.
 
 pub fn deadline_reached(elapsed_ms: f32, deadline_ms: f32) -> bool {
-    (elapsed_ms - deadline_ms) >= 0.0
+    // The energy counter deducts on the first sample past the deadline.
+    // At 250 Hz, for example, 500 ms is still before the first periodic
+    // deduction. It appears on the following 504 ms sample.
+    elapsed_ms > deadline_ms
 }
 
 /// Deadlines are advanced at most once per input, even on an unusually long
@@ -63,6 +66,22 @@ pub(super) struct EnergyState {
 }
 
 impl EnergyState {
+    fn take_clock_command(&mut self) -> Option<bool> {
+        let pending = self.clock_running.take();
+        match self.counter_event {
+            // Escape on the first controllable tick also triggers Counter
+            // active. TT_Timer processes the stop first and then consumes the
+            // pending start on the following tick. The host event is immediate.
+            Some(LevelEvent::CounterActive) if pending == Some(false) => {
+                self.clock_running = Some(true);
+                Some(false)
+            }
+            Some(LevelEvent::CounterActive) => Some(true),
+            Some(LevelEvent::CounterInactive) => Some(false),
+            _ => pending,
+        }
+    }
+
     pub fn activate(&mut self, active: bool, reset: bool) {
         if reset {
             *self = Self {
@@ -84,14 +103,8 @@ impl EnergyState {
             Signal::Extrapoint => self.points_flash = true,
             Signal::PauseLevel => self.clock_running = Some(false),
             Signal::UnpauseLevel => self.clock_running = Some(true),
-            Signal::CounterInactive => {
-                self.clock_running = Some(false);
-                self.counter_event = Some(LevelEvent::CounterInactive);
-            }
-            Signal::CounterActive => {
-                self.clock_running = Some(true);
-                self.counter_event = Some(LevelEvent::CounterActive);
-            }
+            Signal::CounterInactive => self.counter_event = Some(LevelEvent::CounterInactive),
+            Signal::CounterActive => self.counter_event = Some(LevelEvent::CounterActive),
             _ => return false,
         }
         true
@@ -139,6 +152,7 @@ impl EnergyState {
         }
         let trigger = std::mem::take(&mut self.points_flash);
         emit(game, ScoreEffect::Flash(input.delta_millis(), trigger))?;
+        let clock_running = self.take_clock_command();
         if let Some(event) = self.counter_event.take() {
             if matches!(event, LevelEvent::CounterInactive) {
                 game.run.counter_stopped(game.reward_mode());
@@ -152,7 +166,7 @@ impl EnergyState {
             let deduct =
                 game.run
                     .clock
-                    .tick(input.delta_millis(), started, self.clock_running.take());
+                    .tick(input.delta_millis(), started, clock_running);
             game.stats.energy_frames += 1;
             game.stats.energy_polls += 1;
             game.stats.delay_polls += 1;
@@ -172,6 +186,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn exact_score_boundaries_do_not_deduct_until_the_next_tick() {
+        let mut score = ScoreClock::default();
+        score.start(500.);
+        assert!(score.tick(4., true, Some(true)));
+        for n in 2..=251 {
+            assert_eq!(score.tick(4., false, None), n == 126 || n == 251, "{n}");
+        }
+    }
+
+    #[test]
     fn score_samples_before_pause_and_deducts_at_most_once_per_tick() {
         let mut score = ScoreClock::default();
         score.start(1000.);
@@ -179,11 +203,40 @@ mod tests {
         assert!(!score.timer.running);
         assert!(!score.tick(4., false, Some(true)));
         assert_eq!(score.timer.elapsed_ms, 4.);
-        assert!(score.tick(996., false, Some(false)));
+        assert!(!score.tick(996., false, Some(false)));
         assert_eq!(score.timer.elapsed_ms, 1000.);
-        assert!(!score.tick(4., false, Some(true)));
+        assert!(score.tick(4., false, Some(true)));
         assert!(score.tick(2010., false, None));
         assert!(score.tick(4., false, None));
         assert!(!score.tick(4., false, None));
+    }
+}
+
+#[cfg(test)]
+mod counter_tests {
+    use super::{LevelEvent, EnergyState};
+    use crate::Signal;
+
+    #[test]
+    fn pausing_on_wakeup_defers_only_the_countdown_start() {
+        for messages in [
+            [Signal::PauseLevel, Signal::CounterActive],
+            [Signal::CounterActive, Signal::PauseLevel],
+        ] {
+            let mut score = EnergyState {
+                listening: true,
+                ..Default::default()
+            };
+            for message in messages {
+                assert!(score.receive(message));
+            }
+            assert_eq!(score.take_clock_command(), Some(false));
+            assert!(matches!(
+                score.counter_event.take(),
+                Some(LevelEvent::CounterActive)
+            ));
+            assert_eq!(score.take_clock_command(), Some(true));
+            assert_eq!(score.take_clock_command(), None);
+        }
     }
 }

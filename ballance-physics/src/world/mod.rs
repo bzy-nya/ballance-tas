@@ -120,6 +120,7 @@ pub struct PhysicsWorld {
     broadphase: broadphase::Broadphase,
     proximity_serial: u64,
     failed_convex_events: Vec<polyhedron::LedgePair>,
+    exhausted_impacts: Vec<ContactKey>,
     caches: Box<QueryCaches>,
     body_snap_cache: std::sync::Mutex<Vec<Arc<checkpoint::BodySnapshot>>>,
 }
@@ -219,6 +220,7 @@ impl PhysicsWorld {
             broadphase: Default::default(),
             proximity_serial: 0,
             failed_convex_events: Vec::new(),
+            exhausted_impacts: Vec::new(),
             caches: Box::default(),
             body_snap_cache: std::sync::Mutex::new(Vec::new()),
         })
@@ -875,15 +877,22 @@ impl PhysicsWorld {
         Ok(())
     }
     pub fn force(&mut self, id: u32, force: ForceController) -> Result<()> {
+        if self.has_force(id, force.id) {
+            return force.validate();
+        }
+        self.attach_force(id, force)
+    }
+
+    /// Install one controller per activation. Multiple callbacks queued by
+    /// the same block before a body exists keep separate IVP controllers.
+    pub fn attach_force(&mut self, id: u32, force: ForceController) -> Result<()> {
         force.validate()?;
         let b = self
             .bodies
             .get_mut(&id)
             .ok_or_else(|| Error("force target is not physicalized".into()))?;
-        if !b.forces.iter().any(|f| f.id == force.id) {
-            b.forces.push(force);
-            self.record(WorldCommand::Force(id, force));
-        }
+        b.forces.push(force);
+        self.record(WorldCommand::Force(id, force));
         Ok(())
     }
     pub fn remove_force(&mut self, id: u32, handle: u32) -> Result<()> {
@@ -891,7 +900,8 @@ impl PhysicsWorld {
             .bodies
             .get_mut(&id)
             .ok_or_else(|| Error("force target is not physicalized".into()))?;
-        if let Some(index) = b.forces.iter().position(|f| f.id == handle) {
+        // The block stores only the last controller returned to it.
+        if let Some(index) = b.forces.iter().rposition(|f| f.id == handle) {
             b.forces.remove(index);
             if index < b.rebuilt_force_count {
                 b.rebuilt_force_count -= 1;

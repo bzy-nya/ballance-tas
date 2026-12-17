@@ -493,10 +493,12 @@ impl PhysicsWorld {
         self.caches.poly_queue.restore_from(&src.caches.poly_queue);
         restore_btree_map(&mut self.caches.invalid_convex, &src.caches.invalid_convex);
         restore_vec(&mut self.failed_convex_events, &src.failed_convex_events);
+        restore_vec(&mut self.exhausted_impacts, &src.exhausted_impacts);
         self.caches
             .poly_features
             .restore_from(&src.caches.poly_features);
         self.caches.poly_serial = src.caches.poly_serial;
+        self.caches.surface_serial = src.caches.surface_serial;
         Ok(())
     }
 
@@ -569,6 +571,7 @@ impl PhysicsWorld {
             broadphase: self.broadphase.clone(),
             proximity_serial: self.proximity_serial,
             failed_convex_events: self.failed_convex_events.clone(),
+            exhausted_impacts: self.exhausted_impacts.clone(),
             caches: Box::new(super::QueryCaches {
                 sphere_compounds: self.caches.sphere_compounds.clone(),
                 convex_compounds: self.caches.convex_compounds.clone(),
@@ -577,6 +580,7 @@ impl PhysicsWorld {
                 invalid_convex: self.caches.invalid_convex.clone(),
                 poly_features: self.caches.poly_features.clone(),
                 poly_serial: self.caches.poly_serial,
+                surface_serial: self.caches.surface_serial,
             }),
             body_snap_cache: std::sync::Mutex::new(Vec::new()),
         })

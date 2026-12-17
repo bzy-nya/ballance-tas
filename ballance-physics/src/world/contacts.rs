@@ -1405,25 +1405,28 @@ impl PhysicsWorld {
                     }
                     let in_existing =
                         cm_idx < existing_keys.len() && existing_keys[cm_idx] == contact.key;
-                    if contact.penetration >= 0. || in_existing {
+                    if in_existing {
                         return true;
                     }
                     let key = contact.key;
                     let a = &self.bodies[&key.a];
                     let b = &self.bodies[&key.b];
+                    if matches!(
+                        (&a.shape, &b.shape),
+                        (Shape::Sphere(_), Shape::Convex(_)) | (Shape::Convex(_), Shape::Sphere(_))
+                    ) {
+                        // A sphere and a terminal ledge gain their first friction
+                        // row at impact. A PSI can refresh an existing row, but
+                        // triangles still overlapping after an intrusion do not
+                        // each produce a new contact as the two bodies separate.
+                        return false;
+                    }
+                    if contact.penetration >= 0. {
+                        return true;
+                    }
                     if matches!((&a.shape, &b.shape), (Shape::Sphere(_), Shape::Sphere(_))) {
                         // A separated pair only gains a friction row when its
                         // timed mindist reaches the impact path (0x100181fe).
-                        return false;
-                    }
-                    if matches!(
-                        (&a.shape, &b.shape),
-                        (Shape::Sphere(_), Shape::Convex(_))
-                            | (Shape::Convex(_), Shape::Sphere(_))
-                    ) {
-                        // A separated terminal ledge gains its first friction
-                        // row at impact, even when both cores are awake. A
-                        // bulk PSI may only refresh an existing separated row.
                         return false;
                     }
                     let query = match (&a.shape, &b.shape) {
@@ -1447,6 +1450,16 @@ impl PhysicsWorld {
                     .find(|c| c.key.a == key.a && c.key.b == key.b && c.key.feature == key.feature)
                     .map_or(key, |c| c.key)
             });
+            // The queue and the actual contact can refer to different
+            // regions. Check the resolved contact key before allowing the
+            // same exhausted impact to start again inside this PSI.
+            if let Some(key) = scheduled
+                && self.exhausted_impacts.contains(&key)
+            {
+                contacts.clear();
+                self.contact_rows = contacts;
+                return Ok(false);
+            }
             if let Some(key) = scheduled
                 && !contacts
                     .iter()
@@ -1778,7 +1791,10 @@ impl PhysicsWorld {
                             .then(i.cmp(&j))
                     });
                 }
-                for _ in 0..5000 {
+                // The trigger is followed by up to 5001 propagated pushes.
+                // A saturated contact records 5002 impacts on the moving core.
+                const LAST_PUSH: usize = 5000;
+                for push_index in 0..=LAST_PUSH {
                     let mut worst = None;
                     let mut distance = 0.01_f32;
                     for &index in impact_order.iter() {
@@ -1840,6 +1856,11 @@ impl PhysicsWorld {
                         count,
                         Some((anchors, addon)),
                     );
+                    if push_index == LAST_PUSH
+                        && let Some(key) = scheduled
+                    {
+                        self.exhausted_impacts.push(key);
+                    }
                     if response.changed {
                         rows[index].resolved = true;
                         resolved.insert(contact.key);

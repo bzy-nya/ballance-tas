@@ -76,6 +76,18 @@ macro_rules! with_engine {
 }
 
 impl RuntimeState {
+    pub(crate) fn set_replay_fixes(&mut self, fixes: ballance_runtime::ReplayFixes) -> Result<()> {
+        match &mut self.0 {
+            Backend::Native(engine) => engine.set_replay_fixes(fixes),
+            #[cfg(feature = "virtools")]
+            Backend::Virtools(_) if fixes == ballance_runtime::ReplayFixes::default() => Ok(()),
+            #[cfg(feature = "virtools")]
+            Backend::Virtools(_) => Err(crate::Error(
+                "replay force and turn fixes require the Rules runtime".into(),
+            )),
+        }
+    }
+
     pub(super) fn new(
         native: bool,
         rules: std::sync::Arc<[ballance_runtime::MapRule]>,

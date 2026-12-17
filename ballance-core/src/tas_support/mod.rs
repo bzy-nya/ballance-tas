@@ -8,6 +8,8 @@ pub mod events;
 mod play_minion;
 mod search;
 pub mod sr_timer;
+pub use sr_timer::SrTimerVersion as BmlVersion;
+pub use ballance_runtime::ReplayFixes;
 
 pub use search::{FrameEventFlags, SearchTracker};
 
@@ -27,7 +29,7 @@ use ballance_host::{
     binding::Effect,
     host::{Command, RuntimeContext},
 };
-use events::EventHooks;
+use events::{EventHooks, ScriptEdits};
 use serde::{Deserialize, Serialize};
 use sr_timer::{SrTimer, SrTimerVersion, TimerEvent};
 use std::{collections::BTreeMap, sync::Arc};
@@ -110,6 +112,7 @@ impl StartupPolicy {
 #[derive(Clone)]
 pub struct BmlCompatibility {
     timer: SrTimer,
+    fixes: ReplayFixes,
     phase: Option<LevelPhase>,
     events: Vec<GameEvent>,
     hooks: BTreeMap<String, Arc<EventHooks>>,
@@ -119,6 +122,7 @@ pub struct BmlCompatibility {
     native: bool,
     font_atlas_registered: bool,
     tas_link_endpoint_registered: bool,
+    edits: ScriptEdits,
     ready: bool,
     tick: u64,
     load_at: Option<u64>,
@@ -138,7 +142,66 @@ struct PhysicsTimer {
     start: Option<std::time::Instant>,
     pub elapsed: std::time::Duration,
 }
+impl BmlVersion {
+    /// Defaults for the headless TAS tools. The 0.3.14 verification build
+    /// clears obsolete input-force handles. Plain retail can be selected by
+    /// explicitly disabling that fix. The legacy 0.3.4 preset is unchanged.
+    pub fn default_fixes(self, runtime: GameplayRuntime) -> ReplayFixes {
+        ReplayFixes {
+            release_held_forces: self == Self::BmlPlusA6300084 && runtime == GameplayRuntime::Rules,
+            lossless_turns_264: false,
+        }
+    }
+
+    /// Resolve process-level defaults once, never during a frame or restore.
+    pub fn fixes_from_env(self, runtime: GameplayRuntime) -> Result<ReplayFixes> {
+        fn flag(name: &str, default: bool) -> Result<bool> {
+            match std::env::var(name).as_deref() {
+                Ok("0") => Ok(false),
+                Ok("1") => Ok(true),
+                Err(std::env::VarError::NotPresent) => Ok(default),
+                _ => Err(Error(format!("{name} must be 0 or 1"))),
+            }
+        }
+        let defaults = self.default_fixes(runtime);
+        Ok(ReplayFixes {
+            release_held_forces: flag("BALLANCE_RELEASE_HELD_FORCES", defaults.release_held_forces)?,
+            lossless_turns_264: flag("BALLANCE_LOSSLESS_TURN", defaults.lossless_turns_264)?,
+        })
+    }
+
+    /// Mirror the public GetHSScore call. In 0.3.14 LevelFinish leaves
+    /// the active level before the score animation consumes its energy.
+    /// Final settlement still uses energy, lives and the level bonus.
+    pub fn hs_api_score(self, phase: Option<LevelPhase>, points: i32, lives: i32) -> i32 {
+        if self == Self::BmlPlusA6300084
+            && !matches!(
+                phase,
+                Some(LevelPhase::Playing | LevelPhase::Paused | LevelPhase::Dead)
+            )
+        {
+            return 0;
+        }
+        i32::try_from(i64::from(points) + 200 * i64::from(lives)).unwrap_or(0)
+    }
+}
+
 impl BmlCompatibility {
+    /// Specify both native playback options without mutating the environment.
+    pub fn with_replay_fixes(mut self, fixes: ReplayFixes) -> Self {
+        self.fixes = fixes;
+        self
+    }
+
+    pub fn replay_fixes(&self) -> ReplayFixes {
+        self.fixes
+    }
+
+    /// Loader revision selected for both callbacks and scene registration.
+    pub fn version(&self) -> BmlVersion {
+        self.timer.version()
+    }
+
     /// BML callback/timer emulation without automatic level selection.
     pub fn new(timer: SrTimerVersion) -> Self {
         Self::with_startup_policy(timer, StartupPolicy::default())
@@ -148,6 +211,7 @@ impl BmlCompatibility {
     pub fn with_startup_policy(timer: SrTimerVersion, startup: StartupPolicy) -> Self {
         Self {
             timer: SrTimer::new(timer),
+            fixes: ReplayFixes::default(),
             phase: None,
             events: vec![],
             hooks: BTreeMap::new(),
@@ -157,6 +221,7 @@ impl BmlCompatibility {
             native: startup.is_desktop_menu(),
             font_atlas_registered: false,
             tas_link_endpoint_registered: false,
+            edits: ScriptEdits::default(),
             ready: false,
             tick: 0,
             load_at: None,
@@ -275,6 +340,7 @@ impl BmlCompatibility {
         }
         Ok(SearchTracker::from_bootstrap(
             self.timer,
+            self.edits,
             self.phase,
             self.checkpoints,
             self.checkpoint_pending,
@@ -292,6 +358,10 @@ impl BmlCompatibility {
     pub fn phase(&self) -> Option<LevelPhase> {
         self.phase
     }
+    pub fn hs_api_score(&self, points: i32, lives: i32) -> i32 {
+        self.version().hs_api_score(self.phase, points, lives)
+    }
+
     pub fn timer_state(&self) -> TimerState {
         TimerState {
             sr_api_ms: self.timer.api_millis(),
@@ -382,6 +452,18 @@ impl BmlCompatibility {
     }
 }
 impl SimulationHooks for BmlCompatibility {
+    fn configure_runtime(
+        &self,
+        runtime: &mut crate::simulation::RuntimeState,
+        settings: &mut std::collections::BTreeMap<String, String>,
+    ) -> Result<()> {
+        runtime.set_replay_fixes(self.fixes)?;
+        settings.insert("bml_version".into(), self.version().release().into());
+        settings.insert("release_held_forces".into(), self.fixes.release_held_forces.to_string());
+        settings.insert("lossless_turns_264".into(), self.fixes.lossless_turns_264.to_string());
+        Ok(())
+    }
+
     fn has_commands(&self) -> bool {
         !self.commands.is_empty()
     }
@@ -463,6 +545,7 @@ impl SimulationHooks for BmlCompatibility {
         std::mem::take(&mut self.commands)
     }
     fn after_load(&mut self, r: &RuntimeContext<'_>) -> Result<()> {
+        let modern = self.version() == BmlVersion::BmlPlusA6300084;
         self.register_tas_link_endpoint(r)?;
         let scene = r.scene.borrow();
         let source = &scene.resources[r.resource].source;
@@ -483,18 +566,11 @@ impl SimulationHooks for BmlCompatibility {
                 .ok_or_else(|| Error("missing level event owner".into()))?;
             self.level_owner = Some(resource.mapping[*owner.0 as usize]);
             drop(scene);
-            bootstrap::register_bml_on_load(r)?;
-            events.register_level_event_blocks(r)?;
+            bootstrap::register_bml_on_load(r, modern)?;
+            events.register_level_event_blocks(r, modern)?;
         }
-        match r.resource.split('#').next() {
-            Some("Gameplay") => EventHooks::register_gameplay_event_blocks(r)?,
-            Some("Menu") if self.startup.is_tas_startup() => EventHooks::register_options_menu(r)?,
-            Some("Levelinit") if self.startup.is_tas_startup() => {
-                EventHooks::register_level_loading_branch(r)?
-            }
-            Some("P_Extra_Life") => EventHooks::fix_extra_life_emitter_inputs(r)?,
-            _ => (),
-        }
+        self.edits
+            .after_load(r, modern, self.startup.is_tas_startup())?;
         self.hooks.insert(r.resource.into(), events);
         Ok(())
     }
@@ -623,6 +699,7 @@ impl SimulationHooks for BmlCompatibility {
     }
     fn before_scripts(&mut self, frame: FrameContext<'_>) -> Result<()> {
         self.events.clear();
+        self.edits.flush(&frame)?;
         if self.startup.is_tas_startup()
             && !self.font_atlas_registered
             && self.level_owner.is_some()
@@ -630,10 +707,14 @@ impl SimulationHooks for BmlCompatibility {
             // BML PreProcess calls ImGui_ImplCK2_NewFrame before the
             // Screen Modes graph can allocate its owned row parameters.
             // BMLPlus.dll 0x100ded46 registers the font atlas as CKTexture.
+            let atlas = match self.version() {
+                BmlVersion::BmlPlus034 => b"ImGuiFonts".as_slice(),
+                BmlVersion::BmlPlusA6300084 => b"ImGuiDynamicTexture".as_slice(),
+            };
             frame
                 .scene
                 .borrow_mut()
-                .create(31, b"ImGuiFonts".to_vec(), "base", false)?;
+                .create(31, atlas.to_vec(), "base", false)?;
             self.font_atlas_registered = true;
         }
         Ok(())

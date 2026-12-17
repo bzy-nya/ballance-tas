@@ -20,20 +20,7 @@ use ballance_host::{
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 
-pub(crate) fn sse_rotation(axis: [f32; 3], angle: f32) -> ballance_host::scene::Matrix {
-    // The VxMath SSE path normalizes using one unrefined RSQRTSS.
-    let [x, y, z] = axis;
-    let square = (z * z + x * x) + y * y;
-    #[cfg(target_arch = "x86_64")]
-    let inv = {
-        use std::arch::x86_64::{_mm_cvtss_f32, _mm_rsqrt_ss, _mm_set_ss};
-        // SAFETY: x86-64 guarantees SSE support.
-        unsafe { _mm_cvtss_f32(_mm_rsqrt_ss(_mm_set_ss(square))) }
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let inv = 1.0 / square.sqrt();
-    ballance_host::scene::rotation_from_unit_axis(axis.map(|v| v * inv), angle)
-}
+pub(crate) use ballance_host::scene::sse_rotation;
 
 /// Bound once per scene definition. Copies and restored simulations share
 /// the same immutable assignment for activation and frame execution.

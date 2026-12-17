@@ -23,7 +23,7 @@ pub use game::rules::{GameplayAction, MapRule, MechanismEvent, MechanismTrigger}
 pub use game::{GameSettings, LevelProgress};
 pub use level::run::FixtureId;
 pub use runtime::{
-    DispatchedSignal, PresentationSystem, Runtime, RuntimeSnapshot, SceneInstance, Signal,
+    DispatchedSignal, PresentationSystem, ReplayFixes, Runtime, RuntimeSnapshot, SceneInstance, Signal,
     SignalTarget,
 };
 pub use world::{NativeWorld, WorldSnapshot};

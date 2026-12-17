@@ -12,8 +12,7 @@ use ballance_core::{
     runtime::GameplayRuntime,
     simulation::ExtraRewardMode,
     tas_support::{
-        BmlCompatibility, FrameEventFlags, PlayMinionMode, advance_to_tas_start,
-        sr_timer::SrTimerVersion,
+        BmlCompatibility, BmlVersion, FrameEventFlags, PlayMinionMode, ReplayFixes, advance_to_tas_start,
     },
 };
 
@@ -219,7 +218,49 @@ pub fn bootstrap_headless_loaded(
     runtime: GameplayRuntime,
     play_minion: PlayMinionMode,
 ) -> Result<(Simulation<BmlCompatibility>, u64)> {
-    let hooks = BmlCompatibility::with_tas_startup(SrTimerVersion::BmlPlus034, level)?
+    bootstrap_headless_loaded_with_bml(
+        assets,
+        config,
+        level,
+        runtime,
+        play_minion,
+        BmlVersion::from_env()?,
+    )
+}
+
+/// Same bootstrap with a per-simulation BML+ release. This bypasses
+/// BALLANCE_BML_VERSION, so two versions can safely share one process.
+pub fn bootstrap_headless_loaded_with_bml(
+    assets: ResourcePack,
+    config: SimulationConfig,
+    level: u8,
+    runtime: GameplayRuntime,
+    play_minion: PlayMinionMode,
+    version: BmlVersion,
+) -> Result<(Simulation<BmlCompatibility>, u64)> {
+    bootstrap_headless_loaded_with_fixes(
+        assets,
+        config,
+        level,
+        runtime,
+        play_minion,
+        version,
+        version.fixes_from_env(runtime)?,
+    )
+}
+
+/// Construct an independent session without reading process-wide compatibility settings.
+pub fn bootstrap_headless_loaded_with_fixes(
+    assets: ResourcePack,
+    config: SimulationConfig,
+    level: u8,
+    runtime: GameplayRuntime,
+    play_minion: PlayMinionMode,
+    version: BmlVersion,
+    fixes: ReplayFixes,
+) -> Result<(Simulation<BmlCompatibility>, u64)> {
+    let hooks = BmlCompatibility::with_tas_startup(version, level)?
+        .with_replay_fixes(fixes)
         .with_play_minion_mode(play_minion)
         .with_gameplay_runtime(runtime)?;
     let mut simulation = Simulation::with_hooks(assets, config, hooks)?;
@@ -238,13 +279,34 @@ pub fn bootstrap_headless(
     play_minion: PlayMinionMode,
     skip_opening: bool,
 ) -> Result<(Simulation<BmlCompatibility>, u64)> {
+    bootstrap_headless_with_bml(
+        assets,
+        level,
+        runtime,
+        rewards,
+        play_minion,
+        skip_opening,
+        BmlVersion::from_env()?,
+    )
+}
+
+/// Load the level and build a replay for an explicit BML+ version.
+pub fn bootstrap_headless_with_bml(
+    assets: &Path,
+    level: u8,
+    runtime: GameplayRuntime,
+    rewards: ExtraRewardMode,
+    play_minion: PlayMinionMode,
+    skip_opening: bool,
+    version: BmlVersion,
+) -> Result<(Simulation<BmlCompatibility>, u64)> {
     let (mut pack, mut config) =
         environment::load_for_headless_runtime(assets, b"..", level, runtime)?;
     config.extra_rewards = rewards;
     if skip_opening {
         player_hotfix::skip_opening(&mut pack)?;
     }
-    bootstrap_headless_loaded(pack, config, level, runtime, play_minion)
+    bootstrap_headless_loaded_with_bml(pack, config, level, runtime, play_minion, version)
 }
 
 #[cfg(test)]

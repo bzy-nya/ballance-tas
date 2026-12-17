@@ -101,6 +101,15 @@ impl SimulationConfig {
 /// callbacks never advance the session themselves. Plugin timers and recorded
 /// playback compatibility can use these phases without entering core policy.
 pub trait SimulationHooks {
+    /// Apply per-session settings before registering scenes. Record settings
+    /// that affect replay in the identity used to validate checkpoints.
+    fn configure_runtime(
+        &self,
+        _runtime: &mut RuntimeState,
+        _settings: &mut std::collections::BTreeMap<String, String>,
+    ) -> Result<()> {
+        Ok(())
+    }
     /// Instrument or suppress a native overlapping sound cue.
     fn allow_sound_instance(&mut self) -> bool {
         true
@@ -423,6 +432,7 @@ impl<H: SimulationHooks> Simulation<H> {
             resources.mechanisms.clone(),
         )?;
         let session = &mut backend;
+        hooks.configure_runtime(session, &mut identity.settings)?;
         match config.particles {
             ParticleMode::Full => {}
             ParticleMode::Headless => {

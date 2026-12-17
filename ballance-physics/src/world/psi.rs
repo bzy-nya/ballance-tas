@@ -54,6 +54,7 @@ impl PhysicsWorld {
             let stepped_psi = self.next_psi <= self.clock.time_seconds;
             if stepped_psi {
                 self.flush_all_deferred_orientations()?;
+                self.exhausted_impacts.clear();
                 self.psi()?;
                 self.clock.last_psi_seconds = self.next_psi;
                 self.clock.psi_steps += 1;
@@ -93,7 +94,7 @@ impl PhysicsWorld {
             let stamp = (self.clock.last_psi_seconds.to_bits(), horizon.to_bits());
             let reuse_queue = !stepped_psi && self.prepared_horizon == Some(stamp);
             if !reuse_queue {
-                self.refresh_proximities(available);
+                self.try_refresh_proximities()?;
                 self.prepared_horizon = Some(stamp);
             }
             if stepped_psi && !self.failed_convex_events.is_empty() {
@@ -235,7 +236,7 @@ impl PhysicsWorld {
             }
         }
         if revived {
-            self.refresh_proximities(0.);
+            self.try_refresh_proximities()?;
             self.initialize_revived_convex_watchers();
         }
         let mut units = std::mem::take(&mut self.psi_scratch.moving_units);
@@ -261,7 +262,7 @@ impl PhysicsWorld {
                 polyhedron::invalid_convex_dispatch(self, &units)
             };
             if dispatch.is_empty() {
-                self.psi_batch(&units, None)?;
+                self.psi_batch(&units, None, &[])?;
                 let maybe_single_awake = units.len() <= 1
                     && units.first().is_none_or(|u| u.len() <= 1)
                     && self.unit_components.get().is_some();
@@ -274,17 +275,14 @@ impl PhysicsWorld {
                     let batch = &units[first..=last];
                     let scope = (first != 0 || last + 1 != units.len())
                         .then(|| batch.iter().flatten().copied().collect());
-                    self.psi_batch(batch, scope.as_ref())?;
-                    for pair in pairs {
-                        polyhedron::recheck_invalid_convex(self, pair)?;
-                    }
+                    self.psi_batch(batch, scope.as_ref(), &pairs)?;
                     self.split_units_with_scratch(scope.as_ref(), &mut split_entries);
                     first = last + 1;
                 }
                 if first < units.len() {
                     let batch = &units[first..];
                     let scope = batch.iter().flatten().copied().collect();
-                    self.psi_batch(batch, Some(&scope))?;
+                    self.psi_batch(batch, Some(&scope), &[])?;
                     self.split_units_with_scratch(Some(&scope), &mut split_entries);
                 }
             }
@@ -299,6 +297,7 @@ impl PhysicsWorld {
         &mut self,
         units: &[Vec<u32>],
         scope: Option<&BTreeSet<u32>>,
+        invalid_pairs: &[polyhedron::LedgePair],
     ) -> Result<()> {
         let includes = |id| scope.is_none_or(|ids| ids.contains(&id));
         let mut psi_scratch = std::mem::take(&mut self.psi_scratch);
@@ -640,6 +639,13 @@ impl PhysicsWorld {
             // integrator replaces the interpolation anchors (0x1001ea50).
             // Preserve that pose through the later surface query.
             self.caches.poly_queue.cache_invalid_surface_poses(self);
+            // A movable pair also uses those old interpolation anchors when
+            // converting its world-space impulse into core-space spin. The
+            // interpolated basis at the boundary can differ from the next
+            // PSI basis even when both centers are exactly the same.
+            for &pair in invalid_pairs {
+                polyhedron::recheck_invalid_convex(self, pair)?;
+            }
             let defer_sample = scope.is_none();
             let same_awake_set = self.joints.is_empty()
                 && self.unit_components.get().is_some()
