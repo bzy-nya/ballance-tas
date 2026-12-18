@@ -1340,3 +1340,97 @@ fn checkpoint_restores_mobility_when_an_id_is_reused() {
     world.restore_checkpoint(&fixed).unwrap();
     assert!(world.movable_bodies().next().is_none());
 }
+
+#[test]
+fn fixed_hull_waits_for_its_terminal_query_even_with_exact_triangles() {
+    let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+    let block = cube(1, 1.);
+    assert!(block.fixed);
+    let mut sphere = ball();
+    sphere.body.position = [-1.55, 0.1, -0.2];
+    world.insert(block).unwrap();
+    world.insert(sphere).unwrap();
+    world.wake(2).unwrap();
+    let body = world.bodies.get_mut(&2).unwrap();
+    body.velocity = [10., 0., 0.];
+    body.update_interpolation(0., world.psi, &world.angular_speed_limit, false)
+        .unwrap();
+    world.refresh_proximities(world.psi);
+    assert!(world.sphere_hull_is_exact(2, 1));
+    // Preserve provisional triangle data while retiring the single
+    // terminal ledge. Only a new exact terminal query can restore the event.
+    let query = world.sphere_queries.get_mut(&(2, 1)).unwrap();
+    let exact = std::mem::take(query);
+    assert!(!exact.exact.is_empty());
+    query.exact = exact.exact.clone();
+    query.tracked = exact.tracked.clone();
+    assert!(world.first_event(world.psi).is_none());
+    *world.sphere_queries.get_mut(&(2, 1)).unwrap() = exact;
+    let event = world.first_event(world.psi).unwrap();
+    assert!(event.collision);
+    assert!(event.poly_query.is_some());
+    assert!((event.elapsed - 0.004).abs() < 1e-7);
+}
+
+#[test]
+fn fixed_hull_face_event_walks_seam_without_neighbor_sector_interrupt() {
+    let mut world = PhysicsWorld::new(WorldConfig {
+        gravity: [0., 0., 0.],
+        ..Default::default()
+    })
+    .unwrap();
+    let mut block = cube(1, 1.);
+    block.material = Material {
+        friction: 0.0,
+        elasticity: 0.4,
+    };
+    let mut sphere = ball();
+    sphere.material = Material {
+        friction: 0.0,
+        elasticity: 0.4,
+    };
+    // Start inside one triangle of the -x face (y=+0.1, z=0) and cross the
+    // face diagonal onto the adjacent coplanar triangle (y=-0.1, z=0) before
+    // reaching the collision shell at x=-1.51 (dt=0.004s).
+    sphere.body.position = [-1.55, 0.1, 0.0];
+    world.insert(block).unwrap();
+    world.insert(sphere).unwrap();
+    world.wake(2).unwrap();
+    let body = world.bodies.get_mut(&2).unwrap();
+    body.velocity = [10., -50., 0.];
+    body.update_interpolation(0., world.psi, &world.angular_speed_limit, false)
+        .unwrap();
+    world.refresh_proximities(world.psi);
+
+    let (start_handle, _) = world.tracked_sphere_hull(2, 1).unwrap();
+    assert_eq!(start_handle.kind, 2);
+    let start_tri = (start_handle.edge / 3) as u64;
+
+    // A single-ledge convex mindist must schedule the face collision directly
+    // rather than an unrelated per-triangle sector event on the neighboring face.
+    let event = world.first_event(world.psi).unwrap();
+    assert!(event.collision, "unexpected non-collision sector interrupt");
+    assert!(event.poly_query.is_some());
+    assert_eq!(event.key.feature, start_tri);
+    assert!((event.elapsed - 0.004).abs() < 1e-6);
+
+    let mut impacts = Vec::new();
+    while world.progress().time_seconds < 0.005 {
+        world
+            .advance(DeltaTime::from_millis(8.0).unwrap())
+            .unwrap();
+        impacts.extend(world.collisions.iter().cloned());
+    }
+    assert_eq!(impacts.len(), 1, "expected a single walked face impact");
+    assert!((impacts[0].normal[0].abs() - 1.0).abs() < 1e-5);
+    assert!(world.body(2).unwrap().velocity[0] < 0.0);
+
+    let face_contacts: Vec<_> = world
+        .contacts
+        .values()
+        .filter(|c| c.key.a == 1 && c.key.b == 2)
+        .collect();
+    assert_eq!(face_contacts.len(), 1);
+    assert_eq!(face_contacts[0].key.region, ContactRegion::Face);
+    assert_ne!(face_contacts[0].key.feature, start_tri);
+}

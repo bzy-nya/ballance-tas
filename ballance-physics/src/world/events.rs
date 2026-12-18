@@ -1785,11 +1785,10 @@ fn mesh_sweep(
             None
         };
         let exact_hull = !exact_only && world.sphere_hull_is_exact(sphere.id, body.id);
-        // A sleeping convex core still has a single terminal mindist.
+        // A static or sleeping convex core still has a single terminal mindist.
         // Individual triangles from the static sweep cannot schedule a
         // collision before the terminal query becomes exact.
-        if body.sleeping
-            && !body.fixed
+        if (body.sleeping || body.fixed)
             && !exact_hull
             && matches!(world.bodies[&sphere.id].shape, Shape::Sphere(_))
             && matches!(world.bodies[&body.id].shape, Shape::Convex(_))
@@ -1805,10 +1804,9 @@ fn mesh_sweep(
         };
         // next_event_B_POLY dispatches from the retained synapse. A vertex on
         // one terminal hull can move into an incident edge on another face of
-        // that same hull before it collides (0x1002d4d0 → 0x1002c260). Sleeping
-        // bodies still use the convex query, including its original event base.
+        // that same hull before it collides (0x1002d4d0 → 0x1002c260). Fixed
+        // and sleeping bodies still use the convex query and its event base.
         if exact_hull
-            && !body.fixed
             && let Some(vertex) = hull_feature.filter(|(handle, _)| handle.kind == 0)
         {
             if let Some(event) =
@@ -1818,12 +1816,12 @@ fn mesh_sweep(
             }
             return;
         }
-        // A dormant movable hull retains its directed edge or face. During
-        // the approach the sphere can cross an incident face's sector plane
-        // before the projected edge hit, without waking the hull. The sector
-        // event must refresh that same ledge (0x1002d450, 0x100181c4).
-        let terminal_feature = hull_feature
-            .filter(|(handle, _)| exact_hull && !body.fixed && handle.kind != 0);
+        // Any terminal convex hull (awake, sleeping, or fixed) retains a single
+        // directed edge or face on its compact ledge. During the approach the
+        // sphere can cross an incident face's sector plane before the projected
+        // edge hit; the sector event must refresh that same ledge
+        // (0x1002d450, 0x100181c4).
+        let terminal_feature = hull_feature.filter(|(handle, _)| exact_hull && handle.kind != 0);
         // The native event retains a single ledge mindist. Do not schedule
         // an independent edge hit through a seam while a face is tracked.
         // At delivery simulate_time_event (0x100181c4) can walk to the
@@ -1930,6 +1928,7 @@ fn mesh_sweep(
             let tracked = query_tracked.and_then(|map| map.get(&triangle.feature));
             let mut tracked_access = tracked.map(ccd::TrackedAccess::Read);
             if body.fixed
+                && terminal_feature.is_none()
                 && sphere.center_offset == [0.; 3]
                 && let Some(tracked_acc) = tracked_access.as_mut()
                 && let Some(t) =
@@ -1965,7 +1964,8 @@ fn mesh_sweep(
                     },
                 );
             }
-            let precise = (body.fixed || (body.sleeping && terminal_feature.is_none()))
+            let precise = (body.fixed || body.sleeping)
+                && terminal_feature.is_none()
                 && sphere.center_offset == [0.; 3];
             let inside_margin = !precise && {
                 let (p, _) = local_motion();
