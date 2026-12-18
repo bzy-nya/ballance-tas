@@ -1393,7 +1393,7 @@ impl PhysicsWorld {
                     mb,
                     pair,
                     feature_offset,
-                    scheduled,
+                    scheduled.map(|key| (key.a, key.b)),
                     prepared,
                     out,
                 );

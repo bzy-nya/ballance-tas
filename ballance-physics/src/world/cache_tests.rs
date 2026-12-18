@@ -667,6 +667,53 @@ fn contact_iterations_wake_a_sleeping_chain_in_the_same_pass() {
 }
 
 #[test]
+fn a_convex_impact_grows_the_first_exact_contact_of_a_sleeping_stack() {
+    // The lower block triggers the impact. The upper block is almost touching
+    // the moving hull, so its earlier revival can admit one more friction row.
+    let hits_upper = |upper_x: f64, upper_first: bool| {
+        let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+        for (id, position) in [
+            (1, [-1.508, 0.1, -0.2]),
+            (2, [0., -1., 0.]),
+            (3, [upper_x, 1.01, 0.]),
+        ] {
+            let mut body = cube(id, if id == 1 { 0.5 } else { 1. });
+            body.fixed = false;
+            body.frozen = id != 1;
+            body.body.position = position;
+            world.insert(body).unwrap();
+        }
+        world.wake(1).unwrap();
+        let body = world.bodies.get_mut(&1).unwrap();
+        body.velocity = [5., 0., 0.];
+        body.update_interpolation(0., world.psi, &world.angular_speed_limit, false)
+            .unwrap();
+        world.refresh_proximities(world.psi);
+        world.first_event(world.psi);
+        let pair = polyhedron::LedgePair::new(&world.bodies[&1], &world.bodies[&3]);
+        assert!(polyhedron::exact_convex_order(&world.caches, pair).is_some());
+
+        // Model the connected component just before the stack wakes.
+        world.unit_components = Default::default();
+        world.unit_components.set(vec![vec![1], vec![2, 3]]).unwrap();
+        world.bodies.get_mut(&2).unwrap().movement.unit_rank = usize::from(!upper_first);
+        world.bodies.get_mut(&3).unwrap().movement.unit_rank = usize::from(upper_first);
+        let key = ContactKey {
+            a: 1,
+            b: 2,
+            feature: 0,
+            region: ContactRegion::Face,
+        };
+        assert!(world.solve_contacts(Some(key)).unwrap());
+        assert!(world.contact_partners(1).contains(&2));
+        world.contact_partners(1).contains(&3)
+    };
+    assert!(hits_upper(0.017, true));
+    assert!(!hits_upper(0.017, false));
+    assert!(!hits_upper(0.040, true));
+}
+
+#[test]
 fn first_impact_makes_a_sleeping_core_predict_its_new_trajectory() {
     let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
     let mut moving = ball();
