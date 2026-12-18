@@ -775,6 +775,9 @@ impl PhysicsWorld {
                 eq.cached_pairs.len()
             };
             let mut dispatch = SurfaceDispatch::default();
+            for &(id, key) in &ctx.broadphase.terminal_slots {
+                dispatch.queue(id, ctx.broadphase).reserve_terminal(key);
+            }
             let mut slots = (0..slot_count).map(|idx| {
                 if same_psi_window {
                     dirty_slots[idx]

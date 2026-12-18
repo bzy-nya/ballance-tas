@@ -57,6 +57,7 @@ pub(super) struct Broadphase {
     pairs_changed: bool,
     hull_events: AtomicBool,
     hull_event_ids: Mutex<Vec<u32>>,
+    pub(super) terminal_slots: Vec<(u32, f32)>,
     pending_enable: Vec<u32>,
     revivals: Vec<u32>,
     removed_overlaps: Vec<(u32, u32)>,
@@ -265,6 +266,7 @@ impl Broadphase {
         self.proxies
             .restore_from_with(&source.proxies, Proxy::restore_from);
         self.next_clock_id = source.next_clock_id;
+        self.terminal_slots.clone_from(&source.terminal_slots);
         self.fixed_watch_order.clone_from(&source.fixed_watch_order);
         if !Arc::ptr_eq(&self.pairs, &source.pairs) {
             if source.pairs.len() <= 64
@@ -581,13 +583,19 @@ impl Broadphase {
         overlaps.clear();
         self.overlaps_scratch = overlaps;
     }
-    pub fn prepare(
+    #[cfg(test)]
+    pub fn prepare(&mut self, bodies: &BodyMap, ids: &[u32], now: f64, psi: f64, horizon: f64) {
+        self.prepare_with_listeners(bodies, ids, now, psi, horizon, |_, _, _| false);
+    }
+
+    pub fn prepare_with_listeners(
         &mut self,
         bodies: &BodyMap,
         movable_ids: &[u32],
         now: f64,
         psi: f64,
         horizon: f64,
+        blocked: impl Fn(&Self, &Body, f32) -> bool,
     ) {
         let revivals = std::mem::take(&mut self.revivals);
         if !self.pending_enable.is_empty() {
@@ -681,8 +689,7 @@ impl Broadphase {
             // dormant pair, so the next revival can create a new mindist.
             let overlap_due = p.key < p.clock.next();
             if overlap_due && !b.sleeping {
-                // Broadphase geometry is refreshed eagerly. Retain its
-                // slot in the body's listener queue until it is served.
+                // Retain the listener key, including when the scan has to wait.
                 if matches!(b.shape, super::Shape::Sphere(_) | super::Shape::Convex(_)) {
                     p.overlap_dispatch.get_or_insert(p.key);
                 }
@@ -691,6 +698,15 @@ impl Broadphase {
                     ids.push(id);
                 }
                 *this.hull_events.get_mut() = true;
+            }
+            // Keeping the old expiry alone is insufficient: an early
+            // recheck can delete precisely the pairs still ahead of it.
+            if overlap_due && !mobility_changed && !b.sleeping
+                && matches!(b.shape, super::Shape::Convex(_)) {
+                let p = &this.proxies[&id];
+                if blocked(this, b, p.key) {
+                    return;
+                }
             }
             if mobility_changed || overlap_due {
                 let revived_at = (mobility_changed && !b.sleeping).then_some(now);
@@ -750,6 +766,7 @@ impl Broadphase {
         }
     }
     pub fn finish(&mut self, now: f64) {
+        self.terminal_slots.clear();
         if !std::mem::take(self.hull_events.get_mut()) {
             return;
         }
@@ -962,6 +979,7 @@ impl Clone for Broadphase {
             pairs_changed: self.pairs_changed,
             hull_events: AtomicBool::new(has_events),
             hull_event_ids: Mutex::new(event_ids),
+            terminal_slots: self.terminal_slots.clone(),
             pending_enable: self.pending_enable.clone(),
             revivals: self.revivals.clone(),
             removed_overlaps: self.removed_overlaps.clone(),

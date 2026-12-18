@@ -1038,7 +1038,7 @@ fn first_hull_synapse(a: &Body, b: &Body, broadphase: Option<&Broadphase>) -> us
 // commit_all_hull_managers starts each object at 100 and stops after
 // dispatching the entry with the old counter at -1 (0x1001eb2b–1001eb6a).
 // All static meshes seen by one moving body share this same queue.
-const HULL_DISPATCH_LIMIT: usize = 102;
+pub(super) const HULL_DISPATCH_LIMIT: usize = 102;
 
 // Equal-distance listeners are prepended to the hull manager list.
 // On renewal, fewer remaining slots means a later callback, hence an
@@ -1053,7 +1053,7 @@ struct WatchTie {
 }
 
 pub(super) struct HullDispatch {
-    pending: Vec<(f32, WatchTie, u32)>,
+    pending: Vec<(f32, WatchTie, Option<u32>)>,
     overlap: Option<f32>,
     remaining: usize,
     pub resuming: bool,
@@ -1069,12 +1069,27 @@ impl HullDispatch {
         }
     }
 
+    // Point-vs-convex queries run in the proximity pass. Their listeners
+    // still occupy slots on the moving convex body's hull manager.
+    pub fn reserve_terminal(&mut self, key: f32) {
+        self.enqueue((key, WatchTie::default(), None));
+    }
+
+    fn enqueue(&mut self, item: (f32, WatchTie, Option<u32>)) {
+        let pos = self.pending.partition_point(|&entry| entry > item);
+        self.pending.insert(pos, item);
+    }
+
     pub fn next_mesh(&mut self) -> Option<u32> {
-        if self.remaining == 0 {
-            return None;
-        }
         self.resuming = true;
-        self.pending.pop().map(|(_, _, id)| id)
+        while self.remaining > 0 {
+            let (key, _, mesh) = self.pending.pop()?;
+            if mesh.is_some() {
+                return mesh;
+            }
+            self.spend(key);
+        }
+        None
     }
 
     pub fn overlap_pending(&self) -> bool {
@@ -1115,12 +1130,15 @@ impl HullDispatch {
         if self.remaining == 0 {
             return false;
         }
-        let item = (key, tie, id);
+        let item = (key, tie, Some(id));
         if !self.resuming || self.pending.last().is_some_and(|&next| next < item) {
-            let pos = self.pending.partition_point(|&entry| entry > item);
-            self.pending.insert(pos, item);
+            self.enqueue(item);
             return false;
         }
+        self.spend(key)
+    }
+
+    fn spend(&mut self, key: f32) -> bool {
         // The broadphase already ran the overlap watcher. Charge its
         // slot only when the ordered callbacks actually reach its key.
         if self.overlap.is_some_and(|k| k <= key) {
@@ -1232,6 +1250,31 @@ impl<T: Clone> Lifecycle<T> {
                 && self.clocks[side].resets().len() == clocks[side].resets().len()
                 && clocks[side].next <= keys[side]
         })
+    }
+
+    // Only count callbacks guaranteed to precede the watcher. A parent's
+    // rescan may drop its later children. Compare old keys in the current
+    // clock without mutating a shared snapshot just to inspect the queue.
+    pub fn listeners_before(&self, clock: &HullClock, key: f32, limit: usize) -> usize {
+        if !self.external || self.clocks[0].clock_id != clock.clock_id || limit == 0 {
+            return 0;
+        }
+        let Some(resets) = clock.resets().get(self.clocks[0].resets().len()..) else {
+            return 0;
+        };
+        let current = |k: f32| resets.iter().fold(k, |k, &(delta, _)| k + delta);
+        let Some(parent) = self.parent.map(|p| current(p[0])) else {
+            return 0;
+        };
+        let before = usize::from(parent < key);
+        let until = parent.min(key);
+        if current(self.min_hull_key[0]) >= until {
+            return before;
+        }
+        before + self.entries.values()
+            .filter(|e| e.hull.is_some_and(|h| current(h[0]) < until))
+            .take(limit - before)
+            .count()
     }
 
     pub fn reviving() -> Self {
@@ -1806,6 +1849,16 @@ impl Lifecycle<()> {
                 && self.clocks[side].resets().len() == clocks[side].resets().len()
                 && keys[side] >= clocks[side].next
         })
+    }
+
+    pub fn terminal_key(&self, side: usize, clock: &HullClock) -> Option<f32> {
+        let prev = &self.clocks[side];
+        if !self.external || prev.clock_id != clock.clock_id {
+            return None;
+        }
+        let key = self.entries.get(&0)?.hull?[side];
+        Some(clock.resets().get(prev.resets().len()..)?.iter()
+            .fold(key, |k, &(delta, _)| k + delta))
     }
 
     pub fn promote_invalid_terminal(&mut self, closest: Closest) {
@@ -3160,6 +3213,53 @@ mod tests {
         // Equal keys prepend. The last callback is served first next time.
         assert!(after < initial && initial < before);
         assert_eq!(batch.remaining, HULL_DISPATCH_LIMIT - 3);
+    }
+
+    #[test]
+    fn terminal_listener_and_mesh_share_the_last_slot() {
+        let mut batch = HullDispatch::new(Some(4.));
+        batch.remaining = 2;
+        batch.reserve_terminal(2.);
+        assert!(!batch.claim(7, 1.));
+        assert_eq!(batch.next_mesh(), Some(7));
+        assert!(batch.claim(7, 1.));
+        assert!(!batch.claim(7, 3.));
+        assert_eq!(batch.next_mesh(), None);
+        assert!(batch.overlap_pending());
+
+        let mut batch = HullDispatch::new(Some(1.));
+        batch.remaining = 1;
+        batch.reserve_terminal(2.);
+        assert_eq!(batch.next_mesh(), None);
+        assert!(!batch.overlap_pending());
+        assert_eq!(batch.remaining, 0);
+    }
+
+    #[test]
+    fn preflight_stops_at_parent_and_respects_clock_reset() {
+        let mut life = Lifecycle::<()>::default();
+        life.external = true;
+        life.clocks[0] = HullClock::with_id(3);
+        life.parent = Some([8., 0.]);
+        for n in 0..6 {
+            life.entries.insert(n, Entry {
+                geometry: (),
+                hull: Some([5. + n as f32, 0.]),
+                order: n as u64,
+                halfspace: None,
+                held_for_revival: false,
+                invalid_at: None,
+            });
+        }
+        life.invalidate_listeners();
+        let mut clock = HullClock::with_id(3);
+        clock.resets = Some(Arc::new(vec![(-5., 0.)]));
+        assert_eq!(life.terminal_key(0, &clock), Some(0.));
+        assert_eq!(life.listeners_before(&clock, 3., 10), 3);
+        assert_eq!(life.listeners_before(&clock, 9., 10), 4);
+        assert_eq!(life.listeners_before(&clock, 9., 2), 2);
+        assert_eq!(life.listeners_before(&clock, 9., 0), 0);
+        assert_eq!(life.parent.unwrap()[0], 8.);
     }
 
     #[test]

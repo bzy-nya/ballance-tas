@@ -693,6 +693,52 @@ impl PhysicsWorld {
     }
 
     pub(super) fn try_refresh_proximities(&mut self) -> crate::Result<()> {
+        // Count only listeners that cannot be retired by an earlier scan.
+        // Both the overlap pass and stationary-sphere pass run ahead of
+        // convex surface dispatch, so neither may bypass a full queue.
+        fn blocked(
+            phase: &super::broadphase::Broadphase,
+            bodies: &super::BodyMap,
+            queues: &super::polyhedron::PolyQueueMap,
+            spheres: &super::CowFastMap<(u32, u32), Queries>,
+            body: &super::Body,
+            key: f32,
+            delivered: &[(u32, f32)],
+        ) -> bool {
+            let Some(clock) = phase.clock_ref(body.id) else {
+                return false;
+            };
+            let mut left = super::mindist::HULL_DISPATCH_LIMIT;
+            if phase.overlap_dispatch(body.id).is_some_and(|k| k < key) {
+                left -= 1;
+            }
+            for &(id, k) in delivered {
+                if id == body.id && k <= key {
+                    left -= 1;
+                    if left == 0 {
+                        return true;
+                    }
+                }
+            }
+            for id in phase.neighbors(body.id) {
+                let other = &bodies[&id];
+                if other.fixed && matches!(other.shape, Shape::TriangleMesh(_)) {
+                    left -= queues.listeners_before(body, other, clock, key, left);
+                } else if (other.fixed || other.sleeping)
+                    && matches!(other.shape, Shape::Sphere(_))
+                    && spheres.get(&(id, body.id))
+                        .and_then(|q| q.convex_lifecycle.terminal_key(1, clock))
+                        .is_some_and(|k| k < key)
+                {
+                    left -= 1;
+                }
+                if left == 0 {
+                    return true;
+                }
+            }
+            false
+        }
+
         #[cfg(feature = "physics-profile")]
         let _span = super::profiling::span(super::profiling::Component::RefreshProximities);
         let refresh_stamp = |body: &mut super::Body| -> bool {
@@ -727,12 +773,23 @@ impl PhysicsWorld {
                 }
             }
         }
-        self.broadphase.prepare(
+        self.broadphase.prepare_with_listeners(
             &self.bodies,
             &self.movable_ids,
             self.clock.time_seconds,
             self.psi,
             (self.next_psi_nominal - self.clock.time_seconds).max(0.),
+            |phase, body, key| {
+                blocked(
+                    phase,
+                    &self.bodies,
+                    &self.caches.poly_queue,
+                    &self.sphere_queries,
+                    body,
+                    key,
+                    &[],
+                )
+            },
         );
         if self.broadphase.has_clock_updates() {
             for id in self.broadphase.drain_clock_updates() {
@@ -779,6 +836,7 @@ impl PhysicsWorld {
         // dispatch (enable_collision_detection_for_object, 0x10017749).
         let mut invalidated = Vec::new();
         let mut overlap_results = Vec::new();
+        let mut terminal_slots = Vec::new();
         for id in self.broadphase.spheres() {
             let sphere = &self.bodies[&id];
             let Shape::Sphere(radius) = sphere.shape else {
@@ -830,6 +888,28 @@ impl PhysicsWorld {
                             continue;
                         }
                         pair_stamp = Some(stamp);
+                    }
+                    // The sphere is side 0 even when the moving convex body
+                    // owns the callback. Delay the query until its slot is due.
+                    if is_convex && (sphere.fixed || sphere.sleeping)
+                        && let Some(clock) = mesh_clock
+                        && let Some(key) = existing.convex_lifecycle.terminal_key(1, clock)
+                        && key < clock.next()
+                        && !self.caches.invalid_convex.contains_key(
+                            &super::polyhedron::LedgePair::sphere_convex(sphere, mesh))
+                    {
+                        if blocked(
+                            &self.broadphase,
+                            &self.bodies,
+                            &self.caches.poly_queue,
+                            &self.sphere_queries,
+                            mesh,
+                            key,
+                            &terminal_slots,
+                        ) {
+                            continue;
+                        }
+                        terminal_slots.push((mesh.id, key));
                     }
                 }
                 let stamp = pair_stamp.unwrap_or_else(|| {
@@ -1176,6 +1256,7 @@ impl PhysicsWorld {
                 overlap_results.push((sphere.id, dispatch.overlap_pending()));
             }
         }
+        self.broadphase.terminal_slots.extend(terminal_slots);
         for (id, pending) in overlap_results {
             self.broadphase.finish_overlap_dispatch(id, pending);
         }

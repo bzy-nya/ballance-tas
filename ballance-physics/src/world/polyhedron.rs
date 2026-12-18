@@ -156,6 +156,20 @@ pub(super) struct PolyQueueMap {
 }
 
 impl PolyQueueMap {
+    pub(super) fn listeners_before(
+        &self, body: &Body,
+        mesh: &Body,
+        clock: &super::mindist::HullClock,
+        key: f32,
+        limit: usize,
+    ) -> usize {
+        let pair = LedgePair::from_leaves([body.id, mesh.id], [&body.shape, &mesh.shape]);
+        match self.get(&pair).map(|q| &q.lifecycle) {
+            Some(LedgeLifecycle::Surface(life)) => life.listeners_before(clock, key, limit),
+            _ => 0,
+        }
+    }
+
     pub(super) fn cache_invalid_surface_poses(&self, world: &PhysicsWorld) {
         for (pair, queue) in self.entries.iter() {
             if let LedgeLifecycle::Surface(ref lifecycle) = queue.lifecycle
