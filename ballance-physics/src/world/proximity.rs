@@ -778,7 +778,7 @@ impl PhysicsWorld {
         // Only registered collision proxies participate in overlap
         // dispatch (enable_collision_detection_for_object, 0x10017749).
         let mut invalidated = Vec::new();
-        let mut retired_overlaps = Vec::new();
+        let mut overlap_results = Vec::new();
         for id in self.broadphase.spheres() {
             let sphere = &self.bodies[&id];
             let Shape::Sphere(radius) = sphere.shape else {
@@ -1172,12 +1172,12 @@ impl PhysicsWorld {
                 dirty.clear();
                 queries.dirty = dirty;
             }
-            if overlap.is_some() && !dispatch.overlap_pending() {
-                retired_overlaps.push(sphere.id);
+            if overlap.is_some() {
+                overlap_results.push((sphere.id, dispatch.overlap_pending()));
             }
         }
-        for id in retired_overlaps {
-            self.broadphase.retire_overlap_dispatch(id);
+        for (id, pending) in overlap_results {
+            self.broadphase.finish_overlap_dispatch(id, pending);
         }
         for pair in invalidated {
             super::polyhedron::queue_movable_rescue(self, pair)?;

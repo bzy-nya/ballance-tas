@@ -370,9 +370,17 @@ impl Broadphase {
     pub fn overlap_dispatch(&self, id: u32) -> Option<f32> {
         self.proxies.get(&id)?.overlap_dispatch
     }
-    pub fn retire_overlap_dispatch(&mut self, id: u32) {
-        if let Some(p) = self.proxies.get_mut(&id) {
-            p.overlap_dispatch = None;
+    pub fn finish_overlap_dispatch(&mut self, id: u32, pending: bool) {
+        if let Some(p) = self.proxies.get_mut(&id)
+            && let Some(due) = p.overlap_dispatch.take()
+            && pending
+        {
+            // The eager overlap scan computed a provisional expiry, but the
+            // hull manager spent its callback budget before reaching this
+            // watcher. Retry at the original key so the eventual renewal
+            // uses the position and speed at delivery, including after a
+            // hull clock reset.
+            p.key = due;
         }
     }
     #[inline]
@@ -872,6 +880,33 @@ mod tests {
         assert_eq!(fixed.key.to_bits(), key.to_bits());
         assert_eq!(fixed.clock.progress().to_bits(), 0);
         assert_eq!(fixed.clock.next().to_bits(), 0);
+    }
+
+    #[test]
+    fn deferred_overlap_retries_at_the_old_key_until_served() {
+        let mut bp = Broadphase::default();
+        bp.proxies.insert(
+            1,
+            Proxy {
+                clock: HullClock::default(),
+                overlap_dispatch: Some(5.),
+                stamp: None,
+                sleeping: false,
+                center: [0.; 3],
+                radius: 1.,
+                key: 12.,
+            },
+        );
+        bp.finish_overlap_dispatch(1, true);
+        assert_eq!(bp.proxies[&1].key, 5.);
+        assert_eq!(bp.overlap_dispatch(1), None);
+
+        let p = bp.proxies.get_mut(&1).unwrap();
+        p.overlap_dispatch = Some(p.key);
+        p.key = 14.;
+        bp.finish_overlap_dispatch(1, false);
+        assert_eq!(bp.proxies[&1].key, 14.);
+        assert_eq!(bp.overlap_dispatch(1), None);
     }
 
     #[test]

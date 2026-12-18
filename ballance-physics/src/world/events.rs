@@ -394,9 +394,7 @@ impl SurfaceDispatch {
 
     fn finish(self, broadphase: &mut broadphase::Broadphase) {
         for (id, dispatch) in self.bodies {
-            if !dispatch.overlap_pending() {
-                broadphase.retire_overlap_dispatch(id);
-            }
+            broadphase.finish_overlap_dispatch(id, dispatch.overlap_pending());
         }
     }
 }
