@@ -976,12 +976,60 @@ pub(super) fn discard_saturated_surface(world: &mut PhysicsWorld, event: Schedul
     };
     if let LedgeLifecycle::Surface(lifecycle) = &mut queue.lifecycle {
         lifecycle.remove_surface_query(feature);
+        // This surface query is gone. Its parent may admit a new query
+        // with the same contact key before the next PSI. Release only the
+        // marker just appended by solve_contacts; live queries keep theirs.
+        world.exhausted_impacts.pop();
         queue
             .events
             .retain(|(_, queued)| queued.key.feature != u64::from(feature));
         queue.rechecks.retain(|&(id, _)| id != u64::from(feature));
         world.caches.poly_features.remove(&(pair, feature));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn retiring_a_surface_releases_only_its_own_impact_limit() {
+    let mut world = PhysicsWorld::new(super::WorldConfig::default()).unwrap();
+    let pair = LedgePair {
+        bodies: [1, 2],
+        ledges: [3, 4],
+    };
+    let key = ContactKey {
+        a: 1,
+        b: 2,
+        feature: 5,
+        region: ContactRegion::Face,
+    };
+    let other = ContactKey { feature: 6, ..key };
+    let event = ScheduledEvent {
+        elapsed: 0.,
+        queued: 0.,
+        updated: 0.,
+        priority: 0,
+        key,
+        collision: true,
+        poly_query: Some((pair, 5)),
+    };
+    let queue = world.caches.poly_queue.get_or_insert_with(pair, || {
+        Queue::new(LedgeLifecycle::Surface(Default::default()))
+    });
+    queue.rechecks.extend([(5, true), (6, true)]);
+    world.exhausted_impacts.extend([other, key]);
+    discard_saturated_surface(&mut world, event);
+    assert_eq!(world.exhausted_impacts, [other]);
+    let queue = world.caches.poly_queue.get_mut(&pair).unwrap();
+    assert_eq!(queue.rechecks, [(6, true)]);
+
+    // A surviving query must still be blocked for the remainder of the PSI.
+    world.exhausted_impacts.push(key);
+    let live = ScheduledEvent {
+        poly_query: None,
+        ..event
+    };
+    discard_saturated_surface(&mut world, live);
+    assert_eq!(world.exhausted_impacts, [other, key]);
 }
 
 pub(super) fn consume(world: &mut PhysicsWorld, event: ScheduledEvent, rejected: bool) {
