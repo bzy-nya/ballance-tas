@@ -149,6 +149,7 @@ fn draw_header(
                                 }
                             });
                         });
+                    draw_reference_offset_control(ui, p, workspace, actions);
                 } else if ui
                     .button(egui::RichText::new("+ Ref…").small().color(widgets::REF_BLUE))
                     .on_hover_text("Load another .tas recording as a translucent reference ghost")
@@ -171,6 +172,113 @@ fn draw_header(
             });
         });
         ui.add_space(5.);
+    });
+}
+
+fn draw_reference_offset_control(
+    ui: &mut egui::Ui,
+    player: &DesktopPlayer,
+    workspace: &Workspace,
+    actions: &mut Vec<Action>,
+) {
+    let has_offset = workspace.reference.has_offset();
+    let mut offset_secs = workspace.reference.offset_secs();
+    let accent = if has_offset {
+        widgets::AMBER
+    } else {
+        widgets::REF_BLUE
+    };
+    let cursor = player.seek_target.unwrap_or(player.cursor);
+    let displayed = workspace.timeline.displayed_frame(cursor);
+    let can_align = workspace.reference.has_samples()
+        && player.observation().and_then(|o| o.ball.as_ref()).is_some()
+        && workspace.timeline.active_ms_at(displayed).is_some();
+
+    ui.push_id("ref-offset", |ui| {
+        egui::Frame::new()
+            .fill(if has_offset {
+                egui::Color32::from_rgb(42, 34, 22)
+            } else {
+                egui::Color32::from_rgb(20, 42, 64)
+            })
+            .stroke(egui::Stroke::new(1., accent.gamma_multiply(0.65)))
+            .corner_radius(4.)
+            .inner_margin(egui::Margin::symmetric(6, 2))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.;
+                    ui.label(
+                        egui::RichText::new("Offset")
+                            .small()
+                            .strong()
+                            .color(accent),
+                    )
+                    .on_hover_text(
+                        "Shift reference time relative to active time (Ref = Active + Offset)",
+                    );
+                    let drag_resp = ui
+                        .scope(|ui| {
+                            ui.spacing_mut().interact_size = egui::vec2(62., 16.);
+                            ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
+                            ui.visuals_mut().override_text_color = Some(if has_offset {
+                                widgets::AMBER
+                            } else {
+                                egui::Color32::from_rgb(216, 228, 240)
+                            });
+                            ui.add(
+                                egui::DragValue::new(&mut offset_secs)
+                                    .range(-reference::MAX_OFFSET_SECS..=reference::MAX_OFFSET_SECS)
+                                    .speed(0.01)
+                                    .custom_formatter(|v, _| reference::format_offset_secs(v))
+                                    .custom_parser(reference::parse_offset_secs),
+                            )
+                        })
+                        .inner
+                        .on_hover_text(
+                            "Reference time offset (Ref = Active + Offset)\nDrag to scrub, or click to enter seconds / ms (e.g. +1.25, -0.5s, 250ms)",
+                        );
+                    if drag_resp.changed() {
+                        actions.push(Action::SetReferenceOffsetMs(offset_secs * 1000.0));
+                    }
+                    if ui
+                        .add_enabled(
+                            can_align,
+                            egui::Button::new(
+                                egui::RichText::new("Sync")
+                                    .small()
+                                    .color(if can_align {
+                                        widgets::REF_BLUE
+                                    } else {
+                                        widgets::MUTED
+                                    }),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text(
+                            "Set offset so the reference ghost aligns with the current ball position",
+                        )
+                        .clicked()
+                    {
+                        actions.push(Action::AlignReferenceOffset);
+                    }
+                    if has_offset
+                        && ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("0")
+                                        .small()
+                                        .monospace()
+                                        .color(widgets::AMBER),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text("Reset reference offset to +0.000s")
+                            .clicked()
+                    {
+                        actions.push(Action::SetReferenceOffsetMs(0.0));
+                    }
+                });
+            });
     });
 }
 

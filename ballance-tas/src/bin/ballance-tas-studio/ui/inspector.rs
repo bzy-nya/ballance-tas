@@ -207,6 +207,7 @@ pub(super) fn draw_right_inspector(
                                     name: &ref_name,
                                     position: sample.position,
                                     speed: sample.speed,
+                                    offset_ms: workspace.reference.offset_ms,
                                     scanning: ref_scanning,
                                 });
                                 let ref_alpha = workspace

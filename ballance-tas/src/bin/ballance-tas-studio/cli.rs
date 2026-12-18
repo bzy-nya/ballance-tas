@@ -1,9 +1,9 @@
-use crate::Options;
+use crate::{Options, reference};
 use ballance_core::runtime::GameplayRuntime;
 use ballance_tas::environment::parse_level_number;
 use std::path::Path;
 
-pub(crate) const USAGE: &str = "ballance-tas-studio [--assets DIR] [--tas FILE] [--ref FILE] [--level 1..13|Level_XX] [--ballance-runtime] [--play] [--screenshot FILE.png] [--screenshot-frame FRAME] [--exit-after-screenshot] [--profile OUTPUT.jsonl]";
+pub(crate) const USAGE: &str = "ballance-tas-studio [--assets DIR] [--tas FILE] [--ref FILE] [--ref-offset OFFSET] [--level 1..13|Level_XX] [--ballance-runtime] [--play] [--screenshot FILE.png] [--screenshot-frame FRAME] [--exit-after-screenshot] [--profile OUTPUT.jsonl]";
 
 pub(crate) fn options() -> Result<Option<Options>, String> {
     let exe = std::env::current_exe().ok();
@@ -31,6 +31,13 @@ fn parse(
             "--assets" => options.desktop.assets = value()?.into(),
             "--tas" => options.tas = Some(value()?.into()),
             "--ref" => options.reference = Some(value()?.into()),
+            "--ref-offset" => {
+                let raw = value()?;
+                let secs = reference::parse_offset_secs(&raw).ok_or_else(|| {
+                    "--ref-offset needs a number in seconds (e.g. 1.25, -0.5s, or 250ms)"
+                })?;
+                options.reference_offset_ms = secs * 1000.0;
+            }
             "--level" => options.level = Some(parse_level_number(&value()?)?),
             "--ballance-runtime" => options.gameplay_runtime = GameplayRuntime::Rules,
             "--play" => options.autoplay = true,
@@ -85,5 +92,32 @@ mod tests {
         std::fs::write(runtime.join("resource.pack"), []).unwrap();
         assert_eq!(resolve(&[]), assets);
         assert_eq!(resolve(&["--assets", "custom"]), Path::new("custom"));
+    }
+
+    #[test]
+    fn ref_offset_parses_seconds_and_milliseconds() {
+        let parse_args = |args: &[&str]| parse(args.iter().map(|s| s.to_string()), None);
+        assert_eq!(
+            parse_args(&["--ref-offset", "1.25"])
+                .unwrap()
+                .unwrap()
+                .reference_offset_ms,
+            1250.0
+        );
+        assert_eq!(
+            parse_args(&["--ref-offset", "-0.5s"])
+                .unwrap()
+                .unwrap()
+                .reference_offset_ms,
+            -500.0
+        );
+        assert_eq!(
+            parse_args(&["--ref-offset", "250ms"])
+                .unwrap()
+                .unwrap()
+                .reference_offset_ms,
+            250.0
+        );
+        assert!(parse_args(&["--ref-offset", "bad"]).is_err());
     }
 }

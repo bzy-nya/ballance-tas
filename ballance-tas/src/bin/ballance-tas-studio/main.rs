@@ -32,6 +32,7 @@ pub struct Options {
     pub gameplay_runtime: GameplayRuntime,
     pub tas: Option<PathBuf>,
     pub reference: Option<PathBuf>,
+    pub reference_offset_ms: f64,
     /// Rebuild and pause at this input frame before taking the screenshot.
     pub screenshot_frame: Option<usize>,
 }
@@ -51,6 +52,7 @@ pub fn run(options: Options) {
     let mut workspace = Workspace {
         startup_movie: options.tas,
         startup_reference: options.reference,
+        startup_reference_offset_ms: options.reference_offset_ms,
         initial_level: options.level,
         autoplay: options.autoplay,
         gameplay_runtime: options.gameplay_runtime,
@@ -94,6 +96,7 @@ struct CustomLevel {
 struct Workspace {
     startup_movie: Option<PathBuf>,
     startup_reference: Option<PathBuf>,
+    startup_reference_offset_ms: f64,
     initial_level: Option<u8>,
     loaded_level: Option<u8>,
     custom_levels: Vec<CustomLevel>,
@@ -128,6 +131,8 @@ enum Action {
     PickReference,
     SetReference(PathBuf),
     ClearReference,
+    SetReferenceOffsetMs(f64),
+    AlignReferenceOffset,
     SetKeyCapture(bool),
     Speed(f64),
     Edit(editor::Edit),
@@ -184,6 +189,12 @@ impl Frontend<Recording> for Workspace {
         }
         if let Some(ref_path) = self.startup_reference.take() {
             self.open_reference(g, ref_path)?;
+            if self.startup_reference_offset_ms != 0.0 {
+                self.reference
+                    .set_offset_ms(self.startup_reference_offset_ms);
+                self.startup_reference_offset_ms = 0.0;
+                self.sync_ghost_ball(g);
+            }
         } else if self.reference.is_active() {
             self.rescan_reference(g);
         }
@@ -563,6 +574,24 @@ impl Workspace {
             Action::ClearReference => {
                 self.reference.clear();
                 g.ghost_ball = None;
+            }
+            Action::SetReferenceOffsetMs(offset_ms) => {
+                self.reference.set_offset_ms(offset_ms);
+            }
+            Action::AlignReferenceOffset => {
+                if let Some(p) = &g.player
+                    && let Some(ball) = p.observation().and_then(|o| o.ball.as_ref())
+                {
+                    let cursor = p.seek_target.unwrap_or(p.cursor);
+                    let displayed = self.timeline.displayed_frame(cursor);
+                    if let Some(active_ms) = self.timeline.active_ms_at(displayed)
+                        && let Some(offset_ms) = self
+                            .reference
+                            .align_offset_to_position(active_ms, ball.position)
+                    {
+                        self.reference.set_offset_ms(offset_ms);
+                    }
+                }
             }
             Action::SetKeyCapture(enabled) => {
                 if enabled && g.player.as_ref().is_some_and(|p| p.playing) {

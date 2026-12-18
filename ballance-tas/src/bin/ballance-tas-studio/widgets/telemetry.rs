@@ -59,6 +59,7 @@ pub(crate) struct RefOverlay<'a> {
     pub(crate) name: &'a str,
     pub(crate) position: [f32; 3],
     pub(crate) speed: f32,
+    pub(crate) offset_ms: f64,
     pub(crate) scanning: bool,
 }
 
@@ -370,6 +371,17 @@ pub(crate) fn ball(
                             .strong()
                             .color(REF_BLUE),
                     );
+                    if ref_info.offset_ms.abs() >= 0.05 {
+                        ui.label(
+                            egui::RichText::new(format!("{:+.3}s", ref_info.offset_ms * 0.001))
+                                .size(9.5)
+                                .monospace()
+                                .color(AMBER),
+                        )
+                        .on_hover_text(
+                            "Active reference time offset (Ref time = Active time + Offset)",
+                        );
+                    }
                     if ref_info.scanning {
                         ui.spinner();
                     }
@@ -383,7 +395,13 @@ pub(crate) fn ball(
                             )
                             .on_hover_text("Ghost ball opacity");
                         }
-                        ui.label(egui::RichText::new(ref_info.name).size(9.5).color(MUTED));
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(ref_info.name).size(9.5).color(MUTED),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(ref_info.name);
                     });
                 });
                 ui.add_space(2.);

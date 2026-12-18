@@ -357,4 +357,74 @@ mod tests {
         assert!(frame.keys.contains(Button::Q));
         assert_eq!(player.seek_target, Some(0));
     }
+
+    #[test]
+    fn studio_header_shows_and_resets_reference_offset() {
+        let ctx = egui::Context::default();
+        let mut workspace = Workspace::default();
+        let mut g = test_gui();
+        workspace.apply(&mut g, Action::NewMovie).unwrap();
+        wait_for_replay(&mut g);
+
+        let movie = Recording::new(vec![ballance_tas::tas::TasFrame {
+            delta: ballance_core::physics::DeltaTime::from_hz(120.).unwrap(),
+            keys: Default::default(),
+        }])
+        .unwrap();
+        workspace
+            .reference
+            .set_recording(PathBuf::from("ref_demo.tas"), movie);
+        workspace
+            .apply(&mut g, Action::SetReferenceOffsetMs(1250.0))
+            .unwrap();
+
+        let mut draw = |events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440., 900.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| workspace.draw(ui, &mut g, None),
+            );
+            output.textures_delta.clear();
+            output
+        };
+        draw(vec![]);
+        let output = draw(vec![]);
+        let title_pos = label_position(&output, "BALLANCE");
+        let offset_pos = label_position(&output, "Offset");
+        let value_pos = label_position(&output, "+1.250s");
+        // Reference Offset lives in the top header bar alongside the title and Ref pill.
+        assert!((offset_pos.y - title_pos.y).abs() < 16.);
+        assert!((value_pos.y - offset_pos.y).abs() < 10.);
+        assert!(offset_pos.x > title_pos.x);
+
+        // Clicking the header reset button ("0") next to Sync zeroes the offset.
+        let reset = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text)
+                    if text.galley.job.text == "0"
+                        && (text.visual_bounding_rect().center().y - offset_pos.y).abs() < 12. =>
+                {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("header reset button");
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(vec![egui::Event::PointerMoved(reset), click(reset, true)]);
+        draw(vec![click(reset, false)]);
+        assert_eq!(workspace.reference.offset_ms, 0.0);
+    }
 }
