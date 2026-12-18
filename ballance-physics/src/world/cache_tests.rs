@@ -836,6 +836,38 @@ fn waking_an_assembly_grows_only_the_first_nearby_exact_contact() {
 }
 
 #[test]
+fn sphere_keeps_exact_hull_until_the_next_psi_after_slowing_down() {
+    let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+    let mut block = cube(1, 1.);
+    block.fixed = false;
+    block.frozen = true;
+    let mut sphere = ball();
+    sphere.body.position = [-1.55, 0.1, -0.2];
+    world.insert(block).unwrap();
+    world.insert(sphere).unwrap();
+    world.wake(2).unwrap();
+
+    // Start within one step of the face, then slow down due to a different
+    // impact. The smaller speed bound no longer covers the original gap.
+    let psi = world.psi;
+    let mut refresh = |time: f64, last_psi: f64, speed: f32| {
+        world.clock.time_seconds = time;
+        world.clock.last_psi_seconds = last_psi;
+        world.next_psi_nominal = last_psi + psi;
+        let body = world.bodies.get_mut(&2).unwrap();
+        body.velocity = [speed, 0., 0.];
+        let remaining = last_psi + psi - time;
+        body.update_interpolation(time, remaining, &world.angular_speed_limit, false)
+            .unwrap();
+        world.refresh_proximities(remaining);
+        world.sphere_hull_is_exact(2, 1)
+    };
+    assert!(refresh(0., 0., 10.));
+    assert!(refresh(0.1 * psi, 0., 0.1));
+    assert!(!refresh(psi, psi, 0.2));
+}
+
+#[test]
 fn sleeping_hull_waits_for_its_terminal_query_even_with_exact_triangles() {
     let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
     let mut block = cube(1, 1.);

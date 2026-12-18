@@ -10,6 +10,23 @@ use crate::{Error, Result};
 
 type Quaternion = [f64; 4];
 
+/// The default IVP anomaly manager checks the squared linear speed and
+/// leaves 1% headroom when it rescales the vector (0x1002f5ef, 0x1002f6d0).
+#[inline]
+pub(super) fn limit_linear_speed(velocity: &mut [f32; 3]) {
+    const MAX: f32 = 2000.0;
+    // As for angular velocity, avoid x87 work far below the boundary.
+    let [x, y, z] = velocity.map(f64::from);
+    if (x * x + y * y) + z * z < f64::from(MAX * MAX) * 0.5 {
+        return;
+    }
+    let square = square_angular(*velocity);
+    if square > mul_single(MAX, MAX) {
+        let factor = mul_single(MAX, 0.99) / square_root(square);
+        *velocity = velocity.map(|v| store_single(mul(load_single(v), factor)));
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct AngularSpeedLimit {
     square: Extended,
@@ -31,7 +48,7 @@ impl AngularSpeedLimit {
     }
 
     #[inline]
-    fn apply(&self, angular: &mut [f32; 3]) {
+    pub(super) fn apply(&self, angular: &mut [f32; 3]) {
         // The binary32 squares fit exactly in binary64. Rounding their
         // sums cannot bridge the gap from half the limit to the limit.
         let [x, y, z] = angular.map(f64::from);
@@ -1899,6 +1916,18 @@ mod tests {
                 0.6813686749907858,
             ]
         );
+    }
+
+    #[test]
+    fn linear_speed_limit_preserves_the_boundary_and_rescales_once() {
+        let mut at_limit = [1200., -1600., 0.];
+        limit_linear_speed(&mut at_limit);
+        assert_eq!(at_limit, [1200., -1600., 0.]);
+        let mut above = [3000., 0., -4000.];
+        limit_linear_speed(&mut above);
+        assert_eq!(above, [1188., 0., -1584.]);
+        limit_linear_speed(&mut above);
+        assert_eq!(above, [1188., 0., -1584.]);
     }
 
     #[test]

@@ -21,9 +21,9 @@ struct Proxy {
 impl Proxy {
     fn restore_from(&mut self, src: &Self) {
         self.overlap_dispatch = src.overlap_dispatch;
-        if !self.clock.same_bits(&src.clock) {
-            self.clock.copy_from(&src.clock);
-        }
+        // Sibling checkpoints can advance the same clock equally often at
+        // different speeds. Its ID and revision do not identify its state.
+        self.clock.copy_from(&src.clock);
         if self.stamp != src.stamp {
             self.stamp.clone_from(&src.stamp);
         }
@@ -766,6 +766,26 @@ impl Broadphase {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sibling_checkpoint_restores_proxy_prediction() {
+        let mut saved = Proxy {
+            clock: HullClock::with_id(1),
+            overlap_dispatch: None,
+            stamp: None,
+            sleeping: false,
+            center: [0.; 3],
+            radius: 1.,
+            key: 0.,
+        };
+        let mut worker = saved.clone();
+        saved.clock.advance(1., 0.25, 2., 1.);
+        worker.clock.advance(1., 0.25, 8., 4.);
+        assert_ne!(worker.clock.next(), saved.clock.next());
+
+        worker.restore_from(&saved);
+        assert_eq!(worker.clock.next().to_bits(), saved.clock.next().to_bits());
+    }
 
     #[test]
     fn watch_tree_uses_child_and_in_node_registration_order() {

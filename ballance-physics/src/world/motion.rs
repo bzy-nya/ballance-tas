@@ -990,6 +990,7 @@ impl Body {
         self.angular_to_core();
         self.motion.position = self.position;
         self.motion.core_position = self.position;
+        crate::rotation::limit_linear_speed(&mut self.velocity);
         self.motion.velocity = self.velocity;
         self.motion.time = time;
         self.motion.inverse_duration = reciprocal_single(duration);

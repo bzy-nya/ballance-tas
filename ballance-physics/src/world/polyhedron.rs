@@ -963,6 +963,27 @@ pub(super) fn stamp(ctx: QueryContext<'_>, a: &Body, b: &Body) -> PairStamp {
     }
 }
 
+/// IVP retires the triggering distance query when the impact system
+/// exhausts its push budget (0x1002441c). A later parent scan may create
+/// a fresh query. Keeping the old one can enqueue a spurious rescue.
+#[cold]
+pub(super) fn discard_saturated_surface(world: &mut PhysicsWorld, event: ScheduledEvent) {
+    let Some((pair, feature)) = event.poly_query else {
+        return;
+    };
+    let Some(queue) = world.caches.poly_queue.get_mut(&pair) else {
+        return;
+    };
+    if let LedgeLifecycle::Surface(lifecycle) = &mut queue.lifecycle {
+        lifecycle.remove_surface_query(feature);
+        queue
+            .events
+            .retain(|(_, queued)| queued.key.feature != u64::from(feature));
+        queue.rechecks.retain(|&(id, _)| id != u64::from(feature));
+        world.caches.poly_features.remove(&(pair, feature));
+    }
+}
+
 pub(super) fn consume(world: &mut PhysicsWorld, event: ScheduledEvent, rejected: bool) {
     let Some((pair, feature)) = event.poly_query else {
         return;

@@ -866,13 +866,16 @@ impl PhysicsWorld {
                     let mut intrusion = false;
                     // The directed closest feature belongs to the entire ledge.
                     // A hull-queued mindist retains it until the listener runs.
+                    // As with convex pairs, an impact refresh may update the
+                    // closest feature, but only the bulk PSI pass can move an
+                    // existing exact query back to the hull (0x1001794d).
                     queries.convex_lifecycle.update_terminal_for_pair(
                         &self.broadphase,
                         now,
                         psi,
                         sphere,
                         mesh,
-                        true,
+                        bulk_psi,
                         || {
                             let (mut closest, handles) = match super::poly_query::point_convex_query(
                                 sphere,

@@ -176,8 +176,12 @@ impl PhysicsWorld {
                 } else {
                     event.key
                 };
+                let exhausted_before = self.exhausted_impacts.len();
                 let accepted = self.solve_contacts(Some(key))?;
                 polyhedron::consume(self, event, !accepted);
+                if self.exhausted_impacts.len() > exhausted_before {
+                    polyhedron::discard_saturated_surface(self, event);
+                }
             } else if let Some(event) = impact {
                 polyhedron::consume(self, event, false);
                 self.recheck_sphere_triangle(event.key, true);

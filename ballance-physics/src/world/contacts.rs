@@ -1732,7 +1732,15 @@ impl PhysicsWorld {
                         continue;
                     }
                     let (a, b) = body_pair_mut(&mut self.bodies, contact.key.a, contact.key.b);
-                    let response = impact::resolve(a, b, contact, self.psi, impact, 0, None);
+                    let response = impact::resolve(
+                        a,
+                        b,
+                        contact,
+                        self.psi,
+                        &self.angular_speed_limit,
+                        impact,
+                        None,
+                    );
                     if response.changed {
                         resolved.insert(contact.key);
                         impacted.extend(response.pushed.into_iter().flatten());
@@ -1852,9 +1860,9 @@ impl PhysicsWorld {
                         b,
                         contact,
                         self.psi,
+                        &self.angular_speed_limit,
                         true,
-                        count,
-                        Some((anchors, addon)),
+                        Some((anchors, addon, count)),
                     );
                     if push_index == LAST_PUSH
                         && let Some(key) = scheduled
