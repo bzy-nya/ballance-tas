@@ -49,7 +49,7 @@
 | --- | --- | --- | --- | --- |
 | Level 01 · HS | [4740 分](fixtures/tas/HS01_fabfcbf78bb8.tas)（SR 90.345 s）by onlyforyou | 首次 [4741 分](results/level01-HS4741-25276/HS01-4741-25276.tas)（SR 89.985 s） | +1 分，提前 95 帧 | Windows 原版实测，[路线报告（25276）](results/level01-HS4741-25276/README.md) |
 | Level 01 · HS | [4740 分](fixtures/tas/HS01_fabfcbf78bb8.tas)（SR 90.345 s）by onlyforyou | [4742 分](results/level01-HS4742-24996/HS01-4742-24996.tas)（SR 89.341 s） | +2 分，提前 375 帧 | Windows 原版实测，[路线报告（24996）](results/level01-HS4742-24996/README.md) |
-| Level 01 · HS | [4742 分](results/level01-HS4742-24996/HS01-4742-24996.tas)（SR 90.330 s）by onlyforyou | **[4743 分](results/level01-HS4743-23481/HS1-4743-23481.tas)**（SR 88.955 s） | +3 分，提前 351 帧（有效 363 帧） | CrossOver 原版实测，[路线报告（23481）](results/level01-HS4743-23481/README.md) |
+| Level 01 · HS | [4742 分](results/level01-HS4742-24996/HS01-4742-24996.tas)（SR 89.341 s）by wertyuilife & CirnoNya | **[4743 分](results/level01-HS4743-23481/HS1-4743-23481.tas)**（SR 88.955 s） | +3 分，提前 351 帧（有效 363 帧） | CrossOver 原版实测，[路线报告（23481）](results/level01-HS4743-23481/README.md) |
 
 三行都以原 4740 录像的终点输入 `25371` 为基准。帧差按 264 FPS 录像的终点输入编号计算，包含暂停；SR 计时扣除暂停（4743 一行按当前 BML+ 0.3.14 计时口径统一测算）。所有录像、路线图与验证记录均归档在 [`results/`](results/)，可使用 `ballance-search` 或 `ballance-tas` 从输入 0 完整复核。
 
