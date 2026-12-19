@@ -394,9 +394,7 @@ impl SurfaceDispatch {
 
     fn finish(self, broadphase: &mut broadphase::Broadphase) {
         for (id, dispatch) in self.bodies {
-            if !dispatch.overlap_pending() {
-                broadphase.retire_overlap_dispatch(id);
-            }
+            broadphase.finish_overlap_dispatch(id, dispatch.overlap_pending());
         }
     }
 }
@@ -777,6 +775,9 @@ impl PhysicsWorld {
                 eq.cached_pairs.len()
             };
             let mut dispatch = SurfaceDispatch::default();
+            for &(id, key) in &ctx.broadphase.terminal_slots {
+                dispatch.queue(id, ctx.broadphase).reserve_terminal(key);
+            }
             let mut slots = (0..slot_count).map(|idx| {
                 if same_psi_window {
                     dirty_slots[idx]
@@ -1393,7 +1394,7 @@ impl PhysicsWorld {
                     mb,
                     pair,
                     feature_offset,
-                    scheduled,
+                    scheduled.map(|key| (key.a, key.b)),
                     prepared,
                     out,
                 );

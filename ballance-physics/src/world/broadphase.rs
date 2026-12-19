@@ -57,6 +57,7 @@ pub(super) struct Broadphase {
     pairs_changed: bool,
     hull_events: AtomicBool,
     hull_event_ids: Mutex<Vec<u32>>,
+    pub(super) terminal_slots: Vec<(u32, f32)>,
     pending_enable: Vec<u32>,
     revivals: Vec<u32>,
     removed_overlaps: Vec<(u32, u32)>,
@@ -265,6 +266,7 @@ impl Broadphase {
         self.proxies
             .restore_from_with(&source.proxies, Proxy::restore_from);
         self.next_clock_id = source.next_clock_id;
+        self.terminal_slots.clone_from(&source.terminal_slots);
         self.fixed_watch_order.clone_from(&source.fixed_watch_order);
         if !Arc::ptr_eq(&self.pairs, &source.pairs) {
             if source.pairs.len() <= 64
@@ -370,9 +372,17 @@ impl Broadphase {
     pub fn overlap_dispatch(&self, id: u32) -> Option<f32> {
         self.proxies.get(&id)?.overlap_dispatch
     }
-    pub fn retire_overlap_dispatch(&mut self, id: u32) {
-        if let Some(p) = self.proxies.get_mut(&id) {
-            p.overlap_dispatch = None;
+    pub fn finish_overlap_dispatch(&mut self, id: u32, pending: bool) {
+        if let Some(p) = self.proxies.get_mut(&id)
+            && let Some(due) = p.overlap_dispatch.take()
+            && pending
+        {
+            // The eager overlap scan computed a provisional expiry, but the
+            // hull manager spent its callback budget before reaching this
+            // watcher. Retry at the original key so the eventual renewal
+            // uses the position and speed at delivery, including after a
+            // hull clock reset.
+            p.key = due;
         }
     }
     #[inline]
@@ -573,13 +583,19 @@ impl Broadphase {
         overlaps.clear();
         self.overlaps_scratch = overlaps;
     }
-    pub fn prepare(
+    #[cfg(test)]
+    pub fn prepare(&mut self, bodies: &BodyMap, ids: &[u32], now: f64, psi: f64, horizon: f64) {
+        self.prepare_with_listeners(bodies, ids, now, psi, horizon, |_, _, _| false);
+    }
+
+    pub fn prepare_with_listeners(
         &mut self,
         bodies: &BodyMap,
         movable_ids: &[u32],
         now: f64,
         psi: f64,
         horizon: f64,
+        blocked: impl Fn(&Self, &Body, f32) -> bool,
     ) {
         let revivals = std::mem::take(&mut self.revivals);
         if !self.pending_enable.is_empty() {
@@ -673,8 +689,7 @@ impl Broadphase {
             // dormant pair, so the next revival can create a new mindist.
             let overlap_due = p.key < p.clock.next();
             if overlap_due && !b.sleeping {
-                // Broadphase geometry is refreshed eagerly. Retain its
-                // slot in the body's listener queue until it is served.
+                // Retain the listener key, including when the scan has to wait.
                 if matches!(b.shape, super::Shape::Sphere(_) | super::Shape::Convex(_)) {
                     p.overlap_dispatch.get_or_insert(p.key);
                 }
@@ -683,6 +698,15 @@ impl Broadphase {
                     ids.push(id);
                 }
                 *this.hull_events.get_mut() = true;
+            }
+            // Keeping the old expiry alone is insufficient: an early
+            // recheck can delete precisely the pairs still ahead of it.
+            if overlap_due && !mobility_changed && !b.sleeping
+                && matches!(b.shape, super::Shape::Convex(_)) {
+                let p = &this.proxies[&id];
+                if blocked(this, b, p.key) {
+                    return;
+                }
             }
             if mobility_changed || overlap_due {
                 let revived_at = (mobility_changed && !b.sleeping).then_some(now);
@@ -742,6 +766,7 @@ impl Broadphase {
         }
     }
     pub fn finish(&mut self, now: f64) {
+        self.terminal_slots.clear();
         if !std::mem::take(self.hull_events.get_mut()) {
             return;
         }
@@ -875,6 +900,33 @@ mod tests {
     }
 
     #[test]
+    fn deferred_overlap_retries_at_the_old_key_until_served() {
+        let mut bp = Broadphase::default();
+        bp.proxies.insert(
+            1,
+            Proxy {
+                clock: HullClock::default(),
+                overlap_dispatch: Some(5.),
+                stamp: None,
+                sleeping: false,
+                center: [0.; 3],
+                radius: 1.,
+                key: 12.,
+            },
+        );
+        bp.finish_overlap_dispatch(1, true);
+        assert_eq!(bp.proxies[&1].key, 5.);
+        assert_eq!(bp.overlap_dispatch(1), None);
+
+        let p = bp.proxies.get_mut(&1).unwrap();
+        p.overlap_dispatch = Some(p.key);
+        p.key = 14.;
+        bp.finish_overlap_dispatch(1, false);
+        assert_eq!(bp.proxies[&1].key, 14.);
+        assert_eq!(bp.overlap_dispatch(1), None);
+    }
+
+    #[test]
     fn hull_reset_waits_until_the_manager_commits_due_listeners() {
         let mut broadphase = Broadphase::default();
         let mut clock = HullClock::default();
@@ -927,6 +979,7 @@ impl Clone for Broadphase {
             pairs_changed: self.pairs_changed,
             hull_events: AtomicBool::new(has_events),
             hull_event_ids: Mutex::new(event_ids),
+            terminal_slots: self.terminal_slots.clone(),
             pending_enable: self.pending_enable.clone(),
             revivals: self.revivals.clone(),
             removed_overlaps: self.removed_overlaps.clone(),

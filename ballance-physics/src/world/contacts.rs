@@ -470,7 +470,7 @@ impl PhysicsWorld {
                                     let pair =
                                         polyhedron::LedgePair::from_leaves([a.id, b.id], [sa, sb]);
                                     world.convex_pair_contacts(
-                                        caches, a, ma, b, mb, pair, offset, scheduled, prepared,
+                                        caches, a, ma, b, mb, pair, offset, scheduled.map(|key| (key.a, key.b)), prepared,
                                         out,
                                     );
                                     continue;
@@ -726,15 +726,15 @@ impl PhysicsWorld {
         mb: &CollisionMesh,
         pair: polyhedron::LedgePair,
         feature_offset: u64,
-        scheduled: Option<ContactKey>,
+        admitted_pair: Option<(u32, u32)>,
         prepared: &[(ContactKey, friction::ContactGeometry)],
         out: &mut Vec<Contact>,
     ) {
-        // During an impact only the triggering pair may create contacts.
-        // Other convex leaves can only refresh an existing row.
-        let trigger_pair = scheduled.is_some_and(|k| (k.a, k.b) == (a.id, b.id));
+        // During an impact a new row needs either the trigger or an exact
+        // pair admitted while growing the waking unit's friction system.
+        let admitted = admitted_pair == Some((a.id, b.id));
         let (keys, values) = self.contacts.pair_slice((a.id, b.id));
-        if scheduled.is_some() && !trigger_pair && !keys.iter().any(|k| k.feature == feature_offset)
+        if admitted_pair.is_some() && !admitted && !keys.iter().any(|k| k.feature == feature_offset)
         {
             return;
         }
@@ -756,7 +756,7 @@ impl PhysicsWorld {
             },
         };
         let existing = ContactMap::find_in_pair(keys, values, &key);
-        if !trigger_pair && existing.is_none() && (scheduled.is_some() || query.distance > 0.) {
+        if !admitted && existing.is_none() && (admitted_pair.is_some() || query.distance > 0.) {
             return;
         }
         let mut contact = self.poly_contact(a, b, key, query, prepared, existing);
@@ -1077,22 +1077,22 @@ impl PhysicsWorld {
             },
         );
     }
-    /// Waking a jointed unit walks its other exact synapses before the
+    /// Waking a connected unit walks its other exact synapses before the
     /// triggering impulse is solved. A nearby hull can therefore contribute
     /// pressure now even though its own timed impact is still in the queue.
-    fn grow_unit_contact(&self, trigger: ContactKey, rows: &[Contact]) -> Option<(Contact, u32)> {
+    fn grow_unit_contact(&mut self, trigger: ContactKey, rows: &[Contact]) -> Option<(Contact, u32)> {
         let a = &self.bodies[&trigger.a];
         let b = &self.bodies[&trigger.b];
-        let (sphere, target) = if a.sleeping { (b, a) } else { (a, b) };
-        let Shape::Sphere(radius) = &sphere.shape else {
+        let (moving, target) = if a.sleeping { (b, a) } else { (a, b) };
+        if !matches!(moving.shape, Shape::Sphere(_) | Shape::Convex(_)) {
             return None;
         };
-        if sphere.fixed
-            || sphere.sleeping
+        if moving.fixed
+            || moving.sleeping
             || target.fixed
             || !target.sleeping
             || self.contacts.values().any(|row| {
-                [row.key.a, row.key.b].contains(&sphere.id) && row.friction.is_some()
+                [row.key.a, row.key.b].contains(&moving.id) && row.friction.is_some()
             })
         {
             return None;
@@ -1102,8 +1102,8 @@ impl PhysicsWorld {
             .iter()
             .find(|unit| unit.contains(&target.id) && unit.len() > 1)?;
         // IVP_Simulation_Unit (0x10011f80) revives in reverse core order.
-        // Once any one core creates friction with the sphere, 0x1001d4d0
-        // rejects the remaining synapses for that sphere. The timed impact
+        // Once any one core creates friction with the moving core, 0x1001d4d0
+        // rejects the remaining synapses for that core. The timed impact
         // still runs on its own pair even if another core got there first.
         let order = if unit.iter().any(|id| self.bodies[id].movement.unit_rank != 0) {
             let mut order = unit.clone();
@@ -1112,9 +1112,11 @@ impl PhysicsWorld {
         } else {
             self.constraint_core_order(target.id)?
         };
+        let moving_id = moving.id;
+        let target_id = target.id;
         let mut candidates = Vec::new();
         for id in order.into_iter().rev() {
-            if id == target.id {
+            if id == target_id {
                 if rows.iter().any(|c| {
                     c.key.a == trigger.a && c.key.b == trigger.b
                         && (c.key == trigger || c.exact_convex_order.is_some())
@@ -1124,9 +1126,6 @@ impl PhysicsWorld {
                 }
                 continue;
             }
-            if !self.sphere_hull_is_exact(sphere.id, id) {
-                continue;
-            }
             let hull = &self.bodies[&id];
             let Shape::Convex(mesh) = &hull.shape else {
                 continue;
@@ -1134,18 +1133,49 @@ impl PhysicsWorld {
             if !hull.sleeping || !hull.collision_enabled {
                 continue;
             }
-            let Some((handle, _)) = self.sphere_hull_feature(sphere, hull, mesh) else {
+            let moving = &self.bodies[&moving_id];
+            let Shape::Sphere(radius) = &moving.shape else {
+                // Only existing exact synapses participate. Query the geometry
+                // at impact time, before either sleeping core is synchronized.
+                let (lo, hi) = (moving_id.min(id), moving_id.max(id));
+                let (left, right) = (&self.bodies[&lo], &self.bodies[&hi]);
+                let pair = polyhedron::LedgePair::from_leaves([lo, hi], [&left.shape, &right.shape]);
+                if polyhedron::exact_convex_order(&self.caches, pair).is_none() {
+                    continue;
+                }
+                candidates.clear();
+                self.with_query_caches(|world, caches| {
+                    let (left, right) = (&world.bodies[&lo], &world.bodies[&hi]);
+                    let (Shape::Convex(ma), Shape::Convex(mb)) = (&left.shape, &right.shape) else {
+                        unreachable!()
+                    };
+                    world.convex_pair_contacts(
+                        caches, left, ma, right, mb, pair, 0, Some((lo, hi)), &[], &mut candidates,
+                    );
+                });
+                if let Some(mut row) = candidates.pop()
+                    && (-row.penetration as f32) < CONTACT_RANGE as f32
+                {
+                    friction::initialize(&self.bodies[&lo], &self.bodies[&hi], &mut row);
+                    return Some((row, id));
+                }
+                continue;
+            };
+            if !self.sphere_hull_is_exact(moving_id, id) {
+                continue;
+            }
+            let Some((handle, _)) = self.sphere_hull_feature(moving, hull, mesh) else {
                 continue;
             };
             candidates.clear();
             self.mesh_contacts(
                 &mut QueryCaches::default(),
-                sphere,
+                moving,
                 *radius,
                 hull,
                 &hull.shape,
                 mesh,
-                sphere.id > id,
+                moving.id > id,
                 0,
                 Some(trigger),
                 &mut candidates,
