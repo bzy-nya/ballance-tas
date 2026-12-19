@@ -1,0 +1,279 @@
+{
+  "movie": "results/level01-HS4743-23481/HS1-4743-23481.tas",
+  "movie_sha256": "ec5dc6e686ae586e87213c819324c985f1daa085f762f5e73173fd944a15309f",
+  "fps": 264,
+  "total_frames": 28588,
+  "pause_windows": [
+    {
+      "segment": 1,
+      "pause_frame": 8899,
+      "unpause_frame": 9159,
+      "duration_frames": 260,
+      "on_pause_level": 8900,
+      "on_unpause_level": 9160
+    },
+    {
+      "segment": 2,
+      "pause_frame": 13251,
+      "unpause_frame": 13421,
+      "duration_frames": 170,
+      "on_pause_level": 13252,
+      "on_unpause_level": 13422
+    },
+    {
+      "segment": 3,
+      "pause_frame": 17633,
+      "unpause_frame": 17799,
+      "duration_frames": 166,
+      "on_pause_level": 17634,
+      "on_unpause_level": 17800
+    },
+    {
+      "segment": 4,
+      "pause_frame": 24385,
+      "unpause_frame": 24393,
+      "duration_frames": 8,
+      "on_pause_level": 24386,
+      "on_unpause_level": 24394
+    }
+  ],
+  "verified_on_commit": "2c7f5c81be2c8783ddb9b0d6826c7a04fc4faf63",
+  "rules_runtime": {
+    "ball": {
+      "angular_velocity": [
+        -0.00016101471555884928,
+        -1.8646838725544512e-05,
+        0.00032668039784766734
+      ],
+      "position": [
+        765.4063110351562,
+        -12.263775825500488,
+        -874.1793823242188
+      ],
+      "velocity": [
+        1.6953707933425903,
+        0.1842915415763855,
+        0.0012136859586462379
+      ]
+    },
+    "checkpoints": [
+      9175,
+      14781,
+      18376
+    ],
+    "counter_stop": 25023,
+    "energy": 3243,
+    "finish": 25020,
+    "lives": 7,
+    "score": 4743,
+    "sector": 4,
+    "sr_ms": 88954.546875
+  },
+  "virtools_runtime": {
+    "ball": {
+      "angular_velocity": [
+        -0.00016101471555884928,
+        -1.8646838725544512e-05,
+        0.00032668039784766734
+      ],
+      "position": [
+        765.4063110351562,
+        -12.263775825500488,
+        -874.1793823242188
+      ],
+      "velocity": [
+        1.6953707933425903,
+        0.1842915415763855,
+        0.0012136859586462379
+      ]
+    },
+    "checkpoints": [
+      9175,
+      14781,
+      18376
+    ],
+    "counter_stop": 25023,
+    "energy": 3243,
+    "finish": 25020,
+    "lives": 7,
+    "score": 4743,
+    "sector": 4,
+    "sr_ms": 88954.546875
+  },
+  "rules_virtools_bit_exact": true,
+  "contact_window": [
+    0,
+    29000
+  ],
+  "contact_window_hash_scope": "SHA-256 of search_replay stdout for pose=true, including the final LF",
+  "rules_trace": {
+    "first_input": 0,
+    "last_input": 27662,
+    "samples": 27663,
+    "sha256": "5ffd46c28fe8e3ca9d6a04a461825a6148495e9e244554e6d25fc811ba9f3602"
+  },
+  "virtools_trace": {
+    "first_input": 0,
+    "last_input": 27662,
+    "samples": 27663,
+    "sha256": "5ffd46c28fe8e3ca9d6a04a461825a6148495e9e244554e6d25fc811ba9f3602"
+  },
+  "retail_crossover_verification": {
+    "environment": "CrossOver Wine (local Env A Player.exe + retail physics_RT.dll + BMLPlus 0.3.4 + TASSupport 0.3.0)",
+    "options": {
+      "level": 1,
+      "skip_render_until": 24800,
+      "exit_on_finish": false
+    },
+    "verified_finish": true,
+    "retail_physics_verified": true,
+    "checkpoints": 3,
+    "extra_lives": 4,
+    "pauses": 4,
+    "extra_points_logged": 54,
+    "energy_at_finish_and_stop": 3003,
+    "post_finish_reward_energy": 240,
+    "final_energy": 3243,
+    "final_lives": 7,
+    "level_bonus": 100,
+    "final_score": 4743,
+    "finish_to_counter_inactive_realtime_ms": 16.193,
+    "note": "TASSupport 0.3.0 stops overriding frame dt at OnLevelFinish; with warm rendering (~180-200 FPS, 3 frames = 16.19 ms < 41.67 ms remaining margin), retail Ballance settles at 4743."
+  },
+  "comparison_vs_hs01_24996": {
+    "finish_delta_frames": 24,
+    "pause_delta_frames": 122,
+    "active_delta_frames": -98,
+    "sr_ms_delta": -371.2109375,
+    "matching_trace": {
+      "first_input": 0,
+      "last_input": 27638,
+      "samples": 27639,
+      "sha256": "6de818fa7e01a2d0a9b387fa55d728a8c716eab5b30c65a5fee31057517f351a"
+    }
+  },
+  "comparison_vs_hs01_25166": {
+    "finish_delta_frames": -146,
+    "active_delta_frames": -154,
+    "sr_ms_delta": -583.328125
+  },
+  "comparison_vs_hs01_25371": {
+    "finish_delta_frames": -351,
+    "active_delta_frames": -363,
+    "sr_ms_delta": -1375.0
+  },
+  "verification_details": [
+    {
+      "movie": "results/level01-HS4742-24996/HS01-4742-24996.tas",
+      "movie_sha256": "7f81ee98a30a2621baedd5d100c3ef4739474c182df015da9b1ea42b87e2a0f5",
+      "total_frames": 28558,
+      "pause_windows": [
+        {
+          "segment": 1,
+          "pause_frame": 8923,
+          "unpause_frame": 9137,
+          "duration_frames": 214,
+          "on_pause_level": 8924,
+          "on_unpause_level": 9138
+        },
+        {
+          "segment": 2,
+          "pause_frame": 13321,
+          "unpause_frame": 13438,
+          "duration_frames": 117,
+          "on_pause_level": 13322,
+          "on_unpause_level": 13439
+        },
+        {
+          "segment": 3,
+          "pause_frame": 17626,
+          "unpause_frame": 17770,
+          "duration_frames": 144,
+          "on_pause_level": 17627,
+          "on_unpause_level": 17771
+        },
+        {
+          "segment": 4,
+          "pause_frame": 24342,
+          "unpause_frame": 24349,
+          "duration_frames": 7,
+          "on_pause_level": 24343,
+          "on_unpause_level": 24350
+        }
+      ],
+      "pause_frames": 482,
+      "checkpoints": [
+        9149,
+        14769,
+        18350
+      ],
+      "finish": 24996,
+      "counter_stop": 24999,
+      "sr_ms": 89325.7578125,
+      "last_deduction": 24909,
+      "deductions": 178,
+      "energy_at_stop": 3002,
+      "last_reward": 25317,
+      "pre_end": 27638,
+      "energy": 3242,
+      "lives": 7,
+      "score": 4742
+    },
+    {
+      "movie": "results/level01-HS4743-23481/HS1-4743-23481.tas",
+      "movie_sha256": "ec5dc6e686ae586e87213c819324c985f1daa085f762f5e73173fd944a15309f",
+      "total_frames": 28588,
+      "pause_windows": [
+        {
+          "segment": 1,
+          "pause_frame": 8899,
+          "unpause_frame": 9159,
+          "duration_frames": 260,
+          "on_pause_level": 8900,
+          "on_unpause_level": 9160
+        },
+        {
+          "segment": 2,
+          "pause_frame": 13251,
+          "unpause_frame": 13421,
+          "duration_frames": 170,
+          "on_pause_level": 13252,
+          "on_unpause_level": 13422
+        },
+        {
+          "segment": 3,
+          "pause_frame": 17633,
+          "unpause_frame": 17799,
+          "duration_frames": 166,
+          "on_pause_level": 17634,
+          "on_unpause_level": 17800
+        },
+        {
+          "segment": 4,
+          "pause_frame": 24385,
+          "unpause_frame": 24393,
+          "duration_frames": 8,
+          "on_pause_level": 24386,
+          "on_unpause_level": 24394
+        }
+      ],
+      "pause_frames": 604,
+      "checkpoints": [
+        9175,
+        14781,
+        18376
+      ],
+      "finish": 25020,
+      "counter_stop": 25023,
+      "sr_ms": 88954.546875,
+      "last_deduction": 24899,
+      "deductions": 177,
+      "energy_at_stop": 3003,
+      "last_reward": 25339,
+      "pre_end": 27662,
+      "energy": 3243,
+      "lives": 7,
+      "score": 4743
+    }
+  ]
+}
