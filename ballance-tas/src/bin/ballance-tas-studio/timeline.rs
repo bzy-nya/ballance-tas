@@ -7,7 +7,7 @@ use ballance_tas::{
 use ballance_core::{
     SimulationConfig,
     observation::{GameEvent, LevelPhase, Observation},
-    resources::ResourcePack,
+    resources::{MechanismEvent, MechanismTrigger, ResourcePack},
     runtime::GameplayRuntime,
 };
 use std::{
@@ -31,10 +31,8 @@ const TRAFO: egui::Color32 = egui::Color32::from_rgb(104, 186, 255);
 const RESET: egui::Color32 = egui::Color32::from_rgb(242, 152, 86);
 const FPS_SWITCH: egui::Color32 = egui::Color32::from_rgb(156, 182, 206);
 
-/// Coalesce shattered Extra Point crystal pieces onto the crystal's initial hit frame,
-/// while keeping distinct crystal hits (`>= 95` pts) separate unless simultaneous (`<= 50 ms`).
-const PIECE_BURST_GAP_MS: f64 = 1_200.0;
-const INSTANT_SCORE_COALESCE_MS: f64 = 50.0;
+/// Fallback score-delta threshold for detecting an Extra Point prop touch in Virtools mode,
+/// where `MechanismTrigger::CrystalHit` is unavailable (`+100` hit vs `+20` flying pieces).
 const CRYSTAL_HIT_THRESHOLD: i32 = 95;
 const MAX_DISPLAYED_FPS_SWITCHES: usize = 64;
 
@@ -83,8 +81,10 @@ struct Marker {
     finish: bool,
     reset: bool,
     death: Option<DeathEvent>,
-    score_gain: i32,
-    life_gain: i32,
+    /// Number of Extra Point props touched on this frame (excludes delayed piece pickups).
+    extra_point: u16,
+    /// Number of Extra Life props touched on this frame.
+    extra_life: u16,
     ball_change: Option<BallChange>,
 }
 
@@ -101,8 +101,8 @@ impl Marker {
                     lives_left: Some(0),
                 },
             ),
-            score_gain: 0,
-            life_gain: 0,
+            extra_point: 0,
+            extra_life: 0,
             ball_change: None,
         }
     }
@@ -113,8 +113,8 @@ impl Marker {
             && !self.finish
             && !self.reset
             && self.death.is_none()
-            && self.score_gain <= 0
-            && self.life_gain <= 0
+            && self.extra_point == 0
+            && self.extra_life == 0
             && self.ball_change.is_none()
     }
 
@@ -134,8 +134,8 @@ impl Marker {
                 None => death,
             });
         }
-        self.score_gain = self.score_gain.max(other.score_gain);
-        self.life_gain = self.life_gain.max(other.life_gain);
+        self.extra_point = self.extra_point.max(other.extra_point);
+        self.extra_life = self.extra_life.max(other.extra_life);
         if other.ball_change.is_some() {
             self.ball_change = other.ball_change;
         }
@@ -143,22 +143,40 @@ impl Marker {
 }
 
 /// Stateful per-scan detector turning frame-by-frame observations into discrete gameplay markers.
-#[derive(Default)]
 struct EventTracker {
+    /// Native runtime emits authoritative `MechanismTrigger` contacts on prop touch.
+    use_mechanism_events: bool,
     in_play: bool,
     finished: bool,
     respawning: bool,
     game_over_marked: bool,
     pending_fall: Option<usize>,
-    /// Active Extra Point crystal burst `(anchor_cursor, last_active_ms, total_gain)`.
-    score_burst: Option<(usize, f64, i32)>,
     prev_score: Option<i32>,
     prev_lives: Option<i32>,
     prev_ball: Option<BallKind>,
 }
 
 impl EventTracker {
-    fn step(&mut self, cursor: usize, active_ms: f64, obs: &Observation) -> Vec<(usize, Marker)> {
+    fn new(use_mechanism_events: bool) -> Self {
+        Self {
+            use_mechanism_events,
+            in_play: false,
+            finished: false,
+            respawning: false,
+            game_over_marked: false,
+            pending_fall: None,
+            prev_score: None,
+            prev_lives: None,
+            prev_ball: None,
+        }
+    }
+
+    fn step(
+        &mut self,
+        cursor: usize,
+        obs: &Observation,
+        mechanism_events: &[MechanismEvent],
+    ) -> Vec<(usize, Marker)> {
         let mut emitted: Vec<(usize, Marker)> = Vec::new();
         let push = |out: &mut Vec<(usize, Marker)>, frame: usize, marker: Marker| {
             if marker.is_empty() {
@@ -204,13 +222,26 @@ impl EventTracker {
             ..Marker::default()
         };
 
+        if self.use_mechanism_events && !self.finished {
+            for event in mechanism_events {
+                match event.trigger {
+                    MechanismTrigger::CrystalHit => {
+                        current.extra_point = current.extra_point.saturating_add(1);
+                    }
+                    MechanismTrigger::ExtraLifePickedUp => {
+                        current.extra_life = current.extra_life.saturating_add(1);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         if has_pre_reset || has_post_reset || has_exit {
             self.in_play = false;
             self.finished = false;
             self.respawning = false;
             self.game_over_marked = false;
             self.pending_fall = None;
-            self.score_burst = None;
             if let Some(level) = level {
                 self.prev_score = Some(level.score);
                 self.prev_lives = Some(level.lives);
@@ -227,7 +258,6 @@ impl EventTracker {
             self.respawning = false;
             self.game_over_marked = false;
             self.pending_fall = None;
-            self.score_burst = None;
         }
 
         if has_finish && !self.finished {
@@ -293,8 +323,9 @@ impl EventTracker {
                 }
             } else if !self.finished {
                 if let Some(prev_lives) = self.prev_lives {
-                    if level.lives > prev_lives {
-                        current.life_gain = level.lives - prev_lives;
+                    if !self.use_mechanism_events && level.lives > prev_lives {
+                        current.extra_life =
+                            u16::try_from(level.lives - prev_lives).unwrap_or(u16::MAX);
                     } else if level.lives < prev_lives {
                         self.respawning = true;
                         let fall_cursor = self.pending_fall.take().unwrap_or(cursor);
@@ -318,30 +349,12 @@ impl EventTracker {
                 }
                 self.prev_lives = Some(level.lives);
 
-                if let Some(prev_score) = self.prev_score
-                    && level.score > prev_score
+                if !self.use_mechanism_events
+                    && let Some(prev_score) = self.prev_score
+                    && level.score - prev_score >= CRYSTAL_HIT_THRESHOLD
                 {
-                    let delta = level.score - prev_score;
-                    let coalesce = self.score_burst.is_some_and(|(_, last_ms, _)| {
-                        let gap = active_ms - last_ms;
-                        gap <= INSTANT_SCORE_COALESCE_MS
-                            || (delta < CRYSTAL_HIT_THRESHOLD && gap <= PIECE_BURST_GAP_MS)
-                    });
-                    if coalesce && let Some((anchor, _, total)) = self.score_burst {
-                        let next_total = total.saturating_add(delta);
-                        self.score_burst = Some((anchor, active_ms, next_total));
-                        push(
-                            &mut emitted,
-                            anchor,
-                            Marker {
-                                score_gain: next_total,
-                                ..Marker::default()
-                            },
-                        );
-                    } else {
-                        self.score_burst = Some((cursor, active_ms, delta));
-                        current.score_gain = delta;
-                    }
+                    // Virtools fallback: only record initial crystal hits, ignoring delayed piece scores.
+                    current.extra_point = 1;
                 }
                 self.prev_score = Some(level.score);
 
@@ -500,7 +513,7 @@ impl MarkerScanner {
                 }
                 let mut startup = startup_inputs();
                 let mut clock = ActiveClock::default();
-                let mut tracker = EventTracker::default();
+                let mut tracker = EventTracker::new(runtime == GameplayRuntime::Rules);
                 let mut last_reported = 0usize;
                 let mut batch_start = 1usize;
                 let mut batch_speeds = Vec::with_capacity(512);
@@ -528,8 +541,10 @@ impl MarkerScanner {
                                         speed,
                                     });
                                 }
+                                let mechanism_events =
+                                    step.simulation.runtime_state().mechanism_events();
                                 for (marker_cursor, marker) in
-                                    tracker.step(cursor, clock.elapsed_ms, o)
+                                    tracker.step(cursor, o, mechanism_events)
                                 {
                                     let _ = tx.send(ScanMessage::Marker {
                                         epoch,
@@ -967,67 +982,139 @@ impl Timeline {
             }
         }
 
+        let snap_for_width = |frame: usize, width: f32| {
+            let mut snapped = x(frame.min(count));
+            egui::Stroke::new(width, egui::Color32::TRANSPARENT)
+                .round_center_to_pixel(ui.painter().pixels_per_point(), &mut snapped);
+            snapped
+        };
         let show_fps = self.show_fps_changes();
         if show_fps {
             for &fps_frame in self.fps_changes.keys() {
-                let marker_x = x(fps_frame.min(count));
-                paint_dashed_vline(&painter, marker_x, plot.y_range(), FPS_SWITCH.gamma_multiply(0.75), 1.);
+                let marker_x = snap_for_width(fps_frame, 1.);
+                paint_dashed_vline(
+                    &painter,
+                    marker_x,
+                    plot.y_range(),
+                    FPS_SWITCH.gamma_multiply(0.75),
+                    1.,
+                );
                 painter.vline(
                     marker_x,
                     plot.top()..=(plot.top() + 4.),
-                    egui::Stroke::new(2., FPS_SWITCH),
+                    egui::Stroke::new(1., FPS_SWITCH),
                 );
             }
         }
 
-        // Layer 1 in plot: mid-run events (pause edge, trafo, extra points, extra lives, reset).
-        let top_badge_y = plot.top() + 4.;
+        // Layer 1 in plot: vertical stems snapped with the exact same pixel-center rule
+        // `epaint::Tessellator` applies to `LineSegment`, so icons and stems align symmetrically
+        // at every DPI (1x, 2x Retina, etc.) with zero overhang above diamonds.
+        let top_badge_y = (plot.top() + 3.5).round();
+        const PLOT_STEM_W: f32 = 1.0;
+        const MILESTONE_STEM_W: f32 = 2.0;
+        const RESET_STEM_W: f32 = 1.5;
+        const PLAYHEAD_STEM_W: f32 = 1.0;
+        const TRAFO_R: f32 = 3.0;
+        const EXTRA_POINT_R: f32 = 3.0;
+        const EXTRA_LIFE_R: f32 = 3.5;
+
         for (&marker_frame, marker) in &self.markers {
-            let marker_x = x(marker_frame.min(count));
             if marker.paused == Some(true) {
-                painter.vline(marker_x, plot.y_range(), egui::Stroke::new(2., PAUSED));
+                let marker_x = snap_for_width(marker_frame, MILESTONE_STEM_W);
+                painter.vline(
+                    marker_x,
+                    plot.y_range(),
+                    egui::Stroke::new(MILESTONE_STEM_W, PAUSED),
+                );
             }
             if marker.ball_change.is_some() {
+                let marker_x = snap_for_width(marker_frame, PLOT_STEM_W);
                 painter.vline(
                     marker_x,
-                    plot.y_range(),
-                    egui::Stroke::new(1.4, TRAFO.gamma_multiply(0.8)),
+                    (top_badge_y + TRAFO_R - 0.5)..=plot.bottom(),
+                    egui::Stroke::new(PLOT_STEM_W, TRAFO.gamma_multiply(0.8)),
                 );
-                paint_diamond(&painter, egui::pos2(marker_x, top_badge_y), 3.0, TRAFO);
             }
-            if marker.score_gain > 0 {
+            if marker.extra_point > 0 {
+                let marker_x = snap_for_width(marker_frame, PLOT_STEM_W);
                 painter.vline(
                     marker_x,
-                    plot.y_range(),
-                    egui::Stroke::new(1.4, EXTRA_POINT.gamma_multiply(0.8)),
+                    (top_badge_y + EXTRA_POINT_R - 0.5)..=plot.bottom(),
+                    egui::Stroke::new(PLOT_STEM_W, EXTRA_POINT.gamma_multiply(0.8)),
                 );
-                paint_diamond(&painter, egui::pos2(marker_x, top_badge_y), 2.8, EXTRA_POINT);
             }
-            if marker.life_gain > 0 {
-                painter.vline(marker_x, plot.y_range(), egui::Stroke::new(1.7, EXTRA_LIFE));
-                paint_diamond(&painter, egui::pos2(marker_x, top_badge_y), 3.3, EXTRA_LIFE);
+            if marker.extra_life > 0 {
+                let marker_x = snap_for_width(marker_frame, PLOT_STEM_W);
+                painter.vline(
+                    marker_x,
+                    (top_badge_y + EXTRA_LIFE_R - 0.5)..=plot.bottom(),
+                    egui::Stroke::new(PLOT_STEM_W, EXTRA_LIFE.gamma_multiply(0.9)),
+                );
             }
             if marker.reset {
-                paint_dashed_vline(&painter, marker_x, plot.y_range(), RESET, 1.6);
+                let marker_x = snap_for_width(marker_frame, RESET_STEM_W);
+                paint_dashed_vline(&painter, marker_x, plot.y_range(), RESET, RESET_STEM_W);
             }
         }
 
-        // Layer 2 in plot: high-priority milestones (checkpoint, death, finish).
+        // Layer 2 in plot: high-priority milestone lines (checkpoint, death, finish).
         for (&marker_frame, marker) in &self.markers {
-            let marker_x = x(marker_frame.min(count));
+            let marker_x = snap_for_width(marker_frame, MILESTONE_STEM_W);
             if marker.checkpoint {
-                painter.vline(marker_x, plot.y_range(), egui::Stroke::new(2., CHECKPOINT));
+                painter.vline(
+                    marker_x,
+                    plot.y_range(),
+                    egui::Stroke::new(MILESTONE_STEM_W, CHECKPOINT),
+                );
             }
             if marker.death.is_some() {
-                painter.vline(marker_x, plot.y_range(), egui::Stroke::new(2., DEATH));
+                painter.vline(
+                    marker_x,
+                    plot.y_range(),
+                    egui::Stroke::new(MILESTONE_STEM_W, DEATH),
+                );
             }
             if marker.finish {
-                painter.vline(marker_x, plot.y_range(), egui::Stroke::new(2.2, FINISH));
+                painter.vline(
+                    marker_x,
+                    plot.y_range(),
+                    egui::Stroke::new(MILESTONE_STEM_W, FINISH),
+                );
+            }
+        }
+
+        // Layer 3: top-edge event diamonds drawn above stems using the exact same snapped X.
+        for (&marker_frame, marker) in &self.markers {
+            let marker_x = snap_for_width(marker_frame, PLOT_STEM_W);
+            if marker.ball_change.is_some() {
+                paint_diamond(
+                    ui.painter(),
+                    egui::pos2(marker_x, top_badge_y),
+                    TRAFO_R,
+                    TRAFO,
+                );
+            }
+            if marker.extra_point > 0 {
+                paint_diamond(
+                    ui.painter(),
+                    egui::pos2(marker_x, top_badge_y),
+                    EXTRA_POINT_R,
+                    EXTRA_POINT,
+                );
+            }
+            if marker.extra_life > 0 {
+                paint_diamond(
+                    ui.painter(),
+                    egui::pos2(marker_x, top_badge_y),
+                    EXTRA_LIFE_R,
+                    EXTRA_LIFE,
+                );
             }
         }
 
         if let Some(hover) = hover_frame {
-            let hover_x = x(hover);
+            let hover_x = snap_for_width(hover, 1.0);
             painter.vline(
                 hover_x,
                 plot.y_range(),
@@ -1035,37 +1122,42 @@ impl Timeline {
             );
         }
 
-        let y = rect.top() + 7.;
+        let y = ui.painter().round_to_pixel_center(rect.top() + 7.);
+        let track_left = snap_for_width(0, PLAYHEAD_STEM_W);
+        let track_right = snap_for_width(count, PLAYHEAD_STEM_W);
         ui.painter().hline(
-            rect.x_range(),
+            track_left..=track_right,
             y,
             egui::Stroke::new(3., egui::Color32::from_rgb(52, 66, 82)),
         );
-        let playhead_x = x(frame);
-        if playhead_x > rect.left() {
+        let playhead_x = snap_for_width(frame, PLAYHEAD_STEM_W);
+        if playhead_x > track_left {
             ui.painter().hline(
-                rect.left()..=playhead_x,
+                track_left..=playhead_x,
                 y,
                 egui::Stroke::new(2., widgets::ACCENT.gamma_multiply(0.75)),
             );
         }
 
-        // Draw milestone pins above the scrubber track line so they stay crisp and legible.
+        // Draw milestone pins above the scrubber track line using the exact same snapped X as their lines.
         for (&marker_frame, marker) in &self.markers {
-            let marker_x = x(marker_frame.min(count));
             if marker.reset {
+                let marker_x = snap_for_width(marker_frame, RESET_STEM_W);
                 ui.painter()
                     .circle_filled(egui::pos2(marker_x, y), 2.5, RESET);
             }
             if marker.checkpoint {
+                let marker_x = snap_for_width(marker_frame, MILESTONE_STEM_W);
                 ui.painter()
                     .circle_filled(egui::pos2(marker_x, y), 3.0, CHECKPOINT);
             }
             if marker.death.is_some() {
-                paint_cross(ui.painter(), egui::pos2(marker_x, y), 3.1, DEATH);
+                let marker_x = snap_for_width(marker_frame, MILESTONE_STEM_W);
+                paint_cross(ui.painter(), egui::pos2(marker_x, y), 3.0, DEATH);
             }
             if marker.finish {
-                paint_diamond(ui.painter(), egui::pos2(marker_x, y), 3.8, FINISH);
+                let marker_x = snap_for_width(marker_frame, MILESTONE_STEM_W);
+                paint_diamond(ui.painter(), egui::pos2(marker_x, y), 4.0, FINISH);
             }
         }
 
@@ -1074,7 +1166,7 @@ impl Timeline {
         painter.vline(
             playhead_x,
             plot.y_range(),
-            egui::Stroke::new(1.2, egui::Color32::WHITE),
+            egui::Stroke::new(PLAYHEAD_STEM_W, egui::Color32::WHITE),
         );
 
         if let Some(inspect_frame) = self.scrub.or(hover_frame) {
@@ -1216,20 +1308,30 @@ impl Timeline {
                     label: format!("Level reset{tag}"),
                 });
             }
-            if marker.life_gain > 0 {
+            if marker.extra_life > 0 {
+                let text = if marker.extra_life > 1 {
+                    format!("Extra life ×{}{tag}", marker.extra_life)
+                } else {
+                    format!("Extra life{tag}")
+                };
                 out.push(TooltipEvent {
                     frame,
                     color: EXTRA_LIFE,
                     shape: SwatchShape::Diamond,
-                    label: format!("Extra life (+{}){tag}", marker.life_gain),
+                    label: text,
                 });
             }
-            if marker.score_gain > 0 {
+            if marker.extra_point > 0 {
+                let text = if marker.extra_point > 1 {
+                    format!("Extra point ×{}{tag}", marker.extra_point)
+                } else {
+                    format!("Extra point{tag}")
+                };
                 out.push(TooltipEvent {
                     frame,
                     color: EXTRA_POINT,
                     shape: SwatchShape::Diamond,
-                    label: format!("Extra point (+{} pts){tag}", marker.score_gain),
+                    label: text,
                 });
             }
             if let Some(change) = marker.ball_change {
@@ -1276,8 +1378,8 @@ impl Timeline {
             pauses += usize::from(marker.paused == Some(true));
             finishes += usize::from(marker.finish);
             deaths += usize::from(marker.death.is_some());
-            points += usize::from(marker.score_gain > 0);
-            lives += usize::from(marker.life_gain > 0);
+            points += usize::from(marker.extra_point);
+            lives += usize::from(marker.extra_life);
             trafos += usize::from(marker.ball_change.is_some());
             resets += usize::from(marker.reset);
         }
@@ -1343,7 +1445,7 @@ impl Timeline {
                 EXTRA_LIFE,
                 SwatchShape::Diamond,
                 "Life",
-                &format!("Extra Life pickups ({lives})"),
+                &format!("Extra Life props touched ({lives})"),
             );
             ui.add_space(5.);
         }
@@ -1353,7 +1455,7 @@ impl Timeline {
                 EXTRA_POINT,
                 SwatchShape::Diamond,
                 "Points",
-                &format!("Extra Point pickups ({points})"),
+                &format!("Extra Point props touched ({points})"),
             );
             ui.add_space(5.);
         }
@@ -1730,59 +1832,93 @@ mod tests {
         tracker: &mut EventTracker,
         timeline: &mut Timeline,
         cursor: usize,
-        active_ms: f64,
         obs: Observation,
+        triggers: &[MechanismTrigger],
     ) {
-        for (frame, marker) in tracker.step(cursor, active_ms, &obs) {
+        let mech: Vec<MechanismEvent> = triggers
+            .iter()
+            .copied()
+            .map(|trigger| MechanismEvent {
+                level: 1,
+                sector: 1,
+                source: None,
+                trigger,
+            })
+            .collect();
+        for (frame, marker) in tracker.step(cursor, &obs, &mech) {
             timeline.merge_marker(frame, marker);
         }
     }
 
     #[test]
-    fn event_tracker_detects_key_gameplay_events_and_ignores_setup_and_settlement() {
-        let mut tracker = EventTracker::default();
+    fn event_tracker_marks_only_prop_touches_and_ignores_piece_collection_and_setup() {
+        let mut tracker = EventTracker::new(true);
         let mut timeline = Timeline::default();
 
-        // Startup initialization: 0 -> 1000 score and 0 -> 2 lives before OnCounterActive must NOT emit rewards.
-        feed(&mut tracker, &mut timeline, 1, 10., synthetic_obs(0, 0, None, Some(LevelPhase::Loading), false, &[]));
+        // Startup initialization: 0 -> 1000 score and 0 -> 2 lives before OnCounterActive must NOT emit markers.
+        feed(&mut tracker, &mut timeline, 1, synthetic_obs(0, 0, None, Some(LevelPhase::Loading), false, &[]), &[]);
         feed(
             &mut tracker,
             &mut timeline,
             2,
-            20.,
             synthetic_obs(1000, 2, Some("Ball_Wood"), Some(LevelPhase::Playing), false, &["OnStartLevel"]),
+            &[],
         );
         feed(
             &mut tracker,
             &mut timeline,
             3,
-            30.,
             synthetic_obs(1000, 2, Some("Ball_Wood"), Some(LevelPhase::Playing), true, &["OnCounterActive"]),
+            &[],
         );
         assert!(timeline.markers.is_empty(), "setup should emit no markers: {:?}", timeline.markers);
 
-        // Extra Point crystal burst: +100 initial hit, then +20/+60/+40 pieces within 1.2s -> coalesced to +220 on F10.
-        feed(&mut tracker, &mut timeline, 10, 1000., synthetic_obs(1100, 2, Some("Ball_Wood"), Some(LevelPhase::Playing), true, &[]));
-        feed(&mut tracker, &mut timeline, 15, 1800., synthetic_obs(1160, 2, Some("Ball_Wood"), Some(LevelPhase::Playing), true, &[]));
-        feed(&mut tracker, &mut timeline, 18, 2100., synthetic_obs(1220, 2, Some("Ball_Wood"), Some(LevelPhase::Playing), true, &[]));
-        assert_eq!(timeline.markers[&10].score_gain, 220);
-        assert!(!timeline.markers.contains_key(&15));
-        assert!(!timeline.markers.contains_key(&18));
+        // Touching Extra Point crystal emits a marker on F10; eating its shattered pieces later (even +120 in one frame) must NOT!
+        feed(
+            &mut tracker,
+            &mut timeline,
+            10,
+            synthetic_obs(1100, 2, Some("Ball_Wood"), Some(LevelPhase::Playing), true, &[]),
+            &[MechanismTrigger::CrystalHit],
+        );
+        feed(
+            &mut tracker,
+            &mut timeline,
+            30,
+            synthetic_obs(1160, 2, Some("Ball_Wood"), Some(LevelPhase::Playing), true, &[]),
+            &[MechanismTrigger::CrystalPiecesCollected],
+        );
+        feed(
+            &mut tracker,
+            &mut timeline,
+            45,
+            synthetic_obs(1280, 2, Some("Ball_Wood"), Some(LevelPhase::Playing), true, &[]),
+            &[MechanismTrigger::CrystalPiecesCollected],
+        );
+        assert_eq!(timeline.markers[&10].extra_point, 1);
+        assert!(!timeline.markers.contains_key(&30));
+        assert!(!timeline.markers.contains_key(&45));
 
-        // Adjacent Extra Point crystal hit (+100) 400ms later must stay a separate marker on F30.
-        feed(&mut tracker, &mut timeline, 30, 2500., synthetic_obs(1320, 2, Some("Ball_Wood"), Some(LevelPhase::Playing), true, &[]));
-        assert_eq!(timeline.markers[&30].score_gain, 100);
-
-        // Second Extra Point crystal > 1.2s later -> separate marker on F50.
-        feed(&mut tracker, &mut timeline, 50, 4000., synthetic_obs(1420, 2, Some("Ball_Wood"), Some(LevelPhase::Playing), true, &[]));
-        assert_eq!(timeline.markers[&50].score_gain, 100);
-
-        // Extra Life pickup on F60.
-        feed(&mut tracker, &mut timeline, 60, 4200., synthetic_obs(1400, 3, Some("Ball_Wood"), Some(LevelPhase::Playing), true, &[]));
-        assert_eq!(timeline.markers[&60].life_gain, 1);
+        // Touching Extra Life prop emits a marker on F60; subsequent lives += 1 on F61 must NOT duplicate it.
+        feed(
+            &mut tracker,
+            &mut timeline,
+            60,
+            synthetic_obs(1280, 2, Some("Ball_Wood"), Some(LevelPhase::Playing), true, &[]),
+            &[MechanismTrigger::ExtraLifePickedUp],
+        );
+        feed(
+            &mut tracker,
+            &mut timeline,
+            61,
+            synthetic_obs(1280, 3, Some("Ball_Wood"), Some(LevelPhase::Playing), true, &[]),
+            &[],
+        );
+        assert_eq!(timeline.markers[&60].extra_life, 1);
+        assert!(!timeline.markers.contains_key(&61));
 
         // Ball transformation Wood -> Paper on F70.
-        feed(&mut tracker, &mut timeline, 70, 4500., synthetic_obs(1400, 3, Some("Ball_Paper"), Some(LevelPhase::Playing), true, &[]));
+        feed(&mut tracker, &mut timeline, 70, synthetic_obs(1280, 3, Some("Ball_Paper"), Some(LevelPhase::Playing), true, &[]), &[]);
         assert_eq!(
             timeline.markers[&70].ball_change,
             Some(BallChange {
@@ -1793,10 +1929,10 @@ mod tests {
 
         // Ball falls off at F80 (OnCounterInactive), life deducted at F140, respawns as Wood at F145, wakes at F200.
         // Death marker must anchor on F80, and checkpoint respawn Paper -> Wood must NOT emit a Trafo.
-        feed(&mut tracker, &mut timeline, 80, 5000., synthetic_obs(1400, 3, Some("Ball_Paper"), Some(LevelPhase::Playing), true, &["OnCounterInactive"]));
-        feed(&mut tracker, &mut timeline, 140, 6000., synthetic_obs(1400, 2, Some("Ball_Paper"), Some(LevelPhase::Playing), false, &[]));
-        feed(&mut tracker, &mut timeline, 145, 6050., synthetic_obs(1400, 2, Some("Ball_Wood"), Some(LevelPhase::Playing), false, &[]));
-        feed(&mut tracker, &mut timeline, 200, 9000., synthetic_obs(1400, 2, Some("Ball_Wood"), Some(LevelPhase::Playing), true, &["OnCounterActive"]));
+        feed(&mut tracker, &mut timeline, 80, synthetic_obs(1280, 3, Some("Ball_Paper"), Some(LevelPhase::Playing), true, &["OnCounterInactive"]), &[]);
+        feed(&mut tracker, &mut timeline, 140, synthetic_obs(1280, 2, Some("Ball_Paper"), Some(LevelPhase::Playing), false, &[]), &[]);
+        feed(&mut tracker, &mut timeline, 145, synthetic_obs(1280, 2, Some("Ball_Wood"), Some(LevelPhase::Playing), false, &[]), &[]);
+        feed(&mut tracker, &mut timeline, 200, synthetic_obs(1280, 2, Some("Ball_Wood"), Some(LevelPhase::Playing), true, &["OnCounterActive"]), &[]);
         assert_eq!(
             timeline.markers[&80].death,
             Some(DeathEvent {
@@ -1808,30 +1944,41 @@ mod tests {
         assert!(!timeline.markers.contains_key(&145));
 
         // Level reset restores score/lives without false rewards.
-        feed(&mut tracker, &mut timeline, 220, 9200., synthetic_obs(1000, 2, Some("Ball_Wood"), Some(LevelPhase::Playing), false, &["OnPostResetLevel"]));
+        feed(&mut tracker, &mut timeline, 220, synthetic_obs(1000, 2, Some("Ball_Wood"), Some(LevelPhase::Playing), false, &["OnPostResetLevel"]), &[]);
         assert!(timeline.markers[&220].reset);
-        assert_eq!(timeline.markers[&220].score_gain, 0);
-        assert_eq!(timeline.markers[&220].life_gain, 0);
-        feed(&mut tracker, &mut timeline, 230, 9300., synthetic_obs(1000, 2, Some("Ball_Wood"), Some(LevelPhase::Playing), true, &["OnCounterActive"]));
+        assert_eq!(timeline.markers[&220].extra_point, 0);
+        assert_eq!(timeline.markers[&220].extra_life, 0);
+        feed(&mut tracker, &mut timeline, 230, synthetic_obs(1000, 2, Some("Ball_Wood"), Some(LevelPhase::Playing), true, &["OnCounterActive"]), &[]);
 
         // Level finish + subsequent OnCounterInactive + post-finish score changes must NOT emit death or extra points.
-        feed(&mut tracker, &mut timeline, 300, 12000., synthetic_obs(950, 2, Some("Ball_Wood"), Some(LevelPhase::Finished), true, &["OnLevelFinish"]));
-        feed(&mut tracker, &mut timeline, 302, 12020., synthetic_obs(950, 2, Some("Ball_Wood"), Some(LevelPhase::Finished), true, &["OnCounterInactive"]));
-        feed(&mut tracker, &mut timeline, 320, 12200., synthetic_obs(1950, 2, Some("Ball_Wood"), Some(LevelPhase::Finished), false, &[]));
+        feed(&mut tracker, &mut timeline, 300, synthetic_obs(950, 2, Some("Ball_Wood"), Some(LevelPhase::Finished), true, &["OnLevelFinish"]), &[]);
+        feed(&mut tracker, &mut timeline, 302, synthetic_obs(950, 2, Some("Ball_Wood"), Some(LevelPhase::Finished), true, &["OnCounterInactive"]), &[]);
+        feed(&mut tracker, &mut timeline, 320, synthetic_obs(1950, 2, Some("Ball_Wood"), Some(LevelPhase::Finished), false, &[]), &[]);
         assert!(timeline.markers[&300].finish);
         assert!(!timeline.markers.contains_key(&302));
         assert!(!timeline.markers.contains_key(&320));
+
+        // Virtools fallback (no mechanism events) must also ignore delayed piece scores (< 95) and mark only crystal hits.
+        let mut vt_tracker = EventTracker::new(false);
+        let mut vt_timeline = Timeline::default();
+        feed(&mut vt_tracker, &mut vt_timeline, 1, synthetic_obs(1000, 2, Some("Ball_Wood"), Some(LevelPhase::Playing), true, &["OnCounterActive"]), &[]);
+        feed(&mut vt_tracker, &mut vt_timeline, 10, synthetic_obs(1100, 2, Some("Ball_Wood"), Some(LevelPhase::Playing), true, &[]), &[]);
+        feed(&mut vt_tracker, &mut vt_timeline, 25, synthetic_obs(1120, 2, Some("Ball_Wood"), Some(LevelPhase::Playing), true, &[]), &[]);
+        feed(&mut vt_tracker, &mut vt_timeline, 35, synthetic_obs(1180, 2, Some("Ball_Wood"), Some(LevelPhase::Playing), true, &[]), &[]);
+        assert_eq!(vt_timeline.markers[&10].extra_point, 1);
+        assert!(!vt_timeline.markers.contains_key(&25));
+        assert!(!vt_timeline.markers.contains_key(&35));
     }
 
     #[test]
     fn event_tracker_deduplicates_game_over_and_dead_at_fall_frame() {
-        let mut tracker = EventTracker::default();
+        let mut tracker = EventTracker::new(true);
         let mut timeline = Timeline::default();
 
-        feed(&mut tracker, &mut timeline, 1, 10., synthetic_obs(1000, 0, Some("Ball_Wood"), Some(LevelPhase::Playing), true, &["OnCounterActive"]));
-        feed(&mut tracker, &mut timeline, 50, 500., synthetic_obs(1000, 0, Some("Ball_Wood"), Some(LevelPhase::Playing), true, &["OnCounterInactive"]));
-        feed(&mut tracker, &mut timeline, 52, 520., synthetic_obs(1000, 0, Some("Ball_Wood"), Some(LevelPhase::Dead), true, &["OnGameOver"]));
-        feed(&mut tracker, &mut timeline, 120, 1200., synthetic_obs(1000, 0, Some("Ball_Wood"), Some(LevelPhase::Dead), false, &["OnDead"]));
+        feed(&mut tracker, &mut timeline, 1, synthetic_obs(1000, 0, Some("Ball_Wood"), Some(LevelPhase::Playing), true, &["OnCounterActive"]), &[]);
+        feed(&mut tracker, &mut timeline, 50, synthetic_obs(1000, 0, Some("Ball_Wood"), Some(LevelPhase::Playing), true, &["OnCounterInactive"]), &[]);
+        feed(&mut tracker, &mut timeline, 52, synthetic_obs(1000, 0, Some("Ball_Wood"), Some(LevelPhase::Dead), true, &["OnGameOver"]), &[]);
+        feed(&mut tracker, &mut timeline, 120, synthetic_obs(1000, 0, Some("Ball_Wood"), Some(LevelPhase::Dead), false, &["OnDead"]), &[]);
 
         assert_eq!(
             timeline.markers[&50].death,
@@ -1890,11 +2037,11 @@ mod tests {
         timeline.merge_marker(
             100,
             Marker {
-                score_gain: 200,
+                extra_point: 1,
                 ..Marker::default()
             },
         );
-        // Live observe on same frame must merge instead of clobbering score_gain.
+        // Live observe on same frame must merge instead of clobbering extra_point.
         timeline.observe(
             100,
             &[GameEvent {
@@ -1903,7 +2050,7 @@ mod tests {
             }],
         );
         assert!(timeline.markers[&100].checkpoint);
-        assert_eq!(timeline.markers[&100].score_gain, 200);
+        assert_eq!(timeline.markers[&100].extra_point, 1);
 
         timeline.merge_marker(
             104,
@@ -1918,7 +2065,7 @@ mod tests {
         let nearby = timeline.nearby_event_lines(102, 5, false);
         let labels: Vec<&str> = nearby.iter().map(|e| e.label.as_str()).collect();
         assert!(labels.contains(&"Checkpoint reached (F100)"), "{labels:?}");
-        assert!(labels.contains(&"Extra point (+200 pts) (F100)"), "{labels:?}");
+        assert!(labels.contains(&"Extra point (F100)"), "{labels:?}");
         assert!(labels.contains(&"Trafo: Wood → Stone (F104)"), "{labels:?}");
     }
 
@@ -1961,14 +2108,14 @@ mod tests {
         let points: Vec<_> = timeline
             .markers
             .iter()
-            .filter(|(_, m)| m.score_gain > 0)
-            .map(|(&f, m)| (f, m.score_gain))
+            .filter(|(_, m)| m.extra_point > 0)
+            .map(|(&f, _)| f)
             .collect();
         let lives: Vec<_> = timeline
             .markers
             .iter()
-            .filter(|(_, m)| m.life_gain > 0)
-            .map(|(&f, m)| (f, m.life_gain))
+            .filter(|(_, m)| m.extra_life > 0)
+            .map(|(&f, _)| f)
             .collect();
         let trafos: Vec<_> = timeline
             .markers
@@ -1989,8 +2136,9 @@ mod tests {
             .collect();
 
         assert_eq!(checkpoints.len(), 3, "expected 3 checkpoints in HS01");
-        assert!(points.len() >= 11, "expected distinct Extra Point markers in HS01: {points:?}");
-        assert_eq!(lives.len(), 4, "expected 4 Extra Life pickups in HS01");
+        // HS01 touches exactly 11 Extra Point crystals; trailing piece pickups (e.g. F8472/F13804/F17059) must not appear.
+        assert_eq!(points.len(), 11, "expected exactly 11 Extra Point crystal touches in HS01: {points:?}");
+        assert_eq!(lives.len(), 4, "expected 4 Extra Life touches in HS01: {lives:?}");
         assert!(trafos.is_empty(), "Level 01 has no ball trafos: {trafos:?}");
         assert_eq!(finishes.len(), 1, "expected exactly 1 level finish");
         assert!(deaths.is_empty(), "clean HS01 run should have no deaths: {deaths:?}");
@@ -2050,14 +2198,14 @@ mod tests {
         timeline.merge_marker(
             15,
             Marker {
-                score_gain: 220,
+                extra_point: 1,
                 ..Marker::default()
             },
         );
         timeline.merge_marker(
             30,
             Marker {
-                life_gain: 1,
+                extra_life: 1,
                 ..Marker::default()
             },
         );
@@ -2117,24 +2265,120 @@ mod tests {
             },
         );
 
-        let ctx = egui::Context::default();
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1280., 120.),
-                )),
-                ..Default::default()
-            },
-            |ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    timeline.legend(ui);
-                });
-                let seek = timeline.draw(ui, &frames, 50);
-                assert_eq!(seek, None);
-            },
-        );
-        output.textures_delta.clear();
-        assert!(!output.shapes.is_empty());
+        // Verify exact pixel-centered alignment at both 1x and 2x (Retina) DPI, matching
+        // `epaint::Tessellator`'s `Stroke::round_center_to_pixel` snapping without drift.
+        for ppp in [1.0_f32, 2.0_f32] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(ppp);
+            let mut legend_bottom = 0.0_f32;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280., 120.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    legend_bottom = ui
+                        .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            timeline.legend(ui);
+                        })
+                        .response
+                        .rect
+                        .bottom();
+                    let seek = timeline.draw(ui, &frames, 50);
+                    assert_eq!(seek, None);
+                },
+            );
+            output.textures_delta.clear();
+            assert!(!output.shapes.is_empty());
+
+            for (color, stem_color) in [
+                (TRAFO, TRAFO.gamma_multiply(0.8)),
+                (EXTRA_POINT, EXTRA_POINT.gamma_multiply(0.8)),
+                (EXTRA_LIFE, EXTRA_LIFE.gamma_multiply(0.9)),
+            ] {
+                let mut diamond_centers = Vec::new();
+                let mut stems = Vec::new();
+                for clipped in &output.shapes {
+                    match &clipped.shape {
+                        egui::Shape::Path(path) if path.fill == color && path.points.len() == 4 => {
+                            let min_y = path.points.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+                            let max_y = path.points.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+                            if min_y > legend_bottom {
+                                diamond_centers.push((path.points[0].x, (min_y + max_y) * 0.5, max_y));
+                            }
+                        }
+                        egui::Shape::LineSegment { points, stroke }
+                            if stroke.color == stem_color
+                                && (points[0].x - points[1].x).abs() < 1e-3 =>
+                        {
+                            let mut tess_x = points[0].x;
+                            stroke.round_center_to_pixel(ppp, &mut tess_x);
+                            stems.push((points[0].x, tess_x, points[0].y.min(points[1].y)));
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(diamond_centers.len(), 1, "expected 1 plot diamond for {color:?} @ {ppp}x");
+                assert_eq!(stems.len(), 1, "expected 1 stem for {color:?} @ {ppp}x");
+                let (dx, dy_center, dy_bottom) = diamond_centers[0];
+                let (sx, tess_x, sy_top) = stems[0];
+                assert!((dx - sx).abs() < 1e-4, "diamond x {dx} != stem x {sx} @ {ppp}x");
+                assert!(
+                    (dx - tess_x).abs() < 1e-4,
+                    "diamond x {dx} != tessellated stem x {tess_x} @ {ppp}x"
+                );
+                assert!(
+                    sy_top > dy_center && sy_top <= dy_bottom,
+                    "stem top {sy_top} should join cleanly near diamond bottom {dy_bottom} (center {dy_center})"
+                );
+            }
+
+            // Also verify Checkpoint circle, Finish diamond, and Playhead circle match their tessellated stems.
+            for (icon_color, is_diamond) in [
+                (CHECKPOINT, false),
+                (FINISH, true),
+                (egui::Color32::WHITE, false),
+            ] {
+                let mut icon_x = None;
+                let mut stem_tess_x = None;
+                for clipped in &output.shapes {
+                    match &clipped.shape {
+                        egui::Shape::Circle(circle)
+                            if !is_diamond
+                                && circle.fill == icon_color
+                                && circle.center.y > legend_bottom =>
+                        {
+                            icon_x = Some(circle.center.x);
+                        }
+                        egui::Shape::Path(path)
+                            if is_diamond
+                                && path.fill == icon_color
+                                && path.points.len() == 4
+                                && path.points[0].y > legend_bottom =>
+                        {
+                            icon_x = Some(path.points[0].x);
+                        }
+                        egui::Shape::LineSegment { points, stroke }
+                            if stroke.color == icon_color
+                                && (points[0].x - points[1].x).abs() < 1e-3 =>
+                        {
+                            let mut tess_x = points[0].x;
+                            stroke.round_center_to_pixel(ppp, &mut tess_x);
+                            stem_tess_x = Some(tess_x);
+                        }
+                        _ => {}
+                    }
+                }
+                let ix = icon_x.unwrap_or_else(|| panic!("missing icon for {icon_color:?} @ {ppp}x"));
+                let sx = stem_tess_x.unwrap_or_else(|| panic!("missing stem for {icon_color:?} @ {ppp}x"));
+                assert!(
+                    (ix - sx).abs() < 1e-4,
+                    "icon x {ix} != tessellated stem x {sx} for {icon_color:?} @ {ppp}x"
+                );
+            }
+        }
     }
 }

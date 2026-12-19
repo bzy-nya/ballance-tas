@@ -403,7 +403,7 @@ mod tests {
         draw(vec![]);
         let output = draw(vec![]);
         let key = label_position(&output, "Q");
-        assert!(label_position(&output, "Observation").y < key.y);
+        assert!(label_position(&output, "OBSERVATION").y < key.y);
         assert!(label_position(&output, "Frame").y > key.y);
 
         let click = |pos, pressed| egui::Event::PointerButton {
@@ -754,5 +754,90 @@ mod tests {
         assert!(has_label(&lvl2, "L02 only"));
         assert!(has_label(&lvl2, "SR02_run.tas"));
         assert!(!has_label(&lvl2, "HS01_run.tas"));
+    }
+
+    #[test]
+    fn stepping_right_keeps_paused_and_input_steady_and_observation_header_matches_sections() {
+        let ctx = egui::Context::default();
+        let mut workspace = Workspace::default();
+        let mut g = test_gui();
+        let frames = vec![
+            ballance_tas::tas::TasFrame {
+                delta: ballance_core::physics::DeltaTime::from_hz(120.).unwrap(),
+                keys: Default::default(),
+            };
+            10
+        ];
+        g.open_recording(Recording::new(frames).unwrap(), None)
+            .unwrap();
+        wait_for_replay(&mut g);
+
+        // Step once and wait so simulation is active and paused at frame 1 (not at End).
+        workspace
+            .apply(&mut g, Action::Playback(PlaybackAction::Step))
+            .unwrap();
+        wait_for_replay(&mut g);
+
+        let draw = |workspace: &mut Workspace, g: &mut Gui| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440., 900.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| workspace.draw(ui, g, None),
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let has_label = |output: &egui::FullOutput, label: &str| {
+            output.shapes.iter().any(|shape| match &shape.shape {
+                egui::Shape::Text(text) => text.galley.job.text == label,
+                _ => false,
+            })
+        };
+        let label_style = |output: &egui::FullOutput, label: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == label => {
+                        let fmt = &text.galley.job.sections.first()?.format;
+                        Some((fmt.font_id.size, fmt.color))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing label {label}"))
+        };
+
+        let steady = draw(&mut workspace, &mut g);
+        assert!(has_label(&steady, "Paused"));
+        let blank_style_before = label_style(&steady, "+ Blank");
+        // OBSERVATION header font size and color must match INPUT / LEVEL / LIBRARY.
+        assert_eq!(
+            label_style(&steady, "OBSERVATION"),
+            label_style(&steady, "INPUT")
+        );
+        assert_eq!(
+            label_style(&steady, "OBSERVATION"),
+            label_style(&steady, "LEVEL")
+        );
+
+        // Simulate pressing ArrowRight: transport_pending becomes true immediately.
+        // Status must stay "Paused" (no flash to "Updating…") and Input panel must stay enabled (not dimmed).
+        g.player.as_mut().unwrap().transport_pending = true;
+        let stepping = draw(&mut workspace, &mut g);
+        assert!(has_label(&stepping, "Paused"));
+        assert!(!has_label(&stepping, "Updating…"));
+        assert!(!has_label(&stepping, "Seeking…"));
+        assert_eq!(label_style(&stepping, "+ Blank"), blank_style_before);
+
+        // If a seek/update genuinely exceeds BUSY_INDICATOR_DELAY, the busy indicator appears.
+        workspace.busy_since = Some(std::time::Instant::now() - BUSY_INDICATOR_DELAY - Duration::from_millis(20));
+        let stalled = draw(&mut workspace, &mut g);
+        assert!(has_label(&stalled, "Updating…"));
+        assert!(!has_label(&stalled, "Paused"));
     }
 }

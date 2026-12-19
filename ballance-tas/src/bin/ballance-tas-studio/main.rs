@@ -96,6 +96,8 @@ struct CustomLevel {
 const SPEED_PRESETS: [f64; 8] = [0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0];
 const STEP_REPEAT_DELAY: Duration = Duration::from_millis(280);
 const STEP_REPEAT_INTERVAL: Duration = Duration::from_millis(45);
+/// Avoid 1-frame `Updating…` / `Seeking…` status flashes and Input panel dimming on fast steps.
+const BUSY_INDICATOR_DELAY: Duration = Duration::from_millis(120);
 
 struct StepRepeat {
     key: KeyCode,
@@ -130,6 +132,7 @@ struct Workspace {
     timeline: timeline::Timeline,
     hovered_preview: Option<(Vec<PathBuf>, Vec<drop::ClassifiedFile>)>,
     step_repeat: Option<StepRepeat>,
+    busy_since: Option<std::time::Instant>,
 }
 
 enum Action {
@@ -241,6 +244,10 @@ impl Frontend<Recording> for Workspace {
         if self.scanner.is_active() || self.reference.is_scanning() {
             root.ctx().request_repaint_after(Duration::from_millis(40));
         }
+        self.sync_busy_state(g);
+        if self.busy_since.is_some() {
+            root.ctx().request_repaint_after(Duration::from_millis(40));
+        }
         self.sync_ghost_ball(g);
         let mut actions = Vec::new();
         ui::draw_studio_panels(root, g, self, adapter, &mut actions);
@@ -272,6 +279,7 @@ impl Frontend<Recording> for Workspace {
         } else {
             self.step_repeat = None;
         }
+        self.sync_busy_state(g);
         Ok(())
     }
 
@@ -305,6 +313,24 @@ impl Workspace {
             return custom.name.clone();
         }
         format!("Level {:02}", self.selected_stock_level(level))
+    }
+
+    fn sync_busy_state(&mut self, g: &Gui) {
+        let transient_busy = g.player.as_ref().is_some_and(|p| {
+            p.error.is_none() && !p.starting && (p.transport_pending || p.seek_target.is_some())
+        });
+        if transient_busy {
+            self.busy_since.get_or_insert_with(std::time::Instant::now);
+        } else {
+            self.busy_since = None;
+        }
+    }
+
+    fn show_transient_busy(&self, p: &DesktopPlayer) -> bool {
+        (p.transport_pending || p.seek_target.is_some())
+            && self
+                .busy_since
+                .is_some_and(|since| since.elapsed() >= BUSY_INDICATOR_DELAY)
     }
 
     fn load_assets_for_level(&mut self, g: &mut Gui, level: u8) {

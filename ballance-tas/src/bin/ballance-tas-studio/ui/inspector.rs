@@ -15,10 +15,12 @@ pub(super) fn draw_right_inspector(
                 ui.add_space(6.);
                 let has_movie = g.player.as_ref().is_some_and(|p| p.movie.is_some());
                 let is_playing = g.player.as_ref().is_some_and(|p| p.playing);
-                let can_edit = g
-                    .player
-                    .as_ref()
-                    .is_some_and(|p| workspace.editor.can_edit(p));
+                let input_enabled = g.player.as_ref().is_some_and(|p| {
+                    p.movie.is_some()
+                        && !p.playing
+                        && !p.starting
+                        && !workspace.show_transient_busy(p)
+                });
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("INPUT").small().strong().color(widgets::MUTED));
                     if let Some(player) = &g.player
@@ -74,7 +76,7 @@ pub(super) fn draw_right_inspector(
                             if widgets::transport_icon_button(
                                 ui,
                                 widgets::TransportIcon::Revert,
-                                can_edit && has_draft,
+                                input_enabled && has_draft,
                                 false,
                                 egui::vec2(22., 21.),
                                 "Revert unapplied edits on this frame",
@@ -86,8 +88,8 @@ pub(super) fn draw_right_inspector(
                             if widgets::transport_icon_button(
                                 ui,
                                 widgets::TransportIcon::Apply,
-                                can_edit && has_draft,
-                                can_edit && has_draft,
+                                input_enabled && has_draft,
+                                input_enabled && has_draft,
                                 egui::vec2(22., 21.),
                                 "Apply pending edits and rebuild replay (also applied on Step / Play / Save)",
                             )
@@ -107,7 +109,7 @@ pub(super) fn draw_right_inspector(
                     let had_draft = workspace.editor.has_draft();
                     workspace
                         .editor
-                        .draw(ui, movie, cursor, can_edit, actions);
+                        .draw(ui, movie, cursor, input_enabled, actions);
                     if had_draft != workspace.editor.has_draft() {
                         ui.ctx().request_repaint();
                     }
@@ -136,10 +138,15 @@ pub(super) fn draw_right_inspector(
             egui::ScrollArea::vertical()
                 .id_salt("observation-scroll")
                 .show(ui, |ui| {
-                    ui.add_space(4.);
+                    ui.add_space(6.);
                     ui.spacing_mut().item_spacing.y = 4.;
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Observation").size(14.).strong());
+                        ui.label(
+                            egui::RichText::new("OBSERVATION")
+                                .small()
+                                .strong()
+                                .color(widgets::MUTED),
+                        );
                         if let Some(world) = g
                             .player
                             .as_ref()

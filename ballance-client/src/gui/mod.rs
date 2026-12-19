@@ -1638,8 +1638,8 @@ fn camera<R: ReplaySource>(
         .camera_drag
         .filter(|drag| drag.active)
         .map(|drag| drag.button);
-    let pan = drag == Some(MouseButton::Left) && moving;
-    let orbit = drag == Some(MouseButton::Right) && moving;
+    let orbit = drag == Some(MouseButton::Left) && moving;
+    let pan = drag == Some(MouseButton::Right) && moving;
     let zoom = window.focused && over_viewport && scroll.delta.y != 0.;
     if pan || orbit || zoom {
         if g.game_camera {

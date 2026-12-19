@@ -440,13 +440,14 @@ fn draw_transport(
                 }
 
                 ui.separator();
+                let show_busy = workspace.show_transient_busy(p);
                 let (status_color, status_text) = if p.error.is_some() {
                     (widgets::DANGER, "Stopped")
                 } else if p.starting {
                     (widgets::AMBER, "Starting…")
-                } else if p.seek_target.is_some() {
+                } else if p.seek_target.is_some() && show_busy {
                     (widgets::AMBER, "Seeking…")
-                } else if p.transport_pending {
+                } else if p.transport_pending && show_busy {
                     (widgets::AMBER, "Updating…")
                 } else if p.ended() {
                     (widgets::MUTED, "End")
@@ -457,7 +458,7 @@ fn draw_transport(
                 } else {
                     (widgets::MUTED, "Ready")
                 };
-                if p.starting || p.seek_target.is_some() {
+                if p.starting || (p.seek_target.is_some() && show_busy) {
                     ui.spinner();
                 } else {
                     let (dot_rect, _) =

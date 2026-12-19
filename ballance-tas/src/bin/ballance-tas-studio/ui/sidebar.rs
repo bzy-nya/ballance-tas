@@ -46,7 +46,7 @@ pub(super) fn draw_left_sidebar(
                             egui::Button::new("Ball").selected(is_orbit),
                         )
                         .on_hover_text(
-                            "Camera locked onto the ball (2 · RMB drag to orbit, scroll to zoom)",
+                            "Camera locked onto the ball (2 · LMB drag to orbit, scroll to zoom)",
                         )
                         .clicked()
                     {
@@ -59,7 +59,7 @@ pub(super) fn draw_left_sidebar(
                             egui::Button::new("Free").selected(is_free),
                         )
                         .on_hover_text(
-                            "Unconstrained free camera (3 · LMB drag to pan, RMB drag to orbit, scroll to zoom)",
+                            "Unconstrained free camera (3 · LMB drag to orbit, RMB drag to pan, scroll to zoom)",
                         )
                         .clicked()
                     {

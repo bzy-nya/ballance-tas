@@ -308,7 +308,7 @@ fn panel_edge_resize_or_ui_pointer_capture_keeps_game_camera() {
 }
 
 #[test]
-fn left_drag_pans_only_when_the_gesture_starts_in_the_viewport() {
+fn left_drag_orbits_and_right_drag_pans_only_when_the_gesture_starts_in_the_viewport() {
     let mut g = Gui::empty(Options::default());
     g.viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640., 480.));
     let mut app = App::new();
@@ -326,6 +326,7 @@ fn left_drag_pans_only_when_the_gesture_starts_in_the_viewport() {
         Transform::from_xyz(60., 80., 110.).looking_at(Vec3::ZERO, Vec3::Y),
         Projection::default(),
     ));
+    // Left click without dragging keeps the game camera.
     app.world_mut()
         .resource_mut::<AccumulatedMouseMotion>()
         .delta = Vec2::new(20., 0.);
@@ -337,6 +338,37 @@ fn left_drag_pans_only_when_the_gesture_starts_in_the_viewport() {
         app.world().non_send::<Gui>().game_camera,
         "a plain click keeps the game camera"
     );
+    // Left drag inside viewport orbits the view angle without panning the camera center.
+    let initial_yaw = app.world().non_send::<Gui>().yaw;
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .clear();
+    app.world_mut()
+        .resource_mut::<AccumulatedMouseMotion>()
+        .delta = Vec2::new(12., -4.);
+    app.world_mut()
+        .get_mut::<Window>(window)
+        .unwrap()
+        .set_cursor_position(Some(Vec2::new(212., 96.)));
+    app.update();
+    let g = app.world().non_send::<Gui>();
+    assert!(!g.game_camera && g.follow);
+    assert_eq!(g.center, Vec3::ZERO);
+    assert_ne!(g.yaw, initial_yaw);
+
+    // Right drag inside viewport pans the camera position and detaches follow mode.
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .reset_all();
+    app.update();
+    app.world_mut()
+        .get_mut::<Window>(window)
+        .unwrap()
+        .set_cursor_position(Some(Vec2::new(200., 100.)));
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .press(MouseButton::Right);
+    app.update();
     app.world_mut()
         .resource_mut::<ButtonInput<MouseButton>>()
         .clear();
@@ -352,6 +384,7 @@ fn left_drag_pans_only_when_the_gesture_starts_in_the_viewport() {
     assert!(!g.game_camera && !g.follow);
     assert_ne!(g.center, Vec3::ZERO);
 
+    // A right drag starting outside the viewport (on a panel) must not pan when entering the scene.
     app.world_mut()
         .resource_mut::<ButtonInput<MouseButton>>()
         .reset_all();
@@ -363,7 +396,7 @@ fn left_drag_pans_only_when_the_gesture_starts_in_the_viewport() {
         .set_cursor_position(Some(Vec2::new(700., 100.)));
     app.world_mut()
         .resource_mut::<ButtonInput<MouseButton>>()
-        .press(MouseButton::Left);
+        .press(MouseButton::Right);
     app.update();
     app.world_mut()
         .resource_mut::<ButtonInput<MouseButton>>()
