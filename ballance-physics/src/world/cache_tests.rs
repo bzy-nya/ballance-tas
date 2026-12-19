@@ -947,6 +947,41 @@ fn sleeping_hull_waits_for_its_terminal_query_even_with_exact_triangles() {
 }
 
 #[test]
+fn mid_psi_sphere_insertion_queues_the_first_overlap_without_a_retry() {
+    for (position, kind) in [
+        ([1.35, 0.1, -0.2], 2),
+        ([1.25, 1.25, -0.2], 1),
+        ([1.2, 1.2, 1.2], 0),
+    ] {
+        let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+        let mut hull = cube(1, 1.);
+        hull.fixed = false;
+        world.insert(hull).unwrap();
+        world.wake(1).unwrap();
+        world.bodies.get_mut(&1).unwrap().velocity = [1., 0., 0.];
+        world.advance(DeltaTime::from_millis(10.).unwrap()).unwrap();
+        assert!(world.clock.time_seconds > world.clock.last_psi_seconds);
+        let mut sphere = ball();
+        sphere.body.position = position;
+        sphere.frozen = true;
+        world.insert(sphere).unwrap();
+        world.refresh_proximities(world.psi);
+        assert_eq!(world.tracked_sphere_hull(2, 1).unwrap().0.kind, kind);
+        let saved = world.checkpoint().unwrap();
+        for _ in 0..2 {
+            let hit = world.first_event(world.psi * 0.25).expect("first overlap");
+            assert!(hit.collision);
+            assert_eq!(hit.elapsed, 0.);
+            polyhedron::consume(&mut world, hit, true);
+            world.refresh_proximities(world.psi);
+            let retry = world.first_event(world.psi * 0.25).expect("rejected overlap");
+            assert!(retry.elapsed > 0.);
+            world.restore_checkpoint(&saved).unwrap();
+        }
+    }
+}
+
+#[test]
 fn sleeping_hull_rechecks_edge_sector_before_face_impact() {
     let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
     let mut block = cube(1, 1.);

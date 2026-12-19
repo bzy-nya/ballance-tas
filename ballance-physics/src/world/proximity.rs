@@ -169,6 +169,9 @@ pub(super) struct Queries {
     convex_handles: Option<[super::poly_query::Handle; 2]>,
     convex_event_base: f64,
     convex_recheck: bool,
+    // Direct insertion of a terminal mindist between PSI updates has no
+    // retry delay (0x100165e1 -> 0x1001705a -> 0x10017b71).
+    convex_inserted: bool,
     // A sector crossing can change the triangle that owns the closest edge.
     // The short retry belongs to the convex ledge, not to the old triangle.
     pub(super) convex_sector_time: Option<f64>,
@@ -192,6 +195,7 @@ impl Queries {
         self.convex_handles = src.convex_handles;
         self.convex_event_base = src.convex_event_base;
         self.convex_recheck = src.convex_recheck;
+        self.convex_inserted = src.convex_inserted;
         self.convex_sector_time = src.convex_sector_time;
         if !self.dirty.is_empty() || !src.dirty.is_empty() {
             self.dirty.clone_from(&src.dirty);
@@ -230,6 +234,7 @@ impl Clone for Queries {
             convex_handles: self.convex_handles,
             convex_event_base: self.convex_event_base,
             convex_recheck: self.convex_recheck,
+            convex_inserted: self.convex_inserted,
             convex_sector_time: self.convex_sector_time,
             dirty: self.dirty.clone(),
         }
@@ -490,9 +495,16 @@ impl PhysicsWorld {
         }
     }
 
+    pub(super) fn inserted_sphere_hull(&self, sphere: u32, hull: u32, time: f64) -> bool {
+        self.sphere_queries
+            .get(&(sphere, hull))
+            .is_some_and(|q| q.convex_inserted && q.convex_event_base == time)
+    }
+
     pub(super) fn recheck_sphere_hull(&mut self, [sphere, hull]: [u32; 2], sector: bool) {
         if let Some(query) = self.sphere_queries.get_mut(&(sphere, hull)) {
             query.convex_recheck = true;
+            query.convex_inserted = false;
             query.convex_sector_time = sector.then_some(self.clock.time_seconds);
         }
     }
@@ -673,6 +685,7 @@ impl PhysicsWorld {
                 closest.plane = Some(unit(sub(closest.points[0], closest.points[1])));
                 query.convex_handles = Some(handles);
                 query.convex_event_base = time;
+                query.convex_inserted = false;
                 query.convex_lifecycle.promote_invalid_terminal(closest);
                 query.convex_recheck = true;
                 self.caches.invalid_convex.remove(&pair);
@@ -944,6 +957,9 @@ impl PhysicsWorld {
                         continue;
                     }
                     let mut intrusion = false;
+                    queries.convex_inserted = !bulk_psi
+                        && queries.stamp.is_none()
+                        && queries.convex_handles.is_none();
                     // The directed closest feature belongs to the entire ledge.
                     // A hull-queued mindist retains it until the listener runs.
                     // As with convex pairs, an impact refresh may update the

@@ -1595,7 +1595,11 @@ pub(super) fn moving_hull_point_event(
         }
     }
     let (mut time, collision) = selected?;
-    if time - start < f64::from(1e-6_f32) {
+    if time - start < f64::from(1e-6_f32)
+        && world.inserted_sphere_hull(sphere.id, mesh.id, start)
+    {
+        time = start;
+    } else if time - start < f64::from(1e-6_f32) {
         // IVP_Mindist::update_exact_mindist_events, 0x10017870.
         let short = collision && start == world.clock.last_psi_seconds;
         let (factor, epsilon, minimum) = if short {
