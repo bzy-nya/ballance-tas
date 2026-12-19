@@ -26,14 +26,7 @@ fn transport(player: &mut Player, action: Action<Recording>) -> Result<()> {
             first_change,
             target,
         } => {
-            player.movie = Some(movie);
-            if first_change < player.cursor {
-                player.restart(false)?;
-            }
-            player.pause();
-            if target != player.cursor {
-                player.seek(target)?;
-            }
+            player.edit_movie(movie, first_change, target)?;
         }
         Action::Speed(speed) => player.speed = speed,
         Action::Transport(action) => match action {
@@ -107,9 +100,14 @@ pub(super) fn run(mut player: Player, channel: Channel<Recording>) {
         let mut timings = UpdateTimings::default();
         let mut events = Vec::new();
         let was_playing = player.playing;
+        let step_budget = if player.starting || player.seek_target.is_some() {
+            Duration::from_millis(12)
+        } else {
+            Duration::from_millis(4)
+        };
         player.advance(
             host_ms,
-            Duration::from_millis(4),
+            step_budget,
             || startup.next().map(|input| input.delta),
             Some(|step: Step<'_>| {
                 let sim = step.simulation;
@@ -142,26 +140,32 @@ pub(super) fn run(mut player: Player, channel: Channel<Recording>) {
         }
         timings.pending_ms = player.pending_ms();
 
-        // Commands and completed seeks publish immediately. During continuous
-        // playback, cap scene copying independently of the input rate.
+        // Commands and completed seeks publish immediately. While a seek or
+        // startup replay is still in flight, publish progress only so the
+        // viewport keeps the previous rendered frame instead of flashing
+        // startup/preview or intermediate seek frames.
+        let seeking = player.has_simulation()
+            && player.error.is_none()
+            && (player.starting || player.seek_target.is_some());
         let status = if publish
             || !player.needs_update()
             || last_snapshot.elapsed() >= Duration::from_secs_f64(1. / 120.)
         {
             last_snapshot = Instant::now();
-            Some(Status::capture(
-                epoch,
-                Progress {
-                    playing: player.playing,
-                    starting: player.starting,
-                    stepping: player.stepping(),
-                    cursor: player.cursor,
-                    seek_target: player.seek_target,
-                    error: player.error.clone(),
-                    timings,
-                },
-                player.simulation.as_ref(),
-            ))
+            let progress = Progress {
+                playing: player.playing,
+                starting: player.starting,
+                stepping: player.stepping(),
+                cursor: player.cursor,
+                seek_target: player.seek_target,
+                error: player.error.clone(),
+                timings,
+            };
+            if seeking {
+                Some(Status::capture_progress(epoch, progress))
+            } else {
+                Some(Status::capture(epoch, progress, player.simulation.as_ref()))
+            }
         } else {
             None
         };

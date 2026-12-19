@@ -26,6 +26,7 @@ use std::{
 };
 
 pub(crate) struct Presentation {
+    pub cursor: usize,
     pub scene: SharedScene,
     pub parameters: ParameterContext,
     pub observation: Option<Observation>,
@@ -129,10 +130,16 @@ pub struct Progress {
     pub timings: UpdateTimings,
 }
 
+enum SceneUpdate {
+    Keep,
+    Clear,
+    Replace(PresentationSnapshot),
+}
+
 pub struct Status {
     pub(super) epoch: u64,
     progress: Progress,
-    scene: Option<PresentationSnapshot>,
+    scene: SceneUpdate,
     parameters: Vec<(u32, Value)>,
     observation: Option<Observation>,
     counts: FrameCounts,
@@ -146,6 +153,23 @@ const _: fn() = || {
 impl Status {
     pub(super) fn cursor(&self) -> usize {
         self.progress.cursor
+    }
+
+    pub(super) fn replaces_scene(&self) -> bool {
+        !matches!(self.scene, SceneUpdate::Keep)
+    }
+
+    /// Publish progress without replacing the currently rendered presentation
+    /// (for example while a rewind/seek or startup replay is still in flight).
+    pub fn capture_progress(epoch: u64, progress: Progress) -> Self {
+        Self {
+            epoch,
+            progress,
+            scene: SceneUpdate::Keep,
+            parameters: Vec::new(),
+            observation: None,
+            counts: FrameCounts::default(),
+        }
     }
 
     /// Copy the renderer's scene data before acquiring the mailbox.
@@ -170,12 +194,12 @@ impl Status {
                     }
                 }
                 (
-                    Some(scene.presentation_snapshot()),
+                    SceneUpdate::Replace(scene.presentation_snapshot()),
                     values.into_iter().collect(),
                     FrameCounts::capture(sim, &scene),
                 )
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|| (SceneUpdate::Clear, Vec::new(), FrameCounts::default()));
         Self {
             epoch,
             progress,
@@ -194,18 +218,31 @@ impl Status {
         player.seek_target = self.progress.seek_target;
         player.error = self.progress.error;
         player.timings = self.progress.timings;
-        player.presentation = self.scene.map(|scene| {
-            let parameters = ParameterContext::default();
-            for (id, value) in self.parameters {
-                let _ = parameters.insert(id, value);
+        match self.scene {
+            SceneUpdate::Keep => {}
+            SceneUpdate::Clear => player.presentation = None,
+            SceneUpdate::Replace(scene) => {
+                let parameters = ParameterContext::default();
+                for (id, value) in self.parameters {
+                    let _ = parameters.insert(id, value);
+                }
+                player.presentation = Some(Presentation {
+                    cursor: self.progress.cursor,
+                    scene: Rc::new(RefCell::new(scene.into_scene())),
+                    parameters,
+                    observation: self.observation,
+                    counts: self.counts,
+                });
             }
-            Presentation {
-                scene: Rc::new(RefCell::new(scene.into_scene())),
-                parameters,
-                observation: self.observation,
-                counts: self.counts,
-            }
-        });
+        }
+    }
+
+    #[cfg(test)]
+    fn into_scene(self) -> Option<PresentationSnapshot> {
+        match self.scene {
+            SceneUpdate::Replace(scene) => Some(scene),
+            SceneUpdate::Keep | SceneUpdate::Clear => None,
+        }
     }
 }
 
@@ -287,7 +324,22 @@ impl<R> Channel<R> {
         let starts = audio.take_starts();
         let instances = audio.take_instances();
         let mut mailbox = self.mail.lock().unwrap();
-        let old = status.and_then(|status| mailbox.latest.replace(status));
+        let old = match status {
+            Some(mut next) => {
+                if matches!(next.scene, SceneUpdate::Keep)
+                    && let Some(prev) = mailbox.latest.as_mut()
+                    && prev.epoch == next.epoch
+                    && !matches!(prev.scene, SceneUpdate::Keep)
+                {
+                    next.scene = std::mem::replace(&mut prev.scene, SceneUpdate::Keep);
+                    next.parameters = std::mem::take(&mut prev.parameters);
+                    next.observation = prev.observation.take();
+                    next.counts = std::mem::take(&mut prev.counts);
+                }
+                mailbox.latest.replace(next)
+            }
+            None => None,
+        };
         mailbox.events.append(&mut events);
         if mailbox.audio.epoch != epoch {
             mailbox.audio = Audio {
@@ -533,15 +585,110 @@ mod tests {
         let resume = resume.expect("missing game resume event");
         assert!(tail_start < pause && pause < resume && resume <= target);
         let status = mail.latest.unwrap();
-        let scene = status.scene.unwrap();
+        let observation = status.observation.clone().unwrap();
+        let scene = status.into_scene().unwrap();
         let camera = scene.environment["active_camera"]
             .object_id()
             .unwrap()
             .unwrap();
         assert!(scene.object(camera).unwrap().matrix.is_some());
         assert!(scene.resources.contains_key("Level_01"));
-        let observation = status.observation.unwrap();
         assert_eq!(observation.delta, expected.delta);
         assert_eq!(observation.input, Some(expected.state));
+    }
+
+    #[test]
+    fn progress_status_preserves_presentation_and_coalescing_keeps_scene_update() {
+        let pack = ballance_core::resources::ResourcePack::empty_native(["test"]);
+        let config = ballance_core::SimulationConfig {
+            entry_resource: "test".into(),
+            ..Default::default()
+        };
+        let sim = ballance_core::Simulation::new(pack.clone(), config.clone()).unwrap();
+        let mut player = Player::<TestRecording>::new(pack, config);
+
+        let initial = Status::capture(
+            1,
+            Progress {
+                playing: false,
+                starting: false,
+                stepping: false,
+                cursor: 100,
+                seek_target: None,
+                error: None,
+                timings: UpdateTimings::default(),
+            },
+            Some(&sim),
+        );
+        assert!(initial.replaces_scene());
+        initial.apply(&mut player);
+        let original_scene = player.presentation_scene().expect("initial scene");
+
+        // Progress-only update during rewind must NOT clear or replace presentation.
+        let seeking = Status::capture_progress(
+            2,
+            Progress {
+                playing: false,
+                starting: false,
+                stepping: false,
+                cursor: 64,
+                seek_target: Some(90),
+                error: None,
+                timings: UpdateTimings::default(),
+            },
+        );
+        assert!(!seeking.replaces_scene());
+        seeking.apply(&mut player);
+        assert_eq!(player.cursor, 64);
+        assert_eq!(player.presented_cursor(), 100);
+        assert_eq!(player.seek_target, Some(90));
+        let kept_scene = player.presentation_scene().expect("kept scene");
+        assert!(std::rc::Rc::ptr_eq(&original_scene, &kept_scene));
+
+        // Coalescing a same-epoch progress status after a full scene capture preserves the scene.
+        let (_tx, rx) = mpsc::channel::<Command<TestRecording>>();
+        let channel = Channel {
+            commands: rx,
+            mail: Arc::new(Mutex::new(Mail::default())),
+        };
+        let mut audio = AudioCapture::default();
+        channel.publish(
+            3,
+            Some(Status::capture(
+                3,
+                Progress {
+                    playing: false,
+                    starting: false,
+                    stepping: false,
+                    cursor: 90,
+                    seek_target: None,
+                    error: None,
+                    timings: UpdateTimings::default(),
+                },
+                Some(&sim),
+            )),
+            Vec::new(),
+            &mut audio,
+        );
+        channel.publish(
+            3,
+            Some(Status::capture_progress(
+                3,
+                Progress {
+                    playing: false,
+                    starting: false,
+                    stepping: false,
+                    cursor: 90,
+                    seek_target: None,
+                    error: None,
+                    timings: UpdateTimings::default(),
+                },
+            )),
+            Vec::new(),
+            &mut audio,
+        );
+        let latest = channel.mail.lock().unwrap().latest.take().unwrap();
+        assert!(latest.replaces_scene());
+        assert!(latest.into_scene().is_some());
     }
 }

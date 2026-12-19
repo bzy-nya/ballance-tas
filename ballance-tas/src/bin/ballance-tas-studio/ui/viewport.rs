@@ -240,6 +240,126 @@ fn paint_viewport_pill(
     painter.galley(rect.min + egui::vec2(7., 4.), galley, fg);
 }
 
+pub(crate) fn draw_drop_overlay(root: &mut egui::Ui, _g: &Gui, workspace: &Workspace) {
+    let Some((_, classified)) = workspace.hovered_preview.as_ref() else {
+        return;
+    };
+    let shift_held = root.input(|i| i.modifiers.shift);
+    let plan = drop::plan_drop(classified, workspace.gameplay_runtime, shift_held);
+    let screen = root.ctx().viewport_rect();
+    let accent = match &plan {
+        Ok(plan) if plan.movie.is_none() && plan.level.is_none() && plan.reference.is_some() => {
+            widgets::REF_BLUE
+        }
+        Ok(plan) if plan.level.is_some() => widgets::AMBER,
+        Ok(_) => widgets::ACCENT,
+        Err(_) => widgets::DANGER,
+    };
+
+    let bg_painter = root.ctx().layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new("file-drop-scrim"),
+    ));
+    bg_painter.rect_filled(
+        screen,
+        0.,
+        egui::Color32::from_rgba_unmultiplied(8, 12, 18, 175),
+    );
+    bg_painter.rect_stroke(
+        screen.shrink(12.),
+        10.,
+        egui::Stroke::new(2., accent.gamma_multiply(0.85)),
+        egui::StrokeKind::Inside,
+    );
+
+    egui::Area::new(egui::Id::new("file-drop-card"))
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(root.ctx(), |ui| {
+            egui::Frame::new()
+                .fill(widgets::CARD_BG)
+                .stroke(egui::Stroke::new(1.5, accent))
+                .corner_radius(10.)
+                .inner_margin(egui::Margin::symmetric(22, 16))
+                .show(ui, |ui| {
+                    ui.set_min_width(340.);
+                    ui.set_max_width(540.);
+                    ui.vertical_centered(|ui| {
+                        let title = match &plan {
+                            Ok(plan) => plan.summary(),
+                            Err(_) => "Cannot open dropped file",
+                        };
+                        ui.label(
+                            egui::RichText::new(title)
+                                .size(16.)
+                                .strong()
+                                .color(accent),
+                        );
+                    });
+                    ui.add_space(10.);
+
+                    let ref_path = plan.as_ref().ok().and_then(|p| p.reference.as_ref());
+                    for item in classified.iter().take(5) {
+                        let is_ref = ref_path == Some(&item.path);
+                        let (tag, supported) = item.kind.badge(is_ref);
+                        let (tag_bg, tag_fg) = if !supported {
+                            (egui::Color32::from_rgb(76, 30, 30), widgets::DANGER)
+                        } else if is_ref {
+                            (egui::Color32::from_rgb(20, 42, 64), widgets::REF_BLUE)
+                        } else if matches!(
+                            item.kind,
+                            drop::FileKind::LevelPack | drop::FileKind::VirtoolsLevel
+                        ) {
+                            (egui::Color32::from_rgb(64, 48, 22), widgets::AMBER)
+                        } else {
+                            (egui::Color32::from_rgb(24, 62, 64), widgets::ACCENT)
+                        };
+                        ui.horizontal(|ui| {
+                            widgets::pill(ui, tag, tag_bg, tag_fg);
+                            ui.label(
+                                egui::RichText::new(drop::display_name(&item.path))
+                                    .monospace()
+                                    .color(egui::Color32::from_rgb(220, 230, 240)),
+                            );
+                        });
+                    }
+                    if classified.len() > 5 {
+                        ui.label(
+                            egui::RichText::new(format!("… and {} more", classified.len() - 5))
+                                .small()
+                                .color(widgets::MUTED),
+                        );
+                    }
+
+                    ui.add_space(8.);
+                    match &plan {
+                        Ok(plan)
+                            if plan.level.is_none()
+                                && plan.movie.is_some()
+                                && plan.reference.is_none() =>
+                        {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Hold Shift while dropping to load as Reference ghost, or drop two .tas files together",
+                                )
+                                .small()
+                                .color(widgets::MUTED),
+                            );
+                        }
+                        Err(reason) => {
+                            ui.label(
+                                egui::RichText::new(reason)
+                                    .small()
+                                    .color(widgets::DANGER),
+                            );
+                        }
+                        _ => {}
+                    }
+                });
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,6 +481,11 @@ mod tests {
     #[test]
     fn studio_header_shows_and_resets_reference_offset() {
         let ctx = egui::Context::default();
+        // Match the real desktop theme's button padding so height parity is verified faithfully.
+        let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
+        style.spacing.button_padding = egui::vec2(8., 4.);
+        ctx.set_style_of(egui::Theme::Dark, style);
+
         let mut workspace = Workspace::default();
         let mut g = test_gui();
         workspace.apply(&mut g, Action::NewMovie).unwrap();
@@ -396,6 +521,8 @@ mod tests {
         draw(vec![]);
         let output = draw(vec![]);
         let title_pos = label_position(&output, "BALLANCE");
+        let level_pos = label_position(&output, "Level 01");
+        let ref_pos = label_position(&output, "Ref: ref_demo.tas");
         let offset_pos = label_position(&output, "Offset");
         let value_pos = label_position(&output, "+1.250s");
         // Reference Offset lives in the top header bar alongside the title and Ref pill.
@@ -403,20 +530,50 @@ mod tests {
         assert!((value_pos.y - offset_pos.y).abs() < 10.);
         assert!(offset_pos.x > title_pos.x);
 
-        // Clicking the header reset button ("0") next to Sync zeroes the offset.
+        let enclosing_badge_rect = |pos: egui::Pos2, fill: egui::Color32| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(rect)
+                        if rect.fill == fill && rect.rect.contains(pos) =>
+                    {
+                        Some(rect.rect)
+                    }
+                    _ => None,
+                })
+                .expect("header badge frame rect")
+        };
+        let level_rect = enclosing_badge_rect(level_pos, egui::Color32::from_rgb(24, 62, 64));
+        let ref_rect = enclosing_badge_rect(ref_pos, egui::Color32::from_rgb(20, 42, 64));
+        let offset_rect = enclosing_badge_rect(offset_pos, egui::Color32::from_rgb(42, 34, 22));
+        assert!(
+            (offset_rect.height() - ref_rect.height()).abs() < 0.5,
+            "Offset bar height ({}) must match Ref badge height ({})",
+            offset_rect.height(),
+            ref_rect.height()
+        );
+        assert!(
+            (offset_rect.height() - level_rect.height()).abs() < 0.5,
+            "Offset bar height ({}) must match Level badge height ({})",
+            offset_rect.height(),
+            level_rect.height()
+        );
+
+        // Clicking the header "Reset" button next to Sync zeroes the offset.
         let reset = output
             .shapes
             .iter()
             .find_map(|shape| match &shape.shape {
                 egui::Shape::Text(text)
-                    if text.galley.job.text == "0"
+                    if text.galley.job.text == "Reset"
                         && (text.visual_bounding_rect().center().y - offset_pos.y).abs() < 12. =>
                 {
                     Some(text.visual_bounding_rect().center())
                 }
                 _ => None,
             })
-            .expect("header reset button");
+            .expect("header Reset button");
         let click = |pos, pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -425,6 +582,177 @@ mod tests {
         };
         draw(vec![egui::Event::PointerMoved(reset), click(reset, true)]);
         draw(vec![click(reset, false)]);
+
+        // After resetting to 0, Offset bar keeps the exact same height as Ref and Level badges.
+        let output = draw(vec![]);
         assert_eq!(workspace.reference.offset_ms, 0.0);
+        let offset_pos_zero = label_position(&output, "Offset");
+        let ref_pos_zero = label_position(&output, "Ref: ref_demo.tas");
+        let find_rect = |pos: egui::Pos2, fill: egui::Color32| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(rect) if rect.fill == fill && rect.rect.contains(pos) => {
+                        Some(rect.rect)
+                    }
+                    _ => None,
+                })
+                .expect("header badge rect after reset")
+        };
+        let ref_rect_zero = find_rect(ref_pos_zero, egui::Color32::from_rgb(20, 42, 64));
+        let offset_rect_zero = find_rect(offset_pos_zero, egui::Color32::from_rgb(20, 42, 64));
+        assert!(
+            (offset_rect_zero.height() - ref_rect_zero.height()).abs() < 0.5,
+            "Zero-offset bar height ({}) must match Ref badge height ({})",
+            offset_rect_zero.height(),
+            ref_rect_zero.height()
+        );
+    }
+
+    #[test]
+    fn scrolling_library_keeps_level_section_pinned() {
+        let ctx = egui::Context::default();
+        let mut workspace = Workspace::default();
+        let mut g = test_gui();
+        let dir = tempfile::tempdir().unwrap();
+        let sample = Recording::new(vec![ballance_tas::tas::TasFrame {
+            delta: ballance_core::physics::DeltaTime::from_hz(120.).unwrap(),
+            keys: Default::default(),
+        }])
+        .unwrap()
+        .encode()
+        .unwrap();
+        for i in 0..40 {
+            std::fs::write(dir.path().join(format!("run_{i:02}.tas")), &sample).unwrap();
+        }
+        workspace.library.import_folder(dir.path().to_path_buf());
+
+        let mut draw = |events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440., 720.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| workspace.draw(ui, &mut g, None),
+            );
+            output.textures_delta.clear();
+            output
+        };
+
+        draw(vec![]);
+        let before = draw(vec![]);
+        let level_before = label_position(&before, "LEVEL");
+        let l01_before = label_position(&before, "01");
+        let first_item_before = label_position(&before, "run_00.tas");
+        assert!(first_item_before.y > l01_before.y);
+
+        // Scroll downward with the pointer positioned inside the Library list.
+        draw(vec![
+            egui::Event::PointerMoved(first_item_before),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0., -180.),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let after = draw(vec![]);
+        let level_after = label_position(&after, "LEVEL");
+        let l01_after = label_position(&after, "01");
+        let first_item_after = label_position(&after, "run_00.tas");
+
+        assert!(
+            (level_after.y - level_before.y).abs() < 0.5,
+            "LEVEL header moved when scrolling Library: {} -> {}",
+            level_before.y,
+            level_after.y
+        );
+        assert!(
+            (l01_after.y - l01_before.y).abs() < 0.5,
+            "Level button moved when scrolling Library: {} -> {}",
+            l01_before.y,
+            l01_after.y
+        );
+        assert!(
+            first_item_after.y < first_item_before.y - 20.,
+            "Library list did not scroll: {} -> {}",
+            first_item_before.y,
+            first_item_after.y
+        );
+    }
+
+    #[test]
+    fn library_level_filter_empty_state_and_non_refreshing_level_switch() {
+        let ctx = egui::Context::default();
+        let mut workspace = Workspace::default();
+        workspace.loaded_level = Some(1);
+        workspace.gameplay_runtime = GameplayRuntime::Rules;
+        let mut g = test_gui();
+
+        let has_label = |output: &egui::FullOutput, label: &str| {
+            output.shapes.iter().any(|shape| match &shape.shape {
+                egui::Shape::Text(text) => text.galley.job.text == label,
+                _ => false,
+            })
+        };
+        let draw = |workspace: &mut Workspace, g: &mut Gui| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440., 800.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| workspace.draw(ui, g, None),
+            );
+            output.textures_delta.clear();
+            output
+        };
+
+        // Empty Library omits Clear, Refresh, and inline Import buttons.
+        let empty = draw(&mut workspace, &mut g);
+        assert!(!has_label(&empty, "Clear"));
+        assert!(!has_label(&empty, "↻"));
+        assert!(!has_label(&empty, "Import Folder…"));
+        assert!(!has_label(&empty, "Import .tas…"));
+        assert!(has_label(&empty, "L01 only"));
+
+        // Import recordings for Level 1 and Level 2 and enable the level filter.
+        let dir = tempfile::tempdir().unwrap();
+        let sample = Recording::new(vec![ballance_tas::tas::TasFrame {
+            delta: ballance_core::physics::DeltaTime::from_hz(120.).unwrap(),
+            keys: Default::default(),
+        }])
+        .unwrap()
+        .encode()
+        .unwrap();
+        std::fs::write(dir.path().join("HS01_run.tas"), &sample).unwrap();
+        std::fs::write(dir.path().join("SR02_run.tas"), &sample).unwrap();
+        workspace.library.import_folder(dir.path().to_path_buf());
+        workspace.filter_current_level = true;
+
+        let lvl1 = draw(&mut workspace, &mut g);
+        assert!(has_label(&lvl1, "HS01_run.tas"));
+        assert!(!has_label(&lvl1, "SR02_run.tas"));
+
+        // Switching to Level 2 starts background pack loading with keep_scene=true,
+        // keeping the entire UI intact (no full UI refresh / no "Loading original assets…").
+        workspace
+            .apply(&mut g, Action::Playback(PlaybackAction::Level(2)))
+            .unwrap();
+        assert!(g.player.is_some());
+        let lvl2 = draw(&mut workspace, &mut g);
+        assert!(!has_label(&lvl2, "Loading original assets…"));
+        assert!(!has_label(&lvl2, "Loading assets…"));
+        assert!(has_label(&lvl2, "LEVEL"));
+        assert!(has_label(&lvl2, "L02 only"));
+        assert!(has_label(&lvl2, "SR02_run.tas"));
+        assert!(!has_label(&lvl2, "HS01_run.tas"));
     }
 }

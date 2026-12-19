@@ -274,7 +274,9 @@ impl ReferenceTrack {
                     config
                 };
                 let count = movie.frames().len();
-                let mut player = Player::new(pack, config).with_gameplay_runtime(runtime);
+                let mut player = Player::new(pack, config)
+                    .with_gameplay_runtime(runtime)
+                    .without_keyframe_cache();
                 player.level = level;
                 player.movie = Some(movie);
                 if player.seek(count).is_err() {
@@ -286,6 +288,7 @@ impl ReferenceTrack {
                 }
                 let mut startup = startup_inputs();
                 let mut clock = ActiveClock::default();
+                let mut last_kind_id = 0u8;
                 let mut batch = Vec::with_capacity(512);
                 while player.needs_update() && !cancel.load(Ordering::Relaxed) {
                     player.advance(
@@ -301,9 +304,14 @@ impl ReferenceTrack {
                                 {
                                     let level_state =
                                         o.world.as_ref().and_then(|w| w.level.as_ref());
-                                    let kind_id = encode_kind(
+                                    let mut kind_id = encode_kind(
                                         level_state.and_then(|l| l.ball_kind.as_deref()),
                                     );
+                                    if kind_id != 0 {
+                                        last_kind_id = kind_id;
+                                    } else {
+                                        kind_id = last_kind_id;
+                                    }
                                     let mut world_matrix = level_state
                                         .and_then(|l| l.ball_entity)
                                         .and_then(|id| {
@@ -411,14 +419,8 @@ impl ReferenceTrack {
             lerp(prev.position[1], next.position[1]),
             lerp(prev.position[2], next.position[2]),
         ];
-        let mut world_matrix = if t < 0.5 {
-            prev.world_matrix
-        } else {
-            next.world_matrix
-        };
-        world_matrix[3][0] = position[0];
-        world_matrix[3][1] = position[1];
-        world_matrix[3][2] = position[2];
+        let world_matrix =
+            interpolate_world_matrix(prev.world_matrix, next.world_matrix, position, t);
         Some(RefSample {
             time_ms,
             world_matrix,
@@ -436,6 +438,51 @@ impl ReferenceTrack {
             .collect::<Option<Vec<_>>>()
             .unwrap_or_default()
     }
+}
+
+fn interpolate_world_matrix(
+    a: [[f32; 4]; 4],
+    b: [[f32; 4]; 4],
+    position: [f32; 3],
+    t: f32,
+) -> [[f32; 4]; 4] {
+    use ballance_client::gui::bevy::math::{Mat3, Mat4, Quat, Vec3};
+    let decompose = |m: [[f32; 4]; 4]| -> Option<(Vec3, Quat)> {
+        let mat = Mat4::from_cols_array_2d(&m);
+        let x = mat.x_axis.truncate();
+        let y = mat.y_axis.truncate();
+        let z = mat.z_axis.truncate();
+        let sx = x.length();
+        let sy = y.length();
+        let sz = z.length();
+        if sx < 1e-6 || sy < 1e-6 || sz < 1e-6 {
+            return None;
+        }
+        let basis = Mat3::from_cols(x / sx, y / sy, z / sz);
+        if basis.determinant() <= 0.0 {
+            return None;
+        }
+        Some((Vec3::new(sx, sy, sz), Quat::from_mat3(&basis).normalize()))
+    };
+    if let (Some((sa, qa)), Some((sb, qb))) = (decompose(a), decompose(b)) {
+        let s = sa.lerp(sb, t);
+        let q = qa.slerp(qb, t);
+        let rot = Mat3::from_quat(q);
+        let mut out = Mat4::from_cols(
+            (rot.x_axis * s.x).extend(0.),
+            (rot.y_axis * s.y).extend(0.),
+            (rot.z_axis * s.z).extend(0.),
+            Vec3::from_array(position).extend(1.),
+        )
+        .to_cols_array_2d();
+        out[3] = [position[0], position[1], position[2], 1.];
+        return out;
+    }
+    let mut out = if t < 0.5 { a } else { b };
+    out[3][0] = position[0];
+    out[3][1] = position[1];
+    out[3][2] = position[2];
+    out
 }
 
 #[cfg(test)]
@@ -523,5 +570,51 @@ mod tests {
 
         reference.clear();
         assert_eq!(reference.offset_ms, 0.0);
+    }
+
+    #[test]
+    fn sample_at_time_slerps_rotation_smoothly_without_snapping() {
+        use ballance_client::gui::bevy::math::{Mat4, Quat, Vec3};
+
+        let mut reference = ReferenceTrack::default();
+        let m0 = Mat4::from_rotation_translation(Quat::IDENTITY, Vec3::new(0., 0., 0.))
+            .to_cols_array_2d();
+        let m1 = Mat4::from_rotation_translation(
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            Vec3::new(10., 0., 0.),
+        )
+        .to_cols_array_2d();
+        reference.samples.push(RefSample {
+            time_ms: 0.0,
+            world_matrix: m0,
+            position: [0., 0., 0.],
+            speed: 1.0,
+            kind_id: 1,
+        });
+        reference.samples.push(RefSample {
+            time_ms: 10.0,
+            world_matrix: m1,
+            position: [10., 0., 0.],
+            speed: 1.0,
+            kind_id: 1,
+        });
+
+        for (time_ms, expected_angle, expected_x) in [
+            (2.5, std::f32::consts::FRAC_PI_8, 2.5),
+            (5.0, std::f32::consts::FRAC_PI_4, 5.0),
+            (7.5, 3.0 * std::f32::consts::FRAC_PI_8, 7.5),
+        ] {
+            let sample = reference.sample_at_time(time_ms).unwrap();
+            assert!((sample.position[0] - expected_x).abs() < 1e-4);
+            let mat = Mat4::from_cols_array_2d(&sample.world_matrix);
+            let (_, rot, _) = mat.to_scale_rotation_translation();
+            let expected = Quat::from_rotation_y(expected_angle);
+            assert!(
+                rot.angle_between(expected) < 1e-3,
+                "angle mismatch at {time_ms}ms: got {:?}, expected {:?}",
+                rot,
+                expected
+            );
+        }
     }
 }

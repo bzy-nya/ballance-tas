@@ -3,7 +3,7 @@ mod sidebar;
 mod viewport;
 
 use super::*;
-pub(super) use viewport::draw_viewport_hud;
+pub(super) use viewport::{draw_drop_overlay, draw_viewport_hud};
 
 pub(super) fn draw_studio_panels(
     root: &mut egui::Ui,
@@ -119,10 +119,12 @@ fn draw_header(
                         .corner_radius(4.)
                         .inner_margin(egui::Margin::symmetric(6, 2))
                         .show(ui, |ui| {
+                            ui.spacing_mut().interact_size.y = widgets::PILL_INNER_HEIGHT;
                             ui.horizontal(|ui| {
+                                ui.set_height(widgets::PILL_INNER_HEIGHT);
                                 ui.spacing_mut().item_spacing.x = 5.;
                                 if workspace.reference.is_scanning() {
-                                    ui.spinner();
+                                    ui.add(egui::Spinner::new().size(12.));
                                 }
                                 ui.label(
                                     egui::RichText::new(format!("Ref: {}", workspace.reference.name))
@@ -188,12 +190,12 @@ fn draw_reference_offset_control(
     } else {
         widgets::REF_BLUE
     };
-    let cursor = player.seek_target.unwrap_or(player.cursor);
-    let displayed = workspace.timeline.displayed_frame(cursor);
+    let displayed = workspace.timeline.displayed_frame(player.presented_cursor());
     let can_align = workspace.reference.has_samples()
         && player.observation().and_then(|o| o.ball.as_ref()).is_some()
-        && workspace.timeline.active_ms_at(displayed).is_some();
+        && workspace.timeline.active_ms_or_estimate(displayed).is_some();
 
+    let small_size = egui::TextStyle::Small.resolve(ui.style()).size;
     ui.push_id("ref-offset", |ui| {
         egui::Frame::new()
             .fill(if has_offset {
@@ -205,8 +207,10 @@ fn draw_reference_offset_control(
             .corner_radius(4.)
             .inner_margin(egui::Margin::symmetric(6, 2))
             .show(ui, |ui| {
+                ui.spacing_mut().interact_size.y = widgets::PILL_INNER_HEIGHT;
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.;
+                    ui.set_height(widgets::PILL_INNER_HEIGHT);
+                    ui.spacing_mut().item_spacing.x = 5.;
                     ui.label(
                         egui::RichText::new("Offset")
                             .small()
@@ -218,8 +222,11 @@ fn draw_reference_offset_control(
                     );
                     let drag_resp = ui
                         .scope(|ui| {
-                            ui.spacing_mut().interact_size = egui::vec2(62., 16.);
-                            ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
+                            ui.spacing_mut().interact_size =
+                                egui::vec2(56., widgets::PILL_INNER_HEIGHT);
+                            ui.spacing_mut().button_padding = egui::vec2(4., 0.);
+                            ui.style_mut().override_font_id =
+                                Some(egui::FontId::monospace(small_size));
                             ui.visuals_mut().override_text_color = Some(if has_offset {
                                 widgets::AMBER
                             } else {
@@ -265,9 +272,8 @@ fn draw_reference_offset_control(
                         && ui
                             .add(
                                 egui::Button::new(
-                                    egui::RichText::new("0")
+                                    egui::RichText::new("Reset")
                                         .small()
-                                        .monospace()
                                         .color(widgets::AMBER),
                                 )
                                 .frame(false),
@@ -304,19 +310,24 @@ fn draw_transport(
                     has_movie,
                     false,
                     egui::vec2(28., 25.),
-                    "Restart simulation paused at frame 0",
+                    "Restart simulation paused at frame 0 (R jumps to 0 · Shift+R full restart)",
                 )
                 .clicked()
                 {
                     actions.push(Action::Playback(PlaybackAction::Restart));
                 }
+                let step_back_tip = if workspace.editor.key_capture {
+                    "Step back 1 frame (, · Alt+, -60f · hold to repeat)"
+                } else {
+                    "Step back 1 frame (← or , · Shift -10f · Alt -60f · hold to repeat)"
+                };
                 if widgets::transport_icon_button(
                     ui,
                     widgets::TransportIcon::StepBack,
                     has_movie && cursor > 0,
                     false,
                     egui::vec2(28., 25.),
-                    "Step back 1 frame (,)",
+                    step_back_tip,
                 )
                 .clicked()
                 {
@@ -325,9 +336,9 @@ fn draw_transport(
                     )));
                 }
                 let play_tooltip = if workspace.editor.key_capture {
-                    "Play / Pause (F5; Space is captured by Input Editor)"
+                    "Play / Pause (K or F5; Space is captured by Input Editor)"
                 } else {
-                    "Play / Pause (Space or F5)"
+                    "Play / Pause (Space, K, or F5)"
                 };
                 if widgets::transport_icon_button(
                     ui,
@@ -349,13 +360,18 @@ fn draw_transport(
                         PlaybackAction::Start
                     }));
                 }
+                let step_fwd_tip = if workspace.editor.key_capture {
+                    "Step forward 1 frame (. or F7 · Alt+. +60f · hold to repeat)"
+                } else {
+                    "Step forward 1 frame (→, ., or F7 · Shift +10f · Alt +60f · hold to repeat)"
+                };
                 if widgets::transport_icon_button(
                     ui,
                     widgets::TransportIcon::StepForward,
                     has_movie,
                     false,
                     egui::vec2(28., 25.),
-                    "Step forward 1 frame (F7 or .)",
+                    step_fwd_tip,
                 )
                 .clicked()
                 {
@@ -366,8 +382,8 @@ fn draw_transport(
                 let next_cp = workspace.timeline.next_checkpoint(cursor);
                 ui.separator();
                 let prev_tip = match prev_cp {
-                    Some(frame) => format!("Jump to previous checkpoint (Frame {frame})"),
-                    None => "No previous checkpoint".into(),
+                    Some(frame) => format!("Jump to previous checkpoint (Frame {frame} · [)"),
+                    None => "No previous checkpoint ([)".into(),
                 };
                 if widgets::transport_icon_button(
                     ui,
@@ -383,8 +399,8 @@ fn draw_transport(
                     actions.push(Action::Playback(PlaybackAction::Seek(frame)));
                 }
                 let next_tip = match next_cp {
-                    Some(frame) => format!("Jump to next checkpoint (Frame {frame})"),
-                    None => "No next checkpoint".into(),
+                    Some(frame) => format!("Jump to next checkpoint (Frame {frame} · ])"),
+                    None => "No next checkpoint (])".into(),
                 };
                 if widgets::transport_icon_button(
                     ui,
@@ -453,7 +469,7 @@ fn draw_transport(
 
                 if has_movie {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        timeline::legend(ui);
+                        workspace.timeline.legend(ui);
                     });
                 }
             });

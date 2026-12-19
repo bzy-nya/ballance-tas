@@ -91,6 +91,7 @@ pub fn load_for_headless_runtime(
 }
 
 /// Load a user-selected custom level file (`.pack` in native runtime, or `.nmo` in Virtools runtime).
+/// Detects file format from magic bytes first, falling back to extension.
 /// Returns the prepared pack, simulation config, and the level slot (`1..=13`) it occupies.
 pub fn load_custom_level_for_runtime(
     root: &Path,
@@ -98,12 +99,42 @@ pub fn load_custom_level_for_runtime(
     level_path: &Path,
     runtime: GameplayRuntime,
 ) -> Result<(ResourcePack, SimulationConfig, u8)> {
-    let ext = level_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    match ext.as_deref() {
-        Some("pack") => {
+    enum CustomLevelFormat {
+        Pack,
+        Nmo,
+    }
+    let format = {
+        use std::io::Read;
+        let mut magic = [0u8; 8];
+        let mut head_len = 0usize;
+        if let Ok(mut file) = std::fs::File::open(level_path) {
+            while head_len < magic.len() {
+                match file.read(&mut magic[head_len..]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head_len += n,
+                }
+            }
+        }
+        if head_len == 8
+            && matches!(&magic, b"BLNCPK10" | b"BLNCPK9\0" | b"BLNCPK8\0")
+        {
+            Some(CustomLevelFormat::Pack)
+        } else if head_len == 8 && &magic == b"Nemo Fi\0" {
+            Some(CustomLevelFormat::Nmo)
+        } else {
+            let ext = level_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase);
+            match ext.as_deref() {
+                Some("pack") => Some(CustomLevelFormat::Pack),
+                Some("nmo") => Some(CustomLevelFormat::Nmo),
+                _ => None,
+            }
+        }
+    };
+    match format {
+        Some(CustomLevelFormat::Pack) => {
             let (pack, system) = rayon::join(
                 || ResourcePack::load_native_pack_file(root, level_path),
                 || ResourcePack::native_guest_system(root, guest_directory),
@@ -118,7 +149,7 @@ pub fn load_custom_level_for_runtime(
                 slot,
             ))
         }
-        Some("nmo") => {
+        Some(CustomLevelFormat::Nmo) => {
             if runtime == GameplayRuntime::Rules {
                 return Err(Error(
                     "Native runtime loads .pack level bundles (convert .nmo with ballance-transfer, or build with --features virtools)"

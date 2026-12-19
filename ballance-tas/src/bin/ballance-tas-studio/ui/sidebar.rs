@@ -35,7 +35,7 @@ pub(super) fn draw_left_sidebar(
                             [cols[0].available_width(), 24.],
                             egui::Button::new("Game").selected(is_game),
                         )
-                        .on_hover_text("Follow the original in-game authored camera")
+                        .on_hover_text("Follow the original in-game authored camera (1)")
                         .clicked()
                     {
                         g.game_camera = true;
@@ -46,7 +46,7 @@ pub(super) fn draw_left_sidebar(
                             egui::Button::new("Ball").selected(is_orbit),
                         )
                         .on_hover_text(
-                            "Camera locked onto the ball (RMB drag to orbit, scroll to zoom)",
+                            "Camera locked onto the ball (2 · RMB drag to orbit, scroll to zoom)",
                         )
                         .clicked()
                     {
@@ -59,7 +59,7 @@ pub(super) fn draw_left_sidebar(
                             egui::Button::new("Free").selected(is_free),
                         )
                         .on_hover_text(
-                            "Unconstrained free camera (LMB drag to pan, RMB drag to orbit, scroll to zoom)",
+                            "Unconstrained free camera (3 · LMB drag to pan, RMB drag to orbit, scroll to zoom)",
                         )
                         .clicked()
                     {
@@ -77,9 +77,9 @@ pub(super) fn draw_left_sidebar(
                         if ui
                             .small_button(mute_label)
                             .on_hover_text(if muted {
-                                "Restore audio volume"
+                                "Restore audio volume (M)"
                             } else {
-                                "Mute playback audio"
+                                "Mute playback audio (M)"
                             })
                             .clicked()
                         {
@@ -103,78 +103,82 @@ pub(super) fn draw_left_sidebar(
                 ui.add_space(4.);
             });
 
-            egui::ScrollArea::vertical()
-                .id_salt("workspace-scroll")
-                .show(ui, |ui| {
-                    ui.add_space(6.);
-                    if let Some(p) = &g.player {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("LEVEL")
-                                    .small()
-                                    .strong()
-                                    .color(widgets::MUTED),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(
-                                    egui::RichText::new(workspace.active_level_label(p.level))
-                                        .small()
+            ui.add_space(6.);
+            if let Some(p) = &g.player {
+                let selected_custom = workspace.selected_custom_level();
+                let selected_stock = workspace.selected_stock_level(p.level);
+                // Fixed LEVEL section (never scrolls with Library).
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("LEVEL")
+                            .small()
+                            .strong()
+                            .color(widgets::MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(workspace.active_level_label(p.level))
+                                .small()
+                                .strong()
+                                .color(widgets::ACCENT),
+                        );
+                        if g.is_loading() {
+                            ui.add(egui::Spinner::new().size(11.));
+                        }
+                    });
+                });
+                egui::Grid::new("levels")
+                    .num_columns(4)
+                    .spacing([6., 6.])
+                    .show(ui, |ui| {
+                        for level in 1..=13 {
+                            let selected = selected_custom.is_none() && selected_stock == level;
+                            if ui
+                                .add_sized(
+                                    [52., 28.],
+                                    egui::Button::new(format!("{level:02}")).selected(selected),
+                                )
+                                .on_hover_text(format!(
+                                    "Switch to Level {level:02} (resets playback to frame 0)"
+                                ))
+                                .clicked()
+                                && !selected
+                            {
+                                actions.push(Action::Playback(PlaybackAction::Level(level)));
+                            }
+                            if level % 4 == 0 {
+                                ui.end_row();
+                            }
+                        }
+                        let add_tip = if cfg!(feature = "virtools") {
+                            "Add custom user level (.pack or .nmo)"
+                        } else {
+                            "Add custom user level (.pack)"
+                        };
+                        if ui
+                            .add_sized(
+                                [52., 28.],
+                                egui::Button::new(
+                                    egui::RichText::new("+")
+                                        .size(15.)
                                         .strong()
                                         .color(widgets::ACCENT),
-                                );
-                            });
-                        });
-                        egui::Grid::new("levels")
-                            .num_columns(4)
-                            .spacing([6., 6.])
-                            .show(ui, |ui| {
-                                for level in 1..=13 {
-                                    let selected =
-                                        workspace.active_custom_level.is_none() && p.level == level;
-                                    if ui
-                                        .add_sized(
-                                            [52., 28.],
-                                            egui::Button::new(format!("{level:02}"))
-                                                .selected(selected),
-                                        )
-                                        .on_hover_text(format!(
-                                            "Switch to Level {level:02} (resets playback to frame 0)"
-                                        ))
-                                        .clicked()
-                                        && !selected
-                                    {
-                                        actions
-                                            .push(Action::Playback(PlaybackAction::Level(level)));
-                                    }
-                                    if level % 4 == 0 {
-                                        ui.end_row();
-                                    }
-                                }
-                                let add_tip = if cfg!(feature = "virtools") {
-                                    "Add custom user level (.pack or .nmo)"
-                                } else {
-                                    "Add custom user level (.pack)"
-                                };
-                                if ui
-                                    .add_sized(
-                                        [52., 28.],
-                                        egui::Button::new(
-                                            egui::RichText::new("+")
-                                                .size(15.)
-                                                .strong()
-                                                .color(widgets::ACCENT),
-                                        ),
-                                    )
-                                    .on_hover_text(add_tip)
-                                    .clicked()
-                                {
-                                    actions.push(Action::AddCustomLevel);
-                                }
-                            });
-                        if !workspace.custom_levels.is_empty() {
-                            ui.add_space(4.);
+                                ),
+                            )
+                            .on_hover_text(add_tip)
+                            .clicked()
+                        {
+                            actions.push(Action::AddCustomLevel);
+                        }
+                    });
+                if !workspace.custom_levels.is_empty() {
+                    ui.add_space(4.);
+                    egui::ScrollArea::vertical()
+                        .id_salt("custom-levels-scroll")
+                        .max_height(84.)
+                        .show(ui, |ui| {
                             for (index, custom) in workspace.custom_levels.iter().enumerate() {
-                                let active = workspace.active_custom_level == Some(index);
+                                let active = selected_custom == Some(index);
                                 ui.horizontal(|ui| {
                                     let row_w = (ui.available_width() - 24.).max(80.);
                                     let (rect, response) = ui.allocate_exact_size(
@@ -228,65 +232,156 @@ pub(super) fn draw_left_sidebar(
                                     }
                                 });
                             }
+                        });
+                }
+
+                ui.add_space(6.);
+                ui.separator();
+
+                // Fixed LIBRARY header + import controls + level filter + search bar.
+                let entries = workspace.library.entries();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("LIBRARY")
+                            .small()
+                            .strong()
+                            .color(widgets::MUTED),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("({})", entries.len()))
+                            .small()
+                            .color(widgets::MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.;
+                        let filter_label = if selected_custom.is_some() {
+                            "Map only".to_owned()
+                        } else {
+                            format!("L{selected_stock:02} only")
+                        };
+                        let filter_btn =
+                            egui::Button::new(egui::RichText::new(filter_label).small())
+                                .selected(workspace.filter_current_level);
+                        if ui
+                            .add(filter_btn)
+                            .on_hover_text("Show only recordings matching the selected level")
+                            .clicked()
+                        {
+                            workspace.filter_current_level = !workspace.filter_current_level;
+                        }
+                        if ui
+                            .small_button("+ File")
+                            .on_hover_text("Import one or more .tas files into Library")
+                            .clicked()
+                        {
+                            actions.push(Action::ImportLibraryFiles);
+                        }
+                        if ui
+                            .small_button("+ Dir")
+                            .on_hover_text("Import a folder and preload its .tas recordings")
+                            .clicked()
+                        {
+                            actions.push(Action::ImportLibraryFolder);
+                        }
+                    });
+                });
+
+                let folders = workspace.library.folders();
+                if !folders.is_empty() {
+                    ui.add_space(2.);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(4., 4.);
+                        for (index, folder) in folders.iter().enumerate() {
+                            let label = library::folder_label(folder);
+                            egui::Frame::new()
+                                .fill(egui::Color32::from_rgb(23, 32, 44))
+                                .stroke(egui::Stroke::new(1., widgets::CARD_BORDER))
+                                .corner_radius(3.)
+                                .inner_margin(egui::Margin::symmetric(5, 1))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.;
+                                        ui.label(
+                                            egui::RichText::new(label)
+                                                .small()
+                                                .color(egui::Color32::from_rgb(176, 194, 212)),
+                                        )
+                                        .on_hover_text(folder.display().to_string());
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("×")
+                                                        .small()
+                                                        .color(widgets::MUTED),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .on_hover_text("Remove folder from Library")
+                                            .clicked()
+                                        {
+                                            actions.push(Action::RemoveLibraryFolder(index));
+                                        }
+                                    });
+                                });
+                        }
+                    });
+                }
+
+                ui.add_space(3.);
+                ui.horizontal(|ui| {
+                    let clear_space = if workspace.library_filter.is_empty() {
+                        0.
+                    } else {
+                        26.
+                    };
+                    ui.add(
+                        egui::TextEdit::singleline(&mut workspace.library_filter)
+                            .hint_text("Filter recordings…")
+                            .desired_width((ui.available_width() - clear_space).max(80.)),
+                    );
+                    if !workspace.library_filter.is_empty()
+                        && ui
+                            .small_button("×")
+                            .on_hover_text("Clear filter")
+                            .clicked()
+                    {
+                        workspace.library_filter.clear();
+                    }
+                });
+                ui.add_space(4.);
+
+                // Only the Library recordings list scrolls.
+                egui::ScrollArea::vertical()
+                    .id_salt("library-scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let query = workspace.library_filter.trim().to_ascii_lowercase();
+                        let entries = workspace.library.entries();
+                        if entries.is_empty() {
+                            ui.label(
+                                egui::RichText::new("No recordings")
+                                    .small()
+                                    .color(widgets::MUTED),
+                            );
+                            return;
                         }
 
-                        ui.add_space(6.);
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("LIBRARY")
-                                    .small()
-                                    .strong()
-                                    .color(widgets::MUTED),
-                            );
-                            ui.label(
-                                egui::RichText::new(format!("({})", workspace.library.len()))
-                                    .small()
-                                    .color(widgets::MUTED),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let label = format!("L{:02} only", p.level);
-                                let btn = egui::Button::new(egui::RichText::new(label).small())
-                                    .selected(workspace.filter_current_level);
-                                if ui
-                                    .add(btn)
-                                    .on_hover_text("Show only recordings for the current level")
-                                    .clicked()
-                                {
-                                    workspace.filter_current_level =
-                                        !workspace.filter_current_level;
-                                }
-                            });
-                        });
-                        ui.horizontal(|ui| {
-                            let clear_space = if workspace.library_filter.is_empty() {
-                                0.
-                            } else {
-                                26.
-                            };
-                            ui.add(
-                                egui::TextEdit::singleline(&mut workspace.library_filter)
-                                    .hint_text("Filter recordings…")
-                                    .desired_width((ui.available_width() - clear_space).max(80.)),
-                            );
-                            if !workspace.library_filter.is_empty()
-                                && ui
-                                    .small_button("×")
-                                    .on_hover_text("Clear filter")
-                                    .clicked()
-                            {
-                                workspace.library_filter.clear();
-                            }
-                        });
-                        ui.add_space(3.);
-
-                        let query = workspace.library_filter.trim().to_ascii_lowercase();
                         let mut shown = 0usize;
-                        for entry in &workspace.library {
-                            if workspace.filter_current_level && entry.level != Some(p.level) {
-                                continue;
+                        for entry in entries {
+                            if workspace.filter_current_level {
+                                let matches_level = if let Some(idx) = selected_custom
+                                    && let Some(custom) = workspace.custom_levels.get(idx)
+                                {
+                                    entry.matches_custom_level(&custom.name, &custom.path)
+                                } else {
+                                    entry.level == Some(selected_stock)
+                                };
+                                if !matches_level {
+                                    continue;
+                                }
                             }
-                            if !query.is_empty() && !entry.name.to_ascii_lowercase().contains(&query)
+                            if !query.is_empty()
+                                && !entry.name.to_ascii_lowercase().contains(&query)
                             {
                                 continue;
                             }
@@ -301,17 +396,20 @@ pub(super) fn draw_left_sidebar(
                                 egui::Sense::hover(),
                             );
                             let ref_w = 30.;
+                            let remove_w = if entry.direct_file { 18. } else { 0. };
                             let gap = 4.;
+                            let right_controls =
+                                ref_w + gap + if entry.direct_file { remove_w + 2. } else { 0. };
                             let rect = egui::Rect::from_min_max(
                                 full_rect.min,
                                 egui::pos2(
-                                    (full_rect.right() - ref_w - gap).max(full_rect.left() + 40.),
+                                    (full_rect.right() - right_controls).max(full_rect.left() + 40.),
                                     full_rect.bottom(),
                                 ),
                             );
                             let ref_rect = egui::Rect::from_min_max(
                                 egui::pos2(rect.right() + gap, full_rect.top() + 2.),
-                                egui::pos2(full_rect.right(), full_rect.bottom() - 2.),
+                                egui::pos2(rect.right() + gap + ref_w, full_rect.bottom() - 2.),
                             );
                             let response = ui.interact(
                                 rect,
@@ -339,7 +437,15 @@ pub(super) fn draw_left_sidebar(
                             } else {
                                 egui::Color32::from_rgb(208, 220, 232)
                             };
-                            let badge_space = if entry.level.is_some() { 28. } else { 6. };
+                            let right_badge = entry
+                                .level
+                                .map(|lvl| format!("L{lvl:02}"))
+                                .or_else(|| entry.frames.map(format_frame_count));
+                            let badge_space = match right_badge.as_deref() {
+                                Some(b) if b.len() <= 3 => 28.,
+                                Some(_) => 40.,
+                                None => 6.,
+                            };
                             let name_clip = egui::Rect::from_min_max(
                                 rect.min,
                                 egui::pos2(
@@ -354,12 +460,12 @@ pub(super) fn draw_left_sidebar(
                                 egui::FontId::proportional(11.5),
                                 name_color,
                             );
-                            if let Some(lvl) = entry.level {
+                            if let Some(badge) = &right_badge {
                                 ui.painter().text(
                                     egui::pos2(rect.right() - 4., rect.center().y),
                                     egui::Align2::RIGHT_CENTER,
-                                    format!("L{lvl:02}"),
-                                    egui::FontId::monospace(10.),
+                                    badge,
+                                    egui::FontId::monospace(9.5),
                                     if active {
                                         widgets::ACCENT
                                     } else {
@@ -367,18 +473,15 @@ pub(super) fn draw_left_sidebar(
                                     },
                                 );
                             }
-                            let mut tip = entry.name.clone();
+                            let mut tip = entry.path.display().to_string();
                             if let Some(lvl) = entry.level {
                                 tip.push_str(&format!("\nLevel {lvl:02}"));
                             }
                             if let Some(frames) = entry.frames {
-                                tip.push_str(&format!(" · {frames} frames"));
-                            }
-                            if let Some(hz) = entry.frame_rate {
-                                tip.push_str(&format!(" · {hz} Hz"));
-                            }
-                            if !entry.authors.is_empty() {
-                                tip.push_str(&format!("\nBy {}", entry.authors.join(", ")));
+                                tip.push_str(&format!(
+                                    "{}{frames} frames",
+                                    if entry.level.is_some() { " · " } else { "\n" }
+                                ));
                             }
                             if response
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -441,6 +544,36 @@ pub(super) fn draw_left_sidebar(
                                     actions.push(Action::SetReference(entry.path.clone()));
                                 }
                             }
+
+                            if entry.direct_file {
+                                let rm_rect = egui::Rect::from_min_max(
+                                    egui::pos2(ref_rect.right() + 2., full_rect.top() + 2.),
+                                    egui::pos2(full_rect.right(), full_rect.bottom() - 2.),
+                                );
+                                let rm_resp = ui.interact(
+                                    rm_rect,
+                                    ui.id().with("lib-rm").with(&entry.path),
+                                    egui::Sense::CLICK,
+                                );
+                                ui.painter().text(
+                                    rm_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "×",
+                                    egui::FontId::proportional(11.),
+                                    if rm_resp.hovered() {
+                                        widgets::DANGER
+                                    } else {
+                                        widgets::MUTED
+                                    },
+                                );
+                                if rm_resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Remove imported file from Library")
+                                    .clicked()
+                                {
+                                    actions.push(Action::RemoveLibraryFile(entry.path.clone()));
+                                }
+                            }
                         }
                         if shown == 0 {
                             ui.label(
@@ -449,13 +582,21 @@ pub(super) fn draw_left_sidebar(
                                     .color(widgets::MUTED),
                             );
                         }
-                    } else if g.is_loading() {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label("Loading original assets…");
-                        });
-                    }
+                    });
+            } else if g.is_loading() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Loading original assets…");
                 });
+            }
         });
+}
+
+fn format_frame_count(frames: u64) -> String {
+    if frames >= 10_000 {
+        format!("{:.1}k", frames as f64 / 1000.0)
+    } else {
+        format!("{frames}f")
+    }
 }
 

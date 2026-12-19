@@ -219,6 +219,7 @@ pub(super) fn draw<R: ReplaySource>(
     g.keyboard_captured = ctx.egui_wants_keyboard_input();
     g.pointer_captured = ctx.egui_wants_pointer_input();
     g.pointer_dragging_ui = ctx.egui_is_using_pointer();
+    g.egui_shift_held = ctx.input(|i| i.modifiers.shift);
     Ok(())
 }
 

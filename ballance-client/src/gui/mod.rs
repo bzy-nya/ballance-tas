@@ -132,6 +132,15 @@ pub trait Frontend<R: ReplaySource>: 'static {
     fn draw_viewport(&mut self, _root: &mut egui::Ui, _desktop: &mut Gui<R>) {}
     /// Receive ordered step events in addition to the coalesced scene.
     fn replay_events(&mut self, _cursor: usize, _events: &[GameEvent]) {}
+    /// Handle files dropped onto the primary window.
+    fn files_dropped(
+        &mut self,
+        _desktop: &mut Gui<R>,
+        _paths: Vec<PathBuf>,
+        _shift_held: bool,
+    ) -> Result<()> {
+        Ok(())
+    }
     fn confirm_close(&mut self, _desktop: &mut Gui<R>) -> Result<bool> {
         Ok(true)
     }
@@ -273,7 +282,8 @@ pub fn attach_frontend<R: ReplaySource>(
     mut frontend: impl Frontend<R>,
 ) {
     frontend.start(&mut gui);
-    app.insert_non_send(gui)
+    app.add_message::<bevy::window::FileDragAndDrop>()
+        .insert_non_send(gui)
         .insert_non_send(AppFrontend::<R>(Box::new(frontend)))
         .add_systems(Update, tick::<R>);
 }
@@ -456,7 +466,7 @@ pub struct LoadedAssets {
 type Loaded = Result<LoadedAssets>;
 #[derive(Default)]
 struct SceneObjects {
-    stamp: Option<(u64, u64, u8)>,
+    stamp: Option<(u64, u64, u64, u64, u8)>,
     runtime: bool,
     entities: Vec<u32>,
     lights: Vec<u32>,
@@ -465,7 +475,13 @@ struct SceneObjects {
 }
 impl SceneObjects {
     fn refresh(&mut self, scene: &ballance_host::scene::SceneContext, revision: u64, level: u8) {
-        let stamp = (revision, scene.data_array_binding_revision(), level);
+        let stamp = (
+            revision,
+            scene.visual_instance_id(),
+            scene.visual_full_revision(),
+            scene.data_array_binding_revision(),
+            level,
+        );
         if self.stamp == Some(stamp) {
             return;
         }
@@ -555,6 +571,8 @@ pub struct Gui<R: ReplaySource = NoReplay> {
     live_view: bool,
     pub revision: u64,
     stale_entities: Vec<Entity>,
+    hovered_files: Vec<PathBuf>,
+    egui_shift_held: bool,
     screenshot_ticks: usize,
     screenshot_done: bool,
 }
@@ -624,9 +642,19 @@ impl<R: ReplaySource> Gui<R> {
             live_view: false,
             revision: 0,
             stale_entities: Vec::new(),
+            hovered_files: Vec::new(),
+            egui_shift_held: false,
             screenshot_ticks: 0,
             screenshot_done: false,
         }
+    }
+
+    pub fn hovered_files(&self) -> &[PathBuf] {
+        &self.hovered_files
+    }
+
+    pub fn set_hovered_files(&mut self, paths: Vec<PathBuf>) {
+        self.hovered_files = paths;
     }
     fn effective_msaa(&self) -> Msaa {
         // Under hardware ray tracing, drop default 4x MSAA to 2x MSAA to halve
@@ -849,7 +877,7 @@ impl<R: ReplaySource> Gui<R> {
                 p.seek_target = Some(*target);
             }
             self.reset_replay_view |= match &action {
-                PlaybackAction::Restart | PlaybackAction::Seek(_) => true,
+                PlaybackAction::Restart => true,
                 PlaybackAction::Start => !p.has_simulation() || p.ended() || p.error.is_some(),
                 _ => false,
             };
@@ -943,7 +971,6 @@ impl<R: ReplaySource> Gui<R> {
             p.transport_pending = true;
             p.playing = false;
             p.seek_target = Some(target);
-            self.reset_replay_view = true;
         } else {
             #[cfg(not(test))]
             return Err(Error("No replay worker is configured".into()));
@@ -993,9 +1020,10 @@ impl<R: ReplaySource> Gui<R> {
                 }
             }
             if let Some(status) = mail.latest.filter(|status| status.epoch == worker.epoch) {
+                let replaces_scene = status.replaces_scene();
                 events(status.cursor(), &[]);
                 status.apply(p);
-                if std::mem::take(&mut self.reset_replay_view) {
+                if replaces_scene && std::mem::take(&mut self.reset_replay_view) {
                     self.revision += 1;
                 }
             }
@@ -1021,7 +1049,8 @@ fn tick<R: ReplaySource>(
     mouse: Res<ButtonInput<MouseButton>>,
     motion: Res<AccumulatedMouseMotion>,
     scroll: Res<AccumulatedMouseScroll>,
-    window: Query<&Window, With<PrimaryWindow>>,
+    window: Query<(Entity, &Window), With<PrimaryWindow>>,
+    file_drops: Option<MessageReader<bevy::window::FileDragAndDrop>>,
     mut frontend: Option<NonSendMut<AppFrontend<R>>>,
     #[cfg(test)] mut was_playing: Local<bool>,
     #[cfg(test)] mut was_starting: Local<bool>,
@@ -1050,6 +1079,43 @@ fn tick<R: ReplaySource>(
             }
         }
     }
+    let primary_window = window.single().ok();
+    let primary_entity = primary_window.map(|(entity, _)| entity);
+    let mut dropped_files = Vec::new();
+    if let Some(mut drops) = file_drops {
+        for event in drops.read() {
+            match event {
+                bevy::window::FileDragAndDrop::HoveredFile { window, path_buf }
+                    if primary_entity.is_none_or(|primary| *window == primary) =>
+                {
+                    if !g.hovered_files.contains(path_buf) {
+                        g.hovered_files.push(path_buf.clone());
+                    }
+                }
+                bevy::window::FileDragAndDrop::HoveredFileCanceled { window }
+                    if primary_entity.is_none_or(|primary| *window == primary) =>
+                {
+                    g.hovered_files.clear();
+                }
+                bevy::window::FileDragAndDrop::DroppedFile { window, path_buf }
+                    if primary_entity.is_none_or(|primary| *window == primary) =>
+                {
+                    g.hovered_files.clear();
+                    dropped_files.push(path_buf.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    // Poll replay before frontend.tick so overlays and ghost ball sync against
+    // the exact live frame that render_scene is about to draw on this tick.
+    if g.replay.is_some() {
+        g.poll_replay(|cursor, events| {
+            if let Some(frontend) = frontend.as_deref_mut() {
+                frontend.0.replay_events(cursor, events);
+            }
+        });
+    }
     let input = devices::sample(
         &g,
         time.delta(),
@@ -1057,19 +1123,20 @@ fn tick<R: ReplaySource>(
         &mouse,
         &motion,
         &scroll,
-        window.single().ok(),
+        primary_window.map(|(_, w)| w),
     );
     if let Some(frontend) = frontend.as_deref_mut() {
         if let Err(error) = frontend.0.tick(&mut g, input) {
             g.error = Some(error.to_string());
         }
-    }
-    if g.replay.is_some() {
-        g.poll_replay(|cursor, events| {
-            if let Some(frontend) = frontend.as_deref_mut() {
-                frontend.0.replay_events(cursor, events);
+        if !dropped_files.is_empty() {
+            let shift_held = g.egui_shift_held
+                || keys.pressed(KeyCode::ShiftLeft)
+                || keys.pressed(KeyCode::ShiftRight);
+            if let Err(error) = frontend.0.files_dropped(&mut g, dropped_files, shift_held) {
+                g.error = Some(error.to_string());
             }
-        });
+        }
     }
     #[cfg(test)]
     {

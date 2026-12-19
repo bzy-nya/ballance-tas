@@ -1324,3 +1324,84 @@ fn fit_aspect_viewport_supports_4x3_16x9_and_fill() {
     assert_eq!(AspectRatio::Wide16x9.next(), AspectRatio::Fill);
     assert_eq!(AspectRatio::Fill.next(), AspectRatio::Classic4x3);
 }
+
+#[test]
+fn file_drag_and_drop_updates_hover_state_and_invokes_frontend() {
+    use std::sync::{Arc, Mutex};
+
+    struct DropRecorder {
+        dropped: Arc<Mutex<Vec<(Vec<PathBuf>, bool)>>>,
+    }
+    impl Frontend<Recording> for DropRecorder {
+        fn files_dropped(
+            &mut self,
+            _desktop: &mut Gui,
+            paths: Vec<PathBuf>,
+            shift_held: bool,
+        ) -> Result<()> {
+            self.dropped.lock().unwrap().push((paths, shift_held));
+            Ok(())
+        }
+    }
+
+    let dropped = Arc::new(Mutex::new(Vec::new()));
+    let mut app = App::new();
+    app.init_resource::<Time>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<ButtonInput<MouseButton>>()
+        .init_resource::<AccumulatedMouseMotion>()
+        .init_resource::<AccumulatedMouseScroll>();
+    let window = app.world_mut().spawn((Window::default(), PrimaryWindow)).id();
+    attach_frontend(
+        &mut app,
+        Gui::empty(Options::default()),
+        DropRecorder {
+            dropped: dropped.clone(),
+        },
+    );
+
+    let file_a = PathBuf::from("/tmp/example_a.tas");
+    let file_b = PathBuf::from("/tmp/example_b.tas");
+    app.world_mut().write_message(bevy::window::FileDragAndDrop::HoveredFile {
+        window,
+        path_buf: file_a.clone(),
+    });
+    app.update();
+    assert_eq!(
+        app.world().non_send::<Gui>().hovered_files(),
+        std::slice::from_ref(&file_a)
+    );
+
+    app.world_mut()
+        .write_message(bevy::window::FileDragAndDrop::HoveredFileCanceled { window });
+    app.update();
+    assert!(
+        app.world()
+            .non_send::<Gui>()
+            .hovered_files()
+            .is_empty()
+    );
+
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::ShiftLeft);
+    app.world_mut().write_message(bevy::window::FileDragAndDrop::DroppedFile {
+        window,
+        path_buf: file_a.clone(),
+    });
+    app.world_mut().write_message(bevy::window::FileDragAndDrop::DroppedFile {
+        window,
+        path_buf: file_b.clone(),
+    });
+    app.update();
+
+    assert!(
+        app.world()
+            .non_send::<Gui>()
+            .hovered_files()
+            .is_empty()
+    );
+    let recorded = dropped.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0], (vec![file_a, file_b], true));
+}

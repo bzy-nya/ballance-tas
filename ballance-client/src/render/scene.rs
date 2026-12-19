@@ -329,6 +329,7 @@ struct BatchedObject {
     matrix: [[f32; 4]; 4],
     batches: Vec<BatchKey>,
     partial_unbatched: bool,
+    frame: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -341,9 +342,13 @@ pub struct GhostBall {
     pub alpha: f32,
 }
 
+/// Slightly inflate the ghost shell so rotated facets never Z-fight with a co-located live ball.
+const GHOST_SCALE_FACTOR: f32 = 1.02;
+
 struct GhostDraw {
     key: String,
     alpha_bits: u32,
+    pose: Transform,
     entities: Vec<Entity>,
     materials: Vec<Handle<FixedMaterial>>,
 }
@@ -352,6 +357,8 @@ struct GhostDraw {
 pub struct GameMesh;
 #[derive(Component)]
 pub struct StaticGameMesh;
+#[derive(Component)]
+pub struct GhostMesh;
 #[derive(Default)]
 pub struct SceneView {
     mesh_cache: HashMap<(String, u32), Vec<(Handle<Mesh>, Handle<FixedMaterial>)>>,
@@ -1358,11 +1365,16 @@ impl SceneView {
         &mut self,
         scene: &SceneContext,
         materials: &mut Assets<FixedMaterial>,
-    ) {
+    ) -> HashSet<u32> {
         let mut removed = Vec::new();
+        let mut changed_sources = HashSet::new();
         for (&id, binding) in &self.live_materials {
-            if Self::update_live_material_entry(id, binding, scene, materials).is_none() {
-                removed.push((id, binding.source));
+            match Self::update_live_material_entry(id, binding, scene, materials) {
+                None => removed.push((id, binding.source)),
+                Some(true) => {
+                    changed_sources.insert(binding.source);
+                }
+                Some(false) => {}
             }
         }
         for (id, source) in removed {
@@ -1371,6 +1383,7 @@ impl SceneView {
                 list.retain(|&entry| entry != id);
             }
         }
+        changed_sources
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1393,7 +1406,8 @@ impl SceneView {
         };
         let key = ghost.kind.as_deref().unwrap_or("Ball_Wood").to_owned();
         let alpha = ghost.alpha.clamp(0.05, 0.95);
-        let pose = transform(ghost.world_matrix);
+        let mut pose = transform(ghost.world_matrix);
+        pose.scale *= Vec3::splat(GHOST_SCALE_FACTOR);
 
         if let Some(existing) = &mut self.ghost {
             if existing.key.eq_ignore_ascii_case(&key) {
@@ -1405,8 +1419,11 @@ impl SceneView {
                     }
                     existing.alpha_bits = alpha.to_bits();
                 }
-                for &entity in &existing.entities {
-                    commands.entity(entity).insert(pose);
+                if existing.pose != pose {
+                    for &entity in &existing.entities {
+                        commands.entity(entity).insert(pose);
+                    }
+                    existing.pose = pose;
                 }
                 return;
             }
@@ -1453,14 +1470,17 @@ impl SceneView {
                     alpha,
                 );
                 mat.surface.emissive += Vec4::new(0.08, 0.24, 0.34, 0.);
+                mat.surface.alpha_test = UVec4::ZERO;
+                mat.texture_cutout = false;
                 mat.alpha = AlphaMode::Blend;
                 mat.blend = Some([5, 6]);
                 mat.depth_write = false;
+                mat.depth_compare = 4;
                 mat.double_sided = false;
                 let mat_handle = materials.add(mat);
                 let entity = commands
                     .spawn((
-                        GameMesh,
+                        GhostMesh,
                         Mesh3d(mesh_handle),
                         MeshMaterial3d(mat_handle.clone()),
                         pose,
@@ -1476,14 +1496,17 @@ impl SceneView {
             mat.surface.diffuse = Vec4::new(0.45, 0.88, 1.0, alpha);
             mat.surface.emissive = Vec4::new(0.14, 0.36, 0.48, 0.);
             mat.surface.settings.y = 0.;
+            mat.surface.alpha_test = UVec4::ZERO;
+            mat.texture_cutout = false;
             mat.alpha = AlphaMode::Blend;
             mat.blend = Some([5, 6]);
             mat.depth_write = false;
+            mat.depth_compare = 4;
             mat.double_sided = false;
             let mat_handle = materials.add(mat);
             let entity = commands
                 .spawn((
-                    GameMesh,
+                    GhostMesh,
                     Mesh3d(mesh_handle),
                     MeshMaterial3d(mat_handle.clone()),
                     pose,
@@ -1497,6 +1520,7 @@ impl SceneView {
         self.ghost = Some(GhostDraw {
             key,
             alpha_bits: alpha.to_bits(),
+            pose,
             entities: spawned_entities,
             materials: spawned_materials,
         });
@@ -1621,8 +1645,107 @@ impl SceneView {
             return;
         }
 
-        // Full sync path (new generation or structural scene change).
-        if self.generation != generation {
+        // In-place full sync for same-instance restores (e.g. native checkpoint rewind):
+        // keep static level batches intact and update only objects/materials that changed.
+        let same_instance = self.generation == generation && self.live_instance == Some(instance_id);
+        if same_instance
+            && !self.batched_objects.is_empty()
+            && entity_ids.len() <= self.batched_objects.len() + self.objects.len() + 64
+        {
+            self.frame = self.frame.wrapping_add(1);
+            let frame = self.frame;
+            self.mesh_owners.clear();
+
+            let changed_sources = self.sync_all_live_materials(scene, materials);
+            if !changed_sources.is_empty() {
+                let affected: Vec<u32> = self
+                    .static_batches
+                    .values()
+                    .flat_map(|b| b.members.iter())
+                    .filter(|m| {
+                        m.live_material_source
+                            .is_some_and(|src| changed_sources.contains(&src))
+                    })
+                    .map(|m| m.object_id)
+                    .collect();
+                for obj_id in affected {
+                    self.demote_batched_object(obj_id, commands);
+                }
+            }
+
+            for &id in entity_ids {
+                if let Ok(obj) = scene.object(id)
+                    && let Some(mesh_obj_id) = obj.current_mesh
+                {
+                    self.mesh_owners.entry(mesh_obj_id).or_default().push(id);
+                }
+                let Some(object) = Self::build_live_visual_object(scene, id, skies) else {
+                    self.demote_batched_object(id, commands);
+                    continue;
+                };
+                if let Some(batched) = self.batched_objects.get_mut(&id) {
+                    let unchanged = !object.hidden
+                        && object.generated.is_none()
+                        && object.state == DrawState::default()
+                        && batched.mesh_id == object.mesh
+                        && batched.matrix == object.matrix;
+                    if unchanged {
+                        batched.frame = frame;
+                        if batched.partial_unbatched
+                            && let Some(draw) = self.objects.get_mut(&id)
+                        {
+                            draw.frame = frame;
+                        }
+                        continue;
+                    }
+                    self.demote_batched_object(id, commands);
+                }
+                self.upsert_draw_object(
+                    object,
+                    Some(scene),
+                    frame,
+                    false,
+                    commands,
+                    meshes,
+                    materials,
+                    images,
+                );
+            }
+
+            let stale_batched: Vec<u32> = self
+                .batched_objects
+                .iter()
+                .filter_map(|(&id, batched)| (batched.frame != frame).then_some(id))
+                .collect();
+            for id in stale_batched {
+                self.demote_batched_object(id, commands);
+            }
+            self.rebuild_dirty_batches(commands, meshes);
+            self.objects.retain(|_, draw| {
+                if draw.frame == frame {
+                    return true;
+                }
+                for &entity in &draw.entities {
+                    commands.entity(entity).despawn();
+                }
+                false
+            });
+            self.visible = self.batched_objects.len()
+                + self
+                    .objects
+                    .iter()
+                    .filter(|(id, draw)| !draw.pose.1 && !self.batched_objects.contains_key(id))
+                    .count();
+            let _ = self.sync_all_live_materials(scene, materials);
+            self.last_visual_revision = visual_rev;
+            self.last_full_revision = full_rev;
+            return;
+        }
+
+        // Full sync path (new generation, new simulation instance, or initial level load).
+        let instance_changed =
+            self.live_instance.is_some() && self.live_instance != Some(instance_id);
+        if self.generation != generation || instance_changed {
             self.reset_generation(generation, commands);
         } else {
             self.clear_batches_only(commands);
@@ -1840,6 +1963,7 @@ impl SceneView {
                     matrix: candidate.matrix,
                     batches,
                     partial_unbatched,
+                    frame,
                 },
             );
             self.visible += 1;
@@ -1891,7 +2015,7 @@ impl SceneView {
             }
             false
         });
-        self.sync_all_live_materials(scene, materials);
+        let _ = self.sync_all_live_materials(scene, materials);
         self.live_instance = Some(instance_id);
         self.last_visual_revision = visual_rev;
         self.last_full_revision = full_rev;
@@ -1931,7 +2055,7 @@ impl SceneView {
             false
         });
         if let Some(scene) = live {
-            self.sync_all_live_materials(scene, materials);
+            let _ = self.sync_all_live_materials(scene, materials);
         }
     }
 }
@@ -2308,5 +2432,240 @@ mod tests {
         let lantern_metal = material_metalness(b"Laterne_Metal", None, &neutral);
         assert_eq!(lantern_metal & MATERIAL_LANTERN_GLASS, 0);
         assert!((lantern_metal & 0xFF) >= 60);
+    }
+
+    #[test]
+    fn same_instance_restore_sync_keeps_static_batches_and_restores_transforms_in_place() {
+        use ballance_host::scene::SceneContext;
+        use bevy::ecs::world::CommandQueue;
+
+        let pack = ballance_core::resources::ResourcePack::empty_native(["test"]);
+        let mut source = (*pack.resource("test").unwrap()).clone();
+        source.objects.clear();
+        source.meshes.insert(
+            0,
+            ballance_host::assets::geometry::Mesh {
+                flags: 2,
+                positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+                normals: vec![[0., 0., 1.]; 3],
+                uvs: vec![[0., 0.]; 3],
+                colors: vec![],
+                triangles: vec![[0, 1, 2]],
+                material_indices: vec![0],
+                materials: vec![None],
+            },
+        );
+        let make_entity = |x: f32| ballance_host::assets::geometry::Entity {
+            pickable: true,
+            world_matrix: [
+                [1., 0., 0., 0.],
+                [0., 1., 0., 0.],
+                [0., 0., 1., 0.],
+                [x, 0., 0., 1.],
+            ],
+            parent: None,
+            current_mesh: Some(0),
+            meshes: vec![Some(0)],
+        };
+        source.objects.push(ballance_host::assets::scene::ObjectSlot {
+            class: 32,
+            name: b"Mesh".to_vec(),
+        });
+        for (local, x) in [(1u32, 0.), (2, 10.), (3, 20.), (4, 30.)] {
+            source.objects.push(ballance_host::assets::scene::ObjectSlot {
+                class: 33,
+                name: format!("Obj_{local}").into_bytes(),
+            });
+            source.entities.insert(local, make_entity(x));
+        }
+        source.bindings = Arc::new(ballance_host::binding::SceneBindings {
+            reserved: (0..=4).collect(),
+            ..Default::default()
+        });
+        let source = Arc::new(source);
+
+        let mut live = SceneContext::default();
+        live.load("test", source, None).unwrap();
+        let entity_ids: Vec<u32> = live
+            .objects()
+            .filter(|o| o.matrix.is_some())
+            .map(|o| o.id)
+            .collect();
+        assert_eq!(entity_ids.len(), 4);
+        let moving_id = entity_ids[3];
+
+        // Capture snapshot at t=0.
+        let snap_t0 = live.snapshot();
+
+        let mut world = World::new();
+        let mut queue = CommandQueue::default();
+        let mut view = SceneView::default();
+        let mut meshes = Assets::default();
+        let mut materials = Assets::default();
+        let mut images = Assets::default();
+        let mut skies = Vec::new();
+        let generation = SceneGeneration {
+            revision: 1,
+            level: 1,
+            live: true,
+        };
+
+        // Initial sync builds static batch for the 4 identical objects.
+        let pres_t0 = live.presentation_snapshot().into_scene();
+        {
+            let mut commands = Commands::new(&mut queue, &world);
+            view.sync_live(
+                generation,
+                &pres_t0,
+                &entity_ids,
+                &mut skies,
+                &mut commands,
+                &mut meshes,
+                &mut materials,
+                &mut images,
+            );
+        }
+        queue.apply(&mut world);
+        assert_eq!(view.static_batches.len(), 1);
+        let initial_batch_entity = view.static_batches.values().next().unwrap().entity;
+
+        // Move one object forward (simulating playing forward to t=1).
+        live.set_matrix(
+            moving_id,
+            [
+                [1., 0., 0., 0.],
+                [0., 1., 0., 0.],
+                [0., 0., 1., 0.],
+                [99., 0., 0., 1.],
+            ],
+            false,
+        )
+        .unwrap();
+        let pres_t1 = live.presentation_snapshot().into_scene();
+        {
+            let mut commands = Commands::new(&mut queue, &world);
+            view.sync_live(
+                generation,
+                &pres_t1,
+                &entity_ids,
+                &mut skies,
+                &mut commands,
+                &mut meshes,
+                &mut materials,
+                &mut images,
+            );
+        }
+        queue.apply(&mut world);
+        assert_eq!(view.static_batches.len(), 1);
+        assert_eq!(
+            view.static_batches.values().next().unwrap().entity,
+            initial_batch_entity
+        );
+        let moved_entity = view.objects[&moving_id].entities[0];
+        assert_eq!(
+            world.get::<Transform>(moved_entity).unwrap().translation.x,
+            99.
+        );
+
+        // Restore snapshot back to t=0 (bumps visual_full_revision on the same visual_instance_id).
+        live.restore_snapshot(&snap_t0);
+        let pres_restored = live.presentation_snapshot().into_scene();
+        assert_eq!(pres_restored.visual_instance_id(), pres_t0.visual_instance_id());
+        assert!(pres_restored.visual_full_revision() > pres_t1.visual_full_revision());
+        {
+            let mut commands = Commands::new(&mut queue, &world);
+            view.sync_live(
+                generation,
+                &pres_restored,
+                &entity_ids,
+                &mut skies,
+                &mut commands,
+                &mut meshes,
+                &mut materials,
+                &mut images,
+            );
+        }
+        queue.apply(&mut world);
+
+        // Unchanged static batch entity stays untouched (no despawn/respawn flicker),
+        // and the dynamic entity's Transform reverts in place to x=30!
+        assert_eq!(view.static_batches.len(), 1);
+        assert_eq!(
+            view.static_batches.values().next().unwrap().entity,
+            initial_batch_entity
+        );
+        assert_eq!(view.objects[&moving_id].entities[0], moved_entity);
+        assert_eq!(
+            world.get::<Transform>(moved_entity).unwrap().translation.x,
+            30.
+        );
+        assert_eq!(view.visible, 4);
+    }
+
+    #[test]
+    fn sync_ghost_ball_inflates_shell_clears_alpha_test_and_caches_pose() {
+        use bevy::ecs::world::CommandQueue;
+
+        let mut world = World::new();
+        let mut queue = CommandQueue::default();
+        let mut view = SceneView::default();
+        let mut meshes = Assets::default();
+        let mut materials = Assets::default();
+        let mut images = Assets::default();
+
+        let ghost = GhostBall {
+            world_matrix: [
+                [1., 0., 0., 0.],
+                [0., 1., 0., 0.],
+                [0., 0., 1., 0.],
+                [12., 4., -6., 1.],
+            ],
+            kind: Some("Ball_Stone".into()),
+            alpha: 0.45,
+        };
+        {
+            let mut commands = Commands::new(&mut queue, &world);
+            view.sync_ghost_ball(
+                Some(&ghost),
+                None,
+                &mut commands,
+                &mut meshes,
+                &mut materials,
+                &mut images,
+            );
+        }
+        queue.apply(&mut world);
+
+        let entity = view.ghost.as_ref().unwrap().entities[0];
+        assert!(world.get::<GhostMesh>(entity).is_some());
+        assert!(world.get::<GameMesh>(entity).is_none());
+        let tf = world.get::<Transform>(entity).unwrap();
+        assert!((tf.scale.x - GHOST_SCALE_FACTOR).abs() < 1e-5);
+        assert!((tf.scale.y - GHOST_SCALE_FACTOR).abs() < 1e-5);
+        assert!((tf.scale.z - GHOST_SCALE_FACTOR).abs() < 1e-5);
+        let mat_handle = &world.get::<MeshMaterial3d<FixedMaterial>>(entity).unwrap().0;
+        let mat = materials.get(mat_handle).unwrap();
+        assert_eq!(mat.alpha, AlphaMode::Blend);
+        assert!(!mat.depth_write);
+        assert_eq!(mat.depth_compare, 4);
+        assert_eq!(mat.surface.alpha_test, UVec4::ZERO);
+        assert!(!mat.texture_cutout);
+
+        // Re-syncing the exact same pose does not rewrite Transform.
+        world.clear_trackers();
+        {
+            let mut commands = Commands::new(&mut queue, &world);
+            view.sync_ghost_ball(
+                Some(&ghost),
+                None,
+                &mut commands,
+                &mut meshes,
+                &mut materials,
+                &mut images,
+            );
+        }
+        queue.apply(&mut world);
+        let mut changed = world.query_filtered::<Entity, (With<GhostMesh>, Changed<Transform>)>();
+        assert_eq!(changed.iter(&world).count(), 0);
     }
 }

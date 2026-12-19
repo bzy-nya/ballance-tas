@@ -444,6 +444,7 @@ impl Workspace {
         };
         save().map_err(|error| Error(format!("Could not save {}: {error}", path.display())))?;
         self.current_movie_canonical = std::fs::canonicalize(&path).ok();
+        self.library.preload_directory_of(&path);
         g.movie_path = Some(path);
         self.editor.dirty = false;
         Ok(())

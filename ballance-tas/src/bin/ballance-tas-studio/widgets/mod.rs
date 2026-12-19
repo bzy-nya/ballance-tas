@@ -318,7 +318,7 @@ pub(crate) fn speed_slider(ui: &mut egui::Ui, speed: f64) -> Option<f64> {
         );
         response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("Playback speed (0.1x–16x, log scale · Double-click to reset to 1.0x)");
+            .on_hover_text("Playback speed (0.1x–16x · - / = to step · 0 or double-click for 1.0x)");
 
         let label = if (current - current.round()).abs() < 0.01 && current >= 1. {
             format!("{current:.0}x")
@@ -358,13 +358,19 @@ pub(crate) fn card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) 
         });
 }
 
+pub(crate) const PILL_INNER_HEIGHT: f32 = 16.;
+
 pub(crate) fn pill(ui: &mut egui::Ui, text: &str, bg: egui::Color32, fg: egui::Color32) {
     egui::Frame::new()
         .fill(bg)
         .corner_radius(4.)
-        .inner_margin(egui::Margin::symmetric(6, 2))
+        .inner_margin(egui::Margin::symmetric(6, 3))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).small().strong().color(fg));
+            ui.spacing_mut().interact_size.y = PILL_INNER_HEIGHT;
+            ui.horizontal(|ui| {
+                ui.set_height(PILL_INNER_HEIGHT);
+                ui.label(egui::RichText::new(text).small().strong().color(fg));
+            });
         });
 }
 

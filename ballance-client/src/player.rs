@@ -130,6 +130,13 @@ impl<R: ReplaySource> Player<R> {
         self.presentation.is_some()
     }
 
+    /// Input cursor corresponding to the currently presented 3D scene and observation.
+    pub fn presented_cursor(&self) -> usize {
+        self.presentation
+            .as_ref()
+            .map_or(self.cursor, |presentation| presentation.cursor)
+    }
+
     pub fn presentation_scene(&self) -> Option<ballance_host::scene::SharedScene> {
         self.presentation.as_ref().map(|p| p.scene.clone())
     }
@@ -151,6 +158,7 @@ impl<R: ReplaySource> Player<R> {
         let counts = crate::gui::replay::FrameCounts::capture(simulation, &scene_ref);
         let parameters = capture_presentation_parameters(&scene_ref, state.parameters());
         if let Some(presentation) = self.presentation.as_mut() {
+            presentation.cursor = self.cursor;
             scene_ref.sync_live_presentation_into(&mut presentation.scene.borrow_mut());
             presentation.parameters = parameters;
             presentation.observation = simulation.observation().cloned();
@@ -159,6 +167,7 @@ impl<R: ReplaySource> Player<R> {
             let scene =
                 std::rc::Rc::new(std::cell::RefCell::new(scene_ref.live_presentation_scene()));
             self.presentation = Some(crate::gui::replay::Presentation {
+                cursor: self.cursor,
                 scene,
                 parameters,
                 observation: simulation.observation().cloned(),
