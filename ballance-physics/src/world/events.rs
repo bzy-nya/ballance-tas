@@ -2042,8 +2042,15 @@ fn mesh_sweep(
                 world.sphere_queries.get(&(sphere.id, body.id))?
                     .convex_sector_time.filter(|&t| t == base)
             });
-            let candidate = candidate.and_then(|t|
-                ccd::queued_collision(clock, &surface, &triangle, tracked, sector_time, t, time));
+            let candidate = candidate.and_then(|t| {
+                if t < f64::from(1e-6_f32)
+                    && terminal_feature.is_some()
+                    && world.inserted_sphere_hull(sphere.id, body.id, world.clock.time_seconds)
+                {
+                    return Some(0.);
+                }
+                ccd::queued_collision(clock, &surface, &triangle, tracked, sector_time, t, time)
+            });
             if let Some(t) = candidate {
                 if trace::settings().collision.is_some_and(|start| {
                     world.clock.time_seconds >= start && world.clock.time_seconds < start + 0.02
