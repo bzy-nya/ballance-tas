@@ -428,6 +428,10 @@ impl PhysicsWorld {
             &mut self.pending_friction_disconnects,
             &src.pending_friction_disconnects,
         );
+        restore_btree_set(
+            &mut self.deferred_friction_disconnects,
+            &src.deferred_friction_disconnects,
+        );
         restore_btree_map(
             &mut self.transferred_friction_rows,
             &src.transferred_friction_rows,
@@ -530,6 +534,7 @@ impl PhysicsWorld {
             friction_pairs: self.friction_pairs.clone(),
             friction_cores: self.friction_cores.clone(),
             pending_friction_disconnects: self.pending_friction_disconnects.clone(),
+            deferred_friction_disconnects: self.deferred_friction_disconnects.clone(),
             transferred_friction_rows: self.transferred_friction_rows.clone(),
             friction_energy: self.friction_energy.clone(),
             friction_gap_energy: Vec::new(),

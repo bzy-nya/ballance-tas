@@ -519,6 +519,44 @@ fn tied_events_refresh_moving_object_pose_after_the_time_code_changes() {
 }
 
 #[test]
+fn a_compound_rechecks_a_sleeping_ball_if_its_first_range_expires_during_wake() {
+    // The same impulse leaves 0.32 or 0.48 units of travel in this PSI.
+    // Only the latter passes the compound's share of the resting range.
+    for (remaining, renewed) in [(0.010, false), (0.015, true)] {
+        let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+        let mut block = cube(1, 1.);
+        block.fixed = false;
+        block.shape = Shape::Compound(vec![block.shape]);
+        let mut sphere = ball();
+        sphere.body.position = [0., 1.6, 0.];
+        sphere.frozen = true;
+        world.insert(block).unwrap();
+        world.insert(sphere).unwrap();
+        let body = world.bodies.get_mut(&1).unwrap();
+        body.sleeping = false;
+        body.velocity = [32., 0., 0.];
+        world.broadphase.queue_revival(1);
+        world.broadphase.prepare(
+            &world.bodies,
+            &world.movable_ids,
+            0.,
+            world.psi,
+            remaining,
+        );
+        assert_eq!(world.broadphase.pair_revived_at(1, 2), Some(0.));
+
+        let mut watcher = mindist::Lifecycle::<()>::default();
+        let scan = |watcher: &mut mindist::Lifecycle<()>| {
+            watcher.compound_scan_range(world.query_context(), &world.bodies[&1], &world.bodies[&2])
+        };
+        let distance = scan(&mut watcher).unwrap();
+        let expected = if renewed { 3.2 } else { 0.8 };
+        assert!((distance - expected).abs() < 1e-6);
+        assert_eq!(scan(&mut watcher), None);
+    }
+}
+
+#[test]
 fn the_first_pending_revival_owns_a_new_overlap() {
     let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
     for id in [1, 2] {
@@ -979,6 +1017,54 @@ fn mid_psi_sphere_insertion_queues_the_first_overlap_without_a_retry() {
             world.restore_checkpoint(&saved).unwrap();
         }
     }
+}
+
+#[test]
+fn equal_time_compound_sectors_each_recheck_once() {
+    let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+    let mut block = cube(1, 1.);
+    block.fixed = false;
+    block.frozen = true;
+    // Independently built ledges have separate queries even when their
+    // sector planes coincide.
+    block.shape = Shape::Compound(vec![block.shape, cube(1, 1.).shape]);
+    let mut sphere = ball();
+    sphere.body.position = [-1.55, 1.04, -0.2];
+    world.insert(block).unwrap();
+    world.insert(sphere).unwrap();
+    world.wake(2).unwrap();
+    let body = world.bodies.get_mut(&2).unwrap();
+    body.velocity = [5., -10., 0.];
+    body.update_interpolation(0., world.psi, &world.angular_speed_limit, false)
+        .unwrap();
+    world.refresh_proximities(world.psi);
+
+    let first = world.first_event(world.psi).unwrap();
+    assert!(!first.collision);
+    let now = f64::from(first.queued);
+    assert!((now - 0.0041).abs() < 1e-7);
+    world.clock.time_seconds = now;
+    world
+        .bodies
+        .get_mut(&2)
+        .unwrap()
+        .sample_motion(now, false)
+        .unwrap();
+    polyhedron::consume(&mut world, first, false);
+    let remaining = world.psi - now;
+    world.refresh_proximities(remaining);
+
+    let second = world.first_event(remaining).unwrap();
+    assert!(!second.collision);
+    assert_ne!(second.key.feature, first.key.feature);
+    assert_eq!(second.queued, first.queued);
+    assert_eq!(second.elapsed, 0.);
+    polyhedron::consume(&mut world, second, false);
+    world.refresh_proximities(remaining);
+
+    let hit = world.first_event(remaining).unwrap();
+    assert!(hit.collision);
+    assert!((hit.queued - 0.008).abs() < 1e-7);
 }
 
 #[test]
@@ -1515,4 +1601,551 @@ fn fixed_hull_face_event_walks_seam_without_neighbor_sector_interrupt() {
     assert_eq!(face_contacts.len(), 1);
     assert_eq!(face_contacts[0].key.region, ContactRegion::Face);
     assert_ne!(face_contacts[0].key.feature, start_tri);
+}
+
+#[test]
+fn a_resting_link_can_advance_a_neighbor_in_the_revival_queue() {
+    for (x, owner) in [(-1.45, 1), (-1.90, 3)] {
+        let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+        let mut box_a = cube(1, 1.);
+        box_a.fixed = false;
+        let mut box_b = cube(3, 1.);
+        box_b.fixed = false;
+        box_b.body.position = [2.1, 0., 0.];
+        let mut sphere = ball();
+        sphere.body.position = [x, 0.2, 0.1];
+        for definition in [box_a, box_b, sphere] {
+            world.insert(definition).unwrap();
+        }
+        // The sphere wakes first. Only when it touches the first box
+        // does that box wake ahead of the second box.
+        world.pending_revivals = vec![1, 3, 2];
+        world.psi().unwrap();
+        assert_eq!(world.broadphase.pair_owner(1, 3), Some(owner));
+    }
+}
+
+#[test]
+fn three_waking_spheres_use_the_first_cores_two_contacts() {
+    let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+    for (id, position) in [(1, [0., 0., 0.]), (2, [0.7, 0., 0.]), (3, [0.3, 0., 0.6])] {
+        let mut body = ball();
+        body.id = id;
+        body.body.position = position;
+        body.frozen = true;
+        world.insert(body).unwrap();
+    }
+    world.pending_revivals = vec![3, 2, 1];
+    world.psi().unwrap();
+    assert_eq!(world.friction_pairs, [(1, 3), (1, 2)]);
+    assert!(!world.contact_partners(2).contains(&3));
+    world.psi().unwrap();
+    assert!(!world.contact_partners(2).contains(&3));
+}
+
+#[test]
+fn sphere_is_the_impulse_origin_when_a_movable_hull_overlaps_it() {
+    let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+    let mut hull = cube(1, 2.);
+    hull.fixed = false;
+    let mut sphere = ball();
+    sphere.body.position = [0.373, -0.261, 0.812];
+    world.insert(sphere).unwrap();
+    world.insert(hull).unwrap();
+    world.wake(1).unwrap();
+    world.wake(2).unwrap();
+    let psi = world.psi;
+    world
+        .broadphase
+        .prepare(&world.bodies, &world.movable_ids, 0., psi, psi);
+    let pair = polyhedron::LedgePair::sphere_convex(&world.bodies[&2], &world.bodies[&1]);
+    polyhedron::queue_movable_rescue(&mut world, pair).unwrap();
+    let motion = &world.bodies[&2].motion;
+    assert_ne!(motion.impact_velocity_change, [0.; 3]);
+    assert_eq!(motion.impact_angular_change, [psi as f32, 0., 0.]);
+}
+
+#[test]
+fn waking_contacts_preserve_the_first_neighbors_unit() {
+    // A single box wakes next to two spheres on opposite sides.
+    for [first, second] in [[2, 3], [3, 2]] {
+        let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+        let mut hull = cube(1, 1.);
+        hull.fixed = false;
+        world.insert(hull).unwrap();
+        for (id, height) in [(2, 1.45), (3, -1.45)] {
+            let mut sphere = ball();
+            sphere.id = id;
+            sphere.body.position = [0.2, height, 0.1];
+            world.insert(sphere).unwrap();
+        }
+        // The revival queue drains from its tail.
+        world.pending_revivals = vec![1, second, first];
+        world.psi().unwrap();
+        let serial = world.bodies[&first].movement.serial;
+        for (rank, id) in [first, 1, second].into_iter().enumerate() {
+            let movement = &world.bodies[&id].movement;
+            assert_eq!(movement.serial, serial);
+            assert_eq!(movement.unit_rank, rank);
+        }
+        assert_eq!(world.friction_pairs.len(), 2);
+    }
+}
+
+#[test]
+fn newly_awakened_intrusion_waits_until_the_next_movement_check() {
+    for reverse in [false, true] {
+        let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+        let mut hull = cube(1, 1.);
+        hull.fixed = false;
+        let mut sphere = ball();
+        sphere.body.position = [0.18, 0.24, 0.32];
+        let mut bodies = [hull, sphere];
+        if reverse {
+            bodies.reverse();
+        }
+        for definition in bodies {
+            world.insert(definition).unwrap();
+        }
+
+        world.psi().unwrap();
+        assert_eq!(world.caches.invalid_convex.len(), 1);
+        for id in [1, 2] {
+            assert_eq!(world.bodies[&id].velocity[0], 0.);
+            assert_eq!(world.bodies[&id].motion.impact_velocity_change, [0.; 3]);
+        }
+
+        world.clock.time_seconds += world.psi;
+        world.psi().unwrap();
+        for id in [1, 2] {
+            let body = &world.bodies[&id];
+            assert!(body.velocity[0] != 0. || body.motion.impact_velocity_change[0] != 0.);
+        }
+    }
+}
+
+#[test]
+fn simultaneous_revival_counts_an_overlapping_sphere_and_hull_once() {
+    for (distance, count) in [(1.45, 1), (1.9, 2)] {
+        let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+        let mut hull = cube(1, 1.);
+        hull.fixed = false;
+        let mut sphere = ball();
+        sphere.body.position = [0.2, distance, 0.1];
+        world.insert(hull).unwrap();
+        world.insert(sphere).unwrap();
+        world.checks = 12;
+        world.psi().unwrap();
+        assert_eq!(world.checks, 12 - count);
+        assert_eq!(world.friction_pairs.len(), usize::from(2 - count));
+    }
+}
+
+#[test]
+fn a_fixed_hull_rechecks_the_face_predicted_by_the_static_sweep() {
+    let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+    world.insert(cube(1, 1.)).unwrap();
+    let mut sphere = ball();
+    sphere.body.position = [-1.51, 0.25, -0.1];
+    world.insert(sphere).unwrap();
+    world.sphere_queries.entry_or_default((2, 1));
+    let hull = &world.bodies[&1];
+    let Shape::Convex(mesh) = &hull.shape else {
+        unreachable!()
+    };
+    let (face, _) = world
+        .sphere_hull_feature(&world.bodies[&2], hull, mesh)
+        .unwrap();
+    assert_eq!(face.kind, 2);
+    let expected = (face.edge / 3) as u64;
+    // The sphere crossed the diagonal of the same side of the cube after
+    // the plane event was scheduled. Only the static sweep tracked it.
+    let previous = mesh
+        .triangles()
+        .iter()
+        .find(|t| u64::from(t.feature) != expected && t.vertices.iter().all(|v| v[0] == -1.))
+        .unwrap()
+        .feature;
+    let key = ContactKey {
+        a: 1,
+        b: 2,
+        feature: u64::from(previous),
+        region: ContactRegion::Edge(0),
+    };
+    assert_eq!(world.rechecked_convex_face(key), None);
+    world
+        .sphere_queries
+        .entry_or_default((2, 1))
+        .tracked
+        .insert(
+            previous,
+            proximity::Tracked {
+                feature: proximity::Feature::Face(0),
+                serial: 1,
+                event_base: 0.,
+                sector_serial: 1,
+                last_collision: None,
+                static_root: None,
+                collision_roots: None,
+                face_sector: None,
+                geometry: None,
+            },
+        );
+    assert_eq!(world.rechecked_convex_face(key), Some(expected));
+}
+
+#[test]
+fn coincident_sector_callbacks_reverse_the_next_collision_tie() {
+    let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+    let key = |feature| ContactKey {
+        a: 1,
+        b: 2,
+        feature,
+        region: ContactRegion::Edge(0),
+    };
+    for (feature, serial) in [(3, 1), (4, 2)] {
+        world
+            .sphere_queries
+            .entry_or_default((1, 2))
+            .tracked
+            .insert(
+                feature,
+                proximity::Tracked {
+                    feature: proximity::Feature::Vertex(0),
+                    serial,
+                    event_base: 0.,
+                    sector_serial: 0,
+                    last_collision: None,
+                    static_root: None,
+                    collision_roots: None,
+                    face_sector: None,
+                    geometry: None,
+                },
+            );
+    }
+    world.proximity_serial = 2;
+    let winner = |world: &PhysicsWorld| {
+        let mut best = None;
+        for feature in [4, 3] {
+            let entry = world.tracked_proximity(1, 2, feature).unwrap();
+            ScheduledEvent::consider(
+                &mut best,
+                ScheduledEvent {
+                    elapsed: 0.005,
+                    queued: 0.009,
+                    updated: entry.event_base,
+                    priority: entry.queue_priority(),
+                    key: key(u64::from(feature)),
+                    collision: true,
+                    poly_query: None,
+                },
+            );
+        }
+        best.unwrap().key.feature
+    };
+    assert_eq!(winner(&world), 3);
+    world.clock.time_seconds = 0.004;
+    world.recheck_sphere_triangle(key(3), true);
+    world.recheck_sphere_triangle(key(4), true);
+    assert_eq!(winner(&world), 4);
+    world.recheck_sphere_triangle(key(3), true);
+    assert_eq!(winner(&world), 3);
+    world.recheck_sphere_triangle(key(3), false);
+    world.recheck_sphere_triangle(key(4), false);
+    assert_eq!(winner(&world), 3);
+}
+
+#[test]
+fn a_contact_preserves_the_core_order_of_a_jointed_unit() {
+    let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+    for id in 1..=3 {
+        let mut sphere = ball();
+        sphere.id = id;
+        sphere.body.position = [f64::from(id), 0., 0.];
+        world.insert(sphere).unwrap();
+    }
+    // The second anchor retains its unit when the constraint is created.
+    world
+        .add_joint(BallJoint {
+            a: 1,
+            b: 2,
+            anchor_a: [0.5, 0., 0.],
+            anchor_b: [-0.5, 0., 0.],
+        })
+        .unwrap();
+    world.merge_contact_units([(3, 2)].into_iter().collect());
+    assert_eq!(
+        [2, 1, 3].map(|id| world.bodies[&id].movement.unit_rank),
+        [0, 1, 2]
+    );
+}
+
+#[test]
+fn a_pending_split_follows_the_surviving_unit_at_impact() {
+    for retain_previous in [true, false] {
+        let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+        for id in 1..=3 {
+            let mut part = cube(id, 1.);
+            part.fixed = false;
+            part.body.position[0] = f64::from(id) * 3.;
+            world.insert(part).unwrap();
+            let body = world.bodies.get_mut(&id).unwrap();
+            body.sleeping = false;
+            let movement = &mut body.movement;
+            if id != 3 {
+                movement.serial = 1;
+                movement.unit_rank = id as usize - 1;
+            }
+        }
+
+        // Cores 1 and 2 have lost their last shared friction point. Before
+        // the manager can split them, a third unit collides with core 1.
+        let link = if retain_previous { (3, 1) } else { (1, 3) };
+        world.merge_contact_units([link].into_iter().collect());
+        let same = |w: &PhysicsWorld| {
+            (2..=3).all(|id| w.bodies[&id].movement.serial == w.bodies[&1].movement.serial)
+        };
+        assert!(same(&world));
+        world.split_units(None);
+        assert_eq!(same(&world), !retain_previous);
+        if !retain_previous {
+            world.bodies.get_mut(&1).unwrap().movement.defer_split = false;
+            world.split_units(None);
+            assert!(!same(&world));
+        }
+    }
+}
+
+#[test]
+fn a_sleeping_neighbor_keeps_its_exact_query_until_the_next_psi() {
+    let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+    for id in 1..=2 {
+        let mut part = cube(id, 1.);
+        part.fixed = false;
+        part.frozen = id == 2;
+        part.body.position[0] = f64::from(id) * 2.15;
+        world.insert(part).unwrap();
+    }
+    let mut lifecycle = super::mindist::Lifecycle::<()>::default();
+    world.bodies.get_mut(&1).unwrap().sleeping = false;
+    for bulk in [false, false, true] {
+        let next = lifecycle.update_terminal(
+            world.query_context(),
+            &world.bodies[&1],
+            &world.bodies[&2],
+            bulk,
+            || {
+                Some(super::polyhedron::Closest {
+                    a: super::polyhedron::Feature::Point([0.; 3]),
+                    b: super::polyhedron::Feature::Point([0.; 3]),
+                    points: [[0.; 3]; 2],
+                    distance: 0.15,
+                    first: 0,
+                    plane: Some([1., 0., 0.]),
+                })
+            },
+        );
+        assert!(next.is_none());
+        assert_eq!(lifecycle.is_exact(0), !bulk);
+    }
+}
+
+#[test]
+fn a_spring_on_a_shifted_core_uses_the_object_origin() {
+    let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+    let mut part = cube(1, 1.);
+    part.fixed = false;
+    part.body.position = [2202.529296875, -2160.161865234375, -827.5036010742188];
+    part.body.orientation = [
+        4.999999987374959e-7,
+        0.9999999999997491,
+        4.999999987374959e-7,
+        -4.371138828672696e-8,
+    ];
+    world.insert(part).unwrap();
+    world.override_mass_center(1, [0., 2., 0.]).unwrap();
+    let point = [2202.529296875, -2153.16015625, -827.5036010742188];
+    let anchor = world.bodies[&1].script_spring_anchor(point);
+    assert_eq!(
+        anchor.map(|v| v as f32),
+        [7.0017086e-6, 5.001709, 7.0017095e-6]
+    );
+}
+
+#[test]
+fn overlapping_convex_child_waits_for_its_own_impact() {
+    let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+    let mut block = cube(1, 1.);
+    block.fixed = false;
+    let mut sphere = ball();
+    sphere.body.position = [0.23, 1.49925, 0.47];
+    let Shape::Convex(mesh) = &block.shape else {
+        unreachable!()
+    };
+    let face = mesh
+        .triangles()
+        .iter()
+        .find(|t| {
+            t.vertices.iter().all(|p| p[1] == 1.) && t.contains_projection(sphere.body.position)
+        })
+        .unwrap();
+    let trigger = ContactKey {
+        a: 1,
+        b: 2,
+        feature: u64::from(face.feature),
+        region: ContactRegion::Face,
+    };
+    block.shape = Shape::Compound(vec![block.shape]);
+    world.insert(block).unwrap();
+    world.insert(sphere).unwrap();
+    world.wake(1).unwrap();
+    world.wake(2).unwrap();
+    world.bodies.get_mut(&2).unwrap().velocity = [0., -10., 0.];
+    world.refresh_proximities(world.psi);
+    world.solve_contacts(None).unwrap();
+    assert_eq!(world.contacts.len(), 0);
+    assert_eq!(world.body(2).unwrap().velocity[1], -10.);
+    assert!(world.solve_contacts(Some(trigger)).unwrap());
+    assert!(world.body(1).unwrap().velocity[1] < 0.);
+}
+
+#[test]
+fn a_sleeping_compound_queues_the_child_query_for_its_first_hit() {
+    for fixed in [false, true] {
+        let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+        let mut block = cube(1, 1.);
+        block.fixed = fixed;
+        block.frozen = !fixed;
+        block.shape = Shape::Compound(vec![block.shape]);
+        let mut sphere = ball();
+        sphere.body.position = [0.23, 1.55, 0.47];
+        world.insert(block).unwrap();
+        world.insert(sphere).unwrap();
+        world.wake(2).unwrap();
+        let b = world.bodies.get_mut(&2).unwrap();
+        b.velocity = [0., -10., 0.];
+        b.update_interpolation(0., world.psi, &world.angular_speed_limit, false)
+            .unwrap();
+        world.refresh_proximities(world.psi);
+        let event = world.first_event(world.psi).unwrap();
+        assert!(event.collision);
+        assert_eq!((event.key.a, event.key.b), (1, 2));
+        assert!(event.poly_query.is_some());
+        assert!((event.elapsed - 0.004).abs() < 1e-7);
+    }
+}
+
+#[test]
+fn friction_fusion_does_not_copy_the_retired_split_flag() {
+    for retire_split_system in [true, false] {
+        let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+        for id in 1..=6 {
+            let mut def = ball();
+            def.id = id;
+            def.body.position[0] = f64::from(id);
+            world.insert(def).unwrap();
+            // Spheres use the higher entity address as their first core.
+            world.bodies.get_mut(&id).unwrap().entity_address = 7 - id;
+        }
+        let contact = |a: u32, b: u32| {
+            let (a, b) = (&world.bodies[&a], &world.bodies[&b]);
+            let mut row = world.contact(a, b, 0, a.position, [-1., 0., 0.], 0.);
+            row.friction = Some(friction::Friction::spheres(a, b, 0.));
+            row
+        };
+        let mut rows = vec![contact(1, 2), contact(3, 4), contact(5, 6)];
+        let (lost, join) = if retire_split_system {
+            (contact(4, 5), contact(2, 3))
+        } else {
+            (contact(2, 3), contact(4, 5))
+        };
+        world.contacts = rows
+            .iter()
+            .cloned()
+            .chain([lost.clone()])
+            .map(|row| (row.key, row))
+            .collect();
+        world.split_friction_rows(&rows, true, None);
+        world.contacts.remove(&lost.key);
+        world.friction_order = rows.iter().map(|r| r.key).collect();
+        world.friction_order_dirty = true;
+        world.friction_pairs = vec![(1, 2), (3, 4), (5, 6)];
+        assert_eq!(join.friction.as_ref().unwrap().body_id(), join.key.a);
+        world.transfer_friction_rows(std::slice::from_ref(&join));
+        world.contacts.insert(join.key, join.clone());
+        rows.push(join);
+        let saved = world.checkpoint().unwrap();
+        let mut restored = PhysicsWorld::new(WorldConfig::default()).unwrap();
+        restored.restore_checkpoint(&saved).unwrap();
+        let link = (lost.key.a, lost.key.b);
+        for sim in [&mut world, &mut restored] {
+            sim.split_friction_rows(&rows, false, None);
+            assert_eq!(
+                sim.pending_friction_disconnects.contains(&link),
+                retire_split_system
+            );
+            // The transferred controller keeps both sides in one unit.
+            assert_eq!(
+                sim.connected_units().len(),
+                if retire_split_system { 1 } else { 2 }
+            );
+            sim.friction_easing.insert((5, 6), 4);
+            sim.transfer_friction_rows(std::slice::from_ref(&lost));
+            if retire_split_system {
+                assert_eq!(sim.friction_easing[&(5, 6)], 4);
+            }
+            let mut reunited = rows.clone();
+            reunited.push(lost.clone());
+            sim.split_friction_rows(&reunited, false, None);
+            assert!(sim.pending_friction_disconnects.is_empty());
+            assert!(sim.deferred_friction_disconnects.is_empty());
+        }
+    }
+}
+
+#[test]
+fn losing_the_last_support_point_releases_only_its_deferred_unit() {
+    for impact in [false, true] {
+        let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+        for id in 1..=5 {
+            let mut def = ball();
+            def.id = id;
+            def.fixed = id == 5;
+            def.body.position[0] = f64::from(id);
+            world.insert(def).unwrap();
+        }
+        let contact = |a, b, feature| {
+            let (a, b) = (&world.bodies[&a], &world.bodies[&b]);
+            let mut row = world.contact(a, b, feature, a.position, [-1., 0., 0.], 0.);
+            row.friction = Some(friction::Friction::spheres(a, b, 0.));
+            row
+        };
+        let rows = [
+            contact(1, 2, 0),
+            contact(3, 5, 0),
+            contact(2, 5, 0),
+            contact(2, 5, 1),
+            contact(4, 5, 0),
+        ];
+        for (a, b) in [(1, 2), (2, 3), (3, 5), (2, 5), (4, 5)] {
+            world.core_vectors.connect(a, b, &world.bodies);
+        }
+        world.contacts = rows.iter().cloned().map(|row| (row.key, row)).collect();
+        world.pending_friction_disconnects.insert((2, 3));
+        world.deferred_friction_disconnects.insert((2, 3));
+        assert_eq!(world.connected_units().len(), 2);
+
+        // Another system leaves the same floor and one of two points on
+        // this system drops out. Neither requests a split of this unit.
+        world.split_friction_rows(&rows[..3], impact, None);
+        world.contacts.remove(&rows[4].key);
+        world.contacts.remove(&rows[3].key);
+        assert_eq!(world.connected_units().len(), 2);
+        assert!(world.deferred_friction_disconnects.contains(&(2, 3)));
+
+        world.split_friction_rows(&rows[..2], impact, None);
+        assert!(world.deferred_friction_disconnects.is_empty());
+        assert_eq!(world.pending_friction_disconnects.contains(&(2, 3)), impact);
+        assert_eq!(world.connected_units().len(), 3);
+    }
 }

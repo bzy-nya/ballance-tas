@@ -188,6 +188,120 @@ impl PhysicsWorld {
         );
     }
 
+    /// A core that wakes beside another movable core can acquire a contact
+    /// before either receives gravity (Physics_RT 0x1001d4d0). A queued
+    /// impact would run after the first integration and count the linked
+    /// bodies as independent units during the movement check.
+    pub(super) fn establish_waking_contacts(&mut self, waking: &[u32]) {
+        if waking.len() < 2 {
+            return;
+        }
+        let mut rows = Vec::new();
+        let mut additions = Vec::new();
+        let mut links = Vec::new();
+        let mut neighbors = Vec::new();
+        self.with_query_caches(|world, caches| {
+            for (index, &id) in waking.iter().enumerate() {
+                let sphere = matches!(world.bodies[&id].shape, Shape::Sphere(_));
+                neighbors.clear();
+                for other in world.broadphase.neighbors(id) {
+                    let Some(rank) = waking.iter().position(|&a| a == other) else {
+                        continue;
+                    };
+                    // Sphere synapses already exist when the first core wakes.
+                    // Their list prepends each new neighbor. Other hulls join
+                    // the unit of the neighbor that was revived first.
+                    if sphere && matches!(world.bodies[&other].shape, Shape::Sphere(_)) {
+                        if rank > index {
+                            neighbors.push((true, !rank, other));
+                        }
+                    } else if rank < index {
+                        neighbors.push((false, rank, other));
+                    }
+                }
+                neighbors.sort_unstable();
+                let mut joined = false;
+                for &(sphere_pair, _, other) in &neighbors {
+                    // The revival walk skips a neighbor with friction info
+                    // (0x1001d54d). Do not add a third row around a cycle.
+                    if sphere_pair && (links.iter().any(|&(x, y)| x == other || y == other)
+                        || !world.contact_partners(other).is_empty())
+                    {
+                        continue;
+                    }
+                    let pair = (id.min(other), id.max(other));
+                    let a = &world.bodies[&pair.0];
+                    let b = &world.bodies[&pair.1];
+                    if (!a.group.is_empty() && a.group == b.group)
+                        || !world.contacts.pair_slice(pair).0.is_empty()
+                        || !a.bounds().expanded(CONTACT_RANGE).overlaps(b.bounds())
+                    {
+                        continue;
+                    }
+                    // A terminal convex hull owns one distance query. Nearby
+                    // triangles from the same surface must not add extra rows.
+                    let face = match (&a.shape, &b.shape) {
+                        (Shape::Sphere(_), Shape::Convex(mesh)) => {
+                            let Some((h, _)) = world.sphere_hull_feature(a, b, mesh) else {
+                                continue;
+                            };
+                            (h.edge / 3) as u64
+                        }
+                        (Shape::Convex(mesh), Shape::Sphere(_)) => {
+                            let Some((h, _)) = world.sphere_hull_feature(b, a, mesh) else {
+                                continue;
+                            };
+                            (h.edge / 3) as u64
+                        }
+                        (Shape::Convex(_), Shape::Convex(_)) | (Shape::Sphere(_), Shape::Sphere(_)) => 0,
+                        _ => continue,
+                    };
+                    rows.clear();
+                    world.append_leaf_contacts(
+                        caches, a, &a.shape, b, &b.shape, None, 0, &[], &mut rows,
+                    );
+                    let Some(mut row) = rows.drain(..).find(|row| {
+                        row.key.feature == face && row.friction.is_some() && row.penetration >= 0.
+                    }) else {
+                        continue;
+                    };
+                    friction::initialize(a, b, &mut row);
+                    // Join the first neighbor's unit, then append any
+                    // further neighbors to the unit that just survived.
+                    links.push(if joined || sphere_pair { (other, id) } else { (id, other) });
+                    joined = true;
+                    additions.push(row);
+                }
+            }
+        });
+        if additions.is_empty() {
+            return;
+        }
+        self.transfer_friction_rows(&additions);
+        self.merge_ordered_units(links.into_iter());
+        self.broadphase.order_waking_hulls(&self.bodies, waking);
+        // All rows share a timestamp. Record the actual creation order
+        // before the contact map sorts them by body ID. Pressure rows
+        // prepend to the list, while friction pairs append to the vector.
+        for row in additions {
+            let pair = (row.key.a, row.key.b);
+            if !self.friction_pairs.contains(&pair) {
+                self.friction_pairs.push(pair);
+                let first = row.friction.as_ref().unwrap().body_id();
+                self.friction_energy.insert(pair, friction::PairEnergy::new(first));
+            }
+            if !self.friction_order.contains(&row.key) {
+                self.friction_order.insert(0, row.key);
+                self.friction_order_dirty = true;
+            }
+            self.contacts.insert(row.key, row);
+        }
+        self.unit_components.take();
+        self.contact_partners.take();
+        self.friction_systems.take();
+        self.refresh_friction_membership();
+    }
+
     pub(super) fn detect_contacts(
         &mut self,
         scheduled: Option<ContactKey>,
@@ -782,9 +896,13 @@ impl PhysicsWorld {
         let (pair_keys, pair_vals) = self.contacts.pair_slice(pair_ab);
         let is_fixed_mesh = mesh_body.fixed && matches!(mesh_body.shape, Shape::TriangleMesh(_));
         let is_convex_leaf = matches!(mesh_shape, Shape::Convex(_));
-        // A bulk PSI can only refresh existing rows on a static mesh.
-        // New triangles need a queued impact, even when already penetrating.
-        let refresh_only = is_fixed_mesh && !is_convex_leaf && scheduled.is_none();
+        let is_compound = matches!(mesh_body.shape, Shape::Compound(_));
+        // Like a standalone hull, a convex child needs a queued impact to
+        // start contact with a sphere. Overlap with a different child after
+        // a bounce must not turn into another impact during a PSI refresh.
+        let convex_child = is_compound && is_convex_leaf && matches!(sphere.shape, Shape::Sphere(_));
+        let refresh_only =
+            scheduled.is_none() && ((is_fixed_mesh && !is_convex_leaf) || convex_child);
         if refresh_only && pair_keys.is_empty() {
             return;
         }
@@ -918,7 +1036,6 @@ impl PhysicsWorld {
                 }
             })
         };
-        let is_compound = matches!(mesh_body.shape, Shape::Compound(_));
         let compound_info = std::cell::OnceCell::new();
         let get_compound_info = || {
             if !is_convex_leaf || !is_compound {
@@ -971,7 +1088,9 @@ impl PhysicsWorld {
                     region: region.into(),
                 };
                 let existing = ContactMap::find_in_pair(pair_keys, pair_vals, &key);
-                if scheduled.is_none() && is_fixed_mesh && distance > radius && existing.is_none() {
+                if existing.is_none()
+                    && (refresh_only || (scheduled.is_none() && is_fixed_mesh && distance > radius))
+                {
                     return;
                 }
                 let (directed_edge, compound_face, exact_contact) = get_compound_info();
@@ -1452,6 +1571,14 @@ impl PhysicsWorld {
                         return false;
                     }
                     if contact.penetration >= 0. {
+                        // A bulk refresh cannot create the skipped sphere pair
+                        // while both cores already participate in friction.
+                        if matches!((&a.shape, &b.shape), (Shape::Sphere(_), Shape::Sphere(_)))
+                            && !self.contact_partners(a.id).is_empty()
+                            && !self.contact_partners(b.id).is_empty()
+                        {
+                            return false;
+                        }
                         return true;
                     }
                     if matches!((&a.shape, &b.shape), (Shape::Sphere(_), Shape::Sphere(_))) {
@@ -3006,6 +3133,17 @@ impl PhysicsWorld {
                     }
                     if !self.bodies[&key.a].fixed && !self.bodies[&key.b].fixed {
                         dynamic_friction_changed = true;
+                        // Only dropping the last point of a dynamic pair removes
+                        // the controller and requests a new split.
+                        if (self.bodies[&key.a].movement.defer_split
+                            || self.bodies[&key.b].movement.defer_split)
+                            && !contacts.iter().any(|row| {
+                                row.key.a == key.a && row.key.b == key.b && row.friction.is_some()
+                            })
+                        {
+                            self.bodies.get_mut(&key.a).unwrap().movement.defer_split = false;
+                            self.bodies.get_mut(&key.b).unwrap().movement.defer_split = false;
+                        }
                     }
                     for id in [key.a, key.b] {
                         self.bodies
@@ -3022,138 +3160,7 @@ impl PhysicsWorld {
                 self.contacts.replace_from_sorted(&mut contacts);
                 self.contact_rows = contacts;
             }
-            self.core_vectors.prune(
-                self.contacts.values().filter(|c| c.friction.is_some()),
-                &self.bodies,
-            );
-            let pairs = &mut self.contact_pairs;
-            pairs.clear();
-            for contact in self.contacts.values().filter(|c| c.friction.is_some()) {
-                let pair = (contact.key.a, contact.key.b);
-                if pairs.last() != Some(&pair) {
-                    // ContactKey sorts the body IDs before the feature fields.
-                    pairs.push(pair);
-                }
-            }
-            let has_pair = |pair: &(u32, u32)| pairs.binary_search(pair).is_ok();
-            // Contact systems visit their pair vectors backwards. Removing an
-            // empty pair preserves the order of the remaining controllers
-            // (0x1000b249–0x1000b255, IVP_U_Vector::remove).
-            self.friction_pairs.retain(has_pair);
-            if self.friction_pairs.len() != pairs.len() {
-                let mut added = pairs
-                    .iter()
-                    .filter(|pair| !self.friction_pairs.contains(pair))
-                    .copied()
-                    .collect::<Vec<_>>();
-                if added.len() > 1 {
-                    added.sort_by(|a, b| {
-                        let created = |pair| {
-                            self.contacts
-                                .range_pair(pair)
-                                .1
-                                .iter()
-                                .map(|contact| contact.first_seen)
-                                .min_by(f64::total_cmp)
-                                .unwrap()
-                        };
-                        created(*a).total_cmp(&created(*b)).then(a.cmp(b))
-                    });
-                }
-                for &pair in &added {
-                    let first = self
-                        .contacts
-                        .range_pair(pair)
-                        .1
-                        .iter()
-                        .filter(|c| c.friction.is_some())
-                        .min_by(|a, b| a.first_seen.total_cmp(&b.first_seen))
-                        .unwrap()
-                        .friction
-                        .as_ref()
-                        .unwrap()
-                        .body_id();
-                    self.friction_energy
-                        .entry(pair)
-                        .or_insert_with(|| friction::PairEnergy::new(first));
-                }
-                self.friction_pairs.extend(added);
-            }
-            self.friction_easing.retain(|pair, _| has_pair(pair));
-            self.friction_energy.retain(|pair, _| has_pair(pair));
-            let prev_order_len = self.friction_order.len();
-            self.friction_order
-                .retain(|key| self.contacts.contains_key(key));
-            if self.friction_order.len() != prev_order_len {
-                self.friction_order_dirty = true;
-            }
-            self.transferred_friction_rows.retain(|_, rows| {
-                rows.retain(|key| self.contacts.get(key).is_some_and(|c| c.friction.is_some()));
-                !rows.is_empty()
-            });
-            if self.friction_order_dirty {
-                self.friction_order_index.clear();
-                for (slot, &key) in self.friction_order.iter().enumerate() {
-                    self.friction_order_index.insert(key, slot);
-                }
-                self.friction_order_dirty = false;
-            }
-            let mut inserted_order = false;
-            for contact in self.contacts.values().filter(|c| c.friction.is_some()) {
-                if !self.friction_order_index.contains_key(&contact.key) {
-                    self.friction_order.insert(0, contact.key);
-                    self.friction_order_index.insert(contact.key, 0);
-                    inserted_order = true;
-                }
-            }
-            if inserted_order {
-                self.friction_order_dirty = true;
-            }
-            let members = &mut self.contact_members;
-            members.clear();
-            members.extend(
-                pairs
-                    .iter()
-                    .flat_map(|&(a, b)| [a, b])
-                    .filter(|id| !self.bodies[id].fixed),
-            );
-            members.sort_unstable();
-            members.dedup();
-            let has_member = |id: &u32| members.binary_search(id).is_ok();
-            // Losing the final friction row marks the unit for a controller list
-            // rebuild after the current PSI, even when the unit cannot split.
-            for id in self.friction_cores.iter().filter(|&&id| !has_member(&id)) {
-                self.bodies.get_mut(id).unwrap().rebuild_force_order = true;
-                self.any_rebuild_force_order = true;
-            }
-            self.friction_cores.retain(has_member);
-            for &(a, b) in &self.friction_pairs {
-                if self.friction_cores.len() == members.len() {
-                    break;
-                }
-                if [a, b]
-                    .into_iter()
-                    .all(|id| !has_member(&id) || self.friction_cores.contains(&id))
-                {
-                    continue;
-                }
-                let first = self
-                    .contacts
-                    .range_pair((a, b))
-                    .1
-                    .iter()
-                    .find_map(|row| row.friction.as_ref())
-                    .unwrap()
-                    .body_id();
-                for id in [first, if first == a { b } else { a }] {
-                    if has_member(&id) && !self.friction_cores.contains(&id) {
-                        self.friction_cores.push(id);
-                    }
-                }
-            }
-            for &pair in pairs.iter() {
-                self.friction_easing.entry(pair).or_insert(1);
-            }
+            self.refresh_friction_membership();
             Ok(true)
         })();
         if has_impact_bodies {
@@ -3163,6 +3170,141 @@ impl PhysicsWorld {
         }
         result
     }
+    fn refresh_friction_membership(&mut self) {
+        self.core_vectors.prune(
+            self.contacts.values().filter(|c| c.friction.is_some()),
+            &self.bodies,
+        );
+        let pairs = &mut self.contact_pairs;
+        pairs.clear();
+        for contact in self.contacts.values().filter(|c| c.friction.is_some()) {
+            let pair = (contact.key.a, contact.key.b);
+            if pairs.last() != Some(&pair) {
+                // ContactKey sorts the body IDs before the feature fields.
+                pairs.push(pair);
+            }
+        }
+        let has_pair = |pair: &(u32, u32)| pairs.binary_search(pair).is_ok();
+        // Contact systems visit their pair vectors backwards. Removing an
+        // empty pair preserves the order of the remaining controllers
+        // (0x1000b249–0x1000b255, IVP_U_Vector::remove).
+        self.friction_pairs.retain(has_pair);
+        if self.friction_pairs.len() != pairs.len() {
+            let mut added = pairs
+                .iter()
+                .filter(|pair| !self.friction_pairs.contains(pair))
+                .copied()
+                .collect::<Vec<_>>();
+            if added.len() > 1 {
+                added.sort_by(|a, b| {
+                    let created = |pair| {
+                        self.contacts
+                            .range_pair(pair)
+                            .1
+                            .iter()
+                            .map(|contact| contact.first_seen)
+                            .min_by(f64::total_cmp)
+                            .unwrap()
+                    };
+                    created(*a).total_cmp(&created(*b)).then(a.cmp(b))
+                });
+            }
+            for &pair in &added {
+                let first = self
+                    .contacts
+                    .range_pair(pair)
+                    .1
+                    .iter()
+                    .filter(|c| c.friction.is_some())
+                    .min_by(|a, b| a.first_seen.total_cmp(&b.first_seen))
+                    .unwrap()
+                    .friction
+                    .as_ref()
+                    .unwrap()
+                    .body_id();
+                self.friction_energy
+                    .entry(pair)
+                    .or_insert_with(|| friction::PairEnergy::new(first));
+            }
+            self.friction_pairs.extend(added);
+        }
+        self.friction_easing.retain(|pair, _| has_pair(pair));
+        self.friction_energy.retain(|pair, _| has_pair(pair));
+        let prev_order_len = self.friction_order.len();
+        self.friction_order
+            .retain(|key| self.contacts.contains_key(key));
+        if self.friction_order.len() != prev_order_len {
+            self.friction_order_dirty = true;
+        }
+        self.transferred_friction_rows.retain(|_, rows| {
+            rows.retain(|key| self.contacts.get(key).is_some_and(|c| c.friction.is_some()));
+            !rows.is_empty()
+        });
+        if self.friction_order_dirty {
+            self.friction_order_index.clear();
+            for (slot, &key) in self.friction_order.iter().enumerate() {
+                self.friction_order_index.insert(key, slot);
+            }
+            self.friction_order_dirty = false;
+        }
+        let mut inserted_order = false;
+        for contact in self.contacts.values().filter(|c| c.friction.is_some()) {
+            if !self.friction_order_index.contains_key(&contact.key) {
+                self.friction_order.insert(0, contact.key);
+                self.friction_order_index.insert(contact.key, 0);
+                inserted_order = true;
+            }
+        }
+        if inserted_order {
+            self.friction_order_dirty = true;
+        }
+        let members = &mut self.contact_members;
+        members.clear();
+        members.extend(
+            pairs
+                .iter()
+                .flat_map(|&(a, b)| [a, b])
+                .filter(|id| !self.bodies[id].fixed),
+        );
+        members.sort_unstable();
+        members.dedup();
+        let has_member = |id: &u32| members.binary_search(id).is_ok();
+        // Losing the final friction row marks the unit for a controller list
+        // rebuild after the current PSI, even when the unit cannot split.
+        for id in self.friction_cores.iter().filter(|&&id| !has_member(&id)) {
+            self.bodies.get_mut(id).unwrap().rebuild_force_order = true;
+            self.any_rebuild_force_order = true;
+        }
+        self.friction_cores.retain(has_member);
+        for &(a, b) in &self.friction_pairs {
+            if self.friction_cores.len() == members.len() {
+                break;
+            }
+            if [a, b]
+                .into_iter()
+                .all(|id| !has_member(&id) || self.friction_cores.contains(&id))
+            {
+                continue;
+            }
+            let first = self
+                .contacts
+                .range_pair((a, b))
+                .1
+                .iter()
+                .find_map(|row| row.friction.as_ref())
+                .unwrap()
+                .body_id();
+            for id in [first, if first == a { b } else { a }] {
+                if has_member(&id) && !self.friction_cores.contains(&id) {
+                    self.friction_cores.push(id);
+                }
+            }
+        }
+        for &pair in pairs.iter() {
+            self.friction_easing.entry(pair).or_insert(1);
+        }
+    }
+
     pub(super) fn compare_friction_rows(&self, a: &Contact, b: &Contact) -> std::cmp::Ordering {
         let transferred = self.transferred_friction_rows.get(&(a.key.a, a.key.b));
         let rank = |key| transferred.and_then(|keys| keys.iter().position(|&row| row == key));
@@ -3182,6 +3324,33 @@ impl PhysicsWorld {
         let has_old_dynamic = self.contacts.values().any(|c| {
             c.friction.is_some() && dynamic(c.key.a, c.key.b) && includes(c.key.a, c.key.b)
         });
+        if !self.deferred_friction_disconnects.is_empty() {
+            // Removing the last point of any pair requests a split
+            // (0x1000b24e, 0x1001c49b). Fixed supports do not join the
+            // union below, but losing one still wakes the split check
+            // on the movable core's system, even during an impact.
+            let mut lost_fixed = self
+                .contacts
+                .values()
+                .filter(|c| c.friction.is_some())
+                .map(|c| (c.key.a, c.key.b))
+                .filter(|&(a, b)| includes(a, b) && !dynamic(a, b))
+                .collect::<BTreeSet<_>>();
+            for c in contacts {
+                if c.friction.is_some() && !friction::broken(c) {
+                    lost_fixed.remove(&(c.key.a, c.key.b));
+                }
+            }
+            for (a, b) in lost_fixed {
+                let movable = if self.bodies[&a].fixed { b } else { a };
+                if let Some(cores) = self.core_vectors.containing(movable) {
+                    self.deferred_friction_disconnects
+                        .retain(|(id, _)| !cores.contains(id));
+                }
+            }
+            // A deferred link can expire even if no live dynamic pair changed.
+            self.unit_components.take();
+        }
         if !has_old_dynamic && (impact || self.pending_friction_disconnects.is_empty()) {
             return;
         }
@@ -3204,7 +3373,8 @@ impl PhysicsWorld {
                         && includes(pair.0, pair.1)
                         && !live_dynamic.contains(&pair)
                     {
-                        self.pending_friction_disconnects.insert(pair);
+                        self.deferred_friction_disconnects.remove(&pair);
+                    self.pending_friction_disconnects.insert(pair);
                     }
                 }
             }
@@ -3220,6 +3390,8 @@ impl PhysicsWorld {
             .iter()
             .any(|&(a, b)| includes(a, b) && !live_dynamic.contains(&(a, b)));
         if !any_missing {
+            self.deferred_friction_disconnects
+                .retain(|&(a, b)| !includes(a, b));
             if scope.is_some() {
                 self.pending_friction_disconnects
                     .retain(|&(a, b)| !includes(a, b));
@@ -3259,6 +3431,15 @@ impl PhysicsWorld {
         } else {
             old.append(&mut self.pending_friction_disconnects);
         }
+        let mut deferred = BTreeSet::new();
+        if scope.is_some() {
+            deferred.extend(
+                self.deferred_friction_disconnects
+                    .extract_if(.., |&(a, b)| includes(a, b)),
+            );
+        } else {
+            deferred.append(&mut self.deferred_friction_disconnects);
+        }
         if old.is_subset(&live) {
             return;
         }
@@ -3280,6 +3461,21 @@ impl PhysicsWorld {
             }
             let system = friction_component(a, &before);
             visited.extend(system.iter().copied());
+            // A system which received disconnected rows can stay intact
+            // until another pair is removed. A reunion in the meantime
+            // must keep its pair order, history and easing countdown.
+            if !deferred.is_empty() && old.difference(&live)
+                .filter(|(id, _)| system.contains(id))
+                .all(|link| deferred.contains(link))
+            {
+                for &link in old.difference(&live).filter(|(id, _)| system.contains(id)) {
+                    if members.contains(&link.0) && members.contains(&link.1) {
+                        self.pending_friction_disconnects.insert(link);
+                        self.deferred_friction_disconnects.insert(link);
+                    }
+                }
+                continue;
+            }
             let order = system
                 .iter()
                 .find_map(|&id| self.core_vectors.containing(id))
@@ -3394,6 +3590,19 @@ impl PhysicsWorld {
                     }
                 }
                 if !retired.contains(&first) {
+                    // A transfer rebuilds the retired system's pairs in the
+                    // survivor. The pending split bit belongs to the old
+                    // system, not to those pairs (0x1001d70f).
+                    let deferred = self.deferred_friction_disconnects.len();
+                    self.deferred_friction_disconnects.extend(
+                        self.pending_friction_disconnects
+                            .iter()
+                            .copied()
+                            .filter(|(a, _)| retired.contains(a)),
+                    );
+                    if self.deferred_friction_disconnects.len() != deferred {
+                        self.unit_components.take();
+                    }
                     let moved_cores: Vec<_> = self
                         .friction_cores
                         .iter()

@@ -11,6 +11,7 @@ pub(super) struct Movement {
     pub state: u8,
     pub(super) fast: bool,
     pub(super) just_slowed: bool,
+    pub(super) defer_split: bool,
     position: [[f32; 3]; 2],
     orientation: [[f32; 4]; 2],
     time: [f64; 2],
@@ -43,6 +44,7 @@ impl Movement {
             && self.state == other.state
             && self.fast == other.fast
             && self.just_slowed == other.just_slowed
+            && self.defer_split == other.defer_split
             && self.position.map(|p| p.map(f32::to_bits))
                 == other.position.map(|p| p.map(f32::to_bits))
             && self.orientation.map(|q| q.map(f32::to_bits))
@@ -58,6 +60,7 @@ impl Movement {
             state: 8,
             fast: false,
             just_slowed: false,
+            defer_split: false,
             position: [[0.; 3]; 2],
             orientation: [[0.; 4]; 2],
             time: [time; 2],
@@ -188,6 +191,13 @@ impl PhysicsWorld {
         for c in self.contacts.values().filter(|c| c.friction.is_some()) {
             connect(c.key.a, c.key.b);
         }
+        // After a friction system is transferred, its pending split can be
+        // deferred. Its controller still binds both cores until the system
+        // actually splits. Separating them here would give the wrong unit
+        // the old speed flags and could clear its stored friction energy.
+        for &(a, b) in &self.deferred_friction_disconnects {
+            connect(a, b);
+        }
         for j in self
             .joints
             .values()
@@ -235,10 +245,27 @@ impl PhysicsWorld {
     }
 
     pub(super) fn merge_contact_units(&mut self, links: BTreeSet<(u32, u32)>) {
-        if links.is_empty() {
+        self.merge_ordered_units(links.into_iter());
+    }
+
+    pub(super) fn merge_ordered_units(&mut self, links: impl ExactSizeIterator<Item = (u32, u32)>) {
+        if links.len() == 0 {
             return;
         }
         let mut groups = self.connected_units().to_vec();
+        // Core membership can outlive the last contact until the next PSI.
+        // A merge appends the entire old unit, including any detached cores.
+        let mut serials = BTreeMap::new();
+        let mut detached = BTreeSet::new();
+        for idx in 0..groups.len() {
+            let serial = self.first_core(&groups[idx]).serial;
+            let prior = *serials.entry(serial).or_insert(idx);
+            if prior != idx {
+                let part = std::mem::take(&mut groups[idx]);
+                groups[prior].extend(part);
+                detached.insert(prior);
+            }
+        }
         let mut owners = groups
             .iter()
             .enumerate()
@@ -258,10 +285,21 @@ impl PhysicsWorld {
                 .unwrap();
             let retained = &self.bodies[&b].movement;
             let (fast, just_slowed) = (retained.fast, retained.just_slowed);
+            // Only the surviving unit's split request survives the merge.
+            // 0x10011720 moves the cores, 0x10012445 checks the survivor's flags.
+            let disconnected = detached.contains(&left) || detached.contains(&right);
+            let defer_split = disconnected
+                && (!detached.contains(&right)
+                    || groups[right]
+                        .iter()
+                        .all(|id| self.bodies[id].movement.defer_split));
+            if disconnected {
+                detached.insert(right);
+            }
             let mut appended = std::mem::take(&mut groups[left]);
             let retained = &mut groups[right];
-            retained.sort_by_key(|id| self.bodies[id].movement.unit_rank);
-            appended.sort_by_key(|id| self.bodies[id].movement.unit_rank);
+            self.order_cores_for_merge(retained);
+            self.order_cores_for_merge(&mut appended);
             retained.append(&mut appended);
             for (rank, &id) in retained.iter().enumerate() {
                 owners.insert(id, right);
@@ -272,8 +310,26 @@ impl PhysicsWorld {
                 movement.unit_rank = rank;
                 movement.fast = fast;
                 movement.just_slowed = just_slowed;
+                movement.defer_split = defer_split;
             }
         }
+    }
+
+    fn order_cores_for_merge(&self, ids: &mut [u32]) {
+        if ids.len() < 2 {
+            return;
+        }
+        // A jointed unit has an order even before its first contact. IVP
+        // retains that order when appending cores. On a later split, the
+        // component containing the first core keeps the old list position.
+        if ids.iter().all(|id| self.bodies[id].movement.unit_rank == 0)
+            && let Some(order) = self.constraint_core_order(ids[0])
+            && order.len() == ids.len()
+        {
+            ids.copy_from_slice(&order);
+            return;
+        }
+        ids.sort_by_key(|id| self.bodies[id].movement.unit_rank);
     }
 
     fn first_core(&self, ids: &[u32]) -> &Movement {
@@ -283,11 +339,7 @@ impl PhysicsWorld {
             .unwrap()
     }
 
-    pub(super) fn moving_units_into(
-        &self,
-        out: &mut Vec<Vec<u32>>,
-        order: &mut Vec<(u64, usize)>,
-    ) {
+    pub(super) fn moving_units_into(&self, out: &mut Vec<Vec<u32>>, order: &mut Vec<(u64, usize)>) {
         // IVP_Simulation_Unit::simulate_single_sim_unit_psi checks movement
         // at 0x10012406 before doing the union-find split at 0x1001244c.
         // Disconnected cores still share the old unit for that check.
@@ -388,9 +440,18 @@ impl PhysicsWorld {
             }
             if end - start > 1 {
                 let components = &mut entries[start..end];
+                if components.iter().all(|&(_, _, idx)| {
+                    groups[idx]
+                        .iter()
+                        .all(|id| self.bodies[id].movement.defer_split)
+                }) {
+                    start = end;
+                    continue;
+                }
                 for &(_, _, comp_idx) in components.iter() {
                     for id in &groups[comp_idx] {
                         let body = self.bodies.get_mut(id).unwrap();
+                        body.movement.defer_split = false;
                         body.rebuilt_force_count = body.forces.len();
                     }
                 }
