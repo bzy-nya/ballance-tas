@@ -133,7 +133,20 @@ impl LevelHost {
             }
             CallbackKind::Spring => {
                 let spring = Spring {
-                    anchors: anchors(world_point(1, 2)?, world_point(3, 4)?)?,
+                    anchors: BallJoint {
+                        a: target,
+                        b: other,
+                        anchor_a: self
+                            .world
+                            .body(target)
+                            .map_err(physics_error)?
+                            .script_spring_anchor(world_point(1, 2)?),
+                        anchor_b: self
+                            .world
+                            .body(other)
+                            .map_err(physics_error)?
+                            .script_spring_anchor(world_point(3, 4)?),
+                    },
                     rest_length: f64::from(block.input(p, 5)?.float()?),
                     stiffness: f64::from(block.input(p, 6)?.float()?),
                     damping: f64::from(block.input(p, 7)?.float()?),

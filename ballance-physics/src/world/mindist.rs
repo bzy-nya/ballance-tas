@@ -1899,6 +1899,21 @@ impl Lifecycle<()> {
         b: &Body,
     ) -> Option<f64> {
         self.synchronize(ctx.broadphase.clock_refs(a.id, b.id)?);
+        // The compound registers its sleeping neighbor before the impact
+        // changes its speed. The post-impact clock may already cross that
+        // first range within this PSI, before the next pose is sampled.
+        let mut initial_scan = None;
+        if self.parent.is_none()
+            && b.sleeping
+            && !b.fixed
+            && ctx.broadphase.pair_revived_at(a.id, b.id) == Some(ctx.time_seconds)
+            && matches!(a.shape, super::Shape::Compound(_))
+            && matches!(b.shape, super::Shape::Sphere(_))
+        {
+            let stationary = range(a, b, ctx.psi, (0., 0., 0., [0.; 3]), b.collision_speeds());
+            self.parent = Some(self.watcher_keys(ctx.time_seconds, stationary));
+            initial_scan = Some(stationary[0] + stationary[1]);
+        }
         if let Some(keys) = self.parent {
             let mut due = false;
             for (i, body) in [a, b].into_iter().enumerate() {
@@ -1908,7 +1923,7 @@ impl Lifecycle<()> {
                 }
             }
             if !due {
-                return None;
+                return initial_scan;
             }
         }
         let range = range(a, b, ctx.psi, a.collision_speeds(), b.collision_speeds());
@@ -2004,8 +2019,20 @@ impl Lifecycle<()> {
         // update_exact_mindist_events returns without changing list
         // membership when the gap exceeds the hull threshold and the
         // caller disallows conversion (0x1001794d).
-        if was_exact && !allow_hull_conversion && gap > threshold {
-            return None;
+        if !allow_hull_conversion && gap > threshold {
+            // Both cores may already be awake by the time their first
+            // distance is measured. Keep that pair exact for the next PSI
+            // so the closest features are refreshed after the impulses.
+            let inserted_on_revival = !a.fixed
+                && !b.fixed
+                && matches!(
+                    (&a.shape, &b.shape),
+                    (super::Shape::Convex(_), super::Shape::Convex(_))
+                )
+                && (a.sleeping || b.sleeping || broadphase.pair_revived_at(a.id, b.id) == Some(now));
+            if was_exact || inserted_on_revival {
+                return None;
+            }
         }
         let exact = self.admit(0, closest.distance, threshold, a, b, &origin);
         exact.then_some(closest)
@@ -3530,6 +3557,61 @@ mod tests {
             store_double(origin.callback(&clocks).1).to_bits(),
             0x3ec2_a000_0000_0000
         );
+    }
+
+    #[test]
+    fn simultaneous_convex_revival_retains_the_initial_exact_query_until_psi() {
+        let (_, hull, _) = two_surfaces();
+        let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+        for id in [1, 2] {
+            world
+                .insert(BodyDefinition {
+                    id,
+                    body: BodyParameters::default(),
+                    shape: Shape::Convex(hull.clone()),
+                    material: Material {
+                        friction: 0.5,
+                        elasticity: 0.,
+                    },
+                    fixed: false,
+                    frozen: true,
+                    collision_enabled: true,
+                    group: String::new(),
+                })
+                .unwrap();
+        }
+        let psi = world.psi;
+        world
+            .broadphase
+            .prepare(&world.bodies, &world.movable_ids, 0., psi, psi);
+        assert!(!world.broadphase.contains(1, 2));
+        let now = 0.5 * psi;
+        for id in [1, 2] {
+            world.wake(id).unwrap();
+        }
+        world
+            .broadphase
+            .prepare(&world.bodies, &world.movable_ids, now, psi, psi - now);
+        let (a, b) = (world.body(1).unwrap(), world.body(2).unwrap());
+        assert!(!a.sleeping && !b.sleeping);
+        let mut life = Lifecycle::default();
+        let mut visited = 0;
+        for (time, bulk, exact) in [(now, false, true), (psi, true, false)] {
+            let result = life.update_terminal_for_pair(&world.broadphase, time, psi, a, b, bulk, || {
+                visited += 1;
+                Some(Closest {
+                    a: polyhedron::Feature::Point([0.; 3]),
+                    b: polyhedron::Feature::Point([0.; 3]),
+                    points: [[0.; 3]; 2],
+                    distance: 0.5,
+                    first: 0,
+                    plane: None,
+                })
+            });
+            assert!(result.is_none());
+            assert_eq!(life.is_exact(0), exact);
+        }
+        assert_eq!(visited, 2);
     }
 
     #[test]

@@ -1460,7 +1460,7 @@ fn eval_exact_sphere_triangle(
                                 elapsed: t,
                                 queued: ((clock.time_seconds + t) - clock.last_psi_seconds) as f32,
                                 updated: tracked_ref.event_base,
-                                priority: tracked_ref.serial,
+                                priority: tracked_ref.queue_priority(),
                                 key: ContactKey {
                                     a: sphere.id.min(body.id),
                                     b: sphere.id.max(body.id),
@@ -1488,7 +1488,7 @@ fn eval_exact_sphere_triangle(
                                 elapsed: t,
                                 queued: ((clock.time_seconds + t) - clock.last_psi_seconds) as f32,
                                 updated: tracked_ref.event_base,
-                                priority: tracked_ref.serial,
+                                priority: tracked_ref.queue_priority(),
                                 key: ContactKey {
                                     a: sphere.id.min(body.id),
                                     b: sphere.id.max(body.id),
@@ -1541,7 +1541,7 @@ fn eval_exact_sphere_triangle(
                 elapsed: t,
                 queued: ((clock.time_seconds + t) - clock.last_psi_seconds) as f32,
                 updated: tracked_ref.map_or(clock.last_psi_seconds, |p| p.event_base),
-                priority: tracked_ref.map_or(0, |p| p.serial),
+                priority: tracked_ref.map_or(0, proximity::Tracked::queue_priority),
                 key: ContactKey {
                     a: sphere.id.min(body.id),
                     b: sphere.id.max(body.id),
@@ -1770,18 +1770,23 @@ fn mesh_sweep(
             }
         }
         let is_compound = matches!(world.bodies[&body.id].shape, Shape::Compound(_));
-        let compound_feature = if is_compound && !exact_only {
-            if let Some(query) = caches.sphere_compounds.get(&(sphere.id, body.id)) {
+        // The compound has one terminal query per convex child. Its other
+        // triangles must not queue independent roots on a shared edge.
+        // The retained feature also owns the initial hit of a sleeping core.
+        let compound_feature = if is_compound
+            && matches!(body_shape, Shape::Convex(_))
+            && let Some(query) = caches.sphere_compounds.get(&(sphere.id, body.id))
+        {
+            let Some((handle, base)) = query.exact_feature(mesh) else {
+                return;
+            };
+            if handle.kind == 0 {
                 if let Some(event) = query.point_event(world, sphere, body, mesh, time) {
                     ScheduledEvent::consider(best, event);
                 }
-                (!body.fixed && !body.sleeping)
-                    .then(|| query.exact_feature(mesh))
-                    .flatten()
-                    .filter(|(handle, _)| handle.kind != 0)
-            } else {
-                None
+                return;
             }
+            Some((handle, base))
         } else {
             None
         };
@@ -1929,7 +1934,7 @@ fn mesh_sweep(
             let tracked = query_tracked.and_then(|map| map.get(&triangle.feature));
             let mut tracked_access = tracked.map(ccd::TrackedAccess::Read);
             if body.fixed
-                && terminal_feature.is_none()
+                && ledge_query.is_none()
                 && sphere.center_offset == [0.; 3]
                 && let Some(tracked_acc) = tracked_access.as_mut()
                 && let Some(t) =
@@ -1954,7 +1959,7 @@ fn mesh_sweep(
                         queued: ((world.clock.time_seconds + t) - world.clock.last_psi_seconds)
                             as f32,
                         updated: tracked.event_base,
-                        priority: tracked.serial,
+                        priority: tracked.queue_priority(),
                         key: ContactKey {
                             a: sphere.id.min(body.id),
                             b: sphere.id.max(body.id),
@@ -1966,7 +1971,7 @@ fn mesh_sweep(
                 );
             }
             let precise = (body.fixed || body.sleeping)
-                && terminal_feature.is_none()
+                && ledge_query.is_none()
                 && sphere.center_offset == [0.; 3];
             let inside_margin = !precise && {
                 let (p, _) = local_motion();
@@ -2081,10 +2086,7 @@ fn mesh_sweep(
                         updated: compound_feature.map(|(_, time)| time).unwrap_or_else(|| {
                             tracked.map_or(world.clock.last_psi_seconds, |p| p.event_base)
                         }),
-                        // Exact mindists are prepended, visited newest first, and
-                        // equal queue times insert before existing entries. After
-                        // that refresh the oldest surviving mindist runs first.
-                        priority: tracked.map_or(0, |p| p.serial),
+                        priority: tracked.map_or(0, proximity::Tracked::queue_priority),
                         key: ContactKey {
                             a: sphere.id.min(body.id),
                             b: sphere.id.max(body.id),

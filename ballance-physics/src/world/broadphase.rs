@@ -355,6 +355,27 @@ impl Broadphase {
     pub fn contains(&self, a: u32, b: u32) -> bool {
         self.pairs.contains_key(&pair(a, b))
     }
+    // A resting contact can wake its neighbor before the neighbor's
+    // queued revival. Preserve the resulting order when two such units
+    // register a new convex pair. The owner supplies the application
+    // point for the separating impulses of an invalid distance query.
+    pub(super) fn order_waking_hulls(&mut self, bodies: &BodyMap, waking: &[u32]) {
+        for (index, &id) in waking.iter().enumerate() {
+            if !matches!(bodies[&id].shape, super::Shape::Convex(_)) {
+                continue;
+            }
+            for &other in &waking[..index] {
+                if bodies[&id].movement.serial >= bodies[&other].movement.serial
+                    || !matches!(bodies[&other].shape, super::Shape::Convex(_))
+                    || self.pair_owner(id, other) != Some(other)
+                {
+                    continue;
+                }
+                Arc::make_mut(&mut self.pairs).get_mut(&pair(id, other)).unwrap().owner = id;
+            }
+        }
+    }
+
     pub fn pair_owner(&self, a: u32, b: u32) -> Option<u32> {
         self.pairs.get(&pair(a, b)).map(|pair| pair.owner)
     }
@@ -556,7 +577,15 @@ impl Broadphase {
                     // The delegator initializes the new mindist with the owner of
                     // this overlap query as synapse zero. Both objects keep that order.
                     self.pairs_changed = true;
-                    let revived = revived_at.filter(|_| bodies[&other].fixed);
+                    let revived = revived_at.filter(|_| {
+                        let peer = &bodies[&other];
+                        peer.fixed
+                            || (matches!(body.shape, super::Shape::Convex(_))
+                                && matches!(peer.shape, super::Shape::Convex(_)))
+                            || (peer.sleeping
+                                && matches!(body.shape, super::Shape::Compound(_))
+                                && matches!(peer.shape, super::Shape::Sphere(_)))
+                    });
                     if revived.is_some() {
                         self.revived_pairs_count += 1;
                     }

@@ -663,7 +663,7 @@ impl SphereCompound {
             // orders disagree because the ball occupies synapse zero.
             // A new walk must not inherit the old directed face edge.
             if scan.is_some() && first.id == body.id {
-                child.last = None;
+                *child = SphereConvexChild::default();
             }
             child.recheck = false;
             child
@@ -1862,6 +1862,7 @@ pub(super) fn exact_convex_order(caches: &QueryCaches, pair: LedgePair) -> Optio
 pub(super) fn invalid_convex_dispatch(
     world: &mut PhysicsWorld,
     units: &[Vec<u32>],
+    waking: &[u32],
 ) -> std::collections::BTreeMap<usize, Vec<LedgePair>> {
     let pending = &world.caches.invalid_convex;
     if pending.is_empty() {
@@ -1879,6 +1880,11 @@ pub(super) fn invalid_convex_dispatch(
     let mut ordered = pending
         .iter()
         .filter_map(|(&pair, &serial)| {
+            // A simultaneous revival has already done the initial distance
+            // query. Do not retry it during this same movement check.
+            if pair.ledges.contains(&0) && pair.bodies.iter().all(|id| waking.contains(id)) {
+                return None;
+            }
             let owner = pair.bodies.iter().filter_map(|id| owners.get(id)).min()?;
             Some((*owner, std::cmp::Reverse(serial), pair))
         })
@@ -1903,7 +1909,14 @@ fn find_convex_ledge(shape: &Shape, wanted: usize) -> Option<&CollisionMesh> {
 
 pub(super) fn queue_movable_rescue(world: &mut PhysicsWorld, pair: LedgePair) -> crate::Result<()> {
     let [a, b] = pair.bodies.map(|id| &world.bodies[&id]);
-    let sides = if world.broadphase.pair_owner(a.id, b.id) == Some(b.id) {
+    // A mixed sphere/polyhedron mindist always registers the sphere
+    // in slot zero (0x100164a1). Its center is the impulse origin.
+    let reverse = match (&a.shape, &b.shape) {
+        (Shape::Sphere(_), Shape::Convex(_)) => false,
+        (Shape::Convex(_), Shape::Sphere(_)) => true,
+        _ => world.broadphase.pair_owner(a.id, b.id) == Some(b.id),
+    };
+    let sides = if reverse {
         [b, a]
     } else {
         [a, b]

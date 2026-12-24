@@ -1092,8 +1092,18 @@ fn moving_hull_face_transition(
             best = time;
         }
     }
-    let elapsed = best - world.clock.time_seconds;
-    (best < end && elapsed > 1e-9 && elapsed <= limit).then_some(elapsed)
+    if best >= end {
+        return None;
+    }
+    let clock = SweepClock::from_world(world);
+    // Several ledges can enter face sectors at the same queue timestamp.
+    // After the first fires, keep the others due even if the unrounded
+    // crossing is just behind the clock. A rechecked ledge starts at now.
+    if start < clock.time_seconds && clock.queued_time(best) == clock.time_seconds {
+        return Some(0.);
+    }
+    let elapsed = best - clock.time_seconds;
+    (elapsed > 1e-9 && elapsed <= limit).then_some(elapsed)
 }
 
 pub(super) fn face_event(
@@ -1147,6 +1157,30 @@ pub(super) fn face_event(
     Some(elapsed)
 }
 
+// p_minimize_BF (0x10030d78) transforms the sphere center to object
+// space before measuring the plane distance. Subtracting world-space
+// projections can put the f32 gap on the other side of a midpoint.
+fn face_local_center(position: V, (origin, matrix): (V, M)) -> V {
+    crate::numerics::transform_diff_to_double(position, origin, matrix).unwrap_or_else(|| {
+        // 0x10018ca0 keeps the coordinate differences in x87 registers.
+        let d: [E; 3] = std::array::from_fn(|i| sub_double(position[i], origin[i]));
+        std::array::from_fn(|i| {
+            let z = mul(d[2], load(matrix[2][i]));
+            let y = mul(d[1], load(matrix[1][i]));
+            let x = mul(d[0], load(matrix[0][i]));
+            store_double(add(add(z, y), x))
+        })
+    })
+}
+
+fn face_gap(center: V, vertex: V, normal: V, radius: f64) -> (f64, bool) {
+    // The two dot products and the subtraction of the radius stay wide
+    // until the single-precision length store at 0x10030ead.
+    let distance = sub(dot(center, normal), dot(vertex, normal));
+    let gap = store_single(sub(distance.abs(), load(radius)));
+    (f64::from(gap) + radius, distance < load(0.))
+}
+
 fn face_collision_root(
     clock: SweepClock,
     surface: &StaticSurface<'_>,
@@ -1169,14 +1203,14 @@ fn face_collision_root(
     let planes = || physics_planes(&face);
     let [local, sample_plane] =
         geometry.map_or_else(planes, |g| *g.face_planes[entry].get_or_init(planes));
-    let point = add_world(surface.origin, transform(matrix, vertices[0]));
-    let mut normal = transform(matrix, local);
+    let mut normal = super::math::compact_vector(matrix, local, false);
     let start = tracked.map_or(anchor.time, |(_, event_base)| event_base.max(anchor.time));
     let first = surface.position_at_base(start);
     let radius = sphere.radius();
     let value = radius + super::COLLISION_DISTANCE;
-    let initial = store_double(sub(dot(first, normal), dot(point, normal)));
-    if initial < 0. {
+    let initial_local = face_local_center(first, (surface.origin, matrix));
+    let (v0, reversed) = face_gap(initial_local, vertices[0], local, radius);
+    if reversed {
         normal = normal.map(|v| -v);
     }
     let velocity = anchor.velocity.map(f64::from);
@@ -1188,10 +1222,6 @@ fn face_collision_root(
     if speed >= 0. {
         return None;
     }
-    let v0 = store_double(add(
-        load_single(store_single(sub(load(initial.abs()), load(radius)))),
-        load(radius),
-    ));
     let normal_f32 = normal.map(|v| f64::from(v as f32));
     let max_speed = -crate::numerics::dot3_to_double(
         [velocity[2], velocity[1], velocity[0]],
@@ -1220,7 +1250,7 @@ fn face_collision_root(
         // Static and moving faces use the same IVP point/face sampler.
         // Rounding the transformed plane to binary64 before subtracting Z
         // can change the f32 queue timestamp at a half-way boundary.
-        let n = if initial < 0. { sample_plane.map(|v| -v) } else { sample_plane };
+        let n = if reversed { sample_plane.map(|v| -v) } else { sample_plane };
         raster_event_sampled(start, end, value, load(max_speed), load(v0), &|time, _| {
             super::polyhedron::point_face_sample_wide(
                 anchor.position_at(time),
@@ -1234,7 +1264,6 @@ fn face_collision_root(
     let local = inverse(matrix, super::math::sub(center, surface.origin));
     // Ball/face schedules the infinite-plane event while the current feature
     // is a face, then recalculates the closest feature at impact.
-    let initial_local = inverse(matrix, super::math::sub(first, surface.origin));
     (triangle.contains_projection(initial_local) || triangle.contains_projection(local))
         .then_some(selected)
 }
@@ -1334,12 +1363,8 @@ fn moving_face_root(
 ) -> Option<f64> {
     let solve = || {
         let [plane, sample_plane] = physics_planes(triangle);
-        let sample = |time: f64, cached: bool| {
-            let face_pose = if cached {
-                mesh.object_pose(time)
-            } else {
-                mesh.pose_at(time)
-            };
+        let sample = |time: f64| {
+            let face_pose = mesh.pose_at(time);
             let position = anchor.position_at(time);
             super::polyhedron::point_face_sample(
                 position,
@@ -1348,10 +1373,13 @@ fn moving_face_root(
                 sample_plane,
             )
         };
-        let initial = sample(start, true);
-        let side = if initial < 0. { -1. } else { 1. };
-        let normal =
-            transform(mesh.object_pose(start).1, plane).map(|v| f64::from((v * side) as f32));
+        let pose = mesh.object_pose(start);
+        let center = face_local_center(anchor.position_at(start), pose);
+        let radius = sphere.radius();
+        let (initial, reversed) = face_gap(center, triangle.vertices[0], plane, radius);
+        let side = if reversed { -1. } else { 1. };
+        let normal = super::math::compact_vector(pose.1, plane, false)
+            .map(|v| f64::from((v * side) as f32));
         let speed = super::polyhedron::projected_speed(
             sphere,
             mesh,
@@ -1359,10 +1387,8 @@ fn moving_face_root(
             sphere.collision_speeds(),
             mesh.collision_speeds(),
         );
-        let radius = sphere.radius();
-        let initial = f64::from(store_single(sub(load(initial.abs()), load(radius)))) + radius;
         let threshold = radius + super::COLLISION_DISTANCE;
-        let sample = |time| sample(time, false) * side;
+        let sample = |time| sample(time) * side;
         if tracked_face {
             collision_event(
                 start,
@@ -1419,14 +1445,17 @@ impl EdgeDistance {
     }
 
     pub(super) fn sample(&self, point: V, (origin, matrix): (V, M)) -> f64 {
-        let endpoint = add_world(origin, transform(matrix, self.endpoint));
+        // The edge sampler (0x1002ad90) transforms a compact point and
+        // two vectors with distinct x87 write boundaries. Rounding the
+        // rotated point before translation can shift the queued event.
+        let endpoint = super::math::compact_vertex_world(origin, matrix, self.endpoint);
         let h = cross_double(
             super::math::sub(endpoint, point),
-            transform(matrix, self.direction),
+            super::math::compact_vector(matrix, self.direction, false),
         );
         let distance = crate::numerics::length_to_double(h)
             .unwrap_or_else(|| store_double(square_root(squared(h))));
-        let world_plane = transform(matrix, self.plane);
+        let world_plane = super::math::compact_vector(matrix, self.plane, false);
         let projected = crate::numerics::dot3_add_to_double(
             [h[2], h[1], h[0]],
             [world_plane[2], world_plane[1], world_plane[0]],
@@ -1948,7 +1977,7 @@ pub(super) fn queued_collision(
         // requests BIG_DELAY (0x10018210).
         let short_retry = base == clock.last_psi_seconds
             || sector_time == Some(base)
-            || tracked.is_some_and(|p| p.event_base == base && p.sector_recheck);
+            || tracked.is_some_and(|p| p.event_base == base && p.sector_serial != 0);
         selected = collision_retry(base, clock.psi, margin, speed, short_retry);
     }
     let now = clock.time_seconds;
@@ -2223,12 +2252,15 @@ fn solve_edge_feature_hit(
         }
     }
     start = clock.last_psi_seconds + f64::from((start - clock.last_psi_seconds) as f32);
-    let point = add_world(surface.origin, transform(matrix, a));
+    // Fixed ledges use the same BK sampler as moving ones. Keep the
+    // translation in the compact vertex transform until the final store.
+    let point = super::math::compact_vertex_world(surface.origin, matrix, a);
     let geom = geometry.get_or_alloc();
     let unit = || normalized(edge_direction, 3);
-    let direction = transform(
+    let direction = super::math::compact_vector(
         matrix,
         geom.map_or_else(unit, |g| *g.directions[code].get_or_init(unit)),
+        false,
     );
     let start_position = position(start);
     let cross_at_start = cross_double(super::math::sub(point, start_position), direction);
@@ -2627,6 +2659,26 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn moving_edge_sample_adds_translation_before_rounding_y() {
+        // Rounding the rotated endpoint before translation moves Y by one
+        // binary64 unit and changes the queued binary32 time.
+        let edge = EdgeDistance {
+            endpoint: [-0.5344443321228027, -0.5377815961837769, 0.7290005087852478],
+            direction: [0.05092163355447584, 0.04104179710527434, 0.9978589870951259],
+            plane: [0.17288323430911096, -0.9844331238076283, 0.03166720772622614],
+            plane_offset: 0.5 * (2. + super::super::COLLISION_DISTANCE),
+        };
+        let matrix = [
+            [-0.0002318157645769042, -0.9999999713214688, -0.000060154076487503594],
+            [-0.9918054408347853, 0.00022223102280624022, 0.12775726258765085],
+            [-0.12775724555565826, 0.00008927728785569633, -0.9918054639079165],
+        ];
+        let origin = [1963.9331277091474, -2068.0126222287695, -838.1444700075143];
+        let point = [1964.5467112950025, -2064.910782456276, -845.1738752293676];
+        assert_eq!(edge.sample(point, (origin, matrix)), 2.010000219381883);
+    }
+
+    #[test]
     fn raster_step_reloads_the_single_precision_time_for_the_second_limit_check() {
         let trial = Cell::new(None);
         let event = raster_event_sampled(
@@ -2736,7 +2788,7 @@ mod tests {
             feature: Feature::Vertex(0),
             serial: 0,
             event_base: 0.,
-            sector_recheck: false,
+            sector_serial: 0,
             last_collision: None,
             collision_roots: None,
             static_root: None,
@@ -2757,6 +2809,103 @@ mod tests {
         let hit = feature_event(clock, &surface, &triangle, Some(&mut access), clock.psi, true)
             .expect("edge collision");
         assert_eq!((hit as f32).to_bits(), 0x3c40_66da);
+    }
+
+    #[test]
+    fn fixed_edge_sample_preserves_the_native_queue_time() {
+        // Storing the rotated endpoint before adding the translation puts
+        // this impact one f32 queue slot early, changing the next orientation.
+        let triangle = Triangle {
+            vertices: [
+                [177.72470092773438, -2.033964157104492, -80.66958618164063],
+                [177.95919799804688, -2.223381996154785, -79.94331359863281],
+                [177.76968383789063, -2.033964157104492, -79.93861389160156],
+            ],
+            feature: 0,
+        };
+        let origin = [425.3774108886719, -952.4793701171875, -358.935302734375];
+        let matrix = [
+            [-1.4901161571323485e-7, -0.9999999999999849, -8.940696621939637e-8],
+            [2.9802316225957526e-8, -8.940697071579962e-8, 0.9999999999999956],
+            [-0.9999999999999885, 1.4901161299318844e-7, 2.980232949312267e-8],
+        ];
+        let anchor = LinearAnchor {
+            time: 99.1363665908575,
+            position: [427.7012949657432, -1032.7289835934685, -534.6931020163273],
+            velocity: [-2.6735883, -17.598974, 0.9026605],
+        };
+        let start = anchor.time;
+        let psi = 1. / 66.;
+        let clock = SweepClock {
+            time_seconds: start,
+            last_psi_seconds: start,
+            psi,
+            next_psi_nominal: start + psi,
+        };
+        let world = sphere_on_mesh(&triangle, anchor.position, anchor.velocity);
+        let mesh = world.bodies.get(&1).unwrap();
+        let sphere = world.bodies.get(&2).unwrap();
+        let mut surface = StaticSurface::new(mesh, sphere, origin);
+        surface.basis.set(matrix).unwrap();
+        surface.anchor = anchor;
+        let roots = feature_roots(
+            clock,
+            &surface,
+            &triangle,
+            Some((super::super::proximity::Feature::Edge(3), start)),
+            GeometrySlot::Read(None),
+        );
+        let hit = roots.times[..usize::from(roots.len)]
+            .iter()
+            .copied()
+            .reduce(f64::min)
+            .unwrap();
+        assert_eq!(clock.queued_time(hit), 99.13637970159289);
+    }
+
+    #[test]
+    fn tilted_face_uses_local_gap_before_the_first_secant() {
+        let triangle = Triangle {
+            vertices: [
+                [0., 2.499993324279785, -12.499968528747559],
+                [-2.4999938011169434, 2.499993324279785, -15.277739524841309],
+                [-2.4999938011169434, 2.499993324279785, -12.499968528747559],
+            ],
+            feature: 0,
+        };
+        let origin = [1083.311767578125, -1404.9190673828125, -777.6350708007813];
+        let matrix = [
+            [1.2038887277545512e-6, 0.10089948793799493, 0.9948966244451737],
+            [4.402429767442977e-7, 0.9948966244457448, -0.10089948793858557],
+            [-0.9999999999991783, 5.594680076576042e-7, 1.153324540529698e-6],
+        ];
+        let anchor = LinearAnchor {
+            time: 137.3333374261856,
+            position: [1070.9089004829282, -1399.117515511935, -776.3135884083571],
+            velocity: [25.026253, -14.06588, 3.7744546],
+        };
+        let start = anchor.time;
+        let psi = 1. / 66.;
+        let clock = SweepClock {
+            time_seconds: start,
+            last_psi_seconds: start,
+            psi,
+            next_psi_nominal: start + psi,
+        };
+        let world = sphere_on_mesh(&triangle, anchor.position, anchor.velocity);
+        let mesh = world.bodies.get(&1).unwrap();
+        let sphere = world.bodies.get(&2).unwrap();
+        let mut surface = StaticSurface::new(mesh, sphere, origin);
+        surface.basis.set(matrix).unwrap();
+        surface.anchor = anchor;
+        let center = face_local_center(surface.anchor.position, (origin, matrix));
+        let [normal, _] = physics_planes(&triangle);
+        let (initial, reversed) = face_gap(center, triangle.vertices[0], normal, 2.);
+        assert!(!reversed);
+        assert_eq!(initial, 2.020508848130703);
+        let time = face_collision_root(clock, &surface, &triangle, None, None).unwrap();
+        assert_eq!(time, 137.33425371242384);
+        assert_eq!(clock.queued_time(time), 137.33425371244084);
     }
 
     #[test]
@@ -2878,7 +3027,7 @@ mod tests {
                     feature: super::super::proximity::Feature::Edge(0),
                     serial: 0,
                     event_base: 0.,
-                    sector_recheck: false,
+                    sector_serial: 0,
                     last_collision: None,
                     collision_roots: Default::default(),
                     static_root: Default::default(),
@@ -3030,7 +3179,7 @@ mod tests {
                         feature: super::super::proximity::Feature::Edge(edge),
                         serial: 0,
                         event_base: 0.,
-                        sector_recheck: false,
+                        sector_serial: 0,
                         last_collision: None,
                         collision_roots: Default::default(),
                         static_root: Default::default(),

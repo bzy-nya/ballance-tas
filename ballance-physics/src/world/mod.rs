@@ -79,6 +79,7 @@ pub struct PhysicsWorld {
     friction_pairs: Vec<(u32, u32)>,
     friction_cores: Vec<u32>,
     pending_friction_disconnects: BTreeSet<(u32, u32)>,
+    deferred_friction_disconnects: BTreeSet<(u32, u32)>,
     transferred_friction_rows: BTreeMap<(u32, u32), Vec<ContactKey>>,
     friction_energy: FastMap<(u32, u32), friction::PairEnergy>,
     friction_gap_energy: Vec<((u32, u32), f32)>,
@@ -171,6 +172,7 @@ impl PhysicsWorld {
             friction_pairs: Vec::new(),
             friction_cores: Vec::new(),
             pending_friction_disconnects: BTreeSet::new(),
+            deferred_friction_disconnects: BTreeSet::new(),
             transferred_friction_rows: BTreeMap::new(),
             friction_energy: FastMap::default(),
             friction_gap_energy: Vec::new(),
@@ -603,6 +605,8 @@ impl PhysicsWorld {
         self.friction_easing.retain(|&(a, b), _| a != id && b != id);
         self.friction_energy.retain(|&(a, b), _| a != id && b != id);
         self.pending_friction_disconnects
+            .retain(|&(a, b)| a != id && b != id);
+        self.deferred_friction_disconnects
             .retain(|&(a, b)| a != id && b != id);
         self.transferred_friction_rows
             .retain(|&(a, b), _| a != id && b != id);

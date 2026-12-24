@@ -531,6 +531,16 @@ fn project_double(matrix: M, v: V) -> V {
 }
 
 impl Body {
+    /// Convert a scripted world-space spring point through the object's
+    /// reference frame before applying the local center-of-mass shift.
+    pub fn script_spring_anchor(&self, point: V) -> V {
+        let local = super::math::inverse(
+            super::math::rotation(self.orientation),
+            sub(point, self.origin()),
+        );
+        sub(local, self.center_offset)
+    }
+
     pub fn constraint_axis(&self, axis: V) -> V {
         project_double(transpose(self.motion.core_matrix()), axis)
     }

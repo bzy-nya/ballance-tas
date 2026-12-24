@@ -165,7 +165,7 @@ impl PhysicsWorld {
                     if let Some(queries) = self.sphere_queries.get_mut(&(pair.0, pair.1)) {
                         queries.sweep_cache.invalidate();
                         if let Some(query) = queries.tracked.get_mut(&pair.2) {
-                            query.sector_recheck = false;
+                            query.sector_serial = 0;
                             query.last_collision = Some(now);
                         }
                     }
@@ -234,14 +234,19 @@ impl PhysicsWorld {
         // unit is prepended to the manager's moving list by 0x10011f80.
         let pending = std::mem::take(&mut self.pending_revivals);
         let revived = !pending.is_empty();
+        let mut waking = Vec::new();
         for id in pending.into_iter().rev() {
-            if self.bodies.contains_key(&id) {
+            if let Some(body) = self.bodies.get(&id) {
+                if !body.fixed && body.sleeping && body.collision_enabled {
+                    waking.push(id);
+                }
                 self.wake(id)?;
             }
         }
         if revived {
-            self.try_refresh_proximities()?;
+            self.refresh_with_revivals(&waking)?;
             self.initialize_revived_convex_watchers();
+            self.establish_waking_contacts(&waking);
         }
         let mut units = std::mem::take(&mut self.psi_scratch.moving_units);
         let mut unit_order = std::mem::take(&mut self.psi_scratch.unit_order);
@@ -263,7 +268,7 @@ impl PhysicsWorld {
             let dispatch = if self.caches.invalid_convex.is_empty() {
                 std::collections::BTreeMap::new()
             } else {
-                polyhedron::invalid_convex_dispatch(self, &units)
+                polyhedron::invalid_convex_dispatch(self, &units, &waking)
             };
             if dispatch.is_empty() {
                 self.psi_batch(&units, None, &[])?;

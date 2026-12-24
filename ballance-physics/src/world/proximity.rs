@@ -245,7 +245,7 @@ pub(super) struct Tracked {
     pub feature: Feature,
     pub serial: u64,
     pub event_base: f64,
-    pub sector_recheck: bool,
+    pub sector_serial: u64,
     pub last_collision: Option<f64>,
     pub collision_roots: Option<super::ccd::CollisionRoots>,
     // One absolute prediction for the retained vertex or face.
@@ -254,6 +254,19 @@ pub(super) struct Tracked {
     pub geometry: Option<Arc<super::ccd::StaticTriangleGeometry>>,
 }
 impl Tracked {
+    // A bulk update visits the most recently admitted mindist first.
+    // Equal-time inserts go to the front, so the oldest serial wins.
+    // A sector callback requeues just one mindist (0x1001821a). If
+    // callbacks share a timestamp, the last one requeued wins the tie.
+    pub(super) fn queue_priority(&self) -> u64 {
+        if self.sector_serial == 0 {
+            self.serial
+        } else {
+            !self.sector_serial
+        }
+    }
+
+
     pub(super) fn invalidate_predictions(&mut self) {
         self.collision_roots = None;
         self.static_root = None;
@@ -486,7 +499,12 @@ impl PhysicsWorld {
             {
                 tracked.invalidate_predictions();
                 tracked.event_base = self.clock.time_seconds;
-                tracked.sector_recheck = sector;
+                tracked.sector_serial = if sector {
+                self.proximity_serial += 1;
+                self.proximity_serial
+            } else {
+                0
+            };
                 query.sweep_cache.invalidate();
                 if !query.dirty.contains(&feature) {
                     query.dirty.push(feature);
@@ -530,11 +548,19 @@ impl PhysicsWorld {
             (Shape::Convex(mesh), Shape::Sphere(_)) => (b, a, mesh),
             _ => return None,
         };
-        let previous = self
-            .sphere_queries
-            .get(&(sphere.id, hull.id))?
-            .convex_handles?[1];
-        if previous.kind != 2 || (previous.edge / 3) as u64 != key.feature {
+        let query = self.sphere_queries.get(&(sphere.id, hull.id))?;
+        let from_hull = query
+            .convex_handles
+            .is_some_and(|[_, p]| p.kind == 2 && (p.edge / 3) as u64 == key.feature);
+        // Fixed convex bodies use the static sweep. Its face sector can
+        // advance independently of the cached ledge handle. At delivery,
+        // IVP rechecks the whole ledge before creating the impact point.
+        let from_sweep = hull.fixed
+            && query
+                .tracked
+                .get(&(key.feature as u32))
+                .is_some_and(|p| matches!(p.feature, Feature::Face(_)));
+        if !from_hull && !from_sweep {
             return None;
         }
         let (current, _) = self.sphere_hull_feature(sphere, hull, mesh)?;
@@ -706,6 +732,10 @@ impl PhysicsWorld {
     }
 
     pub(super) fn try_refresh_proximities(&mut self) -> crate::Result<()> {
+        self.refresh_with_revivals(&[])
+    }
+
+    pub(super) fn refresh_with_revivals(&mut self, waking: &[u32]) -> crate::Result<()> {
         // Count only listeners that cannot be retired by an earlier scan.
         // Both the overlap pass and stationary-sphere pass run ahead of
         // convex surface dispatch, so neither may bypass a full queue.
@@ -1001,7 +1031,11 @@ impl PhysicsWorld {
                     if intrusion {
                         let serial = self.caches.next_serial();
                         self.caches.invalid_convex.insert(pair, serial);
-                        invalidated.push(pair);
+                        // Two newly awakened cores register the invalid pair now.
+                        // Its first separating impulse comes from the next PSI.
+                        if !waking.contains(&sphere.id) || !waking.contains(&mesh.id) {
+                            invalidated.push(pair);
+                        }
                         self.event_queue.mark_dirty(sphere.id, mesh.id);
                         continue;
                     }
@@ -1059,7 +1093,7 @@ impl PhysicsWorld {
                                 feature,
                                 serial: 0,
                                 event_base: now,
-                                sector_recheck: false,
+                                sector_serial: 0,
                                 last_collision: None,
                                 collision_roots: None,
                                 static_root: None,
@@ -1087,7 +1121,7 @@ impl PhysicsWorld {
                                         });
                                 }
                                 if changed {
-                                    tracked.sector_recheck = false;
+                                    tracked.sector_serial = 0;
                                 }
                                 tracked.event_base = now;
                                 if stays_exact {
