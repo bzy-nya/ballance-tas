@@ -2,6 +2,7 @@
 name = "ballance-host"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Scene data and host services shared by Ballance runtime backends"
 publish.workspace = true
 

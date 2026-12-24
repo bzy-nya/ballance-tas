@@ -2,6 +2,7 @@
 name = "ballance-physics"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Rigid-body simulation and external solver interface for Ballance"
 publish.workspace = true
 

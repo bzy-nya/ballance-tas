@@ -2,6 +2,7 @@
 name = "ballance-transfer"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Offline conversion from Virtools assets to Ballance runtime scenes"
 publish.workspace = true
 

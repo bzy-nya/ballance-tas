@@ -2,6 +2,7 @@
 name = "ballance-client"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Shared Ballance client, scene renderer, and playback transport"
 publish.workspace = true
 

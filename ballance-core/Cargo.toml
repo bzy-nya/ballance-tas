@@ -2,6 +2,7 @@
 name = "ballance-core"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Resource-driven Ballance simulation shared by GUIs, TAS tools and optimizers"
 publish.workspace = true
 

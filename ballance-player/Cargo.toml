@@ -2,6 +2,7 @@
 name = "ballance-player"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Desktop compatibility player for Ballance resources"
 publish.workspace = true
 

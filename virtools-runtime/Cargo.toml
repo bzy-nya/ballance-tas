@@ -2,6 +2,7 @@
 name = "virtools-runtime"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Headless Virtools resource decoder and behavior graph runtime"
 publish.workspace = true
 

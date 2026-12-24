@@ -13,6 +13,7 @@
 ![Arch](https://img.shields.io/badge/Arch-x86__64%20%7C%20ARM64-3B82F6?style=flat-square)
 ![Graphics](https://img.shields.io/badge/Graphics-Metal%20%7C%20Vulkan-8B5CF6?style=flat-square)
 ![Parity](https://img.shields.io/badge/Env__A%20Parity-31%2F31%20Bit--Exact-10B981?style=flat-square)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue?style=flat-square)](LICENSE)
 
 [快速开始](#快速开始) · [Core API](docs/core-api.md) · [性能基准](docs/benchmark.md) · [一致性说明](docs/consistency.md) · [HS01 4743（23481）路线](results/level01-HS4743-23481/README.md)
 
@@ -176,3 +177,7 @@ flowchart LR
 - [doyaGu/ivp](https://github.com/doyaGu/ivp/tree/c13d9697c7d7b7800c3c1e9bcb7057d2e53c8bd2)：刚体数值运算、软件浮点实现及独立物理对照。
 - [doyaGu/BallanceModLoaderPlus](https://github.com/doyaGu/BallanceModLoaderPlus/tree/a63000843f07b3812971b1b1e6c4150d770f0fc8)：BML 回调拓扑与 SR 计时。
 - [Guillem（agrofubris）/ballance-3d](https://github.com/agrofubris/ballance-3d/tree/426fbbc4259b1f27dfc75cfab1ab1950229f3e31)：行为排序算法、参数转换与对象查询研究，以及本地诊断工具使用的图解释器。
+
+## License
+
+本项目源代码基于 [GNU General Public License v3.0](LICENSE)（`GPL-3.0-only`）发布。仓库中附带的原版 Ballance 游戏资产归其原版权方所有。
