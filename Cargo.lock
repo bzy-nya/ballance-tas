@@ -454,7 +454,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "ballance-client"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "ballance-core",
  "ballance-host",
@@ -480,7 +480,7 @@ dependencies = [
 
 [[package]]
 name = "ballance-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "ballance-host",
  "ballance-physics",
@@ -496,7 +496,7 @@ dependencies = [
 
 [[package]]
 name = "ballance-host"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "rustc_apfloat",
  "serde",
@@ -506,7 +506,7 @@ dependencies = [
 
 [[package]]
 name = "ballance-physics"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "libm",
  "rayon",
@@ -518,7 +518,7 @@ dependencies = [
 
 [[package]]
 name = "ballance-player"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "ballance-client",
  "ballance-core",
@@ -531,7 +531,7 @@ dependencies = [
 
 [[package]]
 name = "ballance-runtime"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "ballance-host",
  "serde",
@@ -539,7 +539,7 @@ dependencies = [
 
 [[package]]
 name = "ballance-search"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "ballance-core",
  "ballance-tas",
@@ -550,7 +550,7 @@ dependencies = [
 
 [[package]]
 name = "ballance-tas"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "ballance-client",
  "ballance-core",
@@ -567,7 +567,7 @@ dependencies = [
 
 [[package]]
 name = "ballance-transfer"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "ballance-core",
  "ballance-host",
@@ -5111,7 +5111,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "virtools-runtime"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "ballance-host",
  "flate2",
