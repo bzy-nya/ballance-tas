@@ -7,11 +7,12 @@ description = "Shared Ballance client, scene renderer, and playback transport"
 publish.workspace = true
 
 [dependencies]
+bytemuck = "1"
 ballance-core.workspace = true
 ballance-host.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-bevy = { version = "0.19.1", default-features = false, features = ["std", "async_executor", "multi_threaded", "bevy_asset", "bevy_log", "bevy_winit", "bevy_render", "bevy_core_pipeline", "bevy_pbr", "bevy_light", "bevy_mesh", "bevy_image", "bevy_camera", "bevy_shader", "bevy_color", "bevy_window", "bevy_audio", "wav", "symphonia-vorbis", "x11", "wayland"] }
+bevy = { version = "0.19.1", default-features = false, features = ["std", "async_executor", "multi_threaded", "bevy_asset", "bevy_log", "bevy_winit", "bevy_render", "bevy_core_pipeline", "bevy_material", "bevy_mesh", "bevy_image", "bevy_camera", "bevy_shader", "bevy_color", "bevy_window", "bevy_audio", "wav", "symphonia-vorbis", "x11", "wayland"] }
 bevy_egui = { version = "0.42", default-features = false, features = ["render", "default_fonts"] }
 image = { version = "0.25", default-features = false, features = ["bmp", "tga", "png", "jpeg"] }
 wgpu = { version = "29", default-features = false }
@@ -21,8 +22,12 @@ wgpu = { version = "29", default-features = false, features = ["vulkan", "vulkan
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { version = "0.6" }
+block2 = "0.6"
+objc2-core-video = { version = "0.3", default-features = false, features = ["CVBase"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSImage", "NSResponder"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSData"] }
+objc2-metal = { version = "0.3", default-features = false, features = ["MTLBlitCommandEncoder", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue", "MTLDevice", "MTLDrawable", "MTLEvent", "block2", "objc2-core-foundation", "MTLPixelFormat", "MTLTexture"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["CABase", "CALayer", "CAMetalLayer", "objc2-core-graphics", "objc2-core-foundation", "objc2-metal"] }
 
 [target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
 winit = { version = "0.30", default-features = false }

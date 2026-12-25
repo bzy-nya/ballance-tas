@@ -63,7 +63,7 @@ impl PlayerApp {
             view,
             images,
             |id| settings.show_entity(id),
-            self.graphics_hover_material(&scene),
+            self.settings_hover_material(&scene),
         );
         overlays.extend(settings.overlays(&scene, parameters, view, images, self.settings_hover));
         if self.preferences.show_timer
@@ -173,28 +173,40 @@ fn level_timer_overlays(
 }
 
 const BUNDLED_CJK_FONT: &[u8] = include_bytes!("../../assets/desktop/locales/player-cjk.otf");
+const GRAPHICS_CJK_FONT: &[u8] =
+    include_bytes!("../../assets/desktop/locales/player-cjk-graphics.otf");
 
 fn install_player_fonts(ctx: &egui::Context, assets: &std::path::Path) {
     let mut fonts = egui::FontDefinitions::default();
     let font_data = std::fs::read(assets.join("desktop/locales/player-cjk.otf"))
         .map(egui::FontData::from_owned)
         .unwrap_or_else(|_| egui::FontData::from_static(BUNDLED_CJK_FONT));
-    fonts
-        .font_data
-        .insert("Ballance Player CJK".into(), font_data.into());
-    fonts
-        .families
-        .entry(egui::FontFamily::Proportional)
-        .or_default()
-        .push("Ballance Player CJK".into());
+    // Older asset packs have a subset that predates the new graphics labels.
+    for (name, data) in [
+        ("Ballance Player CJK", font_data),
+        (
+            "Player Han Sans SC",
+            egui::FontData::from_static(GRAPHICS_CJK_FONT),
+        ),
+    ] {
+        fonts.font_data.insert(name.into(), data.into());
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .push(name.into());
+    }
     ctx.set_fonts(fonts);
 }
 
 fn control_clicked(ui: &mut egui::Ui, control: Control, rect: egui::Rect) -> bool {
-    rect.is_positive()
-        && ui
-            .interact(rect, ui.id().with(control), egui::Sense::click())
-            .clicked()
+    // The Options page handles General together with the guest's keyboard focus.
+    let sense = if control == Control::General {
+        egui::Sense::CLICK
+    } else {
+        egui::Sense::click()
+    };
+    rect.is_positive() && ui.interact(rect, ui.id().with(control), sense).clicked()
 }
 
 #[cfg(test)]
@@ -286,6 +298,7 @@ mod tests {
             ui.fonts_mut(|fonts| {
                 let font = egui::FontId::proportional(16.);
                 assert!(fonts.has_glyphs(&font, "简体中文语言常规显示帧率计时器操作入门"));
+                assert!(fonts.has_glyphs(&font, "材质细节各向异性过滤逐像素光照开启关闭"));
             });
         })
         .textures_delta

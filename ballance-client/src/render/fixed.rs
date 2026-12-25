@@ -8,26 +8,14 @@ use ballance_host::assets::{
 };
 use bevy::prelude::*;
 use bevy::{
-    asset::{AssetPath, embedded_asset, embedded_path, io::embedded::EMBEDDED, uuid_handle},
-    ecs::system::{SystemParamItem, lifetimeless::SRes},
-    mesh::MeshVertexBufferLayoutRef,
-    pbr::{MaterialPipeline, MaterialPipelineKey},
+    asset::uuid_handle,
     render::{
-        render_asset::RenderAssets,
         render_resource::{
-            AsBindGroup, AsBindGroupError, BindGroupEntry, BindGroupLayout,
-            BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingResources, BindingType,
-            BlendComponent, BlendFactor, BlendOperation, BlendState, BufferBindingType,
-            BufferInitDescriptor, BufferUsages, CompareFunction, Face, OwnedBindingResource,
-            PipelineCache, PreparedBindGroup, RenderPipelineDescriptor, SamplerBindingType,
-            ShaderStages, ShaderType, SpecializedMeshPipelineError, TextureSampleType,
-            TextureViewDimension, UnpreparedBindGroup, encase,
+            BlendComponent, BlendFactor, BlendOperation, BlendState, CompareFunction, Face,
+            RenderPipelineDescriptor, ShaderType,
         },
-        renderer::RenderDevice,
-        storage::{GpuShaderBuffer, ShaderBuffer},
-        texture::{FallbackImage, GpuImage},
+        storage::ShaderBuffer,
     },
-    shader::ShaderRef,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
@@ -42,11 +30,13 @@ pub struct Lighting {
     pub ambient: Vec4,
     pub lamps: [Lamp; 12],
     /// x: active lamp count, y: per-pixel lighting & ray-tracing flag (0/1),
-    /// z: active ball sphere present (0/1), w: reserved.
+    /// z: active ball sphere present (0/1), w: material detail enabled (0/1).
     pub counts: UVec4,
     pub sky_clip_from_local: Mat4,
     /// xyz: active ball center in Bevy world space, w: ball radius.
     pub ball_sphere: Vec4,
+    /// Mean linear RGB of the level's horizon, sampled when the sky is built.
+    pub sky_color: Vec4,
 }
 impl Default for Lighting {
     fn default() -> Self {
@@ -56,6 +46,7 @@ impl Default for Lighting {
             counts: UVec4::ZERO,
             sky_clip_from_local: Mat4::IDENTITY,
             ball_sphere: Vec4::ZERO,
+            sky_color: Vec4::ZERO,
         }
     }
 }
@@ -87,12 +78,18 @@ impl Default for Surface {
 // material bind group when a spawn/respawn light fades.
 pub const LIGHTING_BUFFER: Handle<ShaderBuffer> =
     uuid_handle!("a3028b52-d289-4ac7-89f8-8ee4dd7139a3");
+pub(super) const FIXED_SHADER: Handle<Shader> =
+    uuid_handle!("3dd8b2ae-b1f2-4cfb-a88e-bbfa69cb1751");
 pub const FIXED_RT_SHADER: Handle<Shader> = uuid_handle!("e7b5c1a4-93f2-48d0-a61e-3c8f4d2b7a91");
+pub(super) const INDIRECT_SHADER: Handle<Shader> =
+    uuid_handle!("7ee2d17d-c49f-4f2d-9367-08168ec59b5d");
 
 #[derive(Asset, TypePath, Debug, Clone, PartialEq)]
 pub struct FixedMaterial {
     pub surface: Surface,
     pub texture: Option<Handle<Image>>,
+    /// Linear slope XY, roughness and metalness. Shares the albedo sampler.
+    pub detail_map: Option<Handle<Image>>,
     pub lighting: Handle<ShaderBuffer>,
     pub alpha: AlphaMode,
     pub double_sided: bool,
@@ -102,178 +99,9 @@ pub struct FixedMaterial {
     pub texture_cutout: bool,
 }
 
-impl AsBindGroup for FixedMaterial {
-    type Data = MaterialKey;
-    type Param = (
-        SRes<RenderAssets<GpuImage>>,
-        SRes<FallbackImage>,
-        SRes<RenderAssets<GpuShaderBuffer>>,
-        Option<SRes<super::rt::HardwareRtState>>,
-    );
+#[derive(Component, Clone, Debug, PartialEq, Eq)]
+pub struct FixedMaterial3d(pub Handle<FixedMaterial>);
 
-    fn label() -> &'static str {
-        "fixed_material"
-    }
-
-    fn bind_group_data(&self) -> Self::Data {
-        MaterialKey::from(self)
-    }
-
-    fn unprepared_bind_group(
-        &self,
-        _layout: &BindGroupLayout,
-        _render_device: &RenderDevice,
-        _param: &mut SystemParamItem<'_, '_, Self::Param>,
-        _force_no_bindless: bool,
-    ) -> Result<UnpreparedBindGroup, AsBindGroupError> {
-        Err(AsBindGroupError::CreateBindGroupDirectly)
-    }
-
-    fn as_bind_group(
-        &self,
-        layout_descriptor: &BindGroupLayoutDescriptor,
-        render_device: &RenderDevice,
-        pipeline_cache: &PipelineCache,
-        (images, fallback, buffers, rt_state): &mut SystemParamItem<'_, '_, Self::Param>,
-    ) -> Result<PreparedBindGroup, AsBindGroupError> {
-        let gpu_image = match &self.texture {
-            Some(handle) => images
-                .get(handle)
-                .ok_or(AsBindGroupError::RetryNextUpdate)?,
-            None => &fallback.d2,
-        };
-        let gpu_lighting = buffers
-            .get(&self.lighting)
-            .ok_or(AsBindGroupError::RetryNextUpdate)?;
-
-        let mut uniform_bytes = encase::UniformBuffer::new(Vec::new());
-        uniform_bytes
-            .write(&self.surface)
-            .expect("Surface ShaderType serialization failed");
-        let surface_buffer = render_device.create_buffer_with_data(&BufferInitDescriptor {
-            label: Some("fixed_material_surface"),
-            contents: uniform_bytes.as_ref(),
-            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-        });
-
-        let mut entries = Vec::with_capacity(7);
-        entries.push(BindGroupEntry {
-            binding: 0,
-            resource: surface_buffer.as_entire_binding(),
-        });
-        entries.push(BindGroupEntry {
-            binding: 1,
-            resource: wgpu::BindingResource::TextureView(&gpu_image.texture_view),
-        });
-        entries.push(BindGroupEntry {
-            binding: 2,
-            resource: wgpu::BindingResource::Sampler(&gpu_image.sampler),
-        });
-        entries.push(BindGroupEntry {
-            binding: 3,
-            resource: gpu_lighting.buffer.as_entire_binding(),
-        });
-        if super::rt::is_active() {
-            let rt = rt_state
-                .as_deref()
-                .ok_or(AsBindGroupError::RetryNextUpdate)?;
-            entries.push(BindGroupEntry {
-                binding: 4,
-                resource: rt.tlas.as_binding(),
-            });
-            entries.push(BindGroupEntry {
-                binding: 5,
-                resource: rt.instance_buffer.as_entire_binding(),
-            });
-            entries.push(BindGroupEntry {
-                binding: 6,
-                resource: rt.tri_normal_buffer.as_entire_binding(),
-            });
-        }
-
-        let layout = pipeline_cache.get_bind_group_layout(layout_descriptor);
-        let bind_group = render_device.create_bind_group(Self::label(), &layout, &entries);
-        Ok(PreparedBindGroup {
-            bindings: BindingResources(vec![(0, OwnedBindingResource::Buffer(surface_buffer))]),
-            bind_group,
-        })
-    }
-
-    fn bind_group_layout_entries(
-        _render_device: &RenderDevice,
-        _force_no_bindless: bool,
-    ) -> Vec<BindGroupLayoutEntry> {
-        let mut entries = vec![
-            BindGroupLayoutEntry {
-                binding: 0,
-                visibility: ShaderStages::VERTEX_FRAGMENT,
-                ty: BindingType::Buffer {
-                    ty: BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: Some(Surface::min_size()),
-                },
-                count: None,
-            },
-            BindGroupLayoutEntry {
-                binding: 1,
-                visibility: ShaderStages::FRAGMENT,
-                ty: BindingType::Texture {
-                    sample_type: TextureSampleType::Float { filterable: true },
-                    view_dimension: TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            BindGroupLayoutEntry {
-                binding: 2,
-                visibility: ShaderStages::FRAGMENT,
-                ty: BindingType::Sampler(SamplerBindingType::Filtering),
-                count: None,
-            },
-            BindGroupLayoutEntry {
-                binding: 3,
-                visibility: ShaderStages::VERTEX_FRAGMENT,
-                ty: BindingType::Buffer {
-                    ty: BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: Some(Lighting::min_size()),
-                },
-                count: None,
-            },
-        ];
-        if super::rt::is_active() {
-            entries.push(BindGroupLayoutEntry {
-                binding: 4,
-                visibility: ShaderStages::FRAGMENT,
-                ty: BindingType::AccelerationStructure {
-                    vertex_return: false,
-                },
-                count: None,
-            });
-            entries.push(BindGroupLayoutEntry {
-                binding: 5,
-                visibility: ShaderStages::FRAGMENT,
-                ty: BindingType::Buffer {
-                    ty: BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            });
-            entries.push(BindGroupLayoutEntry {
-                binding: 6,
-                visibility: ShaderStages::FRAGMENT,
-                ty: BindingType::Buffer {
-                    ty: BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            });
-        }
-        entries
-    }
-}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct MaterialKey {
     double_sided: bool,
@@ -294,7 +122,9 @@ impl From<&FixedMaterial> for MaterialKey {
             lit: m.surface.settings.y <= 0.5 && m.surface.alpha_test.y == 0,
             alpha_test: m.surface.alpha_test.x != 0,
             reflective: (m.surface.alpha_test.z & 0xFF) > 25
-                || (m.surface.alpha_test.z & scene::MATERIAL_LANTERN_GLASS) != 0,
+                || (m.surface.alpha_test.z
+                    & (scene::MATERIAL_LANTERN_GLASS | scene::MATERIAL_METAL_INLAYS))
+                    != 0,
         }
     }
 }
@@ -303,6 +133,7 @@ impl Default for FixedMaterial {
         Self {
             surface: Surface::default(),
             texture: None,
+            detail_map: None,
             lighting: LIGHTING_BUFFER,
             alpha: AlphaMode::Opaque,
             double_sided: true,
@@ -328,9 +159,14 @@ impl FixedMaterial {
         self.texture_cutout = enabled;
         if enabled {
             self.surface.alpha_test.x = 5;
-            self.surface.settings.z = 0.;
-            if matches!(self.alpha, AlphaMode::Opaque) {
-                self.alpha = AlphaMode::Mask(0.);
+            // Mip filtering turns a binary key into fractional coverage. An
+            // opaque sprite would otherwise write the entire filter footprint.
+            // Blended materials still need small alpha values during fades.
+            if self.blend.is_none() {
+                self.surface.settings.z = 0.5;
+                self.alpha = AlphaMode::Mask(0.5);
+            } else {
+                self.surface.settings.z = 0.;
             }
         }
     }
@@ -391,55 +227,151 @@ impl FixedMaterial {
         self.color_key(self.texture_cutout);
     }
 }
-impl bevy::pbr::Material for FixedMaterial {
-    fn vertex_shader() -> ShaderRef {
-        AssetPath::from_path_buf(embedded_path!("fixed.wgsl"))
-            .with_source(EMBEDDED)
-            .into()
+impl MaterialKey {
+    // A black texel on an additive glow contributes exactly zero. Shading
+    // its carrier as a physical surface adds a rectangular specular lobe.
+    fn additive_overlay(self) -> bool {
+        matches!(self.blend, Some([2 | 5, 2]))
     }
-    fn fragment_shader() -> ShaderRef {
-        Self::vertex_shader()
+
+    pub(super) fn normalized(mut self, hardware_rt: bool) -> Self {
+        // The reflection specialization exists only for lit RT fragments.
+        self.reflective &= hardware_rt && self.lit && !self.additive_overlay();
+        self
     }
-    fn alpha_mode(&self) -> AlphaMode {
-        self.alpha
+
+    /// The common CK states used by tracks, balls, reward fades, lanterns
+    /// and additive sprites. Other authored states are queued from the map.
+    pub(super) fn common() -> impl Iterator<Item = Self> {
+        let world = Self {
+            double_sided: false,
+            blend: None,
+            depth_write: true,
+            depth_compare: 4,
+            lit: true,
+            alpha_test: false,
+            reflective: false,
+        };
+        let fade = Self {
+            blend: Some([5, 6]),
+            ..world
+        };
+        let glow = Self {
+            blend: Some([2, 2]),
+            ..world
+        };
+        [
+            world,
+            Self {
+                reflective: true,
+                ..world
+            },
+            Self {
+                double_sided: true,
+                ..world
+            },
+            Self {
+                lit: false,
+                alpha_test: true,
+                ..world
+            },
+            fade,
+            Self {
+                reflective: true,
+                ..fade
+            },
+            Self {
+                alpha_test: true,
+                ..fade
+            },
+            Self {
+                alpha_test: true,
+                reflective: true,
+                ..fade
+            },
+            Self {
+                alpha_test: true,
+                double_sided: true,
+                ..fade
+            },
+            Self {
+                depth_write: false,
+                ..fade
+            },
+            Self {
+                depth_write: false,
+                reflective: true,
+                ..fade
+            },
+            Self {
+                depth_write: false,
+                depth_compare: 8,
+                ..fade
+            },
+            Self {
+                depth_write: false,
+                lit: false,
+                alpha_test: true,
+                ..fade
+            },
+            Self {
+                depth_write: false,
+                ..glow
+            },
+            Self {
+                depth_write: false,
+                reflective: true,
+                ..glow
+            },
+            Self {
+                alpha_test: true,
+                ..glow
+            },
+            Self {
+                reflective: true,
+                ..glow
+            },
+            Self {
+                depth_write: false,
+                blend: Some([2, 5]),
+                ..glow
+            },
+        ]
+        .into_iter()
     }
-    fn enable_prepass() -> bool {
-        false
-    }
-    fn enable_shadows() -> bool {
-        false
-    }
-    fn specialize(
-        _: &MaterialPipeline,
-        d: &mut RenderPipelineDescriptor,
-        _: &MeshVertexBufferLayoutRef,
-        key: MaterialPipelineKey<Self>,
-    ) -> std::result::Result<(), SpecializedMeshPipelineError> {
-        d.primitive.cull_mode = (!key.bind_group_data.double_sided).then_some(Face::Back);
-        if key.bind_group_data.lit {
+
+    pub(super) fn specialize(self, d: &mut RenderPipelineDescriptor, hardware_rt: bool) {
+        d.primitive.cull_mode = (!self.double_sided).then_some(Face::Back);
+        if self.lit {
             d.vertex.shader_defs.push("LIT_SURFACE".into());
             if let Some(fragment) = &mut d.fragment {
                 fragment.shader_defs.push("LIT_SURFACE".into());
-                if super::rt::is_active() {
+                if self.blend.is_none() && !self.alpha_test {
+                    fragment.shader_defs.push("OPAQUE_TEXTURE".into());
+                }
+                if self.additive_overlay() {
+                    d.vertex.shader_defs.push("ADDITIVE_OVERLAY".into());
+                    fragment.shader_defs.push("ADDITIVE_OVERLAY".into());
+                } else if hardware_rt {
                     fragment.shader = FIXED_RT_SHADER.clone();
                     for &def in super::rt::shader_defs() {
                         fragment.shader_defs.push(def.into());
                     }
-                    if key.bind_group_data.reflective {
+                    if self.reflective {
                         fragment.shader_defs.push("RT_REFLECTIVE".into());
                     }
                 }
             }
         }
-        if key.bind_group_data.alpha_test
+        if self.alpha_test
             && let Some(fragment) = &mut d.fragment
         {
             fragment.shader_defs.push("ALPHA_TEST".into());
         }
         if let Some(depth) = &mut d.depth_stencil {
-            depth.depth_write_enabled = Some(key.bind_group_data.depth_write);
+            depth.depth_write_enabled = Some(self.depth_write);
             // CK compares conventional depth; Bevy uses reverse Z.
-            depth.depth_compare = Some(match key.bind_group_data.depth_compare {
+            depth.depth_compare = Some(match self.depth_compare {
                 1 => CompareFunction::Never,
                 2 => CompareFunction::Greater,
                 3 => CompareFunction::Equal,
@@ -450,7 +382,7 @@ impl bevy::pbr::Material for FixedMaterial {
                 _ => CompareFunction::Always,
             });
         }
-        if let Some(factors) = key.bind_group_data.blend {
+        if let Some(factors) = self.blend {
             if let Some(target) = d
                 .fragment
                 .as_mut()
@@ -460,7 +392,6 @@ impl bevy::pbr::Material for FixedMaterial {
                 target.blend = Some(blend_state(factors));
             }
         }
-        Ok(())
     }
 }
 fn blend_state([src, dst]: [u8; 2]) -> BlendState {
@@ -500,21 +431,31 @@ mod tests {
         assets::parameter::{COLOR, Value},
         scene::SceneContext,
     };
-    use bevy::{asset::AssetPlugin, pbr::Material, tasks::block_on};
+    use bevy::asset::AssetPlugin;
     use std::path::Path;
 
     #[test]
-    fn fixed_material_resolves_the_embedded_shader() {
+    fn fixed_material_registers_embedded_shaders() {
         let mut app = App::new();
-        app.add_plugins((MinimalPlugins, AssetPlugin::default()));
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Shader>();
         install(&mut app);
+        let assets = app.world().resource::<Assets<Shader>>();
+        assert!(assets.contains(FIXED_SHADER.id()) && assets.contains(FIXED_RT_SHADER.id()));
+        assert!(assets.contains(INDIRECT_SHADER.id()));
+    }
 
-        let ShaderRef::Path(path) = FixedMaterial::vertex_shader() else {
-            panic!("expected an embedded asset path");
-        };
-        let server = app.world().resource::<AssetServer>();
-        let source = server.get_source(path.source().clone()).unwrap();
-        assert!(block_on(source.reader().read(path.path())).is_ok());
+    #[test]
+    fn keyed_coverage_is_binary_only_for_unblended_draws() {
+        let mut material = FixedMaterial::default();
+        material.color_key(true);
+        assert_eq!(material.alpha, AlphaMode::Mask(0.5));
+        assert_eq!(material.surface.settings.z, 0.5);
+        material.alpha = AlphaMode::Blend;
+        material.blend = Some([5, 6]);
+        material.color_key(true);
+        assert_eq!(material.alpha, AlphaMode::Blend);
+        assert_eq!(material.surface.settings.z, 0.);
     }
 
     #[test]
@@ -666,210 +607,59 @@ impl DrawState {
         }
     }
 }
-#[derive(Component)]
-struct PrewarmMesh;
-
-#[derive(Resource, Default)]
-struct PrewarmFrames(u8);
-
 pub fn install(app: &mut App) {
-    embedded_asset!(app, "fixed.wgsl");
-    if let Some(mut shaders) = app.world_mut().get_resource_mut::<Assets<Shader>>() {
-        let _ = shaders.insert(
-            FIXED_RT_SHADER.id(),
-            Shader::from_wgsl(
-                include_str!("fixed_rt.wgsl"),
-                "ballance-client/src/render/fixed_rt.wgsl",
+    app.init_asset::<FixedMaterial>();
+    let mut shaders = app.world_mut().resource_mut::<Assets<Shader>>();
+    for (handle, source, name) in [
+        (
+            FIXED_SHADER,
+            concat!(
+                include_str!("lighting.wgsl"),
+                include_str!("fixed.wgsl"),
+                include_str!("surface.wgsl"),
             ),
-        );
-    }
-    app.add_plugins(MaterialPlugin::<FixedMaterial>::default())
-        .init_resource::<PrewarmFrames>()
-        .add_systems(
-            Startup,
-            spawn_prewarm_pipelines
-                .run_if(resource_exists::<Assets<Mesh>>)
-                .run_if(resource_exists::<Assets<FixedMaterial>>)
-                .run_if(resource_exists::<Assets<ShaderBuffer>>),
-        )
-        .add_systems(
-            PostUpdate,
-            cleanup_prewarm_pipelines.run_if(|frames: Res<PrewarmFrames>| frames.0 <= 2),
-        );
-}
-
-fn prewarm_degenerate_mesh(with_color: bool) -> Mesh {
-    let mut mesh = Mesh::new(
-        bevy::render::render_resource::PrimitiveTopology::TriangleList,
-        bevy::asset::RenderAssetUsages::default(),
-    );
-    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0_f32; 3]; 3]);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0_f32, 1.0, 0.0]; 3]);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0_f32; 2]; 3]);
-    if with_color {
-        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![[1.0_f32; 4]; 3]);
-    }
-    mesh.insert_indices(bevy::mesh::Indices::U32(vec![0, 1, 2]));
-    mesh
-}
-
-fn spawn_prewarm_pipelines(
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<FixedMaterial>>,
-    mut buffers: ResMut<Assets<ShaderBuffer>>,
-) {
-    if !buffers.contains(LIGHTING_BUFFER.id()) {
-        buffers
-            .insert(
-                LIGHTING_BUFFER.id(),
-                ShaderBuffer::from(Lighting::default()),
-            )
+            "fixed.wgsl",
+        ),
+        (
+            FIXED_RT_SHADER,
+            concat!(
+                "enable wgpu_ray_query;\n",
+                include_str!("lighting.wgsl"),
+                include_str!("fixed.wgsl"),
+                include_str!("fixed_rt.wgsl"),
+                include_str!("sun.wgsl"),
+                include_str!("surface.wgsl"),
+            ),
+            "fixed_rt.wgsl",
+        ),
+        (
+            INDIRECT_SHADER,
+            concat!(
+                "enable wgpu_ray_query;\n",
+                include_str!("lighting.wgsl"),
+                include_str!("fixed_rt.wgsl"),
+                include_str!("sun.wgsl"),
+                include_str!("irradiance.wgsl"),
+            ),
+            "irradiance.wgsl",
+        ),
+    ] {
+        shaders
+            .insert(handle.id(), Shader::from_wgsl(source, name))
             .unwrap();
     }
-    let mesh_uv = meshes.add(prewarm_degenerate_mesh(false));
-    let mesh_color = meshes.add(prewarm_degenerate_mesh(true));
-    let lit_surface = Surface {
-        settings: Vec4::new(0., 0., -1., 2.),
-        ..default()
-    };
-    let lit_reflective = Surface {
-        settings: Vec4::new(0., 0., -1., 2.),
-        alpha_test: UVec4::new(0, 0, 68, 0),
-        ..default()
-    };
-    let lit_cutout = Surface {
-        settings: Vec4::new(0., 0., 0., 2.),
-        alpha_test: UVec4::new(5, 0, 0, 0),
-        ..default()
-    };
-    let unlit_cutout = Surface {
-        settings: Vec4::new(0., 1., 0., 2.),
-        alpha_test: UVec4::new(5, 0, 0, 0),
-        ..default()
-    };
-    let variants = [
-        // Opaque world (single- and double-sided, lit matte, lit reflective, and unlit)
-        FixedMaterial {
-            surface: lit_surface,
-            double_sided: false,
-            ..default()
-        },
-        FixedMaterial {
-            surface: lit_surface,
-            double_sided: true,
-            ..default()
-        },
-        FixedMaterial {
-            surface: lit_reflective,
-            double_sided: false,
-            ..default()
-        },
-        FixedMaterial {
-            surface: lit_reflective,
-            double_sided: true,
-            ..default()
-        },
-        FixedMaterial {
-            double_sided: false,
-            ..default()
-        },
-        FixedMaterial {
-            double_sided: true,
-            ..default()
-        },
-        // Sky (reverse-Z far plane, depth write off)
-        FixedMaterial::sky(None),
-        // Cutout / alpha-tested meshes (lit and unlit)
-        FixedMaterial {
-            surface: lit_cutout,
-            alpha: AlphaMode::Mask(0.0),
-            double_sided: false,
-            ..default()
-        },
-        FixedMaterial {
-            surface: lit_cutout,
-            alpha: AlphaMode::Mask(0.0),
-            double_sided: true,
-            ..default()
-        },
-        FixedMaterial {
-            surface: unlit_cutout,
-            alpha: AlphaMode::Mask(0.0),
-            double_sided: false,
-            ..default()
-        },
-        FixedMaterial {
-            surface: unlit_cutout,
-            alpha: AlphaMode::Mask(0.0),
-            double_sided: true,
-            ..default()
-        },
-        // Standard alpha blend (fading rewards, translucent tracks, sprites)
-        FixedMaterial {
-            alpha: AlphaMode::Blend,
-            blend: Some([5, 6]),
-            depth_write: false,
-            double_sided: true,
-            ..default()
-        },
-        FixedMaterial {
-            alpha: AlphaMode::Blend,
-            blend: Some([5, 6]),
-            depth_write: false,
-            double_sided: false,
-            ..default()
-        },
-        FixedMaterial {
-            alpha: AlphaMode::Blend,
-            blend: Some([5, 6]),
-            depth_write: true,
-            double_sided: true,
-            ..default()
-        },
-        // Additive particles and glow sprites
-        FixedMaterial {
-            alpha: AlphaMode::Blend,
-            blend: Some([5, 2]),
-            depth_write: false,
-            double_sided: true,
-            ..default()
-        },
-        FixedMaterial {
-            alpha: AlphaMode::Blend,
-            blend: Some([2, 2]),
-            depth_write: false,
-            double_sided: true,
-            ..default()
-        },
-    ];
-    for material in variants {
-        let handle = materials.add(material);
-        for mesh in [&mesh_uv, &mesh_color] {
-            commands.spawn((
-                PrewarmMesh,
-                Mesh3d(mesh.clone()),
-                MeshMaterial3d(handle.clone()),
-                Transform::IDENTITY,
-                Visibility::Visible,
-                bevy::camera::visibility::NoFrustumCulling,
-            ));
+    app.add_systems(Startup, |mut buffers: ResMut<Assets<ShaderBuffer>>| {
+        if !buffers.contains(LIGHTING_BUFFER.id()) {
+            buffers
+                .insert(
+                    LIGHTING_BUFFER.id(),
+                    ShaderBuffer::from(Lighting::default()),
+                )
+                .unwrap();
         }
-    }
+    });
 }
 
-fn cleanup_prewarm_pipelines(
-    mut frames: ResMut<PrewarmFrames>,
-    mut commands: Commands,
-    query: Query<Entity, With<PrewarmMesh>>,
-) {
-    frames.0 = frames.0.saturating_add(1);
-    if frames.0 >= 2 {
-        for entity in &query {
-            commands.entity(entity).despawn();
-        }
-    }
-}
 fn add(lighting: &mut Lighting, light: Light, matrix: [[f32; 4]; 4], color: Option<[f32; 4]>) {
     let slot = lighting.counts.x as usize;
     if slot == lighting.lamps.len() || !light.active {

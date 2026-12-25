@@ -375,6 +375,127 @@ mod tests {
     }
 
     #[test]
+    fn options_keyboard_includes_general_between_back_and_graphics() {
+        use crate::player_settings::Control;
+
+        fn press(app: &mut App, key: KeyCode) {
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(key);
+            for _ in 0..4 {
+                update(app);
+                app.world_mut()
+                    .resource_mut::<ButtonInput<KeyCode>>()
+                    .clear();
+            }
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .release(key);
+            update(app);
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .clear();
+            update(app);
+        }
+
+        for runtime in [
+            GameplayRuntime::Rules,
+            #[cfg(feature = "virtools")]
+            GameplayRuntime::Virtools,
+        ] {
+            let options = Options::default();
+            let menu = (runtime == GameplayRuntime::Rules)
+                .then(|| Box::new(crate::menu::Menu::new(&options.assets)) as Box<dyn PlayerMenu>);
+            let (mut app, frontend) = desktop_app(options, runtime, menu);
+            until(&mut app, "main menu options", |g| {
+                pickable(g, b"M_Main_But_3").is_some()
+            });
+            click_window(&mut app, b"M_Main_But_3");
+            for _ in 0..75 {
+                update(&mut app);
+            }
+            let graphics = b"M_Options_But_1".as_slice();
+            let back = b"M_Options_But_Back".as_slice();
+            let highlighted = |name| {
+                let player = frontend.borrow();
+                let shared = player
+                    .game
+                    .as_ref()
+                    .unwrap()
+                    .simulation
+                    .runtime_state()
+                    .scene();
+                let scene = shared.borrow();
+                let id = scene.find_global(name, 27).unwrap();
+                if let Some((button, mat)) = player.settings_hover_material(&scene)
+                    && button == id
+                {
+                    return scene.object(mat).unwrap().name == b"M_Button_Over";
+                }
+                let material = scene.object(id).unwrap().properties["material"]
+                    .object_id()
+                    .unwrap()
+                    .unwrap();
+                scene.object(material).unwrap().name == b"M_Button_Over"
+            };
+            // Leave the pointer over Graphics while navigating with held keys.
+            point_window(&mut app, graphics);
+            update(&mut app);
+            assert!(highlighted(graphics), "{runtime:?}");
+            press(&mut app, KeyCode::ArrowUp);
+            assert_eq!(
+                frontend.borrow().settings_hover,
+                Some(Control::General),
+                "{runtime:?}"
+            );
+            assert!(!highlighted(graphics) && !highlighted(back));
+            press(&mut app, KeyCode::ArrowUp);
+            assert!(highlighted(back), "{runtime:?}");
+            press(&mut app, KeyCode::ArrowDown);
+            assert_eq!(
+                frontend.borrow().settings_hover,
+                Some(Control::General),
+                "{runtime:?}"
+            );
+            press(&mut app, KeyCode::Enter);
+            assert!(frontend.borrow().general_open, "{runtime:?}");
+            press(&mut app, KeyCode::Escape);
+            assert!(!frontend.borrow().general_open);
+            assert_eq!(
+                frontend.borrow().settings_hover,
+                Some(Control::General),
+                "{runtime:?}"
+            );
+            press(&mut app, KeyCode::ArrowDown);
+            assert!(highlighted(graphics), "{runtime:?}");
+            assert_eq!(frontend.borrow().settings_hover, None);
+            // Mouse movement can reclaim focus. Continue without a pointer.
+            point_window(&mut app, back);
+            update(&mut app);
+            assert!(highlighted(back));
+            let world = app.world_mut();
+            world
+                .query_filtered::<&mut Window, With<PrimaryWindow>>()
+                .single_mut(world)
+                .unwrap()
+                .set_cursor_position(None);
+            press(&mut app, KeyCode::ArrowDown);
+            assert_eq!(frontend.borrow().settings_hover, Some(Control::General));
+            for name in [graphics, b"M_Options_But_2", b"M_Options_But_3", back] {
+                press(&mut app, KeyCode::ArrowDown);
+                assert!(highlighted(name), "{runtime:?} {name:?}");
+            }
+            press(&mut app, KeyCode::ArrowDown);
+            press(&mut app, KeyCode::ArrowDown);
+            assert!(highlighted(graphics));
+            press(&mut app, KeyCode::Enter);
+            until(&mut app, "graphics settings", |g| {
+                pickable(g, b"M_Opt_Gra_Back").is_some()
+            });
+        }
+    }
+
+    #[test]
     fn graphics_sync_changes_the_desktop_on_ok_and_fills_the_selected_button() {
         #[cfg(feature = "virtools")]
         check_graphics_sync(GameplayRuntime::Virtools, None);
@@ -382,6 +503,27 @@ mod tests {
             GameplayRuntime::Rules,
             Some(Box::new(crate::menu::Menu::new(&Options::default().assets))),
         );
+    }
+
+    #[test]
+    fn material_detail_toggles_independently_and_survives_restart() {
+        use crate::player_settings::Control;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("language");
+        let mut gui = Gui::empty(Options::default());
+        for enabled in [true, false] {
+            let mut player =
+                PlayerApp::with_preference_path(GameplayRuntime::Rules, None, Some(path.clone()));
+            assert_ne!(player.preferences.material_detail, enabled);
+            let action = Control::MaterialDetail.action(&player.preferences);
+            player.apply(&mut gui, action).unwrap();
+            assert_eq!(gui.material_detail, enabled);
+            assert!(!player.preferences.per_pixel_raytrace);
+            assert_eq!(
+                crate::player_settings::Preferences::load(&path).material_detail,
+                enabled
+            );
+        }
     }
 
     #[test]

@@ -10,6 +10,7 @@ const LANTERN_LIGHT_RANGE: f32 = 42.0;
 const LANTERN_LIGHT_COLOR: Vec4 = Vec4::new(1.45, 1.08, 0.24, 1.0);
 const LANTERN_LIGHT_ATTENUATION: Vec4 = Vec4::new(1.0, 0.035, 0.0028, 1.0);
 const MAX_LANTERN_LIGHTS: usize = 4;
+const MAX_PARTICLE_LIGHTS: usize = 3;
 
 #[derive(Default)]
 pub(super) struct LanternLightCache {
@@ -25,18 +26,18 @@ struct SmoothedLight {
     range: f32,
     fade: f32,
     score: f32,
+    selected: bool,
 }
 
 #[derive(Default)]
 pub(super) struct ParticleLightState {
-    revision: u64,
+    frame: Option<(u64, usize)>,
     lights: HashMap<u32, SmoothedLight>,
-    selected: HashSet<u32>,
+    lamps: Vec<fixed::Lamp>,
 }
 
 pub(super) fn sync<R: ReplaySource>(
     trace: Option<Res<trace::Trace>>,
-    time: Option<Res<Time>>,
     g: NonSend<Gui<R>>,
     mut rt_enabled: Option<ResMut<crate::render::rt::HardwareRtEnabled>>,
     mut buffers: ResMut<Assets<ShaderBuffer>>,
@@ -63,10 +64,21 @@ pub(super) fn sync<R: ReplaySource>(
     let mut lighting = fixed::lighting(&player.pack, player.level, live);
     lighting.sky_clip_from_local = g.sky_clip_from_local;
     lighting.counts.y = u32::from(g.per_pixel_raytrace);
+    lighting.counts.w = u32::from(g.material_detail);
     let ball_position = player
         .observation()
-        .and_then(|o| o.ball.as_ref())
-        .map(|b| scene::position(b.position))
+        .and_then(|o| {
+            let ball = o.ball.as_ref()?;
+            let id = o
+                .world
+                .as_ref()
+                .and_then(|w| w.level.as_ref())
+                .and_then(|level| level.ball_entity);
+            Some(
+                id.and_then(|id| g.view.moving_position(id))
+                    .unwrap_or_else(|| scene::position(ball.position)),
+            )
+        })
         .or_else(|| {
             let scene = scene.as_deref()?;
             for &id in &g.scene_objects.entities {
@@ -76,12 +88,12 @@ pub(super) fn sync<R: ReplaySource>(
                 if object.hidden {
                     continue;
                 }
-                if matches!(
-                    object.name.as_slice(),
-                    b"Ball_Stone" | b"Ball_Wood" | b"Ball_Paper"
-                ) && let Some(matrix) = object.matrix
+                if scene::is_player_ball(&object.name)
+                    && let Some(matrix) = object.matrix
                 {
-                    return Some(scene::position([matrix[3][0], matrix[3][1], matrix[3][2]]));
+                    return Some(g.view.moving_position(id).unwrap_or_else(|| {
+                        scene::position([matrix[3][0], matrix[3][1], matrix[3][2]])
+                    }));
                 }
             }
             None
@@ -91,17 +103,16 @@ pub(super) fn sync<R: ReplaySource>(
         lighting.ball_sphere = center.extend(2.0);
     }
     if g.per_pixel_raytrace {
+        lighting.sky_color = g.sky.horizon.extend(0.);
         if let Some(scene) = scene.as_deref() {
-            let dt = time
-                .as_deref()
-                .map_or(1.0 / 60.0, |t| t.delta_secs())
-                .clamp(1.0 / 240.0, 0.05);
             add_particle_lights(
                 &mut lighting,
                 scene,
                 ball_position,
-                g.revision,
-                dt,
+                (g.revision, player.presented_cursor()),
+                player
+                    .observation()
+                    .map_or(1. / 60., |o| o.delta.millis() * 0.001),
                 &mut particle_lights,
             );
             add_live_lantern_lights(
@@ -113,8 +124,7 @@ pub(super) fn sync<R: ReplaySource>(
                 &mut lantern_lights,
             );
         } else {
-            particle_lights.lights.clear();
-            particle_lights.selected.clear();
+            particle_lights.frame = None;
             add_preview_lantern_lights(
                 &mut lighting,
                 &player.pack,
@@ -125,8 +135,7 @@ pub(super) fn sync<R: ReplaySource>(
             );
         }
     } else {
-        particle_lights.lights.clear();
-        particle_lights.selected.clear();
+        particle_lights.frame = None;
     }
     fixed::update_lighting(lighting, &mut buffers, &mut previous);
 }
@@ -135,26 +144,42 @@ fn add_particle_lights(
     lighting: &mut fixed::Lighting,
     scene: &ballance_host::scene::SceneContext,
     focus: Option<Vec3>,
-    revision: u64,
-    dt: f32,
+    frame: (u64, usize),
+    tick_seconds: f32,
     state: &mut ParticleLightState,
 ) {
-    if state.revision != revision {
-        state.revision = revision;
+    // Pausing, redrawing a frame or waiting for the simulation must not
+    // advance the light fades. Start a seek with the current emitters lit.
+    if state.frame != Some(frame) {
+        let elapsed = state
+            .frame
+            .filter(|&(revision, _)| revision == frame.0)
+            .and_then(|(_, cursor)| frame.1.checked_sub(cursor))
+            .map(|steps| steps as f32 * tick_seconds)
+            .filter(|&dt| dt <= 0.15);
+        state.frame = Some(frame);
+        update_particle_lights(scene, focus, elapsed, state);
+    }
+    let start = lighting.counts.x as usize;
+    let count = state.lamps.len().min(lighting.lamps.len() - start);
+    lighting.lamps[start..start + count].copy_from_slice(&state.lamps[..count]);
+    lighting.counts.x += count as u32;
+}
+
+fn update_particle_lights(
+    scene: &ballance_host::scene::SceneContext,
+    focus: Option<Vec3>,
+    elapsed: Option<f32>,
+    state: &mut ParticleLightState,
+) {
+    if elapsed.is_none() {
         state.lights.clear();
-        state.selected.clear();
     }
-    let free = lighting
-        .lamps
-        .len()
-        .saturating_sub(lighting.counts.x as usize);
-    if free == 0 {
-        return;
+    let smooth = elapsed.map_or(1., |dt| 1. - (-dt * 10.).exp());
+    let fade = elapsed.map_or(1., |dt| 1. - (-dt * 12.).exp());
+    for light in state.lights.values_mut() {
+        light.score = 0.;
     }
-    let smooth = 1.0 - (-dt * 10.0).exp();
-    let fade_in = 1.0 - (-dt * 14.0).exp();
-    let fade_out = (-dt * 12.0).exp();
-    let mut active_ids = HashSet::new();
 
     for (&emitter_id, emitter) in &scene.emitters {
         if !emitter.visible
@@ -211,13 +236,7 @@ fn add_particle_lights(
         let intensity = (0.38 + (live_count as f32).sqrt() * 0.14).clamp(0.40, 1.15);
         let range = (18.0 + avg_size * 2.5 + (live_count as f32).sqrt() * 1.5).clamp(20.0, 34.0);
         let proximity = focus.map_or(1.0, |f| 1.0 / (1.0 + center.distance_squared(f) * 0.002));
-        let hysteresis = if state.selected.contains(&emitter_id) {
-            1.35
-        } else {
-            1.0
-        };
-        let score = sum_w * proximity * hysteresis;
-        active_ids.insert(emitter_id);
+        let score = sum_w * proximity;
 
         state
             .lights
@@ -227,41 +246,33 @@ fn add_particle_lights(
                 entry.rgb = entry.rgb.lerp(rgb, smooth);
                 entry.intensity += (intensity - entry.intensity) * smooth;
                 entry.range += (range - entry.range) * smooth;
-                entry.fade += (1.0 - entry.fade) * fade_in;
-                entry.score = score;
+                entry.score = score * if entry.selected { 1.35 } else { 1. };
             })
             .or_insert(SmoothedLight {
                 position: center,
                 rgb,
                 intensity,
                 range,
-                fade: fade_in.max(0.2),
+                fade: 0.,
                 score,
+                selected: false,
             });
     }
 
-    // Smoothly fade out inactive emitters instead of cutting them off in a single frame.
-    state.lights.retain(|id, entry| {
-        if !active_ids.contains(id) {
-            entry.fade *= fade_out;
-            entry.score *= fade_out;
-        }
-        entry.fade > 0.015
-    });
-
-    let mut ranked: Vec<(u32, SmoothedLight)> = state
-        .lights
-        .iter()
-        .map(|(&id, &light)| (id, light))
-        .collect();
-    ranked.sort_by(|a, b| b.1.score.total_cmp(&a.1.score));
-
-    state.selected.clear();
-    for (id, light) in ranked.into_iter().take(free.min(3)) {
-        state.selected.insert(id);
+    // Keep outgoing lights through a change in rank. Equal-strength
+    // emitters (the six orbiting sparks) have a stable tie break.
+    let mut ranked: Vec<_> = state.lights.iter_mut().collect();
+    ranked.sort_unstable_by(|a, b| b.1.score.total_cmp(&a.1.score).then(a.0.cmp(b.0)));
+    for (rank, (_, light)) in ranked.iter_mut().enumerate() {
+        light.selected = rank < MAX_PARTICLE_LIGHTS && light.score > 0.;
+        light.fade += (f32::from(light.selected) - light.fade) * fade;
+    }
+    ranked.retain(|(_, light)| light.fade > 0.005);
+    ranked.sort_unstable_by(|a, b| b.1.fade.total_cmp(&a.1.fade).then(a.0.cmp(b.0)));
+    state.lamps.clear();
+    for (_, light) in ranked.into_iter().take(2 * MAX_PARTICLE_LIGHTS) {
         let gain = light.intensity * light.fade;
-        let slot = lighting.counts.x as usize;
-        lighting.lamps[slot] = fixed::Lamp {
+        state.lamps.push(fixed::Lamp {
             position: light.position.extend(light.range),
             direction: Vec4::new(0., -1., 0., 1.),
             color: Vec4::new(
@@ -271,9 +282,11 @@ fn add_particle_lights(
                 1.0,
             ),
             attenuation: Vec4::new(1.0, 0.05, 0.008, 1.0),
-        };
-        lighting.counts.x += 1;
+        });
     }
+    state
+        .lights
+        .retain(|_, light| light.score > 0. || light.fade > 0.005);
 }
 
 fn is_lantern_glass_material(source: &SceneResource, mat_local: u32) -> bool {
@@ -468,7 +481,60 @@ fn add_preview_lantern_lights(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ballance_host::scene::{
+        SceneContext,
+        particles::{Emitter, Particle},
+    };
     use std::path::Path;
+
+    #[test]
+    fn particle_lights_hold_while_paused_and_crossfade_on_reselection() {
+        let mut scene = SceneContext::default();
+        for id in (1..=4).rev() {
+            scene.emitters.insert(
+                id,
+                Emitter {
+                    visible: true,
+                    destination_blend: 2,
+                    particles: vec![Particle {
+                        position: [id as f32, 0., 0.],
+                        velocity: [0.; 3],
+                        color: [1.; 4],
+                        color_delta: [0.; 4],
+                        size: 1.,
+                        size_delta: 0.,
+                        life_ms: 100.,
+                        angle: 0.,
+                        angular_speed: 0.,
+                        texture_frame: 0,
+                        texture_time: 0.,
+                        texture_interval: 0.,
+                    }],
+                    ..default()
+                },
+            );
+        }
+        let mut state = ParticleLightState::default();
+        let mut frame = |scene: &SceneContext, cursor| {
+            let mut out = fixed::Lighting::default();
+            add_particle_lights(&mut out, scene, None, (1, cursor), 1. / 60., &mut state);
+            out
+        };
+        let first = frame(&scene, 100);
+        assert_eq!(first.counts.x, 3);
+        assert_eq!(first.lamps[0].position.x, 1.);
+        scene.emitters.remove(&1);
+        let transition = frame(&scene, 101);
+        assert_eq!(transition.counts.x, 4);
+        let energy = |light: &fixed::Lighting| light.lamps.iter().map(|l| l.color.x).sum::<f32>();
+        assert!((energy(&first) - energy(&transition)).abs() < 1e-5);
+        for _ in 0..10 {
+            assert_eq!(frame(&scene, 101), transition);
+        }
+        let reset = frame(&scene, 20);
+        assert_eq!(reset.counts.x, 3);
+        assert_eq!(reset.lamps[0].position.x, 2.);
+    }
 
     #[test]
     fn preview_lantern_lights_emit_yellow_point_lights_for_level_and_menu() {

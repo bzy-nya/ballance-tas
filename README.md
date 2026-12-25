@@ -23,7 +23,7 @@
 
 | 原版对齐 | 物理阶段 | 原生运行时 | 检查点与搜索 | 原生渲染 |
 | :---: | :---: | :---: | :---: | :---: |
-| 与 Env_A 逐位一致<br><sub>37/37 份 tas 100 万+ 帧</sub> | 深入指令集的极致优化 <br><sub>300+k 帧/秒</sub> | Virtools 不使用<br><sub>~50× 提速</sub> | 全方位的多线程搜索支持<br><sub>中间状态仅 20-40KiB</sub> | Win/Linux/MacOS 现代管线三端支持<br><sub>1,100+ FPS</sub> |
+| 与 Env_A 逐位一致<br><sub>37/37 份 tas 100 万+ 帧</sub> | 深入指令集的极致优化 <br><sub>300+k 帧/秒</sub> | Virtools 不使用<br><sub>~50× 提速</sub> | 全方位的多线程搜索支持<br><sub>中间状态仅 20-40KiB</sub> | Win/Linux/MacOS 现代管线三端支持<br><sub>2000+ FPS</sub> |
 
 ## 核心特性
 

@@ -1,5 +1,7 @@
-//! Wall-clock tracing. Default capture keeps bounded history on a worker and
-//! writes slow-playback episodes; --profile writes every frame for 90 seconds.
+//! Default capture keeps bounded CPU history on a worker. Full profiles also
+//! collect asynchronous GPU timings on Metal for 90 seconds.
+#[cfg(target_os = "macos")]
+mod metal;
 use super::*;
 use bevy::render::{
     Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
@@ -12,7 +14,7 @@ use std::{
     io::{BufWriter, Write},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{SyncSender, sync_channel},
     },
     time::Instant,
@@ -32,6 +34,8 @@ struct Client {
     deadline_us: AtomicU64,
     frame: AtomicU64,
     dropped: AtomicU64,
+    mailbox: AtomicBool,
+    occluded: AtomicBool,
     writer: SyncSender<Event>,
     mode: CaptureMode,
 }
@@ -55,6 +59,57 @@ impl Drop for Span {
     }
 }
 impl Trace {
+    #[cfg(target_os = "macos")]
+    pub(super) fn metal_window(&self, mailbox: bool, occluded: bool) {
+        self.0.mailbox.store(mailbox, Ordering::Relaxed);
+        self.0.occluded.store(occluded, Ordering::Relaxed);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn metal_backpressure(&self, frame: u64) {
+        if self.active() {
+            self.record("metal_backpressure", frame, Duration::ZERO, None);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn metal_acquired(&self, frame: u64, acquire: Duration) {
+        if self.active() {
+            self.record("surface_acquire", frame, acquire, None);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn metal_present(&self, frame: u64, queued: Instant, acquire: Duration) {
+        if self.active() {
+            self.record(
+                "metal_present",
+                frame,
+                queued.elapsed(),
+                Some(serde_json::json!({ "drawable_wait_ms": acquire.as_secs_f64() * 1000. })),
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn profile_display(&self) -> bool {
+        self.0.mode == CaptureMode::Full && self.active()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn metal_displayed(&self, frame: u64, time: f64) {
+        // Metal reports zero for a submitted drawable that was skipped.
+        // Compare timestamps, not dispatch times of asynchronously run blocks.
+        self.record(
+            "metal_displayed",
+            frame,
+            Duration::ZERO,
+            Some(serde_json::json!({
+                "presented_seconds":time
+            })),
+        );
+    }
+
     fn active(&self) -> bool {
         self.0.mode == CaptureMode::Hitches
             || self.0.start.elapsed().as_micros()
@@ -97,9 +152,9 @@ struct MainClock {
     post_start: Option<Instant>,
 }
 #[derive(Resource)]
-struct RenderClock {
+pub(super) struct RenderClock {
     start: Instant,
-    frame: u64,
+    pub(super) frame: u64,
 }
 
 #[derive(Default)]
@@ -258,11 +313,13 @@ fn install_mode<R: ReplaySource>(
         deadline_us: AtomicU64::new(0),
         frame: AtomicU64::new(0),
         dropped: AtomicU64::new(0),
+        mailbox: AtomicBool::new(false),
+        occluded: AtomicBool::new(false),
         writer,
         mode,
     }));
     trace.record("profile", 0, Duration::ZERO, Some(serde_json::json!({
-        "scope": "CPU wall-clock spans, including render submission/presentation waits; not GPU timestamps",
+        "scope": "CPU wall-clock spans and, in full Metal profiles, asynchronous GPU timestamps",
         "capture_seconds": if mode == CaptureMode::Full { Some(90) } else { None },
         "capture_mode": if mode == CaptureMode::Full { "full" } else { "hitches" },
         "context_ms": CONTEXT_MS,
@@ -285,6 +342,10 @@ fn install_mode<R: ReplaySource>(
         )
         .add_systems(Last, finish::<R>.before(frame_rates::sample::<R>));
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
+        #[cfg(target_os = "macos")]
+        if mode == CaptureMode::Full {
+            metal::install(render);
+        }
         render
             .insert_resource(trace)
             .insert_resource(RenderClock {
@@ -299,6 +360,9 @@ fn install_mode<R: ReplaySource>(
                     render_checkpoint("render_assets")
                         .after(RenderSystems::Specialize)
                         .before(RenderSystems::PrepareViews),
+                    render_checkpoint("before_acquire")
+                        .in_set(RenderSystems::PrepareViews)
+                        .before(bevy::render::view::window::prepare_windows),
                     render_checkpoint("surface_acquire")
                         .after(bevy::render::view::window::prepare_windows)
                         .before(RenderSystems::Queue),
@@ -387,8 +451,12 @@ fn finish<R: ReplaySource>(
         "visible_objects": g.view.visible, "audio_sinks": audio.iter().count(),
         "dropped_records": trace.0.dropped.load(Ordering::Relaxed),
         "target_size": target_size,
-        "direct_swapchain": g.target.is_none(),
+        "direct_swapchain": g.target.is_none() && !trace.0.mailbox.load(Ordering::Relaxed),
+        "metal_mailbox": trace.0.mailbox.load(Ordering::Relaxed),
+        "metal_occluded": trace.0.occluded.load(Ordering::Relaxed),
         "msaa": g.msaa.samples(),
+        "material_detail": g.material_detail,
+        "rt":g.per_pixel_raytrace, "hardware_rt":g.per_pixel_raytrace && crate::render::rt::is_active(),
         "hitch": hitch, "hitch_threshold_ms": threshold, "interval_ms": interval_ms,
         "render_hitch": render_hitch, "playback_lag_ms": lag_ms,
         "focused": windows.single().ok().map(|w| w.focused),
@@ -409,6 +477,18 @@ fn finish<R: ReplaySource>(
         };
         data["mode"] = mode.into();
         data["cursor"] = p.cursor.into();
+        if let Some(fraction) = p.live_fraction {
+            data["visual_tick"] = (p.cursor as f64 - 1. + f64::from(fraction)).max(0.).into();
+            if let Some(id) = p
+                .observation()
+                .and_then(|o| o.world.as_ref())
+                .and_then(|w| w.level.as_ref())
+                .and_then(|level| level.ball_entity)
+                && let Some(center) = g.view.moving_position(id)
+            {
+                data["interpolated_ball"] = center.to_array().into();
+            }
+        }
         data["level"] = p.level.into();
         data["speed"] = p.speed.into();
         data["simulation"] = serde_json::to_value(&p.timings).unwrap();
@@ -440,15 +520,21 @@ fn render_checkpoint(
 ) -> impl FnMut(Res<Trace>, ResMut<RenderClock>, Res<PipelineCache>) {
     move |trace, mut clock, pipelines| {
         let now = Instant::now();
-        if trace.active() {
+        // The primary window is detached during prepare_windows when Metal
+        // acquires on its worker. Count only real acquisitions in that mode.
+        let acquired_on_worker =
+            name == "surface_acquire" && trace.0.mailbox.load(Ordering::Relaxed);
+        if trace.active() && !acquired_on_worker {
             trace.record(
                 name,
                 clock.frame,
                 now - clock.start,
-                Some(serde_json::json!({
-                    "pipelines": pipelines.pipelines().count(),
-                    "waiting": pipelines.waiting_pipelines().count(),
-                })),
+                (name == "pipeline_compile").then(|| {
+                    serde_json::json!({
+                        "pipelines": pipelines.pipelines().count(),
+                        "waiting": pipelines.waiting_pipelines().count(),
+                    })
+                }),
             );
         }
         clock.start = now;
@@ -494,6 +580,8 @@ mod tests {
             deadline_us: AtomicU64::new(0),
             frame: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
+            mailbox: AtomicBool::new(false),
+            occluded: AtomicBool::new(false),
             writer,
             mode: CaptureMode::Hitches,
         }));

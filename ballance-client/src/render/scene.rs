@@ -1,4 +1,4 @@
-use super::fixed::{DrawState, FixedMaterial};
+use super::fixed::{DrawState, FixedMaterial, FixedMaterial3d};
 use super::movie::Movie;
 use ballance_core::Result;
 use ballance_host::assets::scene::SceneResource;
@@ -14,8 +14,11 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
+
+mod detail;
+mod motion;
 
 /// CK is left-handed, Y-up, with row vectors. Reflect Z on both sides;
 /// translation stays in native game units and never enters core in this form.
@@ -47,14 +50,45 @@ fn linear_to_srgb_u8(c: f32) -> u8 {
     (s * 255.0).round() as u8
 }
 
-fn build_mipmaps([width, height]: [u32; 2], mut data: Vec<u8>) -> (u32, Vec<u8>) {
+fn build_mipmaps(size: [u32; 2], data: Vec<u8>) -> (u32, Vec<u8>) {
+    let lut: [f32; 256] = std::array::from_fn(|i| srgb_to_linear_u8(i as u8));
+    // Filter premultiplied linear RGB, then store straight-alpha sRGB.
+    mip_chain(
+        size,
+        data,
+        |pixel, area| {
+            let weight = area * pixel[3] as f32;
+            Vec4::new(
+                lut[pixel[0] as usize],
+                lut[pixel[1] as usize],
+                lut[pixel[2] as usize],
+                1.,
+            ) * weight
+        },
+        |sum, area| {
+            let rgb = sum.truncate() * if sum.w > 0. { sum.w.recip() } else { 0. };
+            [
+                linear_to_srgb_u8(rgb.x),
+                linear_to_srgb_u8(rgb.y),
+                linear_to_srgb_u8(rgb.z),
+                (sum.w / area).round() as u8,
+            ]
+        },
+    )
+}
+
+fn mip_chain(
+    [width, height]: [u32; 2],
+    mut data: Vec<u8>,
+    weighted: impl Fn(&[u8], f32) -> Vec4,
+    encode: impl Fn(Vec4, f32) -> [u8; 4],
+) -> (u32, Vec<u8>) {
     let expected = (width as usize)
         .saturating_mul(height as usize)
         .saturating_mul(4);
     if width == 0 || height == 0 || (width == 1 && height == 1) || data.len() != expected {
         return (1, data);
     }
-    let lut: [f32; 256] = std::array::from_fn(|i| srgb_to_linear_u8(i as u8));
     let mut levels = 1u32;
     let mut mw = width as usize;
     let mut mh = height as usize;
@@ -66,32 +100,23 @@ fn build_mipmaps([width, height]: [u32; 2], mut data: Vec<u8>) -> (u32, Vec<u8>)
         let nh = (mh / 2).max(1);
         next.clear();
         let prev = &data[prev_start..];
+        // Intersect the destination footprint with source texels in integer
+        // coordinates. An odd axis can overlap three texels, including the edge.
+        let area = (mw * mh) as f32;
         for y in 0..nh {
-            let sy0 = y * 2;
-            let sy1 = (sy0 + 1).min(mh - 1);
+            let (top, bottom) = (y * mh, (y + 1) * mh);
             for x in 0..nw {
-                let sx0 = x * 2;
-                let sx1 = (sx0 + 1).min(mw - 1);
-                let idx = [
-                    (sy0 * mw + sx0) * 4,
-                    (sy0 * mw + sx1) * 4,
-                    (sy1 * mw + sx0) * 4,
-                    (sy1 * mw + sx1) * 4,
-                ];
-                let mut r = 0.0f32;
-                let mut g = 0.0f32;
-                let mut b = 0.0f32;
-                let mut a = 0.0f32;
-                for i in idx {
-                    r += lut[prev[i] as usize];
-                    g += lut[prev[i + 1] as usize];
-                    b += lut[prev[i + 2] as usize];
-                    a += prev[i + 3] as f32;
+                let (left, right) = (x * mw, (x + 1) * mw);
+                let mut sum = Vec4::ZERO;
+                for sy in top / nh..bottom.div_ceil(nh) {
+                    let dy = bottom.min((sy + 1) * nh) - top.max(sy * nh);
+                    for sx in left / nw..right.div_ceil(nw) {
+                        let dx = right.min((sx + 1) * nw) - left.max(sx * nw);
+                        let i = (sy * mw + sx) * 4;
+                        sum += weighted(&prev[i..i + 4], (dx * dy) as f32);
+                    }
                 }
-                next.push(linear_to_srgb_u8(r * 0.25));
-                next.push(linear_to_srgb_u8(g * 0.25));
-                next.push(linear_to_srgb_u8(b * 0.25));
-                next.push((a * 0.25).round().clamp(0.0, 255.0) as u8);
+                next.extend_from_slice(&encode(sum, area));
             }
         }
         prev_start = data.len();
@@ -163,6 +188,10 @@ const METAL_MASK_ACHROMATIC: u32 = 0x100;
 /// Bit 9 of `Surface.alpha_test.z`: render lantern glass (`Laterne_Glas`) as
 /// physical refractive/reflective glowing yellow glass when ray tracing is enabled.
 pub(crate) const MATERIAL_LANTERN_GLASS: u32 = 0x200;
+/// Upper bits of the same word, outside the legacy finish / glass mask.
+pub(super) const MATERIAL_DETAIL_READY: u32 = 0x400;
+const MATERIAL_MIRRORED: u32 = 0x800;
+pub(super) const MATERIAL_METAL_INLAYS: u32 = 0x1000;
 
 fn material_metalness(
     material_name: &[u8],
@@ -264,6 +293,7 @@ struct MaterialValueKey {
     settings: [u32; 4],
     alpha_test: [u32; 4],
     texture: Option<AssetId<Image>>,
+    detail_map: Option<AssetId<Image>>,
     alpha_kind: u8,
     alpha_cutoff: u32,
     double_sided: bool,
@@ -292,6 +322,7 @@ impl MaterialValueKey {
             settings: m.surface.settings.to_array().map(f32::to_bits),
             alpha_test: m.surface.alpha_test.to_array(),
             texture: m.texture.as_ref().map(Handle::id),
+            detail_map: m.detail_map.as_ref().map(Handle::id),
             alpha_kind,
             alpha_cutoff,
             double_sided: m.double_sided,
@@ -357,14 +388,32 @@ struct GhostDraw {
 pub struct GameMesh;
 #[derive(Component)]
 pub struct StaticGameMesh;
+/// The live player has continuous sphere occlusion in the diffuse pass.
+#[derive(Component)]
+pub(crate) struct PlayerBallMesh;
+/// Keep movable crates separate even when they start a level asleep.
+#[derive(Component)]
+pub(crate) struct PushBoxMesh;
+
+pub(crate) fn is_player_ball(name: &[u8]) -> bool {
+    matches!(name, b"Ball_Stone" | b"Ball_Wood" | b"Ball_Paper")
+}
+
+fn is_push_box(name: &[u8]) -> bool {
+    name.strip_prefix(b"P_Box_MF")
+        .is_some_and(|suffix| suffix.iter().all(u8::is_ascii_digit))
+}
+
 #[derive(Component)]
 pub struct GhostMesh;
 #[derive(Default)]
 pub struct SceneView {
+    motion: motion::LiveMotion,
     mesh_cache: HashMap<(String, u32), Vec<(Handle<Mesh>, Handle<FixedMaterial>)>>,
     shared_materials: HashMap<SharedMaterialKey, Handle<FixedMaterial>>,
     geometry_cache: HashMap<(usize, u32), CachedGeometry>,
     images: HashMap<(PathBuf, Option<[u8; 3]>, u8, bool), Handle<Image>>,
+    detail_maps: detail::Maps,
     predecoded: HashMap<(PathBuf, Option<[u8; 3]>, u8, bool), ([u32; 2], Vec<u8>)>,
     movies: HashMap<u32, MovieImage>,
     media_pack: Option<ballance_core::resources::media_pack::MediaPack>,
@@ -412,8 +461,8 @@ struct MovieImage {
     decoded: Option<(Movie, Handle<Image>)>,
 }
 struct CachedGeometry {
-    // Keep pointer identity valid while the imported GPU geometry is cached.
-    _source: Arc<SceneResource>,
+    // Keep the address unique without keeping the entire scene alive.
+    source: Weak<SceneResource>,
     parts: Vec<Handle<Mesh>>,
 }
 #[derive(Clone)]
@@ -434,6 +483,8 @@ pub(crate) struct GeneratedMesh<'a> {
 }
 pub(crate) struct VisualObject<'a> {
     pub id: u32,
+    pub player_ball: bool,
+    pub push_box: bool,
     pub resource: Cow<'a, str>,
     pub source: &'a Arc<SceneResource>,
     pub mesh: Option<u32>,
@@ -483,8 +534,11 @@ impl SceneView {
         for (key, handle) in previous.images.drain() {
             self.images.entry(key).or_insert(handle);
         }
+        self.detail_maps.carry_from(&mut previous.detail_maps);
         for (key, geom) in previous.geometry_cache.drain() {
-            self.geometry_cache.entry(key).or_insert(geom);
+            if geom.source.strong_count() != 0 {
+                self.geometry_cache.entry(key).or_insert(geom);
+            }
         }
         self.anisotropic_filtering = previous.anisotropic_filtering;
     }
@@ -508,6 +562,8 @@ impl SceneView {
                 desc.anisotropy_clamp = clamp;
             }
         }
+        // The fixed pass keys sampler bindings by GPU resource identity.
+        // No material needs to be touched when a sampler changes.
     }
 
     fn resolve_image_source(&self, name: &[u8]) -> Option<PathBuf> {
@@ -546,28 +602,36 @@ impl SceneView {
         pack: &ballance_core::resources::ResourcePack,
         already_uploaded: &HashSet<(PathBuf, Option<[u8; 3]>, u8, bool)>,
     ) {
-        let mut to_decode: Vec<(PathBuf, Option<[u8; 3]>, u8, bool)> = Vec::new();
-        let mut seen: HashSet<(PathBuf, Option<[u8; 3]>, u8, bool)> = HashSet::new();
+        let mut to_decode = HashSet::new();
+        let mut enqueue = |name: &[u8], transparent, address: ImageAddressMode| {
+            let Some(path) = self.resolve_image_source(name) else {
+                return;
+            };
+            let key = (path, transparent, address as u8, false);
+            if !already_uploaded.contains(&key)
+                && !self.images.contains_key(&key)
+                && !self.predecoded.contains_key(&key)
+            {
+                to_decode.insert(key);
+            }
+        };
         for entry in pack.entries() {
+            // Sky names are constructed by the sky controller and are not
+            // listed among the authored textures. Decode them on the loader.
+            if let Some(level) = entry
+                .namespace
+                .strip_prefix("Level_")
+                .and_then(|n| n.parse::<u8>().ok())
+                && let Some(ballance_host::assets::table::Cell::String(prefix)) =
+                    super::fixed::level_cell(pack, level, b"Sky")
+            {
+                for file in super::background::sky_faces(&prefix) {
+                    enqueue(file.as_bytes(), None, ImageAddressMode::ClampToEdge);
+                }
+            }
             for texture in entry.scene().presentation.textures.values() {
-                let Some(name) = texture.files.first() else {
-                    continue;
-                };
-                let Some(path) = self.resolve_image_source(name) else {
-                    continue;
-                };
-                let cache_key = (
-                    path,
-                    texture.transparent_color,
-                    ImageAddressMode::Repeat as u8,
-                    false,
-                );
-                if !already_uploaded.contains(&cache_key)
-                    && !self.images.contains_key(&cache_key)
-                    && !self.predecoded.contains_key(&cache_key)
-                    && seen.insert(cache_key.clone())
-                {
-                    to_decode.push(cache_key);
+                if let Some(name) = texture.files.first() {
+                    enqueue(name, texture.transparent_color, ImageAddressMode::Repeat);
                 }
             }
         }
@@ -597,7 +661,7 @@ impl SceneView {
             self.warnings.push(why);
         }
     }
-    pub(super) fn image(
+    pub(crate) fn image(
         &mut self,
         scene: &SceneResource,
         id: u32,
@@ -810,14 +874,13 @@ impl SceneView {
             self.mesh_cache.insert(key, vec![]);
             return vec![];
         }
-        let mut groups: BTreeMap<u16, Vec<u32>> = BTreeMap::new();
+        let mut groups: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
         for (triangle, material) in data.triangles.iter().zip(&data.material_indices) {
             // Reflection changes handedness, so reverse triangle winding.
-            groups.entry(*material).or_default().extend([
-                triangle[0] as u32,
-                triangle[2] as u32,
-                triangle[1] as u32,
-            ]);
+            groups
+                .entry(*material)
+                .or_default()
+                .extend([triangle[0], triangle[2], triangle[1]]);
         }
         let mut parts = Vec::new();
         let geometry_key = (Arc::as_ptr(source) as usize, mesh);
@@ -850,7 +913,7 @@ impl SceneView {
                 if data.flags & 0x80 != 0 && data.colors.len() == data.positions.len() {
                     mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, data.colors.clone());
                 }
-                mesh.insert_indices(Indices::U32(indices));
+                mesh.insert_indices(Indices::U16(indices));
                 if data.normals.len() == data.positions.len() {
                     mesh.insert_attribute(
                         Mesh::ATTRIBUTE_NORMAL,
@@ -922,15 +985,16 @@ impl SceneView {
                         .get(id as usize)
                         .map(|o| o.name.as_slice())
                         .unwrap_or_default();
-                    material.surface.alpha_test.z = material_metalness(
-                        material_name,
-                        texture_info.and_then(|t| t.files.first().map(Vec::as_slice)),
-                        m,
-                    );
+                    let filename = texture_info.and_then(|t| t.files.first().map(Vec::as_slice));
+                    material.surface.alpha_test.z = material_metalness(material_name, filename, m);
                     material.texture = m
                         .texture
                         .and_then(|id| self.image(material_source, id, images, address));
                     material.color_key(texture_info.is_some_and(|t| t.transparent_color.is_some()));
+                    if let Some(name) = filename {
+                        self.detail_maps
+                            .attach(&mut material, name, address, images);
+                    }
                 }
                 let handle = materials.add(material.clone());
                 self.shared_materials.insert(shared_key, handle.clone());
@@ -952,7 +1016,7 @@ impl SceneView {
             self.geometry_cache
                 .entry(geometry_key)
                 .or_insert_with(|| CachedGeometry {
-                    _source: source.clone(),
+                    source: Arc::downgrade(source),
                     parts: geometry,
                 });
         }
@@ -969,6 +1033,10 @@ impl SceneView {
     }
 
     fn reset_generation(&mut self, generation: SceneGeneration, commands: &mut Commands) {
+        self.motion = Default::default();
+        // The previous simulation can still own its pack during the view handoff.
+        self.geometry_cache
+            .retain(|_, geom| geom.source.strong_count() != 0);
         self.mesh_cache.clear();
         self.shared_materials.clear();
         self.live_materials.clear();
@@ -1045,6 +1113,8 @@ impl SceneView {
         };
         Some(VisualObject {
             id,
+            player_ball: is_player_ball(&object.name),
+            push_box: is_push_box(&object.name),
             resource,
             source,
             mesh: Some(mesh_id),
@@ -1193,7 +1263,7 @@ impl SceneView {
                         }
                         commands
                             .entity(entity)
-                            .insert(MeshMaterial3d(handle.clone()));
+                            .insert(FixedMaterial3d(handle.clone()));
                     } else {
                         if materials.get(handle.id()).is_some_and(|old| *old != next) {
                             *materials.get_mut(handle.id()).unwrap() = next;
@@ -1210,9 +1280,14 @@ impl SceneView {
             let draw = self.objects.get_mut(&object.id).unwrap();
             draw.state = object.state;
             if draw.pose != pose {
-                let transform = transform(object.matrix);
+                let mut next = transform(object.matrix);
+                if !was_hidden && !object.hidden && self.motion.blending() {
+                    next = self
+                        .motion
+                        .moving_object(object.id, transform(draw.pose.0), next);
+                }
                 for &entity in &draw.entities {
-                    commands.entity(entity).insert((transform, visibility));
+                    commands.entity(entity).insert((next, visibility));
                 }
                 draw.pose = pose;
                 if track_visible_delta && was_hidden != object.hidden {
@@ -1266,17 +1341,19 @@ impl SceneView {
                     material
                 };
                 draw.materials.push(material.clone());
-                draw.entities.push(
-                    commands
-                        .spawn((
-                            GameMesh,
-                            Mesh3d(mesh),
-                            MeshMaterial3d(material),
-                            transform,
-                            visibility,
-                        ))
-                        .id(),
-                );
+                let mut entity = commands.spawn((
+                    GameMesh,
+                    Mesh3d(mesh),
+                    FixedMaterial3d(material),
+                    transform,
+                    visibility,
+                ));
+                if object.player_ball {
+                    entity.insert(PlayerBallMesh);
+                } else if object.push_box {
+                    entity.insert(PushBoxMesh);
+                }
+                draw.entities.push(entity.id());
             }
         }
         if track_visible_delta && !object.hidden {
@@ -1482,7 +1559,7 @@ impl SceneView {
                     .spawn((
                         GhostMesh,
                         Mesh3d(mesh_handle),
-                        MeshMaterial3d(mat_handle.clone()),
+                        FixedMaterial3d(mat_handle.clone()),
                         pose,
                         Visibility::Visible,
                     ))
@@ -1508,7 +1585,7 @@ impl SceneView {
                 .spawn((
                     GhostMesh,
                     Mesh3d(mesh_handle),
-                    MeshMaterial3d(mat_handle.clone()),
+                    FixedMaterial3d(mat_handle.clone()),
                     pose,
                     Visibility::Visible,
                 ))
@@ -1647,7 +1724,8 @@ impl SceneView {
 
         // In-place full sync for same-instance restores (e.g. native checkpoint rewind):
         // keep static level batches intact and update only objects/materials that changed.
-        let same_instance = self.generation == generation && self.live_instance == Some(instance_id);
+        let same_instance =
+            self.generation == generation && self.live_instance == Some(instance_id);
         if same_instance
             && !self.batched_objects.is_empty()
             && entity_ids.len() <= self.batched_objects.len() + self.objects.len() + 64
@@ -1783,6 +1861,8 @@ impl SceneView {
             // Check eligibility for static batching.
             let det = transform(object.matrix).to_matrix().determinant();
             let eligible = !object.hidden
+                && !object.player_ball
+                && !object.push_box
                 && object.generated.is_none()
                 && object.state == DrawState::default()
                 && !self.dynamic_objects.contains(&object.id)
@@ -1830,7 +1910,7 @@ impl SceneView {
                         .then(|| MaterialValueKey::from_material(m))
                 });
                 let mesh_layout = meshes.get(&mesh_handle).and_then(|m| {
-                    if !matches!(m.indices(), Some(Indices::U32(_)))
+                    if m.indices().is_none()
                         || m.attribute(Mesh::ATTRIBUTE_POSITION).is_none()
                         || m.attribute(Mesh::ATTRIBUTE_NORMAL).is_none()
                     {
@@ -1934,7 +2014,7 @@ impl SceneView {
                             .spawn((
                                 GameMesh,
                                 Mesh3d(source_mesh),
-                                MeshMaterial3d(mat_handle),
+                                FixedMaterial3d(mat_handle),
                                 obj_transform,
                                 Visibility::Visible,
                             ))
@@ -1990,10 +2070,9 @@ impl SceneView {
                     GameMesh,
                     StaticGameMesh,
                     Mesh3d(mesh.clone()),
-                    MeshMaterial3d(material.clone()),
+                    FixedMaterial3d(material.clone()),
                     Transform::IDENTITY,
                     Visibility::Visible,
-                    bevy::camera::visibility::NoFrustumCulling,
                 ))
                 .id();
             self.static_batches.insert(
@@ -2060,6 +2139,14 @@ impl SceneView {
     }
 }
 
+fn batch_indices(indices: Vec<u32>, vertices: usize) -> Indices {
+    if vertices <= usize::from(u16::MAX) + 1 {
+        Indices::U16(indices.into_iter().map(|index| index as u16).collect())
+    } else {
+        Indices::U32(indices)
+    }
+}
+
 fn build_batched_mesh(
     members: &[StaticBatchMember],
     has_uv: bool,
@@ -2103,7 +2190,7 @@ fn build_batched_mesh(
         } else {
             None
         };
-        let Some(Indices::U32(src_idx)) = src.indices() else {
+        let Some(src_idx) = src.indices() else {
             continue;
         };
         let world_mat = transform(member.matrix).to_matrix();
@@ -2111,14 +2198,12 @@ fn build_batched_mesh(
         let normal_mat = Mat3::from_mat4(world_mat).inverse().transpose();
         remap.clear();
         remap.resize(src_pos.len(), u32::MAX);
-        for tri in src_idx.chunks_exact(3) {
-            let ordered = if flip_winding {
-                [tri[0], tri[2], tri[1]]
-            } else {
-                [tri[0], tri[1], tri[2]]
-            };
-            for idx in ordered {
-                let i = idx as usize;
+        let mut triangles = src_idx.iter();
+        while let (Some(a), Some(b), Some(c)) =
+            (triangles.next(), triangles.next(), triangles.next())
+        {
+            let ordered = if flip_winding { [a, c, b] } else { [a, b, c] };
+            for i in ordered {
                 let mapped = if remap[i] != u32::MAX {
                     remap[i]
                 } else {
@@ -2151,6 +2236,7 @@ fn build_batched_mesh(
         PrimitiveTopology::TriangleList,
         RenderAssetUsages::default(),
     );
+    let vertex_count = positions.len();
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
     if has_uv {
@@ -2159,17 +2245,65 @@ fn build_batched_mesh(
     if has_color {
         mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
     }
-    mesh.insert_indices(Indices::U32(indices));
+    // Source faces are 16-bit. Only a merged batch can exceed their range.
+    mesh.insert_indices(batch_indices(indices, vertex_count));
     mesh
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn fading_state_keeps_draw_entities_and_material_handles_and_reuses_geometry_after_reset() {
-        use ballance_host::assets::parameter::{StoredValue, Value};
-        use bevy::ecs::world::CommandQueue;
+    fn static_batches_only_widen_indices_when_the_last_vertex_needs_it() {
+        assert_eq!(
+            batch_indices(vec![0, 1, 65535], 65536),
+            Indices::U16(vec![0, 1, 65535])
+        );
+        assert_eq!(
+            batch_indices(vec![0, 1, 65536], 65537),
+            Indices::U32(vec![0, 1, 65536])
+        );
+    }
+
+    #[test]
+    fn batches_preserve_winding_and_remap_both_source_index_widths() {
+        let mut meshes = Assets::<Mesh>::default();
+        let mut member = |object_id, indices, scale| {
+            let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, default());
+            mesh.insert_attribute(
+                Mesh::ATTRIBUTE_POSITION,
+                vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+            );
+            mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0., 0., 1.]; 3]);
+            mesh.insert_indices(indices);
+            StaticBatchMember {
+                object_id,
+                source_mesh: meshes.add(mesh),
+                matrix: Mat4::from_scale(Vec3::new(scale, 1., 1.)).to_cols_array_2d(),
+                live_material_source: None,
+            }
+        };
+        let members = [
+            member(1, Indices::U16(vec![0, 1, 2]), 1.),
+            member(2, Indices::U32(vec![0, 1, 2]), -1.),
+        ];
+        let batch = build_batched_mesh(&members, false, false, &meshes);
+        assert_eq!(batch.indices(), Some(&Indices::U16(vec![0, 1, 2, 3, 4, 5])));
+        let Some(VertexAttributeValues::Float32x3(positions)) =
+            batch.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("batch has no positions");
+        };
+        for triangle in positions.chunks_exact(3) {
+            let a = Vec3::from_array(triangle[0]);
+            let b = Vec3::from_array(triangle[1]);
+            let c = Vec3::from_array(triangle[2]);
+            assert!((b - a).cross(c - a).z > 0.);
+        }
+    }
+
+    fn triangle_scene() -> SceneResource {
         let pack = ballance_core::resources::ResourcePack::empty_native(["test"]);
         let mut source = (*pack.resource("test").unwrap()).clone();
         source.meshes.insert(
@@ -2185,9 +2319,18 @@ mod tests {
                 materials: vec![None],
             },
         );
-        let source = Arc::new(source);
+        source
+    }
+
+    #[test]
+    fn fading_state_keeps_draw_entities_and_material_handles_and_reuses_geometry_after_reset() {
+        use ballance_host::assets::parameter::{StoredValue, Value};
+        use bevy::ecs::world::CommandQueue;
+        let source = Arc::new(triangle_scene());
         let object = |id, namespace, state| VisualObject {
             id,
+            player_ball: false,
+            push_box: false,
             resource: Cow::Borrowed(namespace),
             source: &source,
             mesh: Some(0),
@@ -2243,18 +2386,12 @@ mod tests {
             queue.apply(&mut world);
             let current = view.objects[&1].entities[0];
             assert_eq!(*entity.get_or_insert(current), current);
-            let handle = &world
-                .get::<MeshMaterial3d<FixedMaterial>>(current)
-                .unwrap()
-                .0;
+            let handle = &world.get::<FixedMaterial3d>(current).unwrap().0;
             if step > 0 {
                 assert_eq!(*private_material.get_or_insert(handle.id()), handle.id());
             }
             let shared = view.objects[&2].entities[0];
-            let base = &world
-                .get::<MeshMaterial3d<FixedMaterial>>(shared)
-                .unwrap()
-                .0;
+            let base = &world.get::<FixedMaterial3d>(shared).unwrap().0;
             let mut expected = materials.get(base).unwrap().clone();
             state.apply(&mut expected);
             assert_eq!(
@@ -2308,6 +2445,57 @@ mod tests {
         assert!((p - Vec3::new(10., 20., -32.)).length() < 1e-5);
         // CK cameras look down +Z; Bevy cameras look down -Z.
         assert!((t.forward().as_vec3() - position([m[2][0], m[2][1], m[2][2]])).length() < 1e-5);
+    }
+
+    #[test]
+    fn geometry_cache_only_keeps_meshes_of_live_sources_between_views() {
+        let mut meshes = Assets::default();
+        let mut materials = Assets::default();
+        let mut images = Assets::default();
+        let mut load = |view: &mut SceneView, name: &str, source: &Arc<SceneResource>| {
+            view.parts(
+                name,
+                source,
+                0,
+                None,
+                None,
+                &mut meshes,
+                &mut materials,
+                &mut images,
+            )[0]
+            .0
+            .id()
+        };
+        let mut view = SceneView::default();
+        let shared = Arc::new(triangle_scene());
+        let shared_mesh = load(&mut view, "Balls", &shared);
+        for _ in 0..4 {
+            let level = Arc::new(triangle_scene());
+            let weak = Arc::downgrade(&level);
+            load(&mut view, "Level_01", &level);
+            drop(level);
+            assert!(weak.upgrade().is_none());
+            let mut next = SceneView::default();
+            next.carry_caches_from(&mut view);
+            assert_eq!(next.geometry_cache.len(), 1);
+            assert_eq!(load(&mut next, "Balls", &shared), shared_mesh);
+            view = next;
+        }
+    }
+
+    #[test]
+    fn mipmaps_cover_odd_edges_and_filter_in_premultiplied_linear_space() {
+        for size in [[3, 1], [1, 3]] {
+            let (_, data) =
+                build_mipmaps(size, vec![0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255]);
+            assert_eq!(&data[12..], &[156, 156, 156, 255]);
+        }
+        let mut pixels = vec![0; 5 * 3 * 4];
+        pixels[14 * 4..].copy_from_slice(&[255, 128, 0, 255]);
+        let (_, data) = build_mipmaps([5, 3], pixels);
+        assert_eq!(&data[60..], &[0, 0, 0, 0, 255, 128, 0, 34, 255, 128, 0, 17]);
+        let (_, data) = build_mipmaps([2, 1], vec![255, 0, 0, 255, 0, 255, 0, 0]);
+        assert_eq!(&data[8..], &[255, 0, 0, 128]);
     }
 
     #[test]
@@ -2439,22 +2627,8 @@ mod tests {
         use ballance_host::scene::SceneContext;
         use bevy::ecs::world::CommandQueue;
 
-        let pack = ballance_core::resources::ResourcePack::empty_native(["test"]);
-        let mut source = (*pack.resource("test").unwrap()).clone();
+        let mut source = triangle_scene();
         source.objects.clear();
-        source.meshes.insert(
-            0,
-            ballance_host::assets::geometry::Mesh {
-                flags: 2,
-                positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
-                normals: vec![[0., 0., 1.]; 3],
-                uvs: vec![[0., 0.]; 3],
-                colors: vec![],
-                triangles: vec![[0, 1, 2]],
-                material_indices: vec![0],
-                materials: vec![None],
-            },
-        );
         let make_entity = |x: f32| ballance_host::assets::geometry::Entity {
             pickable: true,
             world_matrix: [
@@ -2467,15 +2641,19 @@ mod tests {
             current_mesh: Some(0),
             meshes: vec![Some(0)],
         };
-        source.objects.push(ballance_host::assets::scene::ObjectSlot {
-            class: 32,
-            name: b"Mesh".to_vec(),
-        });
-        for (local, x) in [(1u32, 0.), (2, 10.), (3, 20.), (4, 30.)] {
-            source.objects.push(ballance_host::assets::scene::ObjectSlot {
-                class: 33,
-                name: format!("Obj_{local}").into_bytes(),
+        source
+            .objects
+            .push(ballance_host::assets::scene::ObjectSlot {
+                class: 32,
+                name: b"Mesh".to_vec(),
             });
+        for (local, x) in [(1u32, 0.), (2, 10.), (3, 20.), (4, 30.)] {
+            source
+                .objects
+                .push(ballance_host::assets::scene::ObjectSlot {
+                    class: 33,
+                    name: format!("Obj_{local}").into_bytes(),
+                });
             source.entities.insert(local, make_entity(x));
         }
         source.bindings = Arc::new(ballance_host::binding::SceneBindings {
@@ -2570,7 +2748,10 @@ mod tests {
         // Restore snapshot back to t=0 (bumps visual_full_revision on the same visual_instance_id).
         live.restore_snapshot(&snap_t0);
         let pres_restored = live.presentation_snapshot().into_scene();
-        assert_eq!(pres_restored.visual_instance_id(), pres_t0.visual_instance_id());
+        assert_eq!(
+            pres_restored.visual_instance_id(),
+            pres_t0.visual_instance_id()
+        );
         assert!(pres_restored.visual_full_revision() > pres_t1.visual_full_revision());
         {
             let mut commands = Commands::new(&mut queue, &world);
@@ -2643,7 +2824,7 @@ mod tests {
         assert!((tf.scale.x - GHOST_SCALE_FACTOR).abs() < 1e-5);
         assert!((tf.scale.y - GHOST_SCALE_FACTOR).abs() < 1e-5);
         assert!((tf.scale.z - GHOST_SCALE_FACTOR).abs() < 1e-5);
-        let mat_handle = &world.get::<MeshMaterial3d<FixedMaterial>>(entity).unwrap().0;
+        let mat_handle = &world.get::<FixedMaterial3d>(entity).unwrap().0;
         let mat = materials.get(mat_handle).unwrap();
         assert_eq!(mat.alpha, AlphaMode::Blend);
         assert!(!mat.depth_write);

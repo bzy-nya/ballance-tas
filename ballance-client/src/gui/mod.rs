@@ -9,6 +9,8 @@ mod frame_rates;
 mod icon;
 mod keyboard;
 mod lighting;
+#[cfg(target_os = "macos")]
+mod metal_present;
 mod particles;
 pub mod replay;
 mod sprites;
@@ -191,10 +193,8 @@ fn create_app<R: ReplaySource>(
             target_window_mode(gui.fullscreen),
         )
     };
-    // Keep Bevy's default renderer configuration. The CPU mesh instance
-    // builder misrenders CK meshes on Metal, and the default render executor
-    // lets pipelining dispatch surface creation to the main thread.
-    app.insert_resource(WinitSettings::desktop_app())
+    app.init_resource::<frame_rates::DisplayClock>()
+        .insert_resource(WinitSettings::desktop_app())
         .insert_resource(ClearColor(Color::srgb(0.025, 0.043, 0.065)))
         .add_plugins(
             DefaultPlugins
@@ -216,12 +216,6 @@ fn create_app<R: ReplaySource>(
                         ..default()
                     }
                     .into(),
-                    ..default()
-                })
-                .set(bevy::pbr::PbrPlugin {
-                    prepass_enabled: false,
-                    add_default_deferred_lighting_plugin: false,
-                    gltf_enable_standard_materials: false,
                     ..default()
                 }),
         )
@@ -260,7 +254,7 @@ fn create_app<R: ReplaySource>(
     app.add_plugins(GamePass);
     #[cfg(target_os = "macos")]
     if renderer == Renderer::Metal {
-        install_metal_drawable_sync(&mut app);
+        metal_present::install(&mut app);
     }
     if let Some(path) = profile {
         if let Err(error) = trace::install::<R>(&mut app, &path) {
@@ -317,6 +311,17 @@ fn update_pacing<R: ReplaySource>(
     let active = g.is_active()
         || (g.options.screenshot.is_some() && !g.screenshot_done)
         || !screenshots.is_empty();
+    #[cfg(target_os = "macos")]
+    if active && g.frame_rates.backpressure && !g.sync_to_screen && g.frame_limit == 0 {
+        // While both output frames are outstanding, let winit coalesce
+        // redundant redraws. Window events can still wake the loop immediately.
+        let mode = UpdateMode::reactive_low_power(Duration::from_micros(500));
+        *settings = WinitSettings {
+            focused_mode: mode,
+            unfocused_mode: mode,
+        };
+        return;
+    }
     *settings = if active {
         // Keep playback, startup, seeking, single steps and GPU readback moving.
         WinitSettings::continuous()
@@ -335,7 +340,9 @@ fn update_pacing<R: ReplaySource>(
         }
     };
 }
+// CK instances are drawn directly from persistent transform slots.
 #[derive(Component)]
+#[require(bevy::render::view::NoIndirectDrawing)]
 struct ViewCamera;
 fn fit_viewport(physical_width: u32, physical_height: u32, [gw, gh]: [f32; 2]) -> Viewport {
     let pw = physical_width.max(1);
@@ -369,35 +376,26 @@ fn fit_aspect_viewport(
         },
     }
 }
-fn parse_msaa_env() -> Option<Msaa> {
-    match std::env::var("BALLANCE_MSAA")
-        .ok()
-        .as_deref()
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("0" | "1" | "off" | "none" | "false") => Some(Msaa::Off),
-        Some("2" | "2x") => Some(Msaa::Sample2),
-        Some("4" | "4x") => Some(Msaa::Sample4),
-        _ => None,
+fn msaa_setting(value: Option<&str>) -> Msaa {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "1" | "off" | "none" | "false") => Msaa::Off,
+        Some("2" | "2x") => Msaa::Sample2,
+        _ => Msaa::Sample4,
     }
 }
-#[cfg(test)]
-fn default_msaa() -> Msaa {
-    parse_msaa_env().unwrap_or(Msaa::Sample4)
+fn enabled_from_env(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"))
 }
 fn setup<R: ReplaySource>(
     mut commands: Commands,
-    mut clusters: ResMut<bevy::light::cluster::GlobalClusterSettings>,
     mut egui: ResMut<bevy_egui::EguiGlobalSettings>,
     mut g: NonSendMut<Gui<R>>,
     mut images: ResMut<Assets<Image>>,
     window: Query<&Window, With<PrimaryWindow>>,
 ) {
     egui.auto_create_primary_context = false;
-    // CK materials own their fixed-function lights; clustered PBR lighting is unused.
-    clusters.gpu_clustering = None;
     if g.fit_guest_viewport {
         // Render sky + 3D world in a single Camera3d directly into the primary
         // window swapchain using a centered aspect-fitted viewport, and attach
@@ -427,7 +425,7 @@ fn setup<R: ReplaySource>(
                 viewport: initial_viewport,
                 ..default()
             },
-            g.effective_msaa(),
+            g.msaa,
             ViewCamera,
             bevy::core_pipeline::tonemapping::Tonemapping::None,
             Transform::from_xyz(60., 80., 110.).looking_at(Vec3::ZERO, Vec3::Y),
@@ -449,7 +447,7 @@ fn setup<R: ReplaySource>(
             clear_color: ClearColorConfig::Custom(Color::BLACK),
             ..default()
         },
-        g.effective_msaa(),
+        g.msaa,
         RenderTarget::Image(target.into()),
         ViewCamera,
         bevy::core_pipeline::tonemapping::Tonemapping::None,
@@ -531,8 +529,8 @@ pub struct Gui<R: ReplaySource = NoReplay> {
     pub fullscreen: bool,
     pub anisotropic_filtering: bool,
     pub per_pixel_raytrace: bool,
+    pub material_detail: bool,
     pub msaa: Msaa,
-    msaa_override: bool,
     pub cursor_visible: bool,
     pub exit_requested: bool,
     loader: Option<mpsc::Receiver<Loaded>>,
@@ -590,7 +588,6 @@ pub enum PlaybackAction {
 
 impl<R: ReplaySource> Gui<R> {
     pub fn empty(options: Options) -> Self {
-        let env_msaa = parse_msaa_env();
         Self {
             options,
             fit_guest_viewport: false,
@@ -599,11 +596,9 @@ impl<R: ReplaySource> Gui<R> {
             aspect_ratio: AspectRatio::Classic4x3,
             fullscreen: false,
             anisotropic_filtering: false,
-            per_pixel_raytrace: std::env::var("BALLANCE_RT")
-                .ok()
-                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on")),
-            msaa: env_msaa.unwrap_or(Msaa::Sample4),
-            msaa_override: env_msaa.is_some(),
+            per_pixel_raytrace: enabled_from_env("BALLANCE_RT"),
+            material_detail: enabled_from_env("BALLANCE_MATERIAL_DETAIL"),
+            msaa: msaa_setting(std::env::var("BALLANCE_MSAA").ok().as_deref()),
             cursor_visible: true,
             exit_requested: false,
             loader: None,
@@ -655,15 +650,6 @@ impl<R: ReplaySource> Gui<R> {
 
     pub fn set_hovered_files(&mut self, paths: Vec<PathBuf>) {
         self.hovered_files = paths;
-    }
-    fn effective_msaa(&self) -> Msaa {
-        // Under hardware ray tracing, drop default 4x MSAA to 2x MSAA to halve
-        // TBDR tile memory and attachment bandwidth at high DPI/fullscreen.
-        if !self.msaa_override && self.per_pixel_raytrace && self.msaa == Msaa::Sample4 {
-            Msaa::Sample2
-        } else {
-            self.msaa
-        }
     }
     /// Run asset preparation on a background thread. Keep the current scene
     /// available until a replacement has successfully loaded when requested.
@@ -1045,6 +1031,7 @@ fn tick<R: ReplaySource>(
     trace: Option<Res<trace::Trace>>,
     mut g: NonSendMut<Gui<R>>,
     time: Res<Time>,
+    display_clock: Option<Res<frame_rates::DisplayClock>>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     motion: Res<AccumulatedMouseMotion>,
@@ -1118,7 +1105,9 @@ fn tick<R: ReplaySource>(
     }
     let input = devices::sample(
         &g,
-        time.delta(),
+        display_clock
+            .and_then(|clock| clock.delta)
+            .unwrap_or_else(|| time.delta()),
         &keys,
         &mouse,
         &motion,
@@ -1239,95 +1228,6 @@ impl MetalDrawableTracker {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn install_metal_drawable_sync(app: &mut App) {
-    use bevy::render::{ExtractSchedule, RenderApp};
-    if let Some(render) = app.get_sub_app_mut(RenderApp) {
-        render.add_systems(ExtractSchedule, sync_metal_drawable_count);
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn sync_metal_drawable_count(
-    windows: bevy::render::Extract<Query<(Entity, &Window, &bevy::window::RawHandleWrapper)>>,
-    mut trackers: Local<std::collections::HashMap<Entity, MetalDrawableTracker>>,
-) {
-    for (entity, window, handle) in &windows {
-        let width = window.resolution.physical_width().max(1);
-        let height = window.resolution.physical_height().max(1);
-        let desired_drawables = window
-            .desired_maximum_frame_latency
-            .map(|latency| (latency.get() as usize + 1).clamp(2, 3))
-            .unwrap_or(3);
-        if let Some(tracker) = trackers.get_mut(&entity) {
-            if let Some(count) = tracker.step(window.present_mode, width, height, desired_drawables)
-            {
-                set_metal_drawable_count(handle, count);
-            }
-        } else {
-            trackers.insert(
-                entity,
-                MetalDrawableTracker::new(window.present_mode, width, height, desired_drawables),
-            );
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn set_metal_drawable_count(handle: &bevy::window::RawHandleWrapper, desired_drawables: usize) {
-    use objc2::{
-        MainThreadMarker, msg_send,
-        rc::Retained,
-        runtime::{AnyClass, AnyObject},
-    };
-    let Some(_mtm) = MainThreadMarker::new() else {
-        return;
-    };
-    let wgpu::rwh::RawWindowHandle::AppKit(appkit) = handle.get_window_handle() else {
-        return;
-    };
-    let Some(metal_cls) = AnyClass::get(c"CAMetalLayer") else {
-        return;
-    };
-    let count = desired_drawables.clamp(2, 3);
-    // SAFETY: `ExtractSchedule` runs on the main thread while the render thread
-    // is idle; `appkit.ns_view` is a live `NSView` owned by `RawHandleWrapper`.
-    unsafe {
-        let ns_view: &AnyObject = appkit.ns_view.cast().as_ref();
-        let root_layer: Option<Retained<AnyObject>> = msg_send![ns_view, layer];
-        if let Some(root_layer) = root_layer {
-            apply_drawable_count_recursive(&root_layer, metal_cls, count);
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-unsafe fn apply_drawable_count_recursive(
-    layer: &objc2::runtime::AnyObject,
-    metal_cls: &objc2::runtime::AnyClass,
-    count: usize,
-) {
-    use objc2::{msg_send, rc::Retained, runtime::AnyObject};
-    let is_metal: bool = unsafe { msg_send![layer, isKindOfClass: metal_cls] };
-    if is_metal {
-        let current: usize = unsafe { msg_send![layer, maximumDrawableCount] };
-        if current != count {
-            let _: () = unsafe { msg_send![layer, setMaximumDrawableCount: count] };
-        }
-        return;
-    }
-    let sublayers: Option<Retained<AnyObject>> = unsafe { msg_send![layer, sublayers] };
-    if let Some(sublayers) = sublayers {
-        let len: usize = unsafe { msg_send![&*sublayers, count] };
-        for i in 0..len {
-            let child: *const AnyObject = unsafe { msg_send![&*sublayers, objectAtIndex: i] };
-            if let Some(child) = unsafe { child.as_ref() } {
-                unsafe { apply_drawable_count_recursive(child, metal_cls, count) };
-            }
-        }
-    }
-}
-
 fn target_window_mode(fullscreen: bool) -> WindowMode {
     if fullscreen {
         WindowMode::BorderlessFullscreen(MonitorSelection::Current)
@@ -1421,6 +1321,10 @@ fn render_scene<R: ReplaySource>(
         level,
         live: g.live_view,
     };
+    g.view.begin_motion(
+        p.live_fraction.map(|fraction| (p.cursor, fraction)),
+        &mut commands,
+    );
     if let Some(scene) = live {
         g.view.sync_live(
             generation,
@@ -1441,6 +1345,8 @@ fn render_scene<R: ReplaySource>(
             source.entities.iter().filter_map(|(&id, entity)| {
                 Some(VisualObject {
                     id,
+                    player_ball: false,
+                    push_box: false,
                     resource: std::borrow::Cow::Borrowed(name.as_str()),
                     source,
                     mesh: Some(entity.current_mesh?),
@@ -1470,6 +1376,9 @@ fn render_scene<R: ReplaySource>(
         &mut materials,
         &mut images,
     );
+    if g.material_detail {
+        g.view.prepare_material_detail(&mut images);
+    }
 }
 fn capture<R: ReplaySource>(mut g: NonSendMut<Gui<R>>, mut commands: Commands) {
     if g.options.screenshot.is_some()
@@ -1522,11 +1431,10 @@ fn camera<R: ReplaySource>(
     else {
         return;
     };
-    let target_msaa = g.effective_msaa();
     if let Some(msaa) = view_msaa.as_deref_mut()
-        && *msaa != target_msaa
+        && *msaa != g.msaa
     {
-        *msaa = target_msaa;
+        *msaa = g.msaa;
     }
     if g.fit_guest_viewport && g.target.is_none() {
         let pw = window.physical_width();
@@ -1685,7 +1593,8 @@ fn camera<R: ReplaySource>(
             g.center = scene::position(ball.position);
         }
     }
-    let (view, lens) = if let Some((view, camera)) = authored_view(&g) {
+    let (view, lens) = if let Some((view, camera, id)) = authored_view(&g) {
+        let view = g.view.camera_pose(id, view);
         let lens = camera.map(|camera| {
             let aspect = (rect.width() / rect.height()).max(0.1);
             // Keep Hor+ scaling on wider aspect ratios so widescreen expands
@@ -1727,7 +1636,11 @@ fn camera<R: ReplaySource>(
 }
 fn authored_view<R: ReplaySource>(
     g: &Gui<R>,
-) -> Option<(Transform, Option<ballance_host::assets::appearance::Camera>)> {
+) -> Option<(
+    Transform,
+    Option<ballance_host::assets::appearance::Camera>,
+    u32,
+)> {
     if !g.game_camera || !g.live_view {
         return None;
     }
@@ -1751,7 +1664,7 @@ fn authored_view<R: ReplaySource>(
             scene::position([target[3][0], target[3][1], target[3][2]]),
         );
     }
-    Some((view, camera))
+    Some((view, camera, id))
 }
 
 fn target_view(mut view: Transform, target: Vec3) -> Transform {

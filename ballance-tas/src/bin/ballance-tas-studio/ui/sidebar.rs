@@ -11,7 +11,7 @@ pub(super) fn draw_left_sidebar(
         .min_size(230.)
         .resizable(true)
         .show(root, |ui| {
-            // Pin camera & audio controls at the bottom so they never scroll out of reach.
+            // Pin view and audio controls so they never scroll out of reach.
             egui::Panel::bottom("studio-controls").show(ui, |ui| {
                 ui.add_space(6.);
                 ui.horizontal(|ui| {
@@ -67,6 +67,8 @@ pub(super) fn draw_left_sidebar(
                         g.follow = false;
                     }
                 });
+                ui.checkbox(&mut g.material_detail, "Material detail")
+                    .on_hover_text("Use local roughness, metalness and relief from the level textures");
 
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -599,4 +601,3 @@ fn format_frame_count(frames: u64) -> String {
         format!("{frames}f")
     }
 }
-

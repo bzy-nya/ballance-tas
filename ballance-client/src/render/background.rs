@@ -18,6 +18,7 @@ pub struct SkyView {
     entities: Vec<Entity>,
     key: String,
     mesh: Option<CkMesh>,
+    pub(crate) horizon: Vec3,
 }
 #[derive(Clone, Copy)]
 struct Settings {
@@ -114,6 +115,11 @@ fn build(s: Settings) -> CkMesh {
     mesh
 }
 
+pub(super) fn sky_faces(prefix: &[u8]) -> [String; 5] {
+    let name = String::from_utf8_lossy(prefix);
+    ["Back", "Right", "Front", "Left", "Down"].map(|face| format!("Textures/sky/{name}_{face}.bmp"))
+}
+
 fn face_indices(mesh: &CkMesh, slot: u32) -> Vec<u32> {
     mesh.triangles
         .iter()
@@ -139,6 +145,14 @@ pub struct SkyScene<'a> {
 }
 
 impl SkyView {
+    fn clear(&mut self, commands: &mut Commands) {
+        for entity in self.entities.drain(..) {
+            commands.entity(entity).despawn();
+        }
+        self.key.clear();
+        self.horizon = Vec3::ZERO;
+    }
+
     pub fn sync(
         &mut self,
         scene_view: &mut SceneView,
@@ -160,17 +174,19 @@ impl SkyView {
             live,
         }) = scene
         else {
-            for entity in self.entities.drain(..) {
-                commands.entity(entity).despawn();
-            }
-            self.key.clear();
+            self.clear(commands);
             return Mat4::IDENTITY;
         };
         let static_settings = settings(pack);
         let Some(Cell::String(prefix)) = fixed::level_cell(pack, level, b"Sky") else {
+            self.clear(commands);
             return Mat4::IDENTITY;
         };
-        let key = format!("{}:{}", assets_path.display(), level);
+        let key = format!(
+            "{}:{level}:{}",
+            assets_path.display(),
+            String::from_utf8_lossy(&prefix)
+        );
         let mut live_mesh: Option<&ballance_host::assets::geometry::Mesh> = None;
         let mut distortion = static_settings.map_or(1.0, |s| s.distortion);
         if let Some((scene, skies)) = live {
@@ -212,30 +228,32 @@ impl SkyView {
             owned_fallback = build(s);
             &owned_fallback
         } else {
+            self.clear(commands);
             return Mat4::IDENTITY;
         };
         if self.key != key || self.mesh.as_ref() != Some(data) {
-            for entity in self.entities.drain(..) {
-                commands.entity(entity).despawn();
-            }
-            for (slot, suffix) in ["Back", "Right", "Front", "Left", "Down"]
-                .iter()
-                .enumerate()
-            {
+            self.clear(commands);
+            // TT Sky has no zenith texture. The four horizon faces supply
+            // the colour of the diffuse sky, independent of camera rotation.
+            let mut horizon = Vec3::ZERO;
+            let mut samples = 0u32;
+            for (slot, path) in sky_faces(&prefix).iter().enumerate() {
                 let indices = face_indices(data, slot as u32);
                 if indices.is_empty() {
                     continue;
                 }
-                let path = format!(
-                    "Textures/sky/{}_{suffix}.bmp",
-                    String::from_utf8_lossy(&prefix)
-                );
                 let texture = scene_view.image_file(
                     path.as_bytes(),
                     None,
                     images,
                     ImageAddressMode::ClampToEdge,
                 );
+                if slot < 4
+                    && let Some(image) = texture.as_ref().and_then(|id| images.get(id))
+                {
+                    horizon += Vec3::from_array(super::rt::sample_average_rgb(image));
+                    samples += 1;
+                }
                 let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, default());
                 mesh.insert_attribute(
                     Mesh::ATTRIBUTE_POSITION,
@@ -255,7 +273,7 @@ impl SkyView {
                 let entity = commands
                     .spawn((
                         Mesh3d(meshes.add(mesh)),
-                        MeshMaterial3d(material),
+                        fixed::FixedMaterial3d(material),
                         Transform::IDENTITY,
                         RenderLayers::layer(0),
                         bevy::camera::visibility::NoFrustumCulling,
@@ -263,6 +281,7 @@ impl SkyView {
                     .id();
                 self.entities.push(entity);
             }
+            self.horizon = horizon / samples.max(1) as f32;
             self.key = key;
             self.mesh = Some(data.clone());
         }

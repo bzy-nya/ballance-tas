@@ -39,6 +39,7 @@ pub(crate) struct PlayerApp {
     preference_path: Option<PathBuf>,
     seen_database_tables: Option<Arc<BTreeMap<Vec<u8>, Table>>>,
     pub(super) general_open: bool,
+    options_navigation: player_settings::OptionsNavigation,
     settings_pointer: bool,
     pub(super) settings_hover: Option<Control>,
     pub(super) fonts_installed: bool,
@@ -62,6 +63,7 @@ pub(crate) enum Action {
     NextFrameLimit,
     ToggleAnisotropic,
     TogglePerPixelRaytrace,
+    ToggleMaterialDetail,
     Restart,
 }
 
@@ -91,6 +93,7 @@ impl PlayerApp {
             preference_path,
             seen_database_tables: None,
             general_open: false,
+            options_navigation: Default::default(),
             settings_pointer: false,
             settings_hover: None,
             fonts_installed: false,
@@ -119,6 +122,7 @@ impl PlayerApp {
     fn load(&mut self, g: &mut Gui, entry: Entry, skip_opening: bool) {
         self.entry = entry;
         self.general_open = false;
+        self.options_navigation = Default::default();
         self.unavailable_level = None;
         self.settings_hover = None;
         self.settings_pointer = false;
@@ -206,10 +210,13 @@ impl PlayerApp {
         player_settings::Menu::default()
     }
 
-    pub(super) fn graphics_hover_material(
+    pub(super) fn settings_hover_material(
         &self,
         scene: &ballance_host::scene::SceneContext,
     ) -> Option<(u32, u32)> {
+        if self.settings_hover == Some(Control::General) {
+            return player_settings::unhighlight_option(scene);
+        }
         let Hover::Guest(id) = self.hovered? else {
             return None;
         };
@@ -301,6 +308,11 @@ impl PlayerApp {
                 g.per_pixel_raytrace = self.preferences.per_pixel_raytrace;
                 self.save_preferences()?;
             }
+            Action::ToggleMaterialDetail => {
+                self.preferences.material_detail = !self.preferences.material_detail;
+                g.material_detail = self.preferences.material_detail;
+                self.save_preferences()?;
+            }
             Action::Restart => {
                 if let Some(game) = &mut self.game {
                     if game.entry == Entry::Menu
@@ -314,7 +326,7 @@ impl PlayerApp {
                     self.general_open = false;
                     self.unavailable_level = None;
                     g.revision += 1;
-                    self.publish(g, true);
+                    self.publish(g, true, None);
                 }
             }
         }
@@ -322,15 +334,17 @@ impl PlayerApp {
         Ok(())
     }
 
-    fn publish(&mut self, g: &mut Gui, invalidate_scene: bool) {
+    fn publish(&mut self, g: &mut Gui, invalidate_scene: bool, fraction: Option<f32>) {
         let (Some(game), Some(view)) = (&mut self.game, &mut g.player) else {
             return;
         };
-        if invalidate_scene || view.cursor != game.cursor || !view.has_simulation() {
+        let changed = invalidate_scene || view.cursor != game.cursor || !view.has_simulation();
+        view.cursor = game.cursor;
+        if changed {
             view.present_live(&game.simulation);
         }
-        view.cursor = game.cursor;
         view.playing = game.needs_update();
+        view.set_live_fraction(fraction.filter(|_| view.playing));
         view.error.clone_from(&game.error);
         view.present_timings(game.timings.clone());
         view.present_audio(&mut game.audio);
@@ -344,6 +358,7 @@ impl Frontend<NoReplay> for PlayerApp {
         g.fullscreen = self.preferences.fullscreen;
         g.anisotropic_filtering = self.preferences.anisotropic_filtering;
         g.per_pixel_raytrace = self.preferences.per_pixel_raytrace;
+        g.material_detail = self.preferences.material_detail;
         g.sync_to_screen = self.preferences.sync_to_screen;
         if let Some(menu) = &mut self.menu {
             menu.reopen();
@@ -365,7 +380,7 @@ impl Frontend<NoReplay> for PlayerApp {
         self.game = Some(game);
         self.seen_database_tables = None;
         self.hovered = None;
-        self.publish(g, true);
+        self.publish(g, true, None);
         Ok(())
     }
 
@@ -380,8 +395,8 @@ impl Frontend<NoReplay> for PlayerApp {
                 self.general_open = false;
                 self.general_escape = true;
             }
+            let settings = self.settings_menu();
             if let Some(point) = input.state.mouse.absolute_position {
-                let settings = self.settings_menu();
                 let pos = egui::pos2(point[0], point[1]);
                 self.settings_hover = settings.hit(pos);
                 if input.left_pressed {
@@ -398,11 +413,27 @@ impl Frontend<NoReplay> for PlayerApp {
                     }
                 }
             }
+            if !general_open {
+                if settings.is_options()
+                    && let Some(game) = &self.game
+                {
+                    let shared = game.simulation.runtime_state().scene();
+                    if self.options_navigation.navigate(
+                        &shared.borrow(),
+                        &mut input,
+                        &mut self.settings_hover,
+                    ) {
+                        self.apply(g, Action::General(true))?;
+                    }
+                } else {
+                    self.options_navigation = Default::default();
+                }
+            }
         }
-        if general_open || self.general_escape {
+        if general_open || self.general_open || self.general_escape {
             input.state.keyboard = Default::default();
         }
-        if general_open {
+        if general_open || self.general_open {
             input.state.mouse = MouseState::default();
         }
         input
@@ -417,13 +448,23 @@ impl Frontend<NoReplay> for PlayerApp {
         }
         self.general_escape &= input.keys.pressed(bevy::prelude::KeyCode::Escape);
 
+        // Rounding a partial step up borrows from the next refresh. That
+        // signed remainder would clamp to zero and stall interpolated poses.
+        let interpolate = Gameplay::needs_interpolation(g.frame_cadence_hz());
+        let mut fraction = None;
         if let Some(game) = &mut self.game {
             let delta = if self.was_playing {
                 input.delta
             } else {
                 Duration::ZERO
             };
-            game.update(delta, &input.state, Duration::from_millis(7));
+            game.update(
+                delta,
+                &input.state,
+                Duration::from_millis(7),
+                g.sync_to_screen && !interpolate,
+            );
+            fraction = interpolate.then(|| game.tick_fraction());
             if player_settings::needs_menu_layout(&game.simulation.runtime_state().scene().borrow())
             {
                 player_settings::arrange_menu_options(
@@ -498,7 +539,7 @@ impl Frontend<NoReplay> for PlayerApp {
             );
         }
         self.was_playing = self.game.as_ref().is_some_and(Gameplay::needs_update);
-        self.publish(g, false);
+        self.publish(g, false, fraction);
         Ok(())
     }
 

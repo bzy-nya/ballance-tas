@@ -78,8 +78,17 @@ pub struct Player<R: ReplaySource = NoReplay> {
     pub transport_pending: bool,
     pub(crate) audio: crate::playback_audio::AudioCapture,
     pub(crate) timings: UpdateTimings,
+    pub(crate) live_fraction: Option<f32>,
     #[cfg(test)]
     pub(crate) fixture: fixture::LocalFixture,
+}
+
+impl Player<NoReplay> {
+    /// Blend the two latest live poses for display only. Recorded input
+    /// cursors and simulation snapshots always refer to exact ticks.
+    pub fn set_live_fraction(&mut self, fraction: Option<f32>) {
+        self.live_fraction = fraction;
+    }
 }
 
 impl<R: ReplaySource> Player<R> {
@@ -103,12 +112,14 @@ impl<R: ReplaySource> Player<R> {
             transport_pending: false,
             audio: Default::default(),
             timings: Default::default(),
+            live_fraction: None,
             #[cfg(test)]
             fixture: fixture::LocalFixture::new(config, native),
         }
     }
 
     pub fn stop(&mut self) {
+        self.live_fraction = None;
         self.audio.clear();
         self.presentation = None;
         #[cfg(test)]

@@ -505,19 +505,89 @@ fn profile_lifecycle() {
 #[test]
 #[ignore = "requires a GPU; run with --release --ignored --nocapture"]
 fn profile_gpu_lifecycle() {
+    run_gpu_lifecycle(false);
+}
+
+#[test]
+#[ignore = "requires a GPU; exercises live ray-tracing and material switches"]
+fn gpu_raytracing_toggle() {
+    run_gpu_lifecycle(true);
+}
+
+mod indirect;
+
+fn offscreen_app() -> App {
     use bevy::window::ExitCondition;
+    static LOGGING: std::sync::Once = std::sync::Once::new();
+    let renderer = if cfg!(target_os = "macos") {
+        Renderer::Metal
+    } else {
+        Renderer::Vulkan
+    };
+    let mut app = App::new();
+    LOGGING.call_once(|| {
+        app.add_plugins(bevy::log::LogPlugin::default());
+    });
+    app.add_plugins(
+        DefaultPlugins
+            .set(WindowPlugin {
+                primary_window: None,
+                exit_condition: ExitCondition::DontExit,
+                ..default()
+            })
+            .set(RenderPlugin {
+                render_creation: WgpuSettings {
+                    backends: Some(match renderer {
+                        Renderer::Metal => Backends::METAL,
+                        Renderer::Vulkan => Backends::VULKAN,
+                    }),
+                    ..default()
+                }
+                .into(),
+                ..default()
+            })
+            .disable::<bevy::log::LogPlugin>()
+            .disable::<bevy::winit::WinitPlugin>()
+            .disable::<bevy::render::pipelined_rendering::PipelinedRenderingPlugin>()
+            .disable::<bevy::audio::AudioPlugin>(),
+    );
+    crate::render::rt::install(&mut app);
+    fixed::install(&mut app);
+    app
+}
+
+fn wait_for_gpu(app: &App) {
+    app.world()
+        .resource::<RenderDevice>()
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+}
+fn screenshot(app: &mut App, image: &Handle<Image>) -> Vec<u8> {
+    let (send, receive) = mpsc::sync_channel(1);
+    app.world_mut()
+        .spawn(Screenshot::image(image.clone()))
+        .observe(
+            move |screenshot: On<bevy::render::view::screenshot::ScreenshotCaptured>| {
+                send.send(screenshot.image.data.clone().unwrap()).unwrap();
+            },
+        );
+    for _ in 0..16 {
+        app.update();
+        wait_for_gpu(app);
+        if let Ok(pixels) = receive.try_recv() {
+            return pixels;
+        }
+    }
+    panic!("offscreen screenshot did not complete");
+}
+
+fn run_gpu_lifecycle(check_switches: bool) {
     let scale = std::env::var("BALLANCE_GPU_BENCH_SCALE")
         .map(|value| value.parse::<u32>().unwrap())
         .unwrap_or(1);
     assert!((1..=3).contains(&scale));
     let [width, height] = [1280 * scale, 960 * scale];
     let diagnostics = std::env::var_os("BALLANCE_GPU_BENCH_DIAGNOSTICS").is_some();
-    let renderer = if cfg!(target_os = "macos") {
-        Renderer::Metal
-    } else {
-        Renderer::Vulkan
-    };
-    let fused = std::env::var_os("BALLANCE_GPU_BENCH_STOCK_PASSES").is_none();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
     let custom_movie = std::env::var_os("BALLANCE_GPU_BENCH_TAS");
     let level = std::env::var("BALLANCE_GPU_BENCH_LEVEL")
@@ -544,44 +614,26 @@ fn profile_gpu_lifecycle() {
     let mut gui = Gui::empty(Options::default());
     gui.player = Some(player);
     gui.view = SceneView::new(&root).unwrap();
+    // Optional parity with the desktop background loader. Keep the default
+    // cold path available for comparing earlier benchmark recordings.
+    if std::env::var_os("BALLANCE_GPU_BENCH_PREDECODE").is_some() {
+        gui.view
+            .predecode_pack_textures(&gui.player.as_ref().unwrap().pack, &default());
+    }
     gui.viewport =
         egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32));
-    let mut app = App::new();
-    app.insert_non_send(gui).add_plugins(
-        DefaultPlugins
-            .set(WindowPlugin {
-                primary_window: None,
-                exit_condition: ExitCondition::DontExit,
-                ..default()
-            })
-            .set(RenderPlugin {
-                render_creation: WgpuSettings {
-                    backends: Some(match renderer {
-                        Renderer::Metal => Backends::METAL,
-                        Renderer::Vulkan => Backends::VULKAN,
-                    }),
-                    ..default()
-                }
-                .into(),
-                ..default()
-            })
-            .set(bevy::pbr::PbrPlugin {
-                prepass_enabled: false,
-                add_default_deferred_lighting_plugin: false,
-                gltf_enable_standard_materials: false,
-                ..default()
-            })
-            .disable::<bevy::winit::WinitPlugin>()
-            .disable::<bevy::render::pipelined_rendering::PipelinedRenderingPlugin>()
-            .disable::<bevy::audio::AudioPlugin>(),
-    );
-    fixed::install(&mut app);
+    let mut app = offscreen_app();
+    app.insert_non_send(gui);
+    if check_switches {
+        let mut gui = app.world_mut().non_send_mut::<Gui>();
+        gui.per_pixel_raytrace = false;
+        gui.material_detail = false;
+    }
+    let raytracing = app.world().non_send::<Gui>().per_pixel_raytrace;
     if let Some(path) = std::env::var_os("BALLANCE_GPU_BENCH_TRACE") {
         trace::install::<Recording>(&mut app, &PathBuf::from(path)).unwrap();
     }
-    if fused {
-        app.add_plugins(GamePass);
-    }
+    app.add_plugins(GamePass);
     app.add_systems(
         Update,
         (
@@ -596,9 +648,6 @@ fn profile_gpu_lifecycle() {
     );
     app.finish();
     app.cleanup();
-    app.world_mut()
-        .resource_mut::<bevy::light::cluster::GlobalClusterSettings>()
-        .gpu_clustering = None;
     let image = app
         .world_mut()
         .resource_mut::<Assets<Image>>()
@@ -608,8 +657,7 @@ fn profile_gpu_lifecycle() {
             bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
             None,
         ));
-    let msaa = default_msaa();
-    app.world_mut().non_send_mut::<Gui>().msaa = msaa;
+    let msaa = app.world().non_send::<Gui>().msaa;
     app.world_mut().non_send_mut::<Gui>().target = Some(image.clone());
     app.world_mut().spawn((Window::default(), PrimaryWindow));
     app.world_mut().spawn((
@@ -626,12 +674,6 @@ fn profile_gpu_lifecycle() {
         bevy::core_pipeline::tonemapping::Tonemapping::None,
         Transform::from_xyz(60., 80., 110.).looking_at(Vec3::ZERO, Vec3::Y),
     ));
-    let wait_for_gpu = |app: &App| {
-        app.world()
-            .resource::<RenderDevice>()
-            .poll(wgpu::PollType::wait_indefinitely())
-            .unwrap();
-    };
     let mut rows = Vec::new();
     for display in 0..360 {
         let start = Instant::now();
@@ -679,6 +721,9 @@ fn profile_gpu_lifecycle() {
     }
     // Hold the same replay input fixed and draw every frame. Allow several
     // GPU submissions in flight so this measures throughput, not fence latency.
+    let hardware_rt = crate::render::fixed_pass::hardware_rt_in_use(&app);
+    assert_eq!(hardware_rt, raytracing && crate::render::rt::is_active());
+    let resident = crate::render::fixed_pass::resident_resources(&app);
     const BATCH_SIZE: usize = 8;
     const BATCHES: usize = 30;
     let start = Instant::now();
@@ -690,39 +735,88 @@ fn profile_gpu_lifecycle() {
     }
     let draws = BATCH_SIZE * BATCHES;
     let seconds = start.elapsed().as_secs_f64();
+    assert_eq!(
+        resident,
+        crate::render::fixed_pass::resident_resources(&app),
+        "a frozen frame reuploaded transforms or replaced material bindings"
+    );
     let throughput = serde_json::json!({
         "frames": draws,
         "max_queued_frames": BATCH_SIZE,
         "frames_per_second": draws as f64 / seconds,
         "mean_ms": seconds * 1000. / draws as f64,
     });
-    let pass_gpu_ms = if fused && diagnostics {
+    let pass_gpu_ms = if diagnostics {
         measure_gpu_passes(&mut app)
     } else {
         Vec::new()
     };
-    let capture = |app: &mut App| {
-        let (send, receive) = mpsc::sync_channel(1);
-        app.world_mut()
-            .spawn(Screenshot::image(image.clone()))
-            .observe(
-                move |screenshot: On<bevy::render::view::screenshot::ScreenshotCaptured>| {
-                    send.send(screenshot.image.data.clone().unwrap()).unwrap();
-                },
-            );
-        for _ in 0..16 {
-            app.update();
-            wait_for_gpu(app);
-            if let Ok(pixels) = receive.try_recv() {
-                return pixels;
-            }
-        }
-        panic!("offscreen screenshot did not complete");
-    };
+    let capture = |app: &mut App| screenshot(app, &image);
     // Check the actual color output. A misbuilt instance buffer still
     // submits meshes and draws particles, even when most geometry disappears.
     let pixels = capture(&mut app);
     assert_eq!(pixels.len(), (width * height * 4) as usize);
+    if check_switches {
+        // Keep the replay cursor fixed while switching with the same material
+        // handles. Re-enabling RT must bind the newly built acceleration structure.
+        let supported = crate::render::rt::is_active();
+        let mut rt_pixels = None;
+        for (rt, detail) in [
+            (false, true),
+            (false, false),
+            (true, false),
+            (true, true),
+            (true, false),
+            (false, false),
+            (true, false),
+            (false, false),
+        ] {
+            {
+                let mut gui = app.world_mut().non_send_mut::<Gui>();
+                gui.per_pixel_raytrace = rt;
+                gui.material_detail = detail;
+            }
+            for _ in 0..8 {
+                app.update();
+                wait_for_gpu(&app);
+            }
+            assert_eq!(
+                crate::render::fixed_pass::hardware_rt_in_use(&app),
+                rt && supported
+            );
+            let actual_msaa = app
+                .world_mut()
+                .query_filtered::<&Msaa, With<ViewCamera>>()
+                .single(app.world())
+                .unwrap();
+            assert_eq!(*actual_msaa, msaa);
+            let current = capture(&mut app);
+            if detail {
+                let original = if rt {
+                    rt_pixels.as_ref().unwrap()
+                } else {
+                    &pixels
+                };
+                assert!(
+                    current != *original,
+                    "material detail had no effect (rt={rt})"
+                );
+            } else if rt {
+                assert!(current != pixels, "per-pixel lighting had no effect");
+                if let Some(first) = &rt_pixels {
+                    assert!(&current == first, "switching back changed the RT frame");
+                } else {
+                    rt_pixels = Some(current);
+                }
+            } else {
+                assert!(
+                    current == pixels,
+                    "switching RT off changed the original frame"
+                );
+            }
+        }
+        return;
+    }
     if default_hs01 {
         let rgb = |x: usize, y: usize| {
             let offset = ((y * width as usize + x) * scale as usize) * 4;
@@ -770,7 +864,10 @@ fn profile_gpu_lifecycle() {
         "movie": movie,
         "level": level,
         "runtime": format!("{runtime:?}"),
-        "fused_3d_passes": fused,
+        "fused_3d_passes": true,
+        "msaa": msaa.samples(),
+        "material_detail": app.world().non_send::<Gui>().material_detail,
+        "rt":raytracing, "hardware_rt":hardware_rt,
         "pass_gpu_ms": { "columns": ["sky", "world"], "samples": pass_gpu_ms },
         "rows": rows,
         "throughput": throughput,
@@ -788,65 +885,58 @@ fn measure_gpu_passes(app: &mut App) -> Vec<[Option<f64>; 2]> {
         return Vec::new();
     }
     let queue = app.world().resource::<RenderQueue>().clone();
+    // Each draw writes a distinct pair. Resolve the whole batch only after
+    // Metal has completed the render passes, just like live profile readback.
+    const SAMPLES: u32 = 32;
+    const COUNT: u32 = SAMPLES * 2;
+    const BYTES: u64 = COUNT as u64 * size_of::<u64>() as u64;
     let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
         label: Some("Ballance fused world+sky timings"),
         ty: wgpu::QueryType::Timestamp,
-        count: 2,
+        count: COUNT,
     });
-    let byte_len = 2 * size_of::<u64>() as u64;
     let buffer = |usage| {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: byte_len,
+            size: BYTES,
             usage,
             mapped_at_creation: false,
         })
     };
     let resolve = buffer(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC);
     let readback = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
-    let inside_encoders = device
-        .features()
-        .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
-    app.sub_app_mut(RenderApp).insert_resource(PassTimestamps {
-        queries: queries.clone(),
-        resolve: resolve.clone(),
-        inside_encoders,
-    });
-    let ms_per_tick = f64::from(queue.get_timestamp_period()) / 1_000_000.;
-    let samples = (0..32)
-        .map(|_| {
-            app.update();
-            let mut encoder = device.create_command_encoder(&Default::default());
-            encoder.copy_buffer_to_buffer(&resolve, 0, &readback, 0, byte_len);
-            queue.submit([encoder.finish()]);
-            let slice = readback.slice(..);
-            let (send, receive) = mpsc::channel();
-            slice.map_async(wgpu::MapMode::Read, move |result| {
-                send.send(result).unwrap();
-            });
-            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-            receive.recv().unwrap().unwrap();
-            let times: [u64; 2] = {
-                let mapped = slice.get_mapped_range();
-                std::array::from_fn(|i| {
-                    let offset = i * size_of::<u64>();
-                    u64::from_le_bytes(
-                        mapped[offset..offset + size_of::<u64>()]
-                            .try_into()
-                            .unwrap(),
-                    )
-                })
-            };
-            readback.unmap();
-            // Drivers can return incomplete pass counters. Keep missing
-            // samples distinct from valid pass durations in the report.
-            let world = (times[0] > 0 && times[1] != u64::MAX && times[1] > times[0])
-                .then(|| (times[1] - times[0]) as f64 * ms_per_tick);
-            [None, world]
-        })
-        .collect();
+    for i in 0..SAMPLES {
+        app.sub_app_mut(RenderApp).insert_resource(PassTimestamps {
+            queries: queries.clone(),
+            first: i * 2,
+        });
+        app.update();
+    }
     app.sub_app_mut(RenderApp)
         .world_mut()
         .remove_resource::<PassTimestamps>();
+    // Only the isolated benchmark drains the device. Playback uses callbacks.
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.resolve_query_set(&queries, 0..COUNT, &resolve, 0);
+    encoder.copy_buffer_to_buffer(&resolve, 0, &readback, 0, BYTES);
+    let (send, receive) = mpsc::channel();
+    encoder.map_buffer_on_submit(&readback, wgpu::MapMode::Read, .., move |result| {
+        send.send(result).unwrap();
+    });
+    queue.submit([encoder.finish()]);
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    receive.recv().unwrap().unwrap();
+    let ns_per_tick = f64::from(queue.get_timestamp_period());
+    let bytes = readback.slice(..).get_mapped_range();
+    let samples = bytes
+        .chunks_exact(size_of::<[u64; 2]>())
+        .map(|pair| {
+            let duration = PassTimestamps::elapsed(bytemuck::pod_read_unaligned(pair), ns_per_tick);
+            [None, duration.map(|d| d.as_secs_f64() * 1000.)]
+        })
+        .collect();
+    drop(bytes);
+    readback.unmap();
     samples
 }

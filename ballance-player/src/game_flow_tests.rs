@@ -194,7 +194,7 @@ fn authored_exit_game_cleans_up_and_stops_the_player() {
     let input = Default::default();
     let budget = Duration::from_secs(1);
     for _ in 0..2400 {
-        player.update(Duration::from_nanos(8_333_334), &input, budget);
+        player.update(Duration::from_nanos(8_333_334), &input, budget, false);
         assert!(player.error.is_none(), "{:?}", player.error);
         if player
             .simulation
@@ -235,27 +235,27 @@ fn authored_exit_game_cleans_up_and_stops_the_player() {
                 let mut press = InputState::default();
                 press.mouse.absolute_position = Some(point);
                 for _ in 0..3 {
-                    player.update(Duration::from_nanos(8_333_334), &press, budget);
+                    player.update(Duration::from_nanos(8_333_334), &press, budget, false);
                 }
                 press.mouse.buttons = 1;
                 for _ in 0..3 {
-                    player.update(Duration::from_nanos(8_333_334), &press, budget);
+                    player.update(Duration::from_nanos(8_333_334), &press, budget, false);
                 }
                 clicked = true;
                 break;
             }
-            player.update(Duration::from_nanos(8_333_334), &input, budget);
+            player.update(Duration::from_nanos(8_333_334), &input, budget, false);
         }
         assert!(
             clicked,
             "missing button {:?}",
             String::from_utf8_lossy(name)
         );
-        player.update(Duration::from_nanos(8_333_334), &input, budget);
+        player.update(Duration::from_nanos(8_333_334), &input, budget, false);
     }
 
     for _ in 0..120 {
-        player.update(Duration::from_nanos(8_333_334), &input, budget);
+        player.update(Duration::from_nanos(8_333_334), &input, budget, false);
         assert!(player.error.is_none(), "{:?}", player.error);
         if player
             .simulation
@@ -292,7 +292,7 @@ fn authored_exit_game_cleans_up_and_stops_the_player() {
             .is_err()
     );
     let cursor = player.cursor;
-    player.update(Duration::from_secs(1), &input, budget);
+    player.update(Duration::from_secs(1), &input, budget, false);
     assert_eq!(player.cursor, cursor);
 }
 

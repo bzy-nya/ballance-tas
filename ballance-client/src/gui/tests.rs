@@ -3,6 +3,14 @@ use crate::test_recording::TestRecording as Recording;
 type Gui = super::Gui<Recording>;
 type Player = crate::player::Player<Recording>;
 
+#[test]
+fn msaa_defaults_to_four_samples_and_accepts_explicit_overrides() {
+    assert_eq!(msaa_setting(None), Msaa::Sample4);
+    assert_eq!(msaa_setting(Some("4x")), Msaa::Sample4);
+    assert_eq!(msaa_setting(Some(" 2X ")), Msaa::Sample2);
+    assert_eq!(msaa_setting(Some("off")), Msaa::Off);
+}
+
 fn idle_player() -> Player {
     let pack = ResourcePack::empty_native(["test", "Level_01"]);
     Player::new(
@@ -1039,7 +1047,7 @@ fn check_live_scene_submits_ball_reward_sprites(runtime: ballance_core::runtime:
     assert!(!g.follow && !g.game_camera);
     assert!(authored_view(&g).is_none());
     let world = app.world_mut();
-    let mut sky = world.query_filtered::<(&Mesh3d, &MeshMaterial3d<fixed::FixedMaterial>), With<bevy::camera::visibility::RenderLayers>>();
+    let mut sky = world.query_filtered::<(&Mesh3d, &fixed::FixedMaterial3d), With<bevy::camera::visibility::RenderLayers>>();
     let faces: Vec<_> = sky.iter(world).collect();
     assert_eq!(
         faces.len(),
@@ -1061,15 +1069,26 @@ fn check_live_scene_submits_ball_reward_sprites(runtime: ballance_core::runtime:
         1,
         "the bottom fan must contain four triangles"
     );
-    let mut query =
-        world.query_filtered::<(&Transform, &Visibility, &Mesh3d), With<scene::GameMesh>>();
+    let mut crates = world.query_filtered::<
+        Has<scene::StaticGameMesh>,
+        (With<scene::GameMesh>, With<scene::PushBoxMesh>),
+    >();
+    assert_eq!(
+        crates.iter(world).collect::<Vec<_>>(),
+        [false; 3],
+        "all three level 1 crates need individual transforms before the first push"
+    );
+    let mut query = world.query_filtered::<
+        (&Transform, &Visibility, &Mesh3d),
+        (With<scene::GameMesh>, With<scene::PlayerBallMesh>),
+    >();
     let models = query
         .iter(world)
         .filter(|(t, v, _)| t.translation.distance(position) < 0.001 && **v == Visibility::Visible)
         .collect::<Vec<_>>();
     assert!(
         !models.is_empty(),
-        "live ball must reach the renderer at the simulated position"
+        "the player mesh must be identified at the simulated position for probe exclusion"
     );
     let meshes = world.resource::<Assets<Mesh>>();
     assert!(
@@ -1084,8 +1103,7 @@ fn check_live_scene_submits_ball_reward_sprites(runtime: ballance_core::runtime:
             .any(|(_, m)| m.blend == Some([2, 2]) && !m.depth_write),
         "the authored cloud layer must use One/One blending without depth writes"
     );
-    let mut sprites =
-        world.query_filtered::<&MeshMaterial3d<fixed::FixedMaterial>, With<sprites::GameSprite>>();
+    let mut sprites = world.query_filtered::<&fixed::FixedMaterial3d, With<sprites::GameSprite>>();
     assert!(
         sprites.iter(world).count() >= 21,
         "the three point rewards need their seven sprites each"
@@ -1138,7 +1156,7 @@ fn check_live_scene_submits_ball_reward_sprites(runtime: ballance_core::runtime:
         "material edits must not rewrite every stationary mesh transform"
     );
     let mut changed_sprites =
-        world.query_filtered::<&MeshMaterial3d<fixed::FixedMaterial>, With<sprites::GameSprite>>();
+        world.query_filtered::<&fixed::FixedMaterial3d, With<sprites::GameSprite>>();
     assert!(changed_sprites.iter(world).any(|m| {
         world
             .resource::<Assets<fixed::FixedMaterial>>()
@@ -1149,7 +1167,7 @@ fn check_live_scene_submits_ball_reward_sprites(runtime: ballance_core::runtime:
             == Vec4::from_array(color)
     }));
     let mut changed_meshes =
-        world.query_filtered::<&MeshMaterial3d<fixed::FixedMaterial>, With<scene::GameMesh>>();
+        world.query_filtered::<&fixed::FixedMaterial3d, With<scene::GameMesh>>();
     assert!(changed_meshes.iter(world).any(|m| {
         world
             .resource::<Assets<fixed::FixedMaterial>>()
@@ -1248,13 +1266,6 @@ fn player_setup_renders_3d_directly_to_primary_window_with_egui_on_view_camera()
     g.fit_guest_viewport = true;
     let mut app = App::new();
     app.insert_non_send(g)
-        .insert_resource(bevy::light::cluster::GlobalClusterSettings {
-            supports_storage_buffers: false,
-            clustered_decals_are_usable: false,
-            gpu_clustering: None,
-            max_uniform_buffer_clusterable_objects: 0,
-            view_cluster_bindings_max_indices: 0,
-        })
         .init_resource::<bevy_egui::EguiGlobalSettings>()
         .init_resource::<Assets<Image>>()
         .add_systems(Startup, setup::<Recording>);
@@ -1384,7 +1395,10 @@ fn file_drag_and_drop_updates_hover_state_and_invokes_frontend() {
         .init_resource::<ButtonInput<MouseButton>>()
         .init_resource::<AccumulatedMouseMotion>()
         .init_resource::<AccumulatedMouseScroll>();
-    let window = app.world_mut().spawn((Window::default(), PrimaryWindow)).id();
+    let window = app
+        .world_mut()
+        .spawn((Window::default(), PrimaryWindow))
+        .id();
     attach_frontend(
         &mut app,
         Gui::empty(Options::default()),
@@ -1395,10 +1409,11 @@ fn file_drag_and_drop_updates_hover_state_and_invokes_frontend() {
 
     let file_a = PathBuf::from("/tmp/example_a.tas");
     let file_b = PathBuf::from("/tmp/example_b.tas");
-    app.world_mut().write_message(bevy::window::FileDragAndDrop::HoveredFile {
-        window,
-        path_buf: file_a.clone(),
-    });
+    app.world_mut()
+        .write_message(bevy::window::FileDragAndDrop::HoveredFile {
+            window,
+            path_buf: file_a.clone(),
+        });
     app.update();
     assert_eq!(
         app.world().non_send::<Gui>().hovered_files(),
@@ -1408,32 +1423,24 @@ fn file_drag_and_drop_updates_hover_state_and_invokes_frontend() {
     app.world_mut()
         .write_message(bevy::window::FileDragAndDrop::HoveredFileCanceled { window });
     app.update();
-    assert!(
-        app.world()
-            .non_send::<Gui>()
-            .hovered_files()
-            .is_empty()
-    );
+    assert!(app.world().non_send::<Gui>().hovered_files().is_empty());
 
     app.world_mut()
         .resource_mut::<ButtonInput<KeyCode>>()
         .press(KeyCode::ShiftLeft);
-    app.world_mut().write_message(bevy::window::FileDragAndDrop::DroppedFile {
-        window,
-        path_buf: file_a.clone(),
-    });
-    app.world_mut().write_message(bevy::window::FileDragAndDrop::DroppedFile {
-        window,
-        path_buf: file_b.clone(),
-    });
+    app.world_mut()
+        .write_message(bevy::window::FileDragAndDrop::DroppedFile {
+            window,
+            path_buf: file_a.clone(),
+        });
+    app.world_mut()
+        .write_message(bevy::window::FileDragAndDrop::DroppedFile {
+            window,
+            path_buf: file_b.clone(),
+        });
     app.update();
 
-    assert!(
-        app.world()
-            .non_send::<Gui>()
-            .hovered_files()
-            .is_empty()
-    );
+    assert!(app.world().non_send::<Gui>().hovered_files().is_empty());
     let recorded = dropped.lock().unwrap();
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0], (vec![file_a, file_b], true));

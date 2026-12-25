@@ -191,7 +191,7 @@ impl SpriteView {
                     .spawn((
                         GameSprite,
                         Mesh3d(meshes.add(sprite_mesh(&sprite))),
-                        MeshMaterial3d(handle.clone()),
+                        fixed::FixedMaterial3d(handle.clone()),
                         pose,
                     ))
                     .id();
@@ -291,7 +291,14 @@ mod tests {
             );
             let mesh = &world.get::<Mesh3d>(draw.entity).unwrap().0;
             assert_eq!(meshes.get(mesh).unwrap().count_vertices(), 4);
-            assert!(materials.get(&draw.material).unwrap().texture.is_some());
+            let material = materials.get(&draw.material).unwrap();
+            assert!(material.texture.is_some());
+            if material.blend.is_some() {
+                assert_eq!(material.surface.settings.z, 0.);
+            } else {
+                assert_eq!(material.surface.settings.z, 0.5);
+                assert_eq!(material.alpha, AlphaMode::Mask(0.5));
+            }
         }
     }
     #[test]

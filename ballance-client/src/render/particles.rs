@@ -278,7 +278,7 @@ impl ParticleView {
                 let entity = commands
                     .spawn((
                         Mesh3d(mesh.clone()),
-                        MeshMaterial3d(materials.add(material)),
+                        fixed::FixedMaterial3d(materials.add(material)),
                         pose,
                         bevy::camera::visibility::NoFrustumCulling,
                         GameParticle,

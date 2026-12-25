@@ -38,7 +38,34 @@ pub(crate) struct Gameplay {
     hud_visible: bool,
 }
 
+// A display tick at 120 Hz is rarely *exactly* one simulation step. A
+// strict floor can alternate 0 and 2 even when the display never missed a
+// refresh. Prefer the observed cadence inside a small hysteresis band. Keep
+// the signed remainder so drift, lower refresh rates and real stalls are paid
+// for on subsequent updates, without changing the engine's fixed delta.
+fn steps_due(credit_ms: f64, elapsed_ms: f64, step_ms: f64, sync: bool) -> usize {
+    let steps = credit_ms / step_ms;
+    if !sync {
+        return steps.floor() as usize;
+    }
+    let cadence = (elapsed_ms / step_ms).round();
+    if (steps - cadence).abs() <= 0.75 {
+        cadence as usize
+    } else {
+        steps.round() as usize
+    }
+}
+
 impl Gameplay {
+    pub const TICKS_PER_SECOND: u32 = 120;
+
+    pub fn needs_interpolation(cadence_hz: Option<f64>) -> bool {
+        let Some(hz) = cadence_hz else { return true };
+        let ticks = f64::from(Self::TICKS_PER_SECOND) / hz;
+        // Allow millihertz rounding, but keep e.g. 59.94 Hz fractional.
+        ticks.round() < 1. || (ticks - ticks.round()).abs() > 0.0001
+    }
+
     pub fn new(
         pack: ResourcePack,
         config: SimulationConfig,
@@ -128,13 +155,24 @@ impl Gameplay {
             && !self.transitioning_level
     }
 
-    pub fn update(&mut self, host_delta: Duration, manual: &InputState, budget: Duration) {
+    pub fn tick_fraction(&self) -> f32 {
+        (self.credit_ms * f64::from(Self::TICKS_PER_SECOND) / 1000.).clamp(0., 1.) as f32
+    }
+
+    pub fn update(
+        &mut self,
+        host_delta: Duration,
+        manual: &InputState,
+        budget: Duration,
+        align_to_refresh: bool,
+    ) {
         self.timings = Default::default();
         if !self.needs_update() {
             return;
         }
 
-        self.credit_ms = (self.credit_ms + host_delta.as_secs_f64() * 1000.).min(50.);
+        let elapsed_ms = host_delta.as_secs_f64() * 1000.;
+        self.credit_ms = (self.credit_ms + elapsed_ms).min(50.);
         self.pending.keyboard.held = manual.keyboard.held;
         for i in 0..4 {
             self.pending.keyboard.released[i] |= manual.keyboard.released[i];
@@ -149,9 +187,13 @@ impl Gameplay {
         self.pending.joysticks.clone_from(&manual.joysticks);
 
         let begin = Instant::now();
-        let delta = DeltaTime::from_hz(120.).unwrap();
+        let delta = DeltaTime::from_hz(Self::TICKS_PER_SECOND as f32).unwrap();
         let millis = f64::from(delta.millis());
-        while self.credit_ms >= millis && begin.elapsed() < budget {
+        let due = steps_due(self.credit_ms, elapsed_ms, millis, align_to_refresh);
+        for _ in 0..due {
+            if begin.elapsed() >= budget {
+                break;
+            }
             self.credit_ms -= millis;
             let input = InputFrame {
                 delta,
@@ -209,7 +251,7 @@ impl Gameplay {
                 break;
             }
         }
-        self.timings.pending_ms = self.credit_ms;
+        self.timings.pending_ms = self.credit_ms.max(0.);
     }
 }
 
@@ -250,6 +292,7 @@ mod tests {
                 Duration::from_nanos(8_333_334),
                 &input,
                 Duration::from_secs(1),
+                false,
             );
             assert!(game.error.is_none(), "{:?}", game.error);
             let phase = game.simulation.hooks().phase();
@@ -272,7 +315,12 @@ mod tests {
         input.keyboard.set(0xc8, true, true);
         input.mouse.relative_motion = [3., 4.];
         input.mouse.wheel = 1.;
-        p.update(Duration::from_millis(17), &input, Duration::from_secs(1));
+        p.update(
+            Duration::from_millis(17),
+            &input,
+            Duration::from_secs(1),
+            false,
+        );
         assert_eq!(p.cursor, 2);
         let observation = p.simulation.observation().unwrap();
         let sampled = observation.input.as_ref().unwrap();
@@ -290,9 +338,19 @@ mod tests {
         let mut p = fixture();
         let mut input = InputState::default();
         input.mouse.relative_motion = [1., 2.];
-        p.update(Duration::from_millis(1), &input, Duration::from_secs(1));
+        p.update(
+            Duration::from_millis(1),
+            &input,
+            Duration::from_secs(1),
+            false,
+        );
         assert_eq!(p.cursor, 0);
-        p.update(Duration::from_millis(8), &input, Duration::from_secs(1));
+        p.update(
+            Duration::from_millis(8),
+            &input,
+            Duration::from_secs(1),
+            false,
+        );
         assert_eq!(p.cursor, 1);
         assert_eq!(
             p.simulation
@@ -306,7 +364,12 @@ mod tests {
             [2., 4.]
         );
         p.restart().unwrap();
-        p.update(Duration::from_millis(9), &input, Duration::from_secs(1));
+        p.update(
+            Duration::from_millis(9),
+            &input,
+            Duration::from_secs(1),
+            false,
+        );
         assert_eq!(
             p.simulation
                 .observation()
@@ -318,5 +381,74 @@ mod tests {
                 .relative_motion,
             [1., 2.]
         );
+    }
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::*;
+
+    #[test]
+    fn fractional_vsync_advances_the_display_evenly_between_physics_ticks() {
+        let step = f64::from(DeltaTime::from_hz(120.).unwrap().millis());
+        assert!(Gameplay::needs_interpolation(None));
+        for hz in [59.94, 60., 90., 120., 144., 165., 240.] {
+            let blend = Gameplay::needs_interpolation(Some(hz));
+            assert_eq!(blend, hz != 60. && hz != 120.);
+            let elapsed = Duration::from_secs_f64(1. / hz).as_secs_f64() * 1000.;
+            let mut credit = 0.;
+            let mut ticks = 0;
+            let mut previous = None;
+            for _ in 0..hz as usize {
+                credit += elapsed;
+                let count = steps_due(credit, elapsed, step, !blend);
+                credit -= count as f64 * step;
+                ticks += count;
+                let pose = if blend {
+                    ticks as f64 - 1. + (credit / step).clamp(0., 1.)
+                } else {
+                    ticks as f64
+                };
+                if let Some(last) = previous {
+                    let delta: f64 = pose - last;
+                    assert!((delta - 120. / hz).abs() < 1e-5, "{hz} Hz advanced {delta}");
+                }
+                previous = Some(pose);
+            }
+            assert!((ticks as f64 * step - elapsed * hz.floor()).abs() < step);
+        }
+    }
+
+    #[test]
+    fn synced_steps_absorb_wakeup_jitter_without_drift() {
+        let step = f64::from(DeltaTime::from_hz(120.).unwrap().millis());
+        for ticks in [1, 2] {
+            let mut credit = 0.;
+            for i in 0..240 {
+                let elapsed = step * ticks as f64 + if i % 2 == 0 { -0.68 } else { 0.68 };
+                credit += elapsed;
+                let count = steps_due(credit, elapsed, step, true);
+                assert_eq!(count, ticks);
+                credit -= count as f64 * step;
+            }
+            assert!(credit.abs() < 0.0001);
+        }
+        assert_eq!(steps_due(step - 0.1, step - 0.1, step, false), 0);
+        assert_eq!(steps_due(3. * step, 3. * step, step, true), 3);
+        assert_eq!(steps_due(4. * step, step, step, true), 4);
+    }
+
+    #[test]
+    fn fractional_refresh_and_mode_changes_keep_elapsed_time() {
+        let step = f64::from(DeltaTime::from_hz(120.).unwrap().millis());
+        let mut credit = 0.;
+        for hz in [59.94, 90., 120., 144., 165., 240.] {
+            for i in 0..2000 {
+                let elapsed = 1000. / hz;
+                credit += elapsed;
+                credit -= steps_due(credit, elapsed, step, i % 130 < 100) as f64 * step;
+                assert!(credit.abs() < step);
+            }
+        }
     }
 }

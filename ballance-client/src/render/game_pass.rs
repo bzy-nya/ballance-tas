@@ -3,11 +3,7 @@
 
 use bevy::{
     camera::{CameraOutputMode, NormalizedRenderTarget, Viewport},
-    core_pipeline::{
-        Core3d,
-        core_3d::{AlphaMask3d, Opaque3d, Transparent3d},
-        upscaling::upscaling,
-    },
+    core_pipeline::{Core3d, upscaling::upscaling},
     ecs::{
         error::{BevyError, ErrorContext},
         schedule::{
@@ -15,20 +11,15 @@ use bevy::{
             SystemExecutor, SystemSchedule,
         },
     },
-    pbr::{
-        clear_indirect_parameters_metadata, early_gpu_preprocess, main_build_indirect_parameters,
-        unpack_bins,
-    },
     prelude::*,
     render::{
         ExtractSchedule, Render, RenderApp,
         camera::ExtractedCamera,
         diagnostic::RecordDiagnostics,
-        render_phase::{ViewBinnedRenderPhases, ViewSortedRenderPhases},
         render_resource::{RenderPassDescriptor, StoreOp},
         renderer::{RenderContext, RenderGraph, ViewQuery},
         view::{
-            ExtractedView, ViewDepthTexture, ViewTarget,
+            ViewDepthTexture, ViewTarget,
             window::{ExtractedWindows, WindowSurfaces, need_surface_configuration},
         },
     },
@@ -36,16 +27,25 @@ use bevy::{
 
 /// The game uses only fixed-function meshes in Core3d, including its sky.
 /// Replace Bevy's multi-pass PBR/prepass/post-process Core3d schedule with a
-/// minimal single-threaded chain covering GPU indirect prep, one fused 3D pass,
+/// minimal single-threaded chain covering optional RT and one fused 3D pass,
 /// optional Egui overlay pass, and viewport output.
 pub(crate) struct GamePass;
 
-#[cfg(test)]
+#[cfg(any(test, target_os = "macos"))]
 #[derive(Resource)]
 pub(crate) struct PassTimestamps {
     pub queries: wgpu::QuerySet,
-    pub resolve: wgpu::Buffer,
-    pub inside_encoders: bool,
+    pub first: u32,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+impl PassTimestamps {
+    pub fn elapsed([start, end]: [u64; 2], ns_per_tick: f64) -> Option<std::time::Duration> {
+        if start == 0 || end <= start || end == u64::MAX {
+            return None;
+        }
+        std::time::Duration::try_from_secs_f64((end - start) as f64 * ns_per_tick * 1e-9).ok()
+    }
 }
 
 impl Plugin for GamePass {
@@ -78,11 +78,8 @@ impl Plugin for GamePass {
         schedule.set_executor(SingleThreadedExecutor::new());
         schedule.add_systems(
             (
-                clear_indirect_parameters_metadata,
-                unpack_bins,
-                early_gpu_preprocess,
-                main_build_indirect_parameters,
                 super::rt::build_acceleration_structures,
+                super::fixed_pass::indirect_light,
                 draw,
                 bevy_egui::render::prepare_egui_pass
                     .run_if(resource_exists::<bevy_egui::render::systems::EguiRenderData>),
@@ -93,6 +90,7 @@ impl Plugin for GamePass {
                 .chain(),
         );
         let render_app = app.sub_app_mut(RenderApp);
+        super::fixed_pass::install(render_app);
         render_app.add_schedule(schedule);
         if let Some(render) = render_app.get_schedule_mut(Render) {
             render.set_executor(RenderExecutor::new());
@@ -212,26 +210,14 @@ fn draw(
     world: &World,
     view: ViewQuery<(
         &ExtractedCamera,
-        &ExtractedView,
         &ViewTarget,
         &ViewDepthTexture,
         &Msaa,
         Has<bevy_egui::render::EguiCameraView>,
     )>,
-    opaque: Res<ViewBinnedRenderPhases<Opaque3d>>,
-    masked: Res<ViewBinnedRenderPhases<AlphaMask3d>>,
-    blended: Res<ViewSortedRenderPhases<Transparent3d>>,
     mut ctx: RenderContext,
 ) {
-    let entity = view.entity();
-    let (camera, view, target, depth, msaa, has_egui) = view.into_inner();
-    let key = &view.retained_view_entity;
-    let (Some(opaque), Some(masked), Some(blended)) =
-        (opaque.get(key), masked.get(key), blended.get(key))
-    else {
-        return;
-    };
-
+    let (camera, target, depth, msaa, has_egui) = view.into_inner();
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
     let mut color = target.get_color_attachment();
@@ -250,30 +236,22 @@ fn draw(
         ops.store = StoreOp::Discard;
     }
     let label = "ballance_world";
-    // Prefer encoder-level barrier timestamps (`TIMESTAMP_QUERY_INSIDE_ENCODERS`)
-    // when available: on Apple Silicon Metal TBDR, render-pass endOfFragment
-    // counters can return `MTLCounterErrorValue` on Discard+Resolve passes.
-    #[cfg(test)]
-    let timestamp_writes = world
-        .get_resource::<PassTimestamps>()
-        .and_then(|timestamps| {
-            if timestamps.inside_encoders {
-                ctx.command_encoder()
-                    .write_timestamp(&timestamps.queries, 0);
-                None
-            } else {
-                Some(wgpu::RenderPassTimestampWrites {
-                    query_set: &timestamps.queries,
-                    beginning_of_pass_write_index: Some(0),
-                    end_of_pass_write_index: Some(1),
-                })
-            }
-        });
+    // Capture GPU work from the first vertex to the last fragment. Encoder
+    // markers outside the pass can include driver scheduling gaps.
+    #[cfg(any(test, target_os = "macos"))]
+    let timestamp_writes =
+        world
+            .get_resource::<PassTimestamps>()
+            .map(|timestamps| wgpu::RenderPassTimestampWrites {
+                query_set: &timestamps.queries,
+                beginning_of_pass_write_index: Some(timestamps.first),
+                end_of_pass_write_index: Some(timestamps.first + 1),
+            });
     let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some(label),
         color_attachments: &[Some(color)],
         depth_stencil_attachment: Some(depth),
-        #[cfg(test)]
+        #[cfg(any(test, target_os = "macos"))]
         timestamp_writes,
         ..default()
     });
@@ -281,30 +259,24 @@ fn draw(
     if let Some(viewport) = Viewport::from_viewport_and_override(camera.viewport.as_ref(), None) {
         pass.set_camera_viewport(&viewport);
     }
-    if !opaque.is_empty()
-        && let Err(error) = opaque.render(&mut pass, world, entity)
-    {
-        error!("Ballance opaque phase: {error:?}");
-    }
-    if !masked.is_empty()
-        && let Err(error) = masked.render(&mut pass, world, entity)
-    {
-        error!("Ballance alpha mask phase: {error:?}");
-    }
-    if !blended.items.is_empty()
-        && let Err(error) = blended.render(&mut pass, world, entity)
-    {
-        error!("Ballance transparent phase: {error:?}");
-    }
+    super::fixed_pass::draw(world, &mut pass);
     span.end(&mut pass);
-    drop(pass);
-    #[cfg(test)]
-    if let Some(timestamps) = world.get_resource::<PassTimestamps>() {
-        if timestamps.inside_encoders {
-            ctx.command_encoder()
-                .write_timestamp(&timestamps.queries, 1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PassTimestamps;
+    use std::time::Duration;
+
+    #[test]
+    fn timestamps_reject_stale_or_missing_samples_and_preserve_tick_precision() {
+        for pair in [[0, 10], [10, 0], [10, 9], [10, 10], [10, u64::MAX]] {
+            assert_eq!(PassTimestamps::elapsed(pair, 1.), None);
         }
-        ctx.command_encoder()
-            .resolve_query_set(&timestamps.queries, 0..2, &timestamps.resolve, 0);
+        let start = 1 << 56;
+        assert_eq!(
+            PassTimestamps::elapsed([start, start + 5], 2.),
+            Some(Duration::from_nanos(10))
+        );
     }
 }

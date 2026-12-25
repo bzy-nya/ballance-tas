@@ -4,13 +4,15 @@
 //! (eliminating overlapping world-spanning TLAS bounding boxes so every ray traverses
 //! one tight spatial BVH), while caching individual BLASes only for small dynamic objects.
 mod metal;
+pub(super) mod sun;
 mod vulkan;
 
 use super::{
-    fixed::FixedMaterial,
-    scene::{GameMesh, StaticGameMesh},
+    fixed::{FixedMaterial, FixedMaterial3d},
+    scene::{GameMesh, PlayerBallMesh, PushBoxMesh, StaticGameMesh},
 };
 use bevy::{
+    camera::primitives::Aabb,
     mesh::{Indices, VertexAttributeValues},
     prelude::*,
     render::{
@@ -36,6 +38,10 @@ const DYNAMIC_TRI_BASE: u32 = 196_608;
 /// Flag bit in `RtInstanceGpu.meta[1]` indicating per-triangle material indices
 /// packed into `rt_tri_normals[tri].w` (used by the unified static BLAS).
 const RT_FLAG_PER_TRI_MATERIAL: u32 = 2;
+// Bit 0 is visible to direct shadows and reflections, bit 1 to diffuse
+// probes. The player and push boxes have continuous receiver-side occlusion.
+const WORLD_MASK: u8 = 0b11;
+const SURFACE_ONLY: u8 = 0b01;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -164,7 +170,7 @@ impl RtBackend {
 #[repr(C)]
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) struct RtInstanceGpu {
-    /// rgb = material diffuse * average texture color, a = metalness (0..1).
+    /// rgb = diffuse reflectance times mean linear texture color, a = metalness.
     pub albedo: [f32; 4],
     /// rgb = emissive color, a = specular power / sheen factor.
     pub emissive: [f32; 4],
@@ -192,23 +198,117 @@ struct ExtractedDynamicInstance {
     albedo: [f32; 4],
     emissive: [f32; 4],
     flags: u32,
+    mask: u8,
+}
+
+/// An oriented box in world space. Compute axes from the exact transform
+/// used by the TLAS, including interpolated poses between simulation ticks.
+#[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+struct AmbientBox {
+    center: [f32; 4],
+    axes: [[f32; 4]; 3],
+}
+
+impl AmbientBox {
+    fn new(world: Mat4, bounds: &Aabb) -> Option<Self> {
+        let center = world.transform_point3(bounds.center.into());
+        let mut axes = [[0.; 4]; 3];
+        let mut half = Vec3::ZERO;
+        for i in 0..3 {
+            let edge = world.col(i).truncate() * bounds.half_extents[i];
+            half[i] = edge.length();
+            if !half[i].is_finite() || half[i] < 1e-5 {
+                return None;
+            }
+            axes[i] = (edge / half[i]).extend(half[i]).to_array();
+        }
+        // The spherical contact kernel fades to zero at 15 world units.
+        let range = 15. + half.length();
+        Some(Self {
+            center: center.extend(range * range).to_array(),
+            axes,
+        })
+    }
 }
 
 #[derive(Resource, Default)]
 struct ExtractedRtScene {
     enabled: bool,
+    static_signature: Option<Vec<(AssetId<Mesh>, AssetId<FixedMaterial>)>>,
     static_world_update: Option<Option<ExtractedStaticWorld>>,
     dynamic_meshes_to_upload: Vec<(AssetId<Mesh>, ExtractedMeshData)>,
-    removed_meshes: Vec<AssetId<Mesh>>,
+    invalidated_meshes: HashSet<AssetId<Mesh>>,
+    reset_dynamic: bool,
     dynamic_instances: Vec<ExtractedDynamicInstance>,
+    boxes: Vec<AmbientBox>,
 }
 
-#[derive(Default)]
-struct ExtractCaches {
-    known_dynamic_meshes: HashSet<AssetId<Mesh>>,
-    static_signature: Vec<(AssetId<Mesh>, AssetId<FixedMaterial>)>,
-    has_static_world: bool,
-    texture_colors: HashMap<AssetId<Image>, [f32; 3]>,
+impl ExtractedRtScene {
+    fn begin_frame(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        self.static_world_update = None;
+        self.invalidated_meshes.clear();
+        self.dynamic_meshes_to_upload.clear();
+        self.dynamic_instances.clear();
+        self.boxes.clear();
+        self.reset_dynamic = false;
+        if !enabled {
+            // In-place batch edits keep their asset IDs. Events consumed while
+            // RT is off won't be replayed, so rebuild on the next enabled frame.
+            self.static_signature = None;
+        }
+    }
+
+    fn static_changed(
+        &mut self,
+        mut signature: Vec<(AssetId<Mesh>, AssetId<FixedMaterial>)>,
+    ) -> bool {
+        signature.sort_unstable();
+        if self.static_signature.as_ref() == Some(&signature)
+            && !signature
+                .iter()
+                .any(|(mesh, _)| self.invalidated_meshes.contains(mesh))
+        {
+            return false;
+        }
+        self.static_signature = Some(signature);
+        true
+    }
+
+    fn collect_dynamic_uploads(
+        &mut self,
+        meshes: &Assets<Mesh>,
+        cursor: u32,
+        is_resident: impl Fn(&AssetId<Mesh>) -> bool,
+    ) {
+        let mut queued = HashSet::new();
+        let mut enqueue = |id| {
+            if queued.insert(id)
+                && let Some(data) = meshes.get(id).and_then(extract_mesh_geometry)
+            {
+                let count = data.tri_normals.len();
+                self.dynamic_meshes_to_upload.push((id, data));
+                return count;
+            }
+            0
+        };
+        let mut end = cursor as usize;
+        for instance in &self.dynamic_instances {
+            let id = instance.mesh_id;
+            if !is_resident(&id) || self.invalidated_meshes.contains(&id) {
+                end += enqueue(id);
+            }
+        }
+        // Before evicting any BLAS, queue all live meshes in this submission.
+        // A shared mesh needs only one upload, even across both passes.
+        if end > MAX_RT_TRIANGLES {
+            self.reset_dynamic = true;
+            for instance in &self.dynamic_instances {
+                enqueue(instance.mesh_id);
+            }
+        }
+    }
 }
 
 struct CachedBlas {
@@ -228,9 +328,18 @@ struct UnifiedStaticBlas {
 #[derive(Resource)]
 pub struct HardwareRtState {
     backend: RtBackend,
-    pub(crate) tlas: Tlas,
-    pub(crate) instance_buffer: Buffer,
-    pub(crate) tri_normal_buffer: Buffer,
+    // Keep the capability available to the menu. Only a live scene may
+    // select ray-query pipelines or bind an acceleration structure.
+    pub(super) scene: Option<GpuRtScene>,
+}
+
+pub(super) struct GpuRtScene {
+    pub(super) tlas: Tlas,
+    pub(super) instance_buffer: Buffer,
+    pub(super) box_buffer: Buffer,
+    prev_boxes: Vec<AmbientBox>,
+    pub(super) tri_normal_buffer: Buffer,
+    pub(super) casters: sun::Casters,
     dummy_blas: CachedBlas,
     static_blas: Option<UnifiedStaticBlas>,
     dynamic_blas_cache: HashMap<AssetId<Mesh>, CachedBlas>,
@@ -238,18 +347,25 @@ pub struct HardwareRtState {
     prev_dynamic_instances: Vec<ExtractedDynamicInstance>,
     prev_tlas_count: usize,
     tlas_initialized: bool,
-    tlas_dirty: bool,
+    pub(super) tlas_dirty: bool,
     pending_static_build: bool,
     pending_dynamic_builds: Vec<AssetId<Mesh>>,
 }
 
-impl HardwareRtState {
-    fn new(backend: RtBackend, device: &RenderDevice, queue: &RenderQueue) -> Self {
+impl GpuRtScene {
+    fn new(backend: &RtBackend, device: &RenderDevice, queue: &RenderQueue) -> Self {
         let wgpu_device = device.wgpu_device();
         let tlas = backend.create_tlas(device);
         let instance_buffer = wgpu_device.create_buffer(&BufferDescriptor {
             label: Some("ballance_rt_instances"),
             size: (MAX_RT_INSTANCES * std::mem::size_of::<RtInstanceGpu>()) as u64,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let box_buffer = wgpu_device.create_buffer(&BufferDescriptor {
+            label: Some("Ballance box occlusion"),
+            // One aligned count followed by at most one box per instance.
+            size: (16 + MAX_RT_INSTANCES * size_of::<AmbientBox>()) as u64,
             usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -278,10 +394,12 @@ impl HardwareRtState {
         let (api, name) = backend.label();
         info!("Hardware ray tracing initialized ({api}: {name})");
         Self {
-            backend,
             tlas,
             instance_buffer,
+            box_buffer,
+            prev_boxes: Vec::new(),
             tri_normal_buffer,
+            casters: sun::Casters::new(wgpu_device),
             dummy_blas,
             static_blas: None,
             dynamic_blas_cache: HashMap::new(),
@@ -308,24 +426,22 @@ impl Plugin for HardwareRtPlugin {
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
-        let (Some(device), Some(queue), Some(adapter)) = (
-            render_app.world().get_resource::<RenderDevice>().cloned(),
-            render_app.world().get_resource::<RenderQueue>().cloned(),
-            render_app
-                .world()
-                .get_resource::<RenderAdapterInfo>()
-                .cloned(),
+        let (Some(device), Some(adapter)) = (
+            render_app.world().get_resource::<RenderDevice>(),
+            render_app.world().get_resource::<RenderAdapterInfo>(),
         ) else {
             return;
         };
-        let Some(backend) = RtBackend::probe(&device, &adapter) else {
+        let Some(backend) = RtBackend::probe(device, adapter) else {
             set_active_backend(RtBackendKind::None);
             return;
         };
         set_active_backend(backend.kind());
-        let state = HardwareRtState::new(backend, &device, &queue);
         render_app
-            .insert_resource(state)
+            .insert_resource(HardwareRtState {
+                backend,
+                scene: None,
+            })
             .init_resource::<ExtractedRtScene>()
             .add_systems(ExtractSchedule, extract_rt_scene)
             .add_systems(
@@ -349,9 +465,11 @@ fn material_surface_props(
         .as_ref()
         .map(|h| {
             let img_id = h.id();
-            *texture_colors
-                .entry(img_id)
-                .or_insert_with(|| images.get(img_id).map_or([1., 1., 1.], sample_average_rgb))
+            images.get(img_id).map_or([1.; 3], |image| {
+                *texture_colors
+                    .entry(img_id)
+                    .or_insert_with(|| sample_average_rgb(image))
+            })
         })
         .unwrap_or([1., 1., 1.]);
     let d = mat.surface.diffuse;
@@ -376,9 +494,12 @@ fn material_surface_props(
 
 fn extract_rt_scene(
     mut out: ResMut<ExtractedRtScene>,
-    mut caches: Local<ExtractCaches>,
+    mut texture_colors: Local<HashMap<AssetId<Image>, [f32; 3]>>,
+    state: Res<HardwareRtState>,
     enabled: Extract<Option<Res<HardwareRtEnabled>>>,
     mut mesh_events: Extract<MessageReader<AssetEvent<Mesh>>>,
+    mut material_events: Extract<MessageReader<AssetEvent<FixedMaterial>>>,
+    mut image_events: Extract<MessageReader<AssetEvent<Image>>>,
     meshes: Extract<Res<Assets<Mesh>>>,
     materials: Extract<Res<Assets<FixedMaterial>>>,
     images: Extract<Res<Assets<Image>>>,
@@ -386,46 +507,82 @@ fn extract_rt_scene(
         Query<
             (
                 &Mesh3d,
-                &MeshMaterial3d<FixedMaterial>,
+                &FixedMaterial3d,
                 &GlobalTransform,
                 &InheritedVisibility,
                 Has<StaticGameMesh>,
+                Has<PlayerBallMesh>,
+                Has<PushBoxMesh>,
+                Option<&Aabb>,
             ),
             With<GameMesh>,
         >,
     >,
 ) {
-    out.static_world_update = None;
-    out.dynamic_meshes_to_upload.clear();
-    out.removed_meshes.clear();
-    out.dynamic_instances.clear();
+    out.begin_frame(enabled.as_deref().is_some_and(|flag| flag.0));
+    if !out.enabled {
+        mesh_events.clear();
+        material_events.clear();
+        image_events.clear();
+        texture_colors.clear();
+        return;
+    }
 
-    let is_enabled = enabled.as_deref().is_some_and(|flag| flag.0);
-    out.enabled = is_enabled;
+    // A changed colour or image can change reflected light without changing
+    // either asset handle. Static batches bake these properties into the BLAS
+    // material table, whereas dynamic instances resolve them every frame.
+    for event in material_events.read() {
+        if let AssetEvent::Modified { id } = event
+            && out
+                .static_signature
+                .as_ref()
+                .is_some_and(|s| s.iter().any(|(_, m)| m == id))
+        {
+            out.static_signature = None;
+        }
+    }
+    for event in image_events.read() {
+        if let AssetEvent::Modified { id } | AssetEvent::Removed { id } | AssetEvent::Unused { id } =
+            event
+            && texture_colors.remove(id).is_some()
+            && out.static_signature.as_ref().is_some_and(|s| {
+                s.iter().any(|(_, m)| {
+                    materials
+                        .get(*m)
+                        .and_then(|m| m.texture.as_ref())
+                        .is_some_and(|t| t.id() == *id)
+                })
+            })
+        {
+            out.static_signature = None;
+        }
+    }
 
-    let mut modified_meshes = HashSet::new();
     for event in mesh_events.read() {
         match *event {
-            AssetEvent::Modified { id } => {
-                modified_meshes.insert(id);
-                caches.known_dynamic_meshes.remove(&id);
-            }
-            AssetEvent::Removed { id } | AssetEvent::Unused { id } => {
-                caches.known_dynamic_meshes.remove(&id);
-                out.removed_meshes.push(id);
+            AssetEvent::Modified { id }
+            | AssetEvent::Removed { id }
+            | AssetEvent::Unused { id } => {
+                out.invalidated_meshes.insert(id);
             }
             _ => {}
         }
     }
 
-    if !is_enabled {
-        return;
-    }
-
     let mut static_entries: Vec<(AssetId<Mesh>, AssetId<FixedMaterial>, Mat4)> = Vec::new();
     let mut static_sig: Vec<(AssetId<Mesh>, AssetId<FixedMaterial>)> = Vec::new();
 
-    for (mesh_handle, mat_handle, transform, visibility, is_static) in &query {
+    for (
+        mesh_handle,
+        mat_handle,
+        transform,
+        visibility,
+        is_static,
+        player_ball,
+        push_box,
+        bounds,
+    ) in &query
+    {
         if !visibility.get() {
             continue;
         }
@@ -449,34 +606,32 @@ fn extract_rt_scene(
         if out.dynamic_instances.len() + 64 >= MAX_RT_INSTANCES {
             continue;
         }
-        if !caches.known_dynamic_meshes.contains(&mesh_id) || modified_meshes.contains(&mesh_id) {
-            if let Some(mesh) = meshes.get(mesh_id)
-                && let Some(data) = extract_mesh_geometry(mesh)
-            {
-                caches.known_dynamic_meshes.insert(mesh_id);
-                out.dynamic_meshes_to_upload.push((mesh_id, data));
-            } else {
-                continue;
-            }
-        }
-        let (albedo, emissive, flags) =
-            material_surface_props(mat, &images, &mut caches.texture_colors);
+        let (albedo, emissive, flags) = material_surface_props(mat, &images, &mut texture_colors);
+        let world = transform.to_matrix();
+        let mask = if player_ball {
+            SURFACE_ONLY
+        } else if push_box && let Some(volume) = bounds.and_then(|b| AmbientBox::new(world, b)) {
+            out.boxes.push(volume);
+            SURFACE_ONLY
+        } else {
+            WORLD_MASK
+        };
         out.dynamic_instances.push(ExtractedDynamicInstance {
             mesh_id,
-            transform: mat4_to_tlas_transform(transform.to_matrix()),
+            transform: mat4_to_tlas_transform(world),
             albedo,
             emissive,
             flags,
+            mask,
         });
     }
 
-    static_sig.sort_unstable();
-    let static_modified = static_sig
-        .iter()
-        .any(|(mesh_id, _)| modified_meshes.contains(mesh_id));
-    if !caches.has_static_world || static_modified || static_sig != caches.static_signature {
-        caches.static_signature = static_sig;
-        caches.has_static_world = true;
+    let scene = state.scene.as_ref();
+    let cursor = scene.map_or(DYNAMIC_TRI_BASE, |s| s.dynamic_tri_cursor);
+    out.collect_dynamic_uploads(&meshes, cursor, |id| {
+        scene.is_some_and(|s| s.dynamic_blas_cache.contains_key(id))
+    });
+    if out.static_changed(static_sig) {
         if static_entries.is_empty() {
             out.static_world_update = Some(None);
         } else {
@@ -505,7 +660,7 @@ fn extract_rt_scene(
                 }
                 let mat_slot = static_materials.len() as u32;
                 let (albedo, emissive, flags) =
-                    material_surface_props(mat, &images, &mut caches.texture_colors);
+                    material_surface_props(mat, &images, &mut texture_colors);
                 static_materials.push(RtInstanceGpu {
                     albedo,
                     emissive,
@@ -531,10 +686,9 @@ fn extract_rt_scene(
                             .map(|n| [n[0], n[1], n[2], packed_slot]),
                     );
                 } else {
+                    let normal = super::normal_matrix(matrix);
                     merged_normals.extend(data.tri_normals.iter().map(|n| {
-                        let wn = matrix
-                            .transform_vector3(Vec3::new(n[0], n[1], n[2]))
-                            .normalize_or_zero();
+                        let wn = (normal * Vec3::new(n[0], n[1], n[2])).normalize_or_zero();
                         [wn.x, wn.y, wn.z, packed_slot]
                     }));
                 }
@@ -559,26 +713,37 @@ fn prepare_rt_scene(
     queue: Res<RenderQueue>,
     state: ResMut<HardwareRtState>,
 ) {
-    let state = state.into_inner();
-    for removed in &extracted.removed_meshes {
-        state.dynamic_blas_cache.remove(removed);
+    let HardwareRtState { backend, scene } = state.into_inner();
+    if !extracted.enabled {
+        *scene = None;
+        return;
     }
+    let state = scene.get_or_insert_with(|| GpuRtScene::new(backend, &device, &queue));
+    if extracted.boxes.len() != state.prev_boxes.len() {
+        let count = extracted.boxes.len() as u32;
+        queue.write_buffer(&state.box_buffer, 0, bytemuck::bytes_of(&count));
+    }
+    if extracted.boxes != state.prev_boxes {
+        if !extracted.boxes.is_empty() {
+            queue.write_buffer(
+                &state.box_buffer,
+                16,
+                bytemuck::cast_slice(&extracted.boxes),
+            );
+        }
+        state.prev_boxes.clone_from(&extracted.boxes);
+    }
+    let old_len = state.dynamic_blas_cache.len();
+    if extracted.reset_dynamic {
+        state.dynamic_blas_cache.clear();
+    } else {
+        for id in &extracted.invalidated_meshes {
+            state.dynamic_blas_cache.remove(id);
+        }
+    }
+    let evicted = old_len != state.dynamic_blas_cache.len();
     if state.dynamic_blas_cache.is_empty() {
         state.dynamic_tri_cursor = DYNAMIC_TRI_BASE;
-    }
-
-    if !extracted.enabled {
-        if !state.tlas_initialized {
-            state.tlas[0] = Some(TlasInstance::new(
-                &state.dummy_blas.blas,
-                identity_tlas_transform(),
-                0,
-                0x00,
-            ));
-            state.prev_tlas_count = 1;
-            state.tlas_dirty = true;
-        }
-        return;
     }
 
     let mut static_changed = false;
@@ -591,16 +756,17 @@ fn prepare_rt_scene(
             }
             Some(world) => {
                 let tri_offset = 1u32;
+                state
+                    .casters
+                    .upload(&queue, tri_offset, &world.positions, &world.indices);
                 queue.write_buffer(
                     &state.tri_normal_buffer,
                     (tri_offset as usize * std::mem::size_of::<[f32; 4]>()) as u64,
                     slice_as_bytes(&world.tri_normals),
                 );
                 let (vertex_buffer, index_buffer) =
-                    state
-                        .backend
-                        .create_blas_buffers(&device, &world.positions, &world.indices);
-                let (blas, size_desc) = state.backend.create_blas(
+                    backend.create_blas_buffers(&device, &world.positions, &world.indices);
+                let (blas, size_desc) = backend.create_blas(
                     &device,
                     world.positions.len() as u32,
                     world.indices.len() as u32,
@@ -622,36 +788,25 @@ fn prepare_rt_scene(
     }
 
     // Upload any new or modified dynamic meshes into BLAS + triangle normal storage.
-    let needed_tris: usize = extracted
-        .dynamic_meshes_to_upload
-        .iter()
-        .map(|(_, d)| d.tri_normals.len())
-        .sum();
-    if state.dynamic_tri_cursor as usize + needed_tris > MAX_RT_TRIANGLES {
-        state.dynamic_blas_cache.clear();
-        state.dynamic_tri_cursor = DYNAMIC_TRI_BASE;
-    }
-
     state.pending_dynamic_builds.clear();
     for (mesh_id, data) in &extracted.dynamic_meshes_to_upload {
-        let tri_count = data.tri_normals.len() as u32;
-        if tri_count == 0
-            || state.dynamic_tri_cursor as usize + data.tri_normals.len() > MAX_RT_TRIANGLES
-        {
-            continue;
-        }
-        let tri_offset = state.dynamic_tri_cursor;
-        state.dynamic_tri_cursor += tri_count;
-        queue.write_buffer(
-            &state.tri_normal_buffer,
-            (tri_offset as usize * std::mem::size_of::<[f32; 4]>()) as u64,
-            slice_as_bytes(&data.tri_normals),
-        );
-        let (vertex_buffer, index_buffer) =
+        // If even the live set exceeds the normal buffer, keep the geometry
+        // traceable and use the reserved default normal at slot zero.
+        let tri_offset =
+            reserve_dynamic_normals(&mut state.dynamic_tri_cursor, data.tri_normals.len());
+        if tri_offset != 0 {
             state
-                .backend
-                .create_blas_buffers(&device, &data.positions, &data.indices);
-        let (blas, size_desc) = state.backend.create_blas(
+                .casters
+                .upload(&queue, tri_offset, &data.positions, &data.indices);
+            queue.write_buffer(
+                &state.tri_normal_buffer,
+                (tri_offset as usize * std::mem::size_of::<[f32; 4]>()) as u64,
+                slice_as_bytes(&data.tri_normals),
+            );
+        }
+        let (vertex_buffer, index_buffer) =
+            backend.create_blas_buffers(&device, &data.positions, &data.indices);
+        let (blas, size_desc) = backend.create_blas(
             &device,
             data.positions.len() as u32,
             data.indices.len() as u32,
@@ -677,7 +832,7 @@ fn prepare_rt_scene(
     }
 
     // Skip TLAS & instance buffer rebuilds when nothing in the scene moved.
-    let dynamic_changed = extracted.dynamic_instances != state.prev_dynamic_instances;
+    let dynamic_changed = evicted || extracted.dynamic_instances != state.prev_dynamic_instances;
     if !static_changed
         && !dynamic_changed
         && state.pending_dynamic_builds.is_empty()
@@ -693,14 +848,18 @@ fn prepare_rt_scene(
             + extracted.dynamic_instances.len(),
     );
     let mut tlas_entries = Vec::with_capacity(1 + extracted.dynamic_instances.len());
+    state.casters.begin();
 
     if let Some(static_world) = &state.static_blas {
         gpu_instances.extend_from_slice(&static_world.materials);
+        state
+            .casters
+            .push(&static_world.cached, identity_tlas_transform());
         tlas_entries.push(TlasInstance::new(
             &static_world.cached.blas,
             identity_tlas_transform(),
             0,
-            0xFF,
+            WORLD_MASK,
         ));
     }
 
@@ -712,12 +871,18 @@ fn prepare_rt_scene(
             continue;
         };
         let slot = gpu_instances.len() as u32;
+        state.casters.push(cached, inst.transform);
         gpu_instances.push(RtInstanceGpu {
             albedo: inst.albedo,
             emissive: inst.emissive,
             meta: [cached.tri_offset, inst.flags, 0, 0],
         });
-        tlas_entries.push(TlasInstance::new(&cached.blas, inst.transform, slot, 0xFF));
+        tlas_entries.push(TlasInstance::new(
+            &cached.blas,
+            inst.transform,
+            slot,
+            inst.mask,
+        ));
     }
 
     if tlas_entries.is_empty() {
@@ -730,6 +895,7 @@ fn prepare_rt_scene(
         ));
     }
 
+    state.casters.submit(&queue);
     queue.write_buffer(&state.instance_buffer, 0, slice_as_bytes(&gpu_instances));
     let new_count = tlas_entries.len();
     for (i, entry) in tlas_entries.into_iter().enumerate() {
@@ -751,6 +917,10 @@ pub(crate) fn build_acceleration_structures(
     let Some(state) = state else {
         return;
     };
+    let HardwareRtState { backend, scene } = state.into_inner();
+    let Some(state) = scene else {
+        return;
+    };
     let need_dummy = !state.dummy_blas.built;
     if !need_dummy
         && !state.pending_static_build
@@ -760,7 +930,6 @@ pub(crate) fn build_acceleration_structures(
         return;
     }
 
-    let state = state.into_inner();
     let encoder: &mut CommandEncoder = ctx.command_encoder();
     {
         let mut blas_entries = Vec::with_capacity(
@@ -771,7 +940,7 @@ pub(crate) fn build_acceleration_structures(
         if need_dummy {
             blas_entries.push(BlasBuildEntry {
                 blas: &state.dummy_blas.blas,
-                geometry: state.backend.triangle_geometry(
+                geometry: backend.triangle_geometry(
                     &state.dummy_blas.size_desc,
                     &state.dummy_blas.vertex_buffer,
                     &state.dummy_blas.index_buffer,
@@ -784,7 +953,7 @@ pub(crate) fn build_acceleration_structures(
         {
             blas_entries.push(BlasBuildEntry {
                 blas: &static_world.cached.blas,
-                geometry: state.backend.triangle_geometry(
+                geometry: backend.triangle_geometry(
                     &static_world.cached.size_desc,
                     &static_world.cached.vertex_buffer,
                     &static_world.cached.index_buffer,
@@ -797,7 +966,7 @@ pub(crate) fn build_acceleration_structures(
             {
                 blas_entries.push(BlasBuildEntry {
                     blas: &cached.blas,
-                    geometry: state.backend.triangle_geometry(
+                    geometry: backend.triangle_geometry(
                         &cached.size_desc,
                         &cached.vertex_buffer,
                         &cached.index_buffer,
@@ -805,9 +974,7 @@ pub(crate) fn build_acceleration_structures(
                 });
             }
         }
-        state
-            .backend
-            .build_acceleration_structures(encoder, &blas_entries, &state.tlas);
+        backend.build_acceleration_structures(encoder, &blas_entries, &state.tlas);
     }
 
     if need_dummy {
@@ -826,6 +993,15 @@ pub(crate) fn build_acceleration_structures(
     }
     state.tlas_initialized = true;
     state.tlas_dirty = false;
+}
+
+fn reserve_dynamic_normals(cursor: &mut u32, count: usize) -> u32 {
+    if count > MAX_RT_TRIANGLES - *cursor as usize {
+        return 0;
+    }
+    let offset = *cursor;
+    *cursor += count as u32;
+    offset
 }
 
 fn extract_mesh_geometry(mesh: &Mesh) -> Option<ExtractedMeshData> {
@@ -854,8 +1030,8 @@ fn extract_mesh_geometry(mesh: &Mesh) -> Option<ExtractedMeshData> {
     for tri in indices.chunks_exact(3) {
         let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
         if i0 >= positions.len() || i1 >= positions.len() || i2 >= positions.len() {
-            tri_normals.push([0., 1., 0., 0.]);
-            continue;
+            // Neither the BLAS nor the sun projection may read past the mesh.
+            return None;
         }
         let n = if let Some(vn) = vnormals {
             let avg =
@@ -889,7 +1065,7 @@ fn face_normal(p0: [f32; 3], p1: [f32; 3], p2: [f32; 3]) -> Vec3 {
     }
 }
 
-fn sample_average_rgb(image: &Image) -> [f32; 3] {
+pub(super) fn sample_average_rgb(image: &Image) -> [f32; 3] {
     let Some(data) = image.data.as_deref() else {
         return [1., 1., 1.];
     };
@@ -898,25 +1074,37 @@ fn sample_average_rgb(image: &Image) -> [f32; 3] {
     if w == 0 || h == 0 || data.len() < w * h * 4 {
         return [1., 1., 1.];
     }
-    let sx = (w / 8).max(1);
-    let sy = (h / 8).max(1);
+    use wgpu::TextureFormat::*;
+    let format = image.texture_descriptor.format;
+    let channels = match format {
+        Rgba8Unorm | Rgba8UnormSrgb => [0, 1, 2],
+        Bgra8Unorm | Bgra8UnormSrgb => [2, 1, 0],
+        _ => return [1.; 3],
+    };
+    // Sample texel centers in an 8x8 stratification. Decode *before*
+    // averaging so that a black and white checker reflects 50% gray.
+    let nx = w.min(8);
+    let ny = h.min(8);
     let mut sum = [0.0f32; 3];
     let mut count = 0.0f32;
-    let mut y = 0;
-    while y < h {
-        let mut x = 0;
-        while x < w {
+    for row in 0..ny {
+        let y = (2 * row + 1) * h / (2 * ny);
+        for column in 0..nx {
+            let x = (2 * column + 1) * w / (2 * nx);
             let idx = (y * w + x) * 4;
             let a = data[idx + 3] as f32 / 255.0;
             if a > 0.1 {
-                sum[0] += data[idx] as f32 / 255.0;
-                sum[1] += data[idx + 1] as f32 / 255.0;
-                sum[2] += data[idx + 2] as f32 / 255.0;
+                for (value, offset) in sum.iter_mut().zip(channels) {
+                    let c = data[idx + offset] as f32 / 255.;
+                    *value += if format.is_srgb() {
+                        Srgba::gamma_function(c)
+                    } else {
+                        c
+                    };
+                }
                 count += 1.0;
             }
-            x += sx;
         }
-        y += sy;
     }
     if count <= 0.0 {
         [1., 1., 1.]
@@ -947,6 +1135,74 @@ mod tests {
     use super::*;
 
     #[test]
+    fn box_occlusion_tracks_an_offset_mesh_with_rotation_and_scale() {
+        let bounds = Aabb::from_min_max(Vec3::new(1., -2., -1.), Vec3::new(3., 2., 1.));
+        let world = Mat4::from_scale_rotation_translation(
+            Vec3::new(2., 1.5, 0.5),
+            Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+            Vec3::new(7., 8., 9.),
+        );
+        let volume = AmbientBox::new(world, &bounds).unwrap();
+        let center = Vec4::from_array(volume.center);
+        assert!(center.truncate().abs_diff_eq(Vec3::new(7., 12., 9.), 1e-5));
+        for (axis, expected) in volume.axes.into_iter().zip([
+            Vec4::new(0., 1., 0., 2.),
+            Vec4::new(-1., 0., 0., 3.),
+            Vec4::new(0., 0., 1., 0.5),
+        ]) {
+            assert!(Vec4::from_array(axis).abs_diff_eq(expected, 1e-5));
+        }
+        assert!(AmbientBox::new(Mat4::from_scale(Vec3::X), &bounds).is_none());
+    }
+
+    #[test]
+    fn ray_hit_albedo_averages_linear_opaque_texels_in_rgb_order() {
+        let mut image = Image::new(
+            wgpu::Extent3d {
+                width: 3,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            wgpu::TextureDimension::D2,
+            vec![0, 128, 255, 255, 0, 128, 0, 255, 255, 255, 255, 0],
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            default(),
+        );
+        let mean = Vec3::from_array(sample_average_rgb(&image));
+        assert!(mean.abs_diff_eq(Vec3::new(0.5, 0.21586, 0.), 1e-5));
+        image.texture_descriptor.format = wgpu::TextureFormat::Rgba8Unorm;
+        assert_eq!(sample_average_rgb(&image), [0., 128. / 255., 0.5]);
+    }
+
+    #[test]
+    fn scaled_hit_normals_stay_perpendicular_to_world_geometry() {
+        let world = Mat4::from_scale_rotation_translation(
+            Vec3::new(0.5, 2., 4.),
+            Quat::from_rotation_y(0.7),
+            Vec3::new(5., -20., 30.),
+        );
+        let a = Vec3::new(1., -1., 0.);
+        let b = Vec3::new(0., 1., -1.);
+        let local = a.cross(b).normalize();
+        let baked = (super::super::normal_matrix(world) * local).normalize();
+        let geometric = world
+            .transform_vector3(a)
+            .cross(world.transform_vector3(b))
+            .normalize();
+        assert!(baked.abs_diff_eq(geometric, 1e-5));
+        // The shader multiplies the local normal by the three linear columns
+        // of the ray query's world_to_object matrix, ignoring translation.
+        let inv = world.inverse();
+        let hit = Vec3::new(
+            local.dot(inv.x_axis.truncate()),
+            local.dot(inv.y_axis.truncate()),
+            local.dot(inv.z_axis.truncate()),
+        );
+        assert!(hit.normalize().abs_diff_eq(baked, 1e-5));
+        assert_eq!(super::super::normal_matrix(Mat4::ZERO), Mat3::ZERO);
+    }
+
+    #[test]
     fn mat4_converts_to_row_major_3x4_tlas_transform() {
         let m = Mat4::from_scale_rotation_translation(
             Vec3::new(2., 3., 4.),
@@ -957,8 +1213,7 @@ mod tests {
         assert_eq!(t, [2., 0., 0., 10., 0., 3., 0., 20., 0., 0., 4., -30.]);
     }
 
-    #[test]
-    fn extract_mesh_geometry_computes_triangle_normals() {
+    fn triangle() -> Mesh {
         let mut mesh = Mesh::new(
             bevy::render::render_resource::PrimitiveTopology::TriangleList,
             bevy::asset::RenderAssetUsages::default(),
@@ -968,8 +1223,86 @@ mod tests {
             vec![[0., 0., 0.], [1., 0., 0.], [0., 0., -1.]],
         );
         mesh.insert_indices(Indices::U32(vec![0, 1, 2]));
-        let data = extract_mesh_geometry(&mesh).unwrap();
+        mesh
+    }
+
+    #[test]
+    fn extract_mesh_geometry_computes_triangle_normals() {
+        let data = extract_mesh_geometry(&triangle()).unwrap();
         assert_eq!(data.tri_normals.len(), 1);
         assert!((data.tri_normals[0][1] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn invalid_indices_never_reach_the_blas_or_sun_projection() {
+        let mut mesh = triangle();
+        mesh.insert_indices(Indices::U32(vec![0, 1, 3]));
+        assert!(extract_mesh_geometry(&mesh).is_none());
+    }
+
+    #[test]
+    fn reenable_rebuilds_static_geometry_even_if_batch_ids_are_unchanged() {
+        let mut scene = ExtractedRtScene::default();
+        let signature = vec![(AssetId::default(), AssetId::default())];
+        scene.begin_frame(true);
+        assert!(scene.static_changed(signature.clone()));
+        scene.begin_frame(true);
+        assert!(!scene.static_changed(signature.clone()));
+        scene.begin_frame(false);
+        scene.invalidated_meshes.insert(signature[0].0);
+        scene.begin_frame(true);
+        assert!(scene.invalidated_meshes.is_empty());
+        assert!(scene.static_changed(signature.clone()));
+        scene.begin_frame(true);
+        assert!(!scene.static_changed(signature));
+    }
+
+    #[test]
+    fn overflow_requeues_every_visible_mesh_once_in_the_same_frame() {
+        let mut meshes = Assets::default();
+        let old = meshes.add(triangle());
+        let new = meshes.add(triangle());
+        let mut scene = ExtractedRtScene::default();
+        for remaining in [1, 0] {
+            scene.begin_frame(true);
+            for mesh_id in [old.id(), new.id(), old.id(), new.id()] {
+                scene.dynamic_instances.push(ExtractedDynamicInstance {
+                    mesh_id,
+                    transform: identity_tlas_transform(),
+                    albedo: [1.; 4],
+                    emissive: [0.; 4],
+                    flags: 0,
+                    mask: WORLD_MASK,
+                });
+            }
+            scene.collect_dynamic_uploads(&meshes, MAX_RT_TRIANGLES as u32 - remaining, |id| {
+                *id == old.id()
+            });
+            let uploads: Vec<_> = scene
+                .dynamic_meshes_to_upload
+                .iter()
+                .map(|(id, _)| *id)
+                .collect();
+            if remaining == 1 {
+                assert!(!scene.reset_dynamic);
+                assert_eq!(uploads, [new.id()]);
+            } else {
+                assert!(scene.reset_dynamic);
+                assert_eq!(uploads, [new.id(), old.id()]);
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_mesh_uses_reserved_normal_without_overrunning_other_meshes() {
+        let mut cursor = DYNAMIC_TRI_BASE;
+        let capacity = MAX_RT_TRIANGLES - DYNAMIC_TRI_BASE as usize;
+        assert_eq!(reserve_dynamic_normals(&mut cursor, capacity + 1), 0);
+        assert_eq!(
+            reserve_dynamic_normals(&mut cursor, capacity),
+            DYNAMIC_TRI_BASE
+        );
+        assert_eq!(reserve_dynamic_normals(&mut cursor, 1), 0);
+        assert_eq!(cursor as usize, MAX_RT_TRIANGLES);
     }
 }

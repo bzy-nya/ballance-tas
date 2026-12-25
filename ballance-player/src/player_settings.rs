@@ -1,8 +1,8 @@
 use crate::{desktop::Action, player_language::Language};
 use ballance_client::{
     gui::{
-        AspectRatio,
-        bevy::prelude::{Assets, Image},
+        AspectRatio, DeviceInput,
+        bevy::prelude::{Assets, Image, KeyCode},
         egui,
     },
     render::{
@@ -105,6 +105,7 @@ pub(crate) struct Preferences {
     pub fullscreen: bool,
     pub anisotropic_filtering: bool,
     pub per_pixel_raytrace: bool,
+    pub material_detail: bool,
     pub sync_to_screen: bool,
     pub clouds: bool,
     pub volume: f32,
@@ -125,6 +126,7 @@ impl Default for Preferences {
             fullscreen: false,
             anisotropic_filtering: false,
             per_pixel_raytrace: false,
+            material_detail: false,
             sync_to_screen: false,
             clouds: true,
             volume: 1.0,
@@ -223,6 +225,7 @@ struct Terms {
     frame_limit: &'static str,
     anisotropic: &'static str,
     per_pixel_rt: &'static str,
+    material_detail: &'static str,
     back: &'static str,
     yes: &'static str,
     no: &'static str,
@@ -243,6 +246,7 @@ const TERMS: [Terms; 6] = [
         frame_limit: "FPS-Limit",
         anisotropic: "Anisotrop",
         per_pixel_rt: "Pixel-RT",
+        material_detail: "Materialdetails",
         back: "Zurück",
         yes: "Ja",
         no: "Nein",
@@ -261,6 +265,7 @@ const TERMS: [Terms; 6] = [
         frame_limit: "Frame rate limit",
         anisotropic: "Anisotropic",
         per_pixel_rt: "Per-Pixel RT",
+        material_detail: "Material detail",
         back: "Back",
         yes: "Yes",
         no: "No",
@@ -279,6 +284,7 @@ const TERMS: [Terms; 6] = [
         frame_limit: "Límite de FPS",
         anisotropic: "Anisotrópico",
         per_pixel_rt: "Luz + RT",
+        material_detail: "Detalle de material",
         back: "Atrás",
         yes: "Sí",
         no: "No",
@@ -297,6 +303,7 @@ const TERMS: [Terms; 6] = [
         frame_limit: "Limite FPS",
         anisotropic: "Anisotropico",
         per_pixel_rt: "Luce + RT",
+        material_detail: "Dettagli materiali",
         back: "Indietro",
         yes: "Sì",
         no: "No",
@@ -315,6 +322,7 @@ const TERMS: [Terms; 6] = [
         frame_limit: "Limite d'images/s",
         anisotropic: "Anisotrope",
         per_pixel_rt: "Éclairage RT",
+        material_detail: "Détail des matières",
         back: "Retour",
         yes: "Oui",
         no: "Non",
@@ -333,6 +341,7 @@ const TERMS: [Terms; 6] = [
         frame_limit: "帧率上限",
         anisotropic: "各向异性过滤",
         per_pixel_rt: "逐像素光照光追",
+        material_detail: "材质细节",
         back: "返回",
         yes: "是",
         no: "否",
@@ -353,6 +362,7 @@ pub(super) enum Control {
     FrameLimit,
     Anisotropic,
     PerPixelRaytrace,
+    MaterialDetail,
 }
 
 impl Control {
@@ -368,6 +378,7 @@ impl Control {
             Self::FrameLimit => Action::NextFrameLimit,
             Self::Anisotropic => Action::ToggleAnisotropic,
             Self::PerPixelRaytrace => Action::TogglePerPixelRaytrace,
+            Self::MaterialDetail => Action::ToggleMaterialDetail,
         }
     }
 }
@@ -452,6 +463,90 @@ fn option_row_centers(scene: &SceneContext) -> Option<[f32; 4]> {
     let start = title.center().y;
     let spacing = (back.center().y - start) / 5.;
     (spacing > 0.).then(|| std::array::from_fn(|index| start + spacing * (index + 1) as f32))
+}
+
+// General is drawn by the Player, outside the four-button guest menu.
+// Keep keyboard focus until the real pointer moves, even when it is parked
+// over a different button. The guest still handles its own Enter and Escape.
+#[derive(Default)]
+pub(super) struct OptionsNavigation {
+    pointer: Option<[f32; 2]>,
+    keyboard_row: Option<usize>,
+}
+
+const OPTION_ROWS: [&[u8]; 4] = [
+    OPTIONS_BUTTONS[0],
+    OPTIONS_BUTTONS[1],
+    OPTIONS_BUTTONS[2],
+    OPTIONS_BACK,
+];
+
+fn focused_option(scene: &SceneContext) -> Option<(usize, u32)> {
+    let over = scene.find_global(b"M_Button_Over", 30)?;
+    OPTION_ROWS.iter().enumerate().find_map(|(i, name)| {
+        let id = scene.find_global(name, 27)?;
+        let material = scene
+            .object(id)
+            .ok()?
+            .properties
+            .get("material")?
+            .object_id()
+            .ok()??;
+        (material == over).then_some((i + 1, id))
+    })
+}
+
+pub(super) fn unhighlight_option(scene: &SceneContext) -> Option<(u32, u32)> {
+    Some((
+        focused_option(scene)?.1,
+        scene.find_global(b"M_Button_Up", 30)?,
+    ))
+}
+
+impl OptionsNavigation {
+    pub(super) fn navigate(
+        &mut self,
+        scene: &SceneContext,
+        input: &mut DeviceInput<'_>,
+        hover: &mut Option<Control>,
+    ) -> bool {
+        let pointer = input.state.mouse.absolute_position;
+        if self.pointer != pointer || input.left_pressed {
+            self.keyboard_row = None;
+        }
+        self.pointer = pointer;
+        let up = input.keys.just_pressed(KeyCode::ArrowUp);
+        let down = input.keys.just_pressed(KeyCode::ArrowDown);
+        if up != down && !input.left_held {
+            // Row zero is General. On switching from the mouse, start at
+            // the actual highlight, which the menu remembers across visits.
+            let current = self.keyboard_row.unwrap_or_else(|| {
+                if *hover == Some(Control::General) {
+                    0
+                } else {
+                    focused_option(scene).map_or(1, |(row, _)| row)
+                }
+            });
+            let count = OPTION_ROWS.len() + 1;
+            self.keyboard_row = Some((current + if up { count - 1 } else { 1 }) % count);
+        }
+        // Consume held keys too, even if the pointer moves before release.
+        input.state.keyboard.set(0xc8, false, false);
+        input.state.keyboard.set(0xd0, false, false);
+        if let Some(row) = self.keyboard_row {
+            // Drive the existing guest hover path, without moving the system
+            // cursor or generating a click. Never also advance its four-row loop.
+            *hover = (row == 0).then_some(Control::General);
+            input.state.mouse.absolute_position = row
+                .checked_sub(1)
+                .and_then(|i| scene.find_global(OPTION_ROWS[i], 27))
+                .and_then(|id| rect(scene, id))
+                .map(|r| [r.center().x, r.center().y]);
+        }
+        *hover == Some(Control::General)
+            && (input.keys.just_pressed(KeyCode::Enter)
+                || input.keys.just_pressed(KeyCode::NumpadEnter))
+    }
 }
 
 pub(super) fn graphics_choice_hover_material(scene: &SceneContext, id: u32) -> Option<u32> {
@@ -775,11 +870,11 @@ impl Menu {
                     }
                 }
             }
-            // Spacious symmetric 2-column grid (full native button width) + centered Row 3:
+            // Two columns of full-width native buttons.
             //   Row 0: Aspect Ratio       | Fullscreen
             //   Row 1: Synch (native)     | Clouds (native)
             //   Row 2: Anisotropic        | Per-Pixel RT
-            //   Row 3:          Frame rate limit
+            //   Row 3: Frame rate limit   | Material detail
             let aspect_rect = graphics_slot(first, back, 0, -1);
             let fullscreen_rect = graphics_slot(first, back, 0, 1);
             let aspect_value = match preferences.aspect_ratio {
@@ -846,9 +941,23 @@ impl Menu {
             menu.entries.push(Entry {
                 control: Some(Control::FrameLimit),
                 entity: field,
-                bounds: graphics_slot(first, back, 3, 0),
+                bounds: graphics_slot(first, back, 3, -1),
                 label: terms.frame_limit,
                 appearance: Appearance::Value(limit_value),
+            });
+            menu.entries.push(Entry {
+                control: Some(Control::MaterialDetail),
+                entity: field,
+                bounds: graphics_slot(first, back, 3, 1),
+                label: terms.material_detail,
+                appearance: Appearance::Value(
+                    if preferences.material_detail {
+                        terms.on
+                    } else {
+                        terms.off
+                    }
+                    .into(),
+                ),
             });
         }
         menu
@@ -895,6 +1004,12 @@ impl Menu {
 
     pub(super) fn show_entity(&self, id: u32) -> bool {
         !self.hidden.contains(&id)
+    }
+
+    pub(super) fn is_options(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.control == Some(Control::General))
     }
 
     pub(super) fn controls(&self) -> impl Iterator<Item = (Control, egui::Rect)> + '_ {
@@ -1252,6 +1367,7 @@ mod tests {
                 Control::Anisotropic,
                 Control::PerPixelRaytrace,
                 Control::FrameLimit,
+                Control::MaterialDetail,
             ],
         );
         for entry in &graphics.entries {
@@ -1263,6 +1379,7 @@ mod tests {
         let (_, aniso_rect) = controls[2];
         let (_, rt_rect) = controls[3];
         let (_, limit) = controls[4];
+        let (_, detail) = controls[5];
         for name in RESOLUTION_ENTITIES {
             assert!(!graphics.show_entity(scene.find_global(name, 27).unwrap()));
         }
@@ -1280,12 +1397,17 @@ mod tests {
             aniso_rect,
             rt_rect,
             limit,
+            detail,
         ] {
             assert!((bounds.size() - resolution.size()).length() < 0.01);
         }
         assert!(aspect_rect.right() + 10. < fullscreen_rect.left());
         assert!(synch.right() + 10. < clouds.left());
         assert!(aniso_rect.right() + 10. < rt_rect.left());
+        assert!(limit.right() + 10. < detail.left());
+        assert_eq!(detail.center().y, limit.center().y);
+        assert_eq!(detail.center().x, rt_rect.center().x);
+        assert_eq!(graphics.hit(detail.center()), Some(Control::MaterialDetail));
         // The translucent backdrop widens to enclose both Graphics columns with margin.
         let backdrop = rect(&scene, scene.find_global(MENU_BACKDROP, 27).unwrap()).unwrap();
         assert!(backdrop.left() + 10. < aspect_rect.left());
@@ -1330,6 +1452,7 @@ mod tests {
         assert!(!legacy.fullscreen);
         assert!(!legacy.anisotropic_filtering);
         assert!(!legacy.per_pixel_raytrace);
+        assert!(!legacy.material_detail);
         assert!(!legacy.sync_to_screen);
         assert!(legacy.clouds);
         assert_eq!(legacy.volume, 1.0);
@@ -1343,6 +1466,7 @@ mod tests {
             fullscreen: true,
             anisotropic_filtering: true,
             per_pixel_raytrace: true,
+            material_detail: true,
             sync_to_screen: true,
             clouds: false,
             volume: 0.7,
