@@ -200,10 +200,11 @@ pub(super) fn draw_right_inspector(
                                 widgets::level_summary(ui, level, o.delta.millis());
                             }
                             if let Some(ball) = &o.ball {
-                                let cursor = p.seek_target.unwrap_or(p.cursor);
-                                let prev_speed =
-                                    cursor.checked_sub(1).and_then(|c| workspace.timeline.speed_at(c));
-                                let window = workspace.timeline.speed_window(cursor, 120);
+                                let presented = p.presented_cursor();
+                                let prev_speed = presented
+                                    .checked_sub(1)
+                                    .and_then(|c| workspace.timeline.speed_at(c));
+                                let window = workspace.timeline.speed_window(presented, 120);
                                 let ref_speeds = window
                                     .map(|(_, times, _)| workspace.reference.speeds_for_times(times))
                                     .unwrap_or_default();

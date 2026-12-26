@@ -368,7 +368,7 @@ fn draw_transport(
                 if widgets::transport_icon_button(
                     ui,
                     widgets::TransportIcon::StepForward,
-                    has_movie,
+                    has_movie && cursor < count,
                     false,
                     egui::vec2(28., 25.),
                     step_fwd_tip,

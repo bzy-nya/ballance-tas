@@ -20,7 +20,12 @@ pub(crate) struct LibraryEntry {
 }
 
 impl LibraryEntry {
-    pub(crate) fn matches_custom_level(&self, level_name: &str, level_path: &Path) -> bool {
+    pub(crate) fn matches_custom_level(
+        &self,
+        level_name: &str,
+        level_path: &Path,
+        level_canonical_dir: Option<&Path>,
+    ) -> bool {
         let lower_target = level_name.to_ascii_lowercase();
         if !lower_target.is_empty() && self.name.to_ascii_lowercase().contains(&lower_target) {
             return true;
@@ -33,7 +38,14 @@ impl LibraryEntry {
                 return true;
             }
             if let Some(level_dir) = level_path.parent()
-                && paths_match(parent, std::fs::canonicalize(parent).ok().as_ref(), level_dir)
+                && parent == level_dir
+            {
+                return true;
+            }
+            if let (Some(entry_dir), Some(target_dir)) = (
+                self.canonical.as_deref().and_then(Path::parent),
+                level_canonical_dir,
+            ) && entry_dir == target_dir
             {
                 return true;
             }
@@ -161,9 +173,12 @@ impl Library {
     pub(crate) fn remove_file(&mut self, path: &Path) {
         let target_canon = std::fs::canonicalize(path).ok();
         let before = self.files.len();
-        self.files
-            .retain(|p| !paths_match(p, std::fs::canonicalize(p).ok().as_ref(), path)
-                && (target_canon.is_none() || std::fs::canonicalize(p).ok() != target_canon));
+        self.files.retain(|p| {
+            p != path
+                && target_canon
+                    .as_ref()
+                    .is_none_or(|tc| std::fs::canonicalize(p).ok().as_ref() != Some(tc))
+        });
         if self.files.len() != before {
             self.rebuild();
             self.save();
@@ -211,11 +226,6 @@ impl Library {
     fn rebuild(&mut self) {
         let mut seen = HashSet::<PathBuf>::new();
         let mut entries = Vec::new();
-        let direct_keys: HashSet<PathBuf> = self
-            .files
-            .iter()
-            .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
-            .collect();
 
         let mut push_entry = |path: PathBuf, direct_file: bool| {
             if entries.len() >= MAX_LIBRARY_ENTRIES {
@@ -243,18 +253,18 @@ impl Library {
             });
         };
 
+        // Process directly imported files first so they are always retained even when
+        // an imported folder reaches MAX_LIBRARY_ENTRIES, and are marked `direct_file`.
+        for file in &self.files {
+            if file.is_file() {
+                push_entry(file.clone(), true);
+            }
+        }
         for folder in &self.folders {
             let mut found = Vec::new();
             collect_tas_in_dir(folder, 0, &mut found, MAX_LIBRARY_ENTRIES);
             for path in found {
-                let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-                let direct = direct_keys.contains(&key);
-                push_entry(path, direct);
-            }
-        }
-        for file in &self.files {
-            if file.is_file() {
-                push_entry(file.clone(), true);
+                push_entry(path, false);
             }
         }
 

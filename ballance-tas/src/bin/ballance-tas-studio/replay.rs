@@ -34,10 +34,14 @@ fn transport(player: &mut Player, action: Action<Recording>) -> Result<()> {
                 player.stop();
                 player.level = level;
             }
-            PlaybackAction::Start
-                if !player.has_simulation() || player.ended() || player.error.is_some() =>
-            {
+            PlaybackAction::Start if !player.has_simulation() || player.error.is_some() => {
                 player.restart(true)?;
+            }
+            PlaybackAction::Start if player.ended() => {
+                // Rewind via the pinned frame-0 keyframe when available instead of
+                // clearing the keyframe cache and re-running startup from scratch.
+                player.seek(0)?;
+                player.playing = true;
             }
             PlaybackAction::Start => player.playing = true,
             PlaybackAction::Pause => player.pause(),

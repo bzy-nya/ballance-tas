@@ -648,6 +648,8 @@ pub(super) struct Timeline {
     scrub: Option<usize>,
     frame_text: String,
     cumulative_ms: Vec<f64>,
+    /// Cached per-bin peak key counts for the input-activity histogram, invalidated on frame edits.
+    cached_bin_max_keys: Vec<u8>,
     /// Like `cumulative_ms`, but frozen during in-game pauses. Only scanned inputs are known.
     active_ms: Vec<f64>,
     /// Ball speed `|v|` indexed by 1-based completed input cursor (`speeds[cursor]`).
@@ -658,6 +660,7 @@ impl Timeline {
     pub(super) fn sync_frames(&mut self, frames: &[TasFrame]) {
         self.cumulative_ms.clear();
         self.cumulative_ms.reserve(frames.len() + 1);
+        self.cached_bin_max_keys.clear();
         self.fps_changes.clear();
         let mut total = 0.0_f64;
         self.cumulative_ms.push(0.0);
@@ -825,16 +828,11 @@ impl Timeline {
         if cursor > self.scanned_to {
             return false;
         }
-        let mut paused = false;
-        for (&frame, marker) in self.markers.range(..=cursor) {
-            if frame > cursor {
-                break;
-            }
-            if let Some(state) = marker.paused {
-                paused = state;
-            }
-        }
-        paused
+        self.markers
+            .range(..=cursor)
+            .rev()
+            .find_map(|(_, marker)| marker.paused)
+            .unwrap_or(false)
     }
 
     pub(super) fn displayed_frame(&self, cursor: usize) -> usize {
@@ -959,18 +957,25 @@ impl Timeline {
 
         // Aggregate all frames within each horizontal bin so short taps remain visible.
         let bins = (plot.width().max(1.) as usize).min(count);
+        if self.cached_bin_max_keys.len() != bins {
+            self.cached_bin_max_keys.clear();
+            self.cached_bin_max_keys.reserve(bins);
+            for i in 0..bins {
+                let start = i * count / bins;
+                let end = ((i + 1) * count / bins).max(start + 1).min(count);
+                let max_keys = frames[start..end]
+                    .iter()
+                    .map(|f| f.keys.0.count_ones() as u8)
+                    .max()
+                    .unwrap_or(0);
+                self.cached_bin_max_keys.push(max_keys);
+            }
+        }
         let bin_width = (plot.width() / bins.max(1) as f32).max(1.5);
-        for i in 0..bins {
-            let start = i * count / bins;
-            let end = ((i + 1) * count / bins).max(start + 1).min(count);
-            let max_keys = frames[start..end]
-                .iter()
-                .map(|f| f.keys.0.count_ones())
-                .max()
-                .unwrap_or(0);
+        for (i, &max_keys) in self.cached_bin_max_keys.iter().enumerate() {
             if max_keys != 0 {
                 let left = egui::lerp(plot.x_range(), i as f32 / bins as f32);
-                let height = (4. + max_keys as f32 * 3.5).min(plot.height() - 1.);
+                let height = (4. + f32::from(max_keys) * 3.5).min(plot.height() - 1.);
                 painter.rect_filled(
                     egui::Rect::from_min_size(
                         egui::pos2(left, plot.bottom() - height),

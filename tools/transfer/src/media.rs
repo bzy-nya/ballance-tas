@@ -35,7 +35,6 @@ pub(crate) fn pack_resources(root: &Path, destination: &Path) -> Result<()> {
     let has_libvorbis = ffmpeg_supports_libvorbis()?;
     let temp_counter = AtomicUsize::new(0);
     let raw_total = AtomicUsize::new(0);
-    let packed_total = AtomicUsize::new(0);
 
     let items: Result<Vec<(String, MediaCodec, Vec<u8>)>> = sources
         .par_iter()
@@ -81,7 +80,6 @@ pub(crate) fn pack_resources(root: &Path, destination: &Path) -> Result<()> {
                     (MediaCodec::Raw, raw)
                 }
             };
-            packed_total.fetch_add(payload.len(), Ordering::Relaxed);
             Ok((relative.clone(), codec, payload))
         })
         .collect();

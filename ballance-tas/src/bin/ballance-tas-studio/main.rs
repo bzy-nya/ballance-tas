@@ -90,7 +90,14 @@ pub fn run(options: Options) {
 struct CustomLevel {
     name: String,
     path: PathBuf,
+    canonical_dir: Option<PathBuf>,
     slot: u8,
+}
+
+struct PendingReloadMovie {
+    movie: Recording,
+    path: Option<PathBuf>,
+    dirty: bool,
 }
 
 const SPEED_PRESETS: [f64; 8] = [0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0];
@@ -114,7 +121,7 @@ struct Workspace {
     custom_levels: Vec<CustomLevel>,
     active_custom_level: Option<usize>,
     pending_custom_level: Option<usize>,
-    pending_reload_movie: Option<(Recording, Option<PathBuf>)>,
+    pending_reload_movie: Option<PendingReloadMovie>,
     autoplay: bool,
     gameplay_runtime: GameplayRuntime,
     screenshot_frame: Option<usize>,
@@ -197,10 +204,16 @@ impl Frontend<Recording> for Workspace {
         {
             let _ = g.replay_speed(speed);
         }
-        if let Some((movie, path)) = self.pending_reload_movie.take() {
-            self.install_opened_movie(g, movie, path, Some(level))?;
+        if let Some(reload) = self.pending_reload_movie.take() {
+            self.install_opened_movie(g, reload.movie, reload.path, Some(level), reload.dirty)?;
             if let Some(ref_path) = self.startup_reference.take() {
                 self.open_reference(g, ref_path)?;
+                if self.startup_reference_offset_ms != 0.0 {
+                    self.reference
+                        .set_offset_ms(self.startup_reference_offset_ms);
+                    self.startup_reference_offset_ms = 0.0;
+                    self.sync_ghost_ball(g);
+                }
             } else {
                 self.rescan_reference(g);
             }
@@ -232,6 +245,7 @@ impl Frontend<Recording> for Workspace {
     fn draw(&mut self, root: &mut egui::Ui, g: &mut Gui, adapter: Option<&RenderAdapterInfo>) {
         if !g.is_loading() && g.error.is_some() {
             self.pending_custom_level = None;
+            self.pending_reload_movie = None;
             if let Some(p) = &g.player {
                 self.loaded_level = Some(p.level);
             }
@@ -333,6 +347,21 @@ impl Workspace {
                 .is_some_and(|since| since.elapsed() >= BUSY_INDICATOR_DELAY)
     }
 
+    fn stash_current_movie_for_reload(&mut self, g: &mut Gui) -> Result<()> {
+        self.apply_frame_draft(g)?;
+        let dirty = self.editor.is_dirty();
+        self.pending_reload_movie = g
+            .player
+            .as_ref()
+            .and_then(|p| p.movie.clone())
+            .map(|movie| PendingReloadMovie {
+                movie,
+                path: g.movie_path.clone(),
+                dirty,
+            });
+        Ok(())
+    }
+
     fn load_assets_for_level(&mut self, g: &mut Gui, level: u8) {
         let keep_scene = g.player.is_some();
         if g.player.as_ref().is_some_and(|p| p.playing) {
@@ -342,9 +371,9 @@ impl Workspace {
         self.reference.cancel_scan();
         if !keep_scene {
             g.ghost_ball = None;
+            self.scan_pack = None;
+            self.scan_config = None;
         }
-        self.scan_pack = None;
-        self.scan_config = None;
         self.active_custom_level = None;
         self.pending_custom_level = None;
         self.loaded_level = Some(level);
@@ -359,6 +388,7 @@ impl Workspace {
         let Some(entry) = self.custom_levels.get(index).cloned() else {
             return;
         };
+        let _ = self.stash_current_movie_for_reload(g);
         let keep_scene = g.player.is_some();
         if g.player.as_ref().is_some_and(|p| p.playing) {
             let _ = g.playback(PlaybackAction::Pause);
@@ -367,15 +397,10 @@ impl Workspace {
         self.reference.cancel_scan();
         if !keep_scene {
             g.ghost_ball = None;
+            self.scan_pack = None;
+            self.scan_config = None;
         }
-        self.scan_pack = None;
-        self.scan_config = None;
         self.pending_custom_level = Some(index);
-        self.pending_reload_movie = g
-            .player
-            .as_ref()
-            .and_then(|p| p.movie.clone())
-            .map(|movie| (movie, g.movie_path.clone()));
         self.timeline.reset_markers();
         let root = g.options.assets.clone();
         let runtime = self.gameplay_runtime;
@@ -404,19 +429,7 @@ impl Workspace {
     }
 
     fn open_reference(&mut self, g: &mut Gui, path: PathBuf) -> Result<()> {
-        use std::io::Read;
-        let limit = ballance_tas::tas::MAX_RECORD_BYTES + 65_536;
-        let file = std::fs::File::open(&path).map_err(|e| Error(e.to_string()))?;
-        let mut bytes = Vec::new();
-        file.take(limit as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| Error(e.to_string()))?;
-        if bytes.len() > limit {
-            return Err(Error(
-                "Reference file exceeds the supported TAS recording size".into(),
-            ));
-        }
-        let movie = Recording::decode(&bytes)?;
+        let movie = Self::read_and_decode_movie(&path)?;
         self.library.preload_directory_of(&path);
         self.reference.set_recording(path, movie);
         self.rescan_reference(g);
@@ -620,13 +633,15 @@ impl Workspace {
                     1
                 };
                 if dir > 0 {
-                    if delta == 1 {
-                        self.playback(g, PlaybackAction::Step)?;
-                    } else {
-                        self.playback(
-                            g,
-                            PlaybackAction::Seek(cursor.saturating_add(delta).min(frame_count)),
-                        )?;
+                    if cursor < frame_count {
+                        if delta == 1 {
+                            self.playback(g, PlaybackAction::Step)?;
+                        } else {
+                            self.playback(
+                                g,
+                                PlaybackAction::Seek(cursor.saturating_add(delta).min(frame_count)),
+                            )?;
+                        }
                     }
                 } else if cursor > 0 {
                     self.playback(g, PlaybackAction::Seek(cursor.saturating_sub(delta)))?;
@@ -680,19 +695,27 @@ impl Workspace {
         if let PlaybackAction::Level(level) = action {
             self.timeline.reset_markers();
             if self.needs_level_pack_reload(level) {
-                self.pending_reload_movie = g
-                    .player
-                    .as_ref()
-                    .and_then(|p| p.movie.clone())
-                    .map(|movie| (movie, g.movie_path.clone()));
+                self.stash_current_movie_for_reload(g)?;
                 self.load_assets_for_level(g, level);
                 return Ok(());
             }
         }
         if matches!(action, PlaybackAction::Step)
-            && let Some(target) = g.player.as_ref().and_then(|p| p.seek_target)
+            && let Some(p) = &g.player
+            && let Some(movie) = &p.movie
         {
-            return g.playback(PlaybackAction::Seek(target + 1));
+            let count = movie.frames().len();
+            if let Some(target) = p.seek_target {
+                let next = target.saturating_add(1).min(count);
+                return if next == target {
+                    Ok(())
+                } else {
+                    g.playback(PlaybackAction::Seek(next))
+                };
+            }
+            if p.cursor >= count {
+                return Ok(());
+            }
         }
         g.playback(action)?;
         if matches!(action, PlaybackAction::Level(_)) {
@@ -725,19 +748,18 @@ impl Workspace {
             Action::RemoveCustomLevel(index) => {
                 if index < self.custom_levels.len() {
                     let was_active = self.active_custom_level == Some(index);
+                    let was_pending = self.pending_custom_level == Some(index);
                     self.custom_levels.remove(index);
-                    self.active_custom_level = match self.active_custom_level {
+                    let adjust = |slot: Option<usize>| match slot {
                         Some(active) if active == index => None,
                         Some(active) if active > index => Some(active - 1),
                         other => other,
                     };
-                    if was_active {
+                    self.active_custom_level = adjust(self.active_custom_level);
+                    self.pending_custom_level = adjust(self.pending_custom_level);
+                    if was_active || was_pending {
                         let fallback = self.loaded_level.unwrap_or(1);
-                        self.pending_reload_movie = g
-                            .player
-                            .as_ref()
-                            .and_then(|p| p.movie.clone())
-                            .map(|movie| (movie, g.movie_path.clone()));
+                        self.stash_current_movie_for_reload(g)?;
                         self.load_assets_for_level(g, fallback);
                     }
                 }
@@ -832,9 +854,13 @@ impl Workspace {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
+        let canonical_dir = path
+            .parent()
+            .and_then(|dir| std::fs::canonicalize(dir).ok());
         self.custom_levels.push(CustomLevel {
             name,
             path,
+            canonical_dir,
             slot: 1,
         });
         self.custom_levels.len() - 1
@@ -904,7 +930,11 @@ impl Workspace {
                 }
                 let movie = Self::read_and_decode_movie(&movie_path)?;
                 self.library.preload_directory_of(&movie_path);
-                Some((movie, Some(movie_path)))
+                Some(PendingReloadMovie {
+                    movie,
+                    path: Some(movie_path),
+                    dirty: false,
+                })
             } else {
                 None
             };
@@ -960,7 +990,7 @@ impl Workspace {
         }
         let movie = Self::read_and_decode_movie(&path)?;
         self.library.preload_directory_of(&path);
-        self.install_opened_movie(g, movie, Some(path), None)
+        self.install_opened_movie(g, movie, Some(path), None, false)
     }
 
     fn install_opened_movie(
@@ -969,6 +999,7 @@ impl Workspace {
         movie: Recording,
         path: Option<PathBuf>,
         level: Option<u8>,
+        dirty: bool,
     ) -> Result<()> {
         let frames = movie.frames().to_vec();
         g.open_recording(movie, level)?;
@@ -977,6 +1008,7 @@ impl Workspace {
         let key_capture = self.editor.key_capture;
         self.editor = editor::Editor::default();
         self.editor.key_capture = key_capture;
+        self.editor.set_dirty(dirty);
         self.timeline = Default::default();
         self.timeline.sync_frames(&frames);
         g.home();
@@ -1280,5 +1312,69 @@ mod tests {
         assert!(!g.game_camera && g.follow);
         tap(&mut workspace, &mut g, &[KeyCode::Digit1]);
         assert!(g.game_camera);
+    }
+
+    #[test]
+    fn stepping_clamps_at_end_and_level_reload_preserves_dirty_state_and_custom_indices() {
+        let mut g = test_gui();
+        let mut workspace = Workspace::default();
+        workspace.loaded_level = Some(1);
+        workspace.gameplay_runtime = GameplayRuntime::Rules;
+
+        workspace.apply(&mut g, Action::NewMovie).unwrap();
+        wait_for_replay(&mut g);
+        assert!(workspace.editor.has_changes());
+
+        // Step to frame 1 (end of 1-frame movie) and ensure additional Step/ArrowRight does not overshoot.
+        workspace
+            .apply(&mut g, Action::Playback(PlaybackAction::Step))
+            .unwrap();
+        wait_for_replay(&mut g);
+        assert_eq!(g.player.as_ref().unwrap().cursor, 1);
+        workspace
+            .apply(&mut g, Action::Playback(PlaybackAction::Step))
+            .unwrap();
+        assert_eq!(g.player.as_ref().unwrap().seek_target, None);
+
+        // Pressing Play at end rewinds instantaneously to 0 via keyframe cache and starts playing.
+        workspace
+            .apply(&mut g, Action::Playback(PlaybackAction::Start))
+            .unwrap();
+        wait_for_replay(&mut g);
+        assert_eq!(g.player.as_ref().unwrap().cursor, 0);
+        assert!(g.player.as_ref().unwrap().playing);
+        workspace
+            .apply(&mut g, Action::Playback(PlaybackAction::Pause))
+            .unwrap();
+        wait_for_replay(&mut g);
+
+        // Switching levels stashes the movie with dirty = true preserved.
+        workspace
+            .apply(&mut g, Action::Playback(PlaybackAction::Level(2)))
+            .unwrap();
+        let stashed = workspace
+            .pending_reload_movie
+            .as_ref()
+            .expect("expected stashed reload movie");
+        assert!(stashed.dirty, "unsaved dirty state must survive level reload");
+
+        // Removing custom level 0 while custom level 1 is pending shifts pending_custom_level to 0.
+        workspace.custom_levels = vec![
+            CustomLevel {
+                name: "a".into(),
+                path: PathBuf::from("a.pack"),
+                canonical_dir: None,
+                slot: 1,
+            },
+            CustomLevel {
+                name: "b".into(),
+                path: PathBuf::from("b.pack"),
+                canonical_dir: None,
+                slot: 1,
+            },
+        ];
+        workspace.pending_custom_level = Some(1);
+        workspace.apply(&mut g, Action::RemoveCustomLevel(0)).unwrap();
+        assert_eq!(workspace.pending_custom_level, Some(0));
     }
 }

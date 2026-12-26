@@ -163,7 +163,7 @@ pub(crate) fn classify_file(path: &Path) -> FileKind {
         Some("tas") => FileKind::TasRecording,
         Some("pack") => match lower_name.as_deref() {
             Some("shared.pack" | "menu.pack") => FileKind::SystemPack,
-            Some("resources.pack") => FileKind::MediaPack,
+            Some("resource.pack" | "resources.pack") => FileKind::MediaPack,
             _ => FileKind::LevelPack,
         },
         Some("nmo") => FileKind::VirtoolsLevel,
@@ -317,6 +317,10 @@ mod tests {
         let media_pack = dir.join("resources.pack");
         std::fs::write(&media_pack, b"BLNCRP1\0payload").unwrap();
         assert_eq!(classify_file(&media_pack), FileKind::MediaPack);
+
+        let singular_media_pack = dir.join("resource.pack");
+        std::fs::write(&singular_media_pack, b"fallback_ext").unwrap();
+        assert_eq!(classify_file(&singular_media_pack), FileKind::MediaPack);
 
         let renamed_nmo = dir.join("Level_Custom.dat");
         std::fs::write(&renamed_nmo, b"Nemo Fi\0payload").unwrap();

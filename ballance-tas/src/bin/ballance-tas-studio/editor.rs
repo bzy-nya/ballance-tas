@@ -33,6 +33,14 @@ pub(super) enum Edit {
 }
 
 impl Editor {
+    pub(super) fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub(super) fn set_dirty(&mut self, dirty: bool) {
+        self.dirty = dirty;
+    }
+
     pub(super) fn has_changes(&self) -> bool {
         self.dirty || self.draft.is_some()
     }
@@ -109,7 +117,7 @@ impl Editor {
         let edited_index = self.index;
         let original = frames[edited_index];
 
-        // Compact 5-frame tape showing immediate context around the active frame.
+        // Compact 3-frame tape showing immediate context around the active frame.
         draw_frame_tape(ui, frames, edited_index, self.draft, actions);
         ui.add_space(4.);
 
@@ -338,12 +346,11 @@ impl Workspace {
                     self.recording(g)?.frames()[index]
                 };
                 let next = index + 1;
-                self.replace_movie_frames(g, next..next, Some(frame), next)?;
-                g.playback(PlaybackAction::Seek(next + 1))?;
+                self.replace_movie_frames(g, next..next, Some(frame), next, Some(next + 1))?;
             }
             Edit::Delete => {
                 let index = self.editor.index;
-                self.replace_movie_frames(g, index..index + 1, None, index)?;
+                self.replace_movie_frames(g, index..index + 1, None, index, None)?;
                 self.editor.draft = None;
             }
         }
@@ -353,7 +360,7 @@ impl Workspace {
     pub(super) fn apply_frame_draft(&mut self, g: &mut Gui) -> Result<()> {
         if let Some(frame) = self.editor.draft {
             let index = self.editor.index;
-            self.replace_movie_frames(g, index..index + 1, Some(frame), index)?;
+            self.replace_movie_frames(g, index..index + 1, Some(frame), index, None)?;
             self.editor.draft = None;
         }
         Ok(())
@@ -372,6 +379,7 @@ impl Workspace {
         range: std::ops::Range<usize>,
         frame: Option<TasFrame>,
         selected: usize,
+        target_override: Option<usize>,
     ) -> Result<()> {
         let p = g
             .player
@@ -388,7 +396,9 @@ impl Workspace {
         self.timeline.sync_frames(movie.frames());
         self.editor.index = selected.min(count - 1);
         self.editor.dirty = true;
-        let target = p.seek_target.unwrap_or(p.cursor).min(count);
+        let target = target_override
+            .unwrap_or_else(|| p.seek_target.unwrap_or(p.cursor))
+            .min(count);
         let result = g.change_recording(first_change, target);
         if result.is_ok() {
             self.start_marker_scan(g);

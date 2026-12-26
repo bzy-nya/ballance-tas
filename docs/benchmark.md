@@ -294,8 +294,8 @@ cargo run --release --locked --offline -p ballance-tas --features virtools,runti
 
 ### 无头搜索吞吐复现
 
+```sh
 # PGO + Fat LTO + native CPU 搜索二进制与 8 线程并行分支搜索
-```
 cargo run --offline -p ballance-search --bin build_pgo
 target/perf/branch_probe fixtures/tas/HS01_6f53e941c213.tas 4390 --threads 8
 ```

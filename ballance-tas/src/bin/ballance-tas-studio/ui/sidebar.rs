@@ -374,7 +374,11 @@ pub(super) fn draw_left_sidebar(
                                 let matches_level = if let Some(idx) = selected_custom
                                     && let Some(custom) = workspace.custom_levels.get(idx)
                                 {
-                                    entry.matches_custom_level(&custom.name, &custom.path)
+                                    entry.matches_custom_level(
+                                        &custom.name,
+                                        &custom.path,
+                                        custom.canonical_dir.as_deref(),
+                                    )
                                 } else {
                                     entry.level == Some(selected_stock)
                                 };
