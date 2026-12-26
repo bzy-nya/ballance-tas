@@ -665,6 +665,18 @@ fn set_graphics_backdrop(scene: &mut SceneContext, wide: bool) {
     };
     let y = entity_rect[1];
     let h = entity_rect[3] - entity_rect[1];
+    let eps = if homogeneous { 1e-5 } else { 0.01 };
+    let matches = |key: &str, expected: [f32; 2]| {
+        object
+            .properties
+            .get(key)
+            .and_then(|v| v.float_values().ok())
+            .and_then(|v| <[f32; 2]>::try_from(v).ok())
+            .is_some_and(|[a, b]| (a - expected[0]).abs() < eps && (b - expected[1]).abs() < eps)
+    };
+    if matches("position_2d", [target_x, y]) && matches("size_2d", [target_w, h]) {
+        return;
+    }
     if let Ok(object) = scene.object_mut(id) {
         object
             .properties

@@ -19,36 +19,31 @@ pub fn sync<R: ReplaySource>(
         .filter(|p| g.live_view && p.error.is_none())
         .and_then(|p| p.presentation_scene());
     let scene = shared.as_ref().map(|shared| shared.borrow());
-    let sky = g
-        .player
-        .as_ref()
-        .filter(|p| {
-            !g.fit_guest_viewport
-                || scene.as_deref().is_some_and(|scene| {
-                    active_level(p).is_some_and(|level| {
-                        scene
-                            .resources
-                            .keys()
-                            .any(|key| key.eq_ignore_ascii_case(&format!("Level_{level:02}")))
-                    })
-                })
-        })
-        .map(|p| background::SkyScene {
+    let sky = g.player.as_ref().and_then(|p| {
+        let level = if g.fit_guest_viewport {
+            scene.as_ref()?;
+            active_level(p)?
+        } else {
+            p.level
+        };
+        Some(background::SkyScene {
             pack: &p.pack,
-            level: if g.fit_guest_viewport {
-                active_level(p).unwrap_or(p.level)
-            } else {
-                p.level
-            },
+            level,
             assets_path: &g.options.assets,
             live: scene
                 .as_deref()
                 .map(|scene| (scene, g.scene_objects.skies.as_slice())),
-        });
+        })
+    });
+    let aspect = if g.viewport.is_positive() {
+        g.viewport.width() / g.viewport.height()
+    } else {
+        g.guest_size[0] / g.guest_size[1].max(1.)
+    };
     g.sky_clip_from_local = g.sky.sync(
         &mut g.view,
         sky,
-        g.viewport.width() / g.viewport.height(),
+        aspect,
         main.single().ok(),
         &mut commands,
         RenderAssets {

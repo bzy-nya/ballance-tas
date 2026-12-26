@@ -427,15 +427,18 @@ mod mac_display_link {
     }
 
     fn display_link_enabled() -> bool {
-        !std::env::var("BALLANCE_MAC_DISPLAY_LINK")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|v| {
-                v.eq_ignore_ascii_case("0")
-                    || v.eq_ignore_ascii_case("false")
-                    || v.eq_ignore_ascii_case("off")
-            })
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            !std::env::var("BALLANCE_MAC_DISPLAY_LINK")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|v| {
+                    v.eq_ignore_ascii_case("0")
+                        || v.eq_ignore_ascii_case("false")
+                        || v.eq_ignore_ascii_case("off")
+                })
+        })
     }
 
     /// Paces VSync-enabled macOS frames to one submission per hardware VBlank

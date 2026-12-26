@@ -50,8 +50,8 @@ impl MetalRtBackend {
         indices: &[u32],
     ) -> (Buffer, Buffer) {
         let wgpu_device = device.wgpu_device();
-        let vertex_bytes = bytemuck_slice_f32x3(positions);
-        let index_bytes = bytemuck_slice_u32(indices);
+        let vertex_bytes = bytemuck::cast_slice(positions);
+        let index_bytes = bytemuck::cast_slice(indices);
         let vertex_buffer = wgpu_device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ballance_metal_blas_vertices"),
             contents: vertex_bytes,
@@ -120,14 +120,4 @@ pub(super) fn blas_triangle_geometry<'a>(
         transform_buffer: None,
         transform_buffer_offset: None,
     }])
-}
-
-fn bytemuck_slice_f32x3(slice: &[[f32; 3]]) -> &[u8] {
-    // SAFETY: `[f32; 3]` has no padding and is plain old data.
-    unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice)) }
-}
-
-fn bytemuck_slice_u32(slice: &[u32]) -> &[u8] {
-    // SAFETY: `u32` has no padding and is plain old data.
-    unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice)) }
 }

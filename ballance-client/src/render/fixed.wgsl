@@ -63,13 +63,12 @@ fn vertex(in: Vertex) -> Output {
     out.specular = vec3<f32>(0.);
 #ifdef LIT_SURFACE
     out.world_pos = p.xyz;
-    var world_n = vec3<f32>(0.);
-    if any(in.normal != vec3<f32>(0.)) {
-        world_n = normalize(instances[in.instance_index].normal * in.normal);
-    }
+    let raw_n = instances[in.instance_index].normal * in.normal;
+    let n2 = dot(raw_n, raw_n);
+    let world_n = select(vec3<f32>(0.), raw_n * inverseSqrt(max(n2, 1e-10)), n2 > 1e-10);
     out.world_normal = world_n;
     if !per_pixel_lighting() {
-        let n = normalize(world_n);
+        let n = world_n;
         let has_specular = surface.settings.x > 0.05 && any(surface.specular.rgb != vec3<f32>(0.));
         var v = vec3<f32>(0.);
         if has_specular { v = normalize(view.world_position.xyz - p.xyz); }

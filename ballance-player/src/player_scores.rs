@@ -145,7 +145,10 @@ fn default_level_scores(level: u8) -> Vec<ScoreEntry> {
 
 fn parse_level_header(section: &str) -> Option<u8> {
     let inner = section.trim();
-    let rest = if inner.len() >= 5 && inner[..5].eq_ignore_ascii_case("level") {
+    let rest = if inner
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("level"))
+    {
         inner[5..].trim()
     } else {
         inner
@@ -450,7 +453,11 @@ mod tests {
         assert_eq!(reloaded, scores);
 
         // Hand-edited partial file with spaces still parses cleanly and pads to 10 rows.
-        let edited = HighScores::parse("# custom\n[Level 03]\nSpeed Runner 5555\nBob\t4321\n");
+        // Non-ASCII headers whose byte offset 5 falls inside a UTF-8 codepoint must not panic.
+        let edited = HighScores::parse(
+            "# custom\n[关卡 01]\nIgnored\t1111\n[Level 03]\nSpeed Runner 5555\nBob\t4321\n",
+        );
+        assert_eq!(edited.level(1)[0].name, "Mr. Default");
         assert_eq!(edited.level(3).len(), SCORES_PER_LEVEL);
         assert_eq!(edited.level(3)[0].name, "Speed Runner");
         assert_eq!(edited.level(3)[0].points, 5555);

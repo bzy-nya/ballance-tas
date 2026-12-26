@@ -133,6 +133,7 @@ fn project_caster(index: u32, disc: SunDisc, lane: u32) {
 @compute @workgroup_size(64)
 fn sun_bounds(@builtin(workgroup_id) group: vec3<u32>, @builtin(num_workgroups) dims: vec3<u32>,
               @builtin(local_invocation_index) lane: u32) {
+    if atomicLoad(&bounds.ready) != 1u { return; }
     let count = atomicLoad(&bounds.count);
     if group.x >= count { return; }
     let disc = sun_disc(-lighting.lamps[0].direction.xyz);

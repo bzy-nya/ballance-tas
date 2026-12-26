@@ -88,19 +88,14 @@ pub fn sync<R: ReplaySource>(
         .map(|(&id, s)| (id, s.clone()))
         .collect::<Vec<_>>();
     let mut retained = HashSet::new();
-    for (_, transient, mut settings, sink) in &mut transients {
-        settings.volume = Volume::Linear(transient.gain * g.volume);
-        settings.speed = (transient.pitch * speed).max(0.01);
-        settings.paused = !enabled;
-        if let Some(mut sink) = sink {
-            sink.set_volume(settings.volume);
-            sink.set_speed(settings.speed);
-            if enabled {
-                sink.play();
-            } else {
-                sink.pause();
-            }
-        }
+    for (_, transient, mut settings, mut sink) in &mut transients {
+        sync_voice(
+            &mut settings,
+            sink.as_deref_mut(),
+            Volume::Linear(transient.gain * g.volume),
+            (transient.pitch * speed).max(0.01),
+            !enabled,
+        );
     }
     for (id, sound) in sounds {
         retained.insert(id);
@@ -175,23 +170,18 @@ pub fn sync<R: ReplaySource>(
                 instance.fade_total_ms = None;
                 1.
             };
-            if let Ok((mut settings, sink)) = sinks.get_mut(instance.entity) {
-                settings.volume = Volume::Linear(sound.gain.max(0.) * volume * fade);
-                settings.speed = (sound.pitch * speed).max(0.01);
-                settings.paused = !enabled || sound.paused;
-                if let Some(mut sink) = sink {
-                    sink.set_volume(settings.volume);
-                    sink.set_speed(settings.speed);
-                    if settings.paused {
-                        sink.pause();
-                    } else {
-                        sink.play();
-                    }
-                    // Starts, restarts and seek revisions establish transport.
-                    // Device position has a different clock (and does not wrap
-                    // with runtime loops). Per-frame try_seek blocks waiting
-                    // for the audio thread and can stall the whole replay.
-                }
+            if let Ok((mut settings, mut sink)) = sinks.get_mut(instance.entity) {
+                // Starts, restarts and seek revisions establish transport.
+                // Device position has a different clock (and does not wrap
+                // with runtime loops). Per-frame try_seek blocks waiting
+                // for the audio thread and can stall the whole replay.
+                sync_voice(
+                    &mut settings,
+                    sink.as_deref_mut(),
+                    Volume::Linear(sound.gain.max(0.) * volume * fade),
+                    (sound.pitch * speed).max(0.01),
+                    !enabled || sound.paused,
+                );
             }
             instance.last_position_ms = sound.position_ms;
         }
@@ -247,6 +237,39 @@ pub fn sync<R: ReplaySource>(
         }
     }
 }
+fn sync_voice(
+    settings: &mut Mut<'_, PlaybackSettings>,
+    sink: Option<&mut AudioSink>,
+    volume: Volume,
+    speed: f32,
+    paused: bool,
+) {
+    if settings.volume != volume {
+        settings.volume = volume;
+    }
+    if settings.speed != speed {
+        settings.speed = speed;
+    }
+    if settings.paused != paused {
+        settings.paused = paused;
+    }
+    if let Some(sink) = sink {
+        if sink.volume() != volume {
+            sink.set_volume(volume);
+        }
+        if sink.speed() != speed {
+            sink.set_speed(speed);
+        }
+        if sink.is_paused() != paused {
+            if paused {
+                sink.pause();
+            } else {
+                sink.play();
+            }
+        }
+    }
+}
+
 fn source<R: ReplaySource>(
     g: &mut Gui<R>,
     path: &PathBuf,

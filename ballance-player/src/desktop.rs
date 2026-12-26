@@ -264,6 +264,7 @@ impl PlayerApp {
                     .pick_folder()
                 {
                     g.options.assets = path;
+                    self.fonts_installed = false;
                     self.start(g);
                 }
             }
@@ -324,6 +325,9 @@ impl PlayerApp {
                     self.seen_database_tables = None;
                     self.hovered = None;
                     self.general_open = false;
+                    self.options_navigation = Default::default();
+                    self.settings_hover = None;
+                    self.settings_pointer = false;
                     self.unavailable_level = None;
                     g.revision += 1;
                     self.publish(g, true, None);

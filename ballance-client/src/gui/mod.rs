@@ -186,10 +186,7 @@ fn create_app<R: ReplaySource>(
         let gui = app.world().non_send::<Gui<R>>();
         (
             target_present_mode(gui.sync_to_screen),
-            Some(target_frame_latency(
-                gui.sync_to_screen,
-                gui.fullscreen || gui.per_pixel_raytrace || gui.anisotropic_filtering,
-            )),
+            Some(target_frame_latency(gui.sync_to_screen)),
             target_window_mode(gui.fullscreen),
         )
     };
@@ -1155,23 +1152,26 @@ fn target_present_mode(sync_to_screen: bool) -> PresentMode {
     }
 }
 
-fn target_frame_latency(sync_to_screen: bool, _high_load_present: bool) -> NonZero<u32> {
+fn target_frame_latency(sync_to_screen: bool) -> NonZero<u32> {
     if sync_to_screen {
         // Triple buffering keeps VSync steady across occasional frame spikes.
         NonZero::new(2).unwrap()
     } else {
-        match std::env::var("BALLANCE_NO_VSYNC_DRAWABLES")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-        {
-            Some("2") => NonZero::new(1).unwrap(),
-            // Keep 3 drawables (triple buffering) by default even when VSync is
-            // off: on macOS Metal, dropping CAMetalLayer.maximumDrawableCount to 2
-            // with displaySyncEnabled = NO causes front-buffer contention, severe
-            // tearing, and 25-35ms nextDrawable stalls.
-            _ => NonZero::new(2).unwrap(),
-        }
+        static NO_VSYNC_LATENCY: std::sync::OnceLock<NonZero<u32>> = std::sync::OnceLock::new();
+        *NO_VSYNC_LATENCY.get_or_init(|| {
+            match std::env::var("BALLANCE_NO_VSYNC_DRAWABLES")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+            {
+                Some("2") => NonZero::new(1).unwrap(),
+                // Keep 3 drawables (triple buffering) by default even when VSync is
+                // off: on macOS Metal, dropping CAMetalLayer.maximumDrawableCount to 2
+                // with displaySyncEnabled = NO causes front-buffer contention, severe
+                // tearing, and 25-35ms nextDrawable stalls.
+                _ => NonZero::new(2).unwrap(),
+            }
+        })
     }
 }
 
@@ -1256,10 +1256,7 @@ fn update_window<R: ReplaySource>(
         if window.present_mode != present_mode {
             window.present_mode = present_mode;
         }
-        let frame_latency = Some(target_frame_latency(
-            g.sync_to_screen,
-            g.fullscreen || g.per_pixel_raytrace || g.anisotropic_filtering,
-        ));
+        let frame_latency = Some(target_frame_latency(g.sync_to_screen));
         if window.desired_maximum_frame_latency != frame_latency {
             window.desired_maximum_frame_latency = frame_latency;
         }
@@ -1563,7 +1560,7 @@ fn camera<R: ReplaySource>(
             let distance = offset.length().max(0.001);
             g.distance = distance;
             g.yaw = offset.x.atan2(offset.z);
-            g.pitch = (offset.y / distance).asin().clamp(0.05, 1.5);
+            g.pitch = (offset.y / distance).clamp(-1., 1.).asin().clamp(0.05, 1.5);
             g.game_camera = false;
         }
         if orbit {
@@ -1596,7 +1593,11 @@ fn camera<R: ReplaySource>(
     let (view, lens) = if let Some((view, camera, id)) = authored_view(&g) {
         let view = g.view.camera_pose(id, view);
         let lens = camera.map(|camera| {
-            let aspect = (rect.width() / rect.height()).max(0.1);
+            let aspect = if rect.is_positive() {
+                (rect.width() / rect.height()).max(0.1)
+            } else {
+                (g.guest_size[0] / g.guest_size[1].max(1.)).max(0.1)
+            };
             // Keep Hor+ scaling on wider aspect ratios so widescreen expands
             // the horizontal view instead of cropping vertically.
             let fov_aspect = if g.fit_guest_viewport {

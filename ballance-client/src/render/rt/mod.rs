@@ -168,7 +168,7 @@ impl RtBackend {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct RtInstanceGpu {
     /// rgb = diffuse reflectance times mean linear texture color, a = metalness.
     pub albedo: [f32; 4],
@@ -376,7 +376,7 @@ impl GpuRtScene {
             mapped_at_creation: false,
         });
         let default_normal: [[f32; 4]; 1] = [[0., 1., 0., 0.]];
-        queue.write_buffer(&tri_normal_buffer, 0, slice_as_bytes(&default_normal));
+        queue.write_buffer(&tri_normal_buffer, 0, bytemuck::cast_slice(&default_normal));
 
         let dummy_pos = [[0.0f32; 3]; 3];
         let dummy_idx = [0u32, 1, 2];
@@ -762,7 +762,7 @@ fn prepare_rt_scene(
                 queue.write_buffer(
                     &state.tri_normal_buffer,
                     (tri_offset as usize * std::mem::size_of::<[f32; 4]>()) as u64,
-                    slice_as_bytes(&world.tri_normals),
+                    bytemuck::cast_slice(&world.tri_normals),
                 );
                 let (vertex_buffer, index_buffer) =
                     backend.create_blas_buffers(&device, &world.positions, &world.indices);
@@ -801,7 +801,7 @@ fn prepare_rt_scene(
             queue.write_buffer(
                 &state.tri_normal_buffer,
                 (tri_offset as usize * std::mem::size_of::<[f32; 4]>()) as u64,
-                slice_as_bytes(&data.tri_normals),
+                bytemuck::cast_slice(&data.tri_normals),
             );
         }
         let (vertex_buffer, index_buffer) =
@@ -896,7 +896,7 @@ fn prepare_rt_scene(
     }
 
     state.casters.submit(&queue);
-    queue.write_buffer(&state.instance_buffer, 0, slice_as_bytes(&gpu_instances));
+    queue.write_buffer(&state.instance_buffer, 0, bytemuck::cast_slice(&gpu_instances));
     let new_count = tlas_entries.len();
     for (i, entry) in tlas_entries.into_iter().enumerate() {
         state.tlas[i] = Some(entry);
@@ -1123,11 +1123,6 @@ fn mat4_to_tlas_transform(m: Mat4) -> [f32; 12] {
     let z = m.z_axis;
     let w = m.w_axis;
     [x.x, y.x, z.x, w.x, x.y, y.y, z.y, w.y, x.z, y.z, z.z, w.z]
-}
-
-fn slice_as_bytes<T: Copy>(slice: &[T]) -> &[u8] {
-    // SAFETY: Caller passes plain `#[repr(C)]` POD arrays/structs with no uninitialized padding.
-    unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice)) }
 }
 
 #[cfg(test)]

@@ -215,8 +215,10 @@ impl SkyView {
                     .and_then(|id| scene.generated_meshes.get(&id))
                 {
                     live_mesh = Some(mesh);
-                    distortion = o.properties["sky_distortion"]
-                        .as_scalar()
+                    distortion = o
+                        .properties
+                        .get("sky_distortion")
+                        .and_then(|value| value.as_scalar().ok())
                         .unwrap_or(distortion);
                 }
             }
