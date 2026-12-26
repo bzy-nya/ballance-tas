@@ -1196,6 +1196,25 @@ impl PhysicsWorld {
                 if let (Some(sc), Some(mc)) = (sphere_clock, mesh_clock) {
                     queries.lifecycle.synchronize([sc, mc]);
                 }
+                // A full refresh discards pending single-feature visits. If
+                // update_unit_into would exit before visiting any listener,
+                // avoid detaching the checkpoint's shared map. Keep the
+                // stamps and clock synchronization exactly as on a miss.
+                #[cfg(feature = "search-proximity-cache")]
+                if changed
+                    && !is_convex
+                    && !dispatch.resuming
+                    && queries.exact.is_empty()
+                    && queries.lifecycle.no_unit_listener_due()
+                    && queries.tracked.0.len() <= queries.lifecycle.len() + 64
+                    && queries.hull_features.len() <= queries.lifecycle.len() + 64
+                {
+                    queries.stamp = Some(stamp);
+                    queries.dirty.clear();
+                    queries.exact_scratch.clear();
+                    queries.serial_scratch.clear();
+                    continue;
+                }
                 let mut dirty = std::mem::take(&mut queries.dirty);
                 if changed {
                     dirty.clear();

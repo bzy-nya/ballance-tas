@@ -2558,6 +2558,14 @@ impl Lifecycle<Triangle> {
         self.parent = Some(self.watcher_keys(now, range));
     }
 
+    // Same test as the initial empty dispatch below. Call only after
+    // synchronizing both hull clocks, including their pending resets.
+    #[inline]
+    pub(super) fn no_unit_listener_due(&self) -> bool {
+        self.earliest_hull
+            .is_some_and(|keys| (0..2).all(|side| self.clocks[side].next <= keys[side]))
+    }
+
     #[inline(never)]
     pub fn update_unit_into(
         &mut self,
@@ -2577,11 +2585,7 @@ impl Lifecycle<Triangle> {
     ) {
         out.clear();
         // No exact children and neither hull manager can dispatch a listener.
-        if only.is_none()
-            && self
-                .earliest_hull
-                .is_some_and(|keys| (0..2).all(|side| self.clocks[side].next <= keys[side]))
-        {
+        if only.is_none() && self.no_unit_listener_due() {
             return;
         }
         let max_heap = 2 * self.entries.len() + 32;
@@ -3247,37 +3251,67 @@ pub(super) fn range(
     sa: (f32, f32, f32, [f32; 3]),
     sb: (f32, f32, f32, [f32; 3]),
 ) -> [f64; 2] {
-    let speeds = [sa, sb].map(|s| {
-        wide_add(
-            wide_add(load(f64::from(s.2)), load(f64::from(s.0))),
-            load(1e-19),
-        )
-    });
-    let sum = wide_add(speeds[0], speeds[1]);
-    let mut distance = mul(sum, load(f64::from(0.5_f32)));
-    let cap = mul(load(a.radius().min(b.radius())), load(f64::from(0.9_f32)));
-    if cap < distance {
-        distance = load(store_double(cap));
+    let radius = a.radius().min(b.radius());
+    let compute = || {
+        let speeds = [sa, sb].map(|s| {
+            wide_add(
+                wide_add(load(f64::from(s.2)), load(f64::from(s.0))),
+                load(1e-19),
+            )
+        });
+        let sum = wide_add(speeds[0], speeds[1]);
+        let mut distance = mul(sum, load(f64::from(0.5_f32)));
+        let cap = mul(load(radius), load(f64::from(0.9_f32)));
+        if cap < distance {
+            distance = load(store_double(cap));
+        }
+        if distance < load(f64::from(0.8_f32)) {
+            distance = load(f64::from(0.8_f32));
+        }
+        if distance > load(10.) {
+            distance = load(10.);
+        }
+        distance = wide_sub(distance, mul(sum, load(psi)));
+        let minimum = store_double(mul(load(store_double(sum)), load(f64::from(0.1_f32))));
+        if distance < load(minimum) {
+            distance = load(minimum);
+        }
+        let s0 = mul(load(store_double(speeds[1])), load(f64::from(0.2_f32)))
+            + load(store_double(speeds[0]));
+        let s1 = wide_add(
+            mul(s0, load(f64::from(0.18_f32))),
+            load(store_double(speeds[1])),
+        );
+        let factor = mul(distance, load(1.) / wide_add(s0, s1));
+        [s0, s1].map(|s| store_double(mul(factor, load(store_double(s)))))
+    };
+    #[cfg(not(feature = "search-proximity-cache"))]
+    {
+        compute()
     }
-    if distance < load(f64::from(0.8_f32)) {
-        distance = load(f64::from(0.8_f32));
+    #[cfg(feature = "search-proximity-cache")]
+    {
+        // A sphere rescan normally visits many static meshes in sequence.
+        // Only the smaller radius, PSI duration and two speed components per
+        // body enter the expression. Reuse a previous result on bit equality.
+        type Entry = ([u64; 2], [u32; 4], [f64; 2]);
+        thread_local! {
+            static LAST: std::cell::Cell<Option<Entry>> = const { std::cell::Cell::new(None) };
+        }
+        let geometry = [radius.to_bits(), psi.to_bits()];
+        let motion = [sa.0, sa.2, sb.0, sb.2].map(f32::to_bits);
+        LAST.with(|last| {
+            if let Some((g, m, value)) = last.get()
+                && geometry == g
+                && motion == m
+            {
+                return value;
+            }
+            let value = compute();
+            last.set(Some((geometry, motion, value)));
+            value
+        })
     }
-    if distance > load(10.) {
-        distance = load(10.);
-    }
-    distance = wide_sub(distance, mul(sum, load(psi)));
-    let minimum = store_double(mul(load(store_double(sum)), load(f64::from(0.1_f32))));
-    if distance < load(minimum) {
-        distance = load(minimum);
-    }
-    let s0 = mul(load(store_double(speeds[1])), load(f64::from(0.2_f32)))
-        + load(store_double(speeds[0]));
-    let s1 = wide_add(
-        mul(s0, load(f64::from(0.18_f32))),
-        load(store_double(speeds[1])),
-    );
-    let factor = mul(distance, load(1.) / wide_add(s0, s1));
-    [s0, s1].map(|s| store_double(mul(factor, load(store_double(s)))))
 }
 
 #[cfg(test)]
