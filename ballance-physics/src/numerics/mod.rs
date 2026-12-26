@@ -40,6 +40,19 @@ pub(super) use x87::{retail_acos, retail_asin};
 pub(super) use libm::{acos as retail_acos, asin as retail_asin};
 
 pub(super) fn sine(value: Extended) -> Extended {
+    // The hardware and portable polynomial can straddle a binary64
+    // midpoint. Use host FSIN only for replays targeting the local CPU.
+    #[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
+    {
+        static LOCAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *LOCAL.get_or_init(|| std::env::var("BALLANCE_NATIVE_FSIN").as_deref() == Ok("1")) {
+            return x87::sine(value);
+        }
+    }
+    portable_sine(value)
+}
+
+fn portable_sine(value: Extended) -> Extended {
     let bits = value.to_bits();
     let exponent = (bits >> 64) as u32 & 0x7fff;
     if exponent < 16383 - 32 {
@@ -1487,8 +1500,23 @@ mod tests {
         }
     }
 
+    #[cfg(all(target_arch = "x86_64", feature = "x87-native"))]
     #[test]
-    fn direct_small_sine_matches_the_full_instruction() {
+    fn sine_at_a_rotation_midpoint_uses_the_selected_backend() {
+        let _guard = Pc64Guard::enter();
+        // The last bit of FSIN can put this result on a binary64 midpoint.
+        // Different processors need not choose the same extended result.
+        let x = mul(load_single(-8.826354), load(0.5 / 66.));
+        let expected = if std::env::var("BALLANCE_NATIVE_FSIN").as_deref() == Ok("1") {
+            x87::sine(x)
+        } else {
+            portable_sine(x)
+        };
+        assert_eq!(sine(x).to_bits(), expected.to_bits());
+    }
+
+    #[test]
+    fn portable_small_sine_matches_the_full_polynomial() {
         let mut state = 0x2987_abcd_3201_a5ef_u64;
         for exp in 16383 - 32..16383 - 2 {
             for _ in 0..128 {
@@ -1498,7 +1526,7 @@ mod tests {
                 let head = exp as u128 | (u128::from(state & 1) << 15);
                 let x = Extended::from_bits((head << 64) | u128::from(state | 1 << 63));
                 let reference = Extended::from_apfloat(trigonometry::sine(x.to_apfloat()));
-                assert_eq!(sine(x).to_bits(), reference.to_bits());
+                assert_eq!(portable_sine(x).to_bits(), reference.to_bits());
             }
         }
     }

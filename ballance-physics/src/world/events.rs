@@ -1508,7 +1508,21 @@ fn eval_exact_sphere_triangle(
         }
         None => ccd::face_event(clock, surface, triangle, None, time, true),
     };
-    let edge = ccd::feature_event(clock, surface, triangle, tracked.as_mut(), time, true);
+    // A retained face schedules its plane hit. A hypothetical hit
+    // on one of its edges belongs to a different query and may round
+    // to an earlier f32 key even when the geometry is coplanar.
+    let retained_face = tracked.as_ref().is_some_and(|q| {
+        let feature = match q {
+            ccd::TrackedAccess::Read(t) => t.feature,
+            ccd::TrackedAccess::Mut(t) => t.feature,
+        };
+        matches!(feature, proximity::Feature::Face(_))
+    });
+    let edge = if retained_face {
+        None
+    } else {
+        ccd::feature_event(clock, surface, triangle, tracked.as_mut(), time, true)
+    };
     let tracked_ref = tracked.as_ref().map(|t| match t {
         ccd::TrackedAccess::Read(r) => *r,
         ccd::TrackedAccess::Mut(r) => &**r,

@@ -180,7 +180,11 @@ impl PhysicsWorld {
                 let accepted = self.solve_contacts(Some(key))?;
                 polyhedron::consume(self, event, !accepted);
                 if self.exhausted_impacts.len() > exhausted_before {
-                    polyhedron::discard_saturated_surface(self, event);
+                    if event.poly_query.is_some() {
+                        polyhedron::discard_saturated_surface(self, event);
+                    } else {
+                        self.discard_saturated_triangle(event.key);
+                    }
                 }
             } else if let Some(event) = impact {
                 polyhedron::consume(self, event, false);

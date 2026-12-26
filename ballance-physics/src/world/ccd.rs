@@ -355,23 +355,37 @@ pub(super) fn vertex_transition(
     ) {
         return None;
     }
-    // calc_next_event_BP predicts the sector crossing during the query
-    // update (0x1002c61e). The dispatcher tests that prediction against
-    // its current time without changing the solve interval.
-    let selected = if cache_root {
-        if let Some(cached) = tracked.as_ref().static_root {
-            cached
-        } else if let Some(tracked) = tracked.as_mut() {
-            let value = vertex_sector_root(clock, surface, triangle, tracked);
-            tracked.static_root = Some(value);
-            value
-        } else {
-            vertex_sector_root(clock, surface, triangle, tracked.as_ref())
-        }
-    } else {
-        vertex_sector_root(clock, surface, triangle, tracked.as_ref())
-    }?;
-    sector_elapsed(clock, tracked.as_ref(), selected, limit)
+    let (sector, _) = vertex_prediction(clock, surface, triangle, tracked, cache_root);
+    sector_elapsed(clock, tracked.as_ref(), sector?, limit)
+}
+
+// The two solvers in calc_next_event_BP update a single event (0x1002c61e).
+// Compare the roots before applying the manager's retry delay. Otherwise
+// a discarded hit can overtake the delayed sector entry on the same query.
+fn vertex_prediction(
+    clock: SweepClock,
+    surface: &StaticSurface<'_>,
+    triangle: &Triangle,
+    tracked: &mut TrackedAccess<'_>,
+    cache: bool,
+) -> (Option<f64>, CollisionRoots) {
+    let query = tracked.as_ref();
+    if cache && let (Some(sector), Some(hits)) = (query.static_root, query.collision_roots) {
+        return (sector, hits);
+    }
+    let mut hits = feature_roots(
+        clock,
+        surface,
+        triangle,
+        Some((query.feature, query.event_base)),
+        GeometrySlot::Read(None),
+    );
+    let sector = vertex_sector_root(clock, surface, triangle, query, &mut hits);
+    if cache && let Some(query) = tracked.as_mut() {
+        query.static_root = Some(sector);
+        query.collision_roots = Some(hits);
+    }
+    (sector, hits)
 }
 
 fn sector_elapsed(clock: SweepClock, tracked: &Tracked, selected: f64, limit: f64) -> Option<f64> {
@@ -381,7 +395,10 @@ fn sector_elapsed(clock: SweepClock, tracked: &Tracked, selected: f64, limit: f6
     // A query already rechecked at that timestamp must use its new schedule.
     let same_queue_time = clock.queued_time(selected) == now && tracked.event_base < now;
     let elapsed = if same_queue_time { 0. } else { selected - now };
-    (elapsed <= limit && (same_queue_time || elapsed > 1e-9)).then_some(elapsed)
+    // A sibling edge can be just one queue unit later, even when
+    // the absolute difference is below one nanosecond.
+    (elapsed <= limit && (same_queue_time || clock.queued_time(selected) > now && elapsed > 0.))
+        .then_some(elapsed)
 }
 
 fn vertex_sector_root(
@@ -389,6 +406,7 @@ fn vertex_sector_root(
     surface: &StaticSurface<'_>,
     triangle: &Triangle,
     tracked: &Tracked,
+    hits: &mut CollisionRoots,
 ) -> Option<f64> {
     let mesh = surface.body;
     let sphere = surface.sphere;
@@ -507,10 +525,14 @@ fn vertex_sector_root(
             selected = time;
         }
     }
-    // update_exact_mindist_events applies BIG_DELAY to a near-immediate
-    // sector change, even during the bulk PSI update. The retained vertex
-    // supplies the gap. The new edge solver starts at the delayed queue key.
+    // A near-immediate sector entry wins before the retry delay.
+    // Keep normal predictions separate for the time manager, which
+    // can recheck a rejected impact without reaching its next sector.
     if selected < end && selected - start < f64::from(1e-6_f32) {
+        if !hits.is_empty() && hits.times[0] <= selected {
+            return None;
+        }
+        *hits = CollisionRoots::default();
         let margin = sub(load_single(distance), load_single(0.001_f32));
         selected = collision_retry(start, clock.psi, margin, load(speed), false);
     }
@@ -2004,7 +2026,11 @@ pub(super) fn feature_event(
     // update_exact_mindist_events (0x10017870) computes predictions when
     // the mindist changes. The time manager can advance across several input
     // frames before delivering them (0x1002ef70).
-    let roots = if cache_roots
+    let roots = if let Some(q) = tracked.as_deref_mut()
+        && matches!(q.as_ref().feature, super::proximity::Feature::Vertex(_))
+    {
+        vertex_prediction(clock, surface, triangle, q, cache_roots).1
+    } else if cache_roots
         && let Some(cached) = tracked.as_deref().and_then(|t| t.as_ref().collision_roots)
     {
         cached
@@ -2082,36 +2108,39 @@ fn feature_roots(
     if anchor.velocity == [0.; 3] || duration <= 0. {
         return CollisionRoots::default();
     }
+    let radius = sphere.radius() + super::COLLISION_DISTANCE;
+    // A retained vertex also tests a projected plane. Neither an AABB
+    // nor a Euclidean sphere sweep can reject that event.
+    if let Some((super::proximity::Feature::Vertex(code), base)) = tracked {
+        let mut roots = CollisionRoots::default();
+        let point = triangle.vertices[code % 3];
+        if let Some((time, retry)) =
+            solve_vertex_feature_hit(surface, point, Some(base), radius, end)
+        {
+            roots.push(time, retry);
+        }
+        return roots;
+    }
     let &LocalMotion {
         position: p,
         velocity: local_velocity,
     } = surface.local_motion();
-    let radius = sphere.radius() + super::COLLISION_DISTANCE;
     let (s_min, s_max) = surface.swept_aabb(duration, radius);
-    // Fast triangle AABB reject: when disjoint, no vertex and no non-active edge
-    // can intersect the swept sphere; if tracking an active edge, test only that edge.
+    // Once the nearest feature has been identified, only that feature
+    // contributes a collision event. Vertex/edge sector crossings above
+    // replace the query and will schedule the next feature separately.
     let active_edge_idx = match tracked {
         Some((super::proximity::Feature::Edge(code), _)) => {
             Some(if code < 3 { code } else { (code + 2) % 3 })
         }
         _ => None,
     };
-    let mut only_active_edge: Option<usize> = None;
-    {
+    if active_edge_idx.is_none() {
         let [v0, v1, v2] = triangle.vertices;
-        let mut disjoint = false;
         for k in 0..3 {
             let t_min = v0[k].min(v1[k]).min(v2[k]);
             let t_max = v0[k].max(v1[k]).max(v2[k]);
             if s_max[k] < t_min || s_min[k] > t_max {
-                disjoint = true;
-                break;
-            }
-        }
-        if disjoint {
-            if let Some(ae) = active_edge_idx {
-                only_active_edge = Some(ae);
-            } else {
                 return CollisionRoots::default();
             }
         }
@@ -2119,7 +2148,7 @@ fn feature_roots(
     // A triangle can contribute at most one root per edge and per vertex.
     let mut roots = CollisionRoots::default();
     for edge in 0..3 {
-        if let Some(active_edge) = only_active_edge
+        if let Some(active_edge) = active_edge_idx
             && edge != active_edge
         {
             continue;
@@ -2135,7 +2164,7 @@ fn feature_roots(
                 || s_max[2] < a[2].min(b[2])
                 || s_min[2] > a[2].max(b[2]));
         let offset = super::math::sub(p, a);
-        if test_edge {
+        if test_edge && (tracked.is_none() || active_edge_idx == Some(edge)) {
             let delta = super::math::sub(b, a);
             let length2 = super::math::dot(delta, delta);
             let inv_length2 = 1.0 / length2;
@@ -2174,7 +2203,7 @@ fn feature_roots(
                 }
             }
         }
-        if only_active_edge.is_none()
+        if tracked.is_none()
             && a[0] >= s_min[0]
             && a[0] <= s_max[0]
             && a[1] >= s_min[1]
@@ -2183,9 +2212,7 @@ fn feature_roots(
             && a[2] <= s_max[2]
             && super::collision::sphere_toi(offset, local_velocity, radius, duration).is_some()
         {
-            if let Some((time, retry)) =
-                solve_vertex_feature_hit(surface, a, tracked, edge, radius, end)
-            {
+            if let Some((time, retry)) = solve_vertex_feature_hit(surface, a, None, radius, end) {
                 roots.push(time, retry);
             }
         }
@@ -2333,8 +2360,7 @@ fn solve_edge_feature_hit(
 fn solve_vertex_feature_hit(
     surface: &StaticSurface<'_>,
     a: V,
-    tracked: Option<(super::proximity::Feature, f64)>,
-    edge: usize,
+    active: Option<f64>,
     radius: f64,
     end: f64,
 ) -> Option<(f64, bool)> {
@@ -2346,10 +2372,7 @@ fn solve_vertex_feature_hit(
     let point = add_world(surface.origin, transform(matrix, a));
     // A rechecked edge can become a vertex partway through the PSI.
     // Its new raster starts at that query's time.
-    let active = tracked.filter(|(feature, _)| {
-        matches!(feature, super::proximity::Feature::Vertex(i) if i % 3 == edge)
-    });
-    let start = active.map_or(anchor.time, |(_, event_base)| event_base.max(anchor.time));
+    let start = active.map_or(anchor.time, |base| base.max(anchor.time));
     let sample = |time| {
         let d = super::math::sub(point, position(time));
         crate::numerics::length_to_double(d)
@@ -2360,15 +2383,24 @@ fn solve_vertex_feature_hit(
     let normal = normalized(difference, 4).map(|v| f64::from(v as f32));
     let initial = crate::numerics::length_to_double(difference)
         .unwrap_or_else(|| store_double(square_root(squared(difference))));
-    let inside = active.is_some() && initial <= radius;
-    let time = if inside {
-        // calc_next_event_BP (0x1002c409) uses the collision bracket
-        // for a retained vertex already inside the collision margin.
-        // An immediate result is delayed by queued_collision.
+    let time = if active.is_some() {
+        // calc_next_event_BP (0x1002c409) uses the point-pair solver
+        // on either side of the margin, including a grazing pass where
+        // only the virtual plane crosses the threshold between samples.
         let direction = normal.map(|v| -v);
         let sample = |time| point_pair_value(position(time), point, direction);
         let [a, b] = surface.speeds();
         let speed = super::polyhedron::projected_speed(sphere, surface.body, normal, a, b);
+        let gap = f64::from((initial - sphere.radius()) as f32);
+        if speed < 1e-19
+            || load(gap)
+                >= add(
+                    load(super::COLLISION_DISTANCE),
+                    mul(load(end - start), load(speed)),
+                )
+        {
+            return None;
+        }
         collision_event(
             start,
             end,
@@ -2758,6 +2790,172 @@ mod tests {
             })
             .unwrap();
         world
+    }
+
+    #[test]
+    fn sector_key_one_f32_step_after_another_query_is_not_skipped() {
+        use super::super::proximity::Feature;
+        let last = 15.606061071157455;
+        let clock = SweepClock {
+            last_psi_seconds: last,
+            time_seconds: 15.607754017109983,
+            psi: 1. / 66.,
+            next_psi_nominal: last + 1. / 66.,
+        };
+        let mut tracked = Tracked {
+            feature: Feature::Edge(1),
+            serial: 1,
+            event_base: last,
+            sector_serial: 0,
+            last_collision: None,
+            collision_roots: None,
+            static_root: None,
+            face_sector: None,
+            geometry: None,
+        };
+        let next = 15.607754017342813;
+        let dt = next - clock.time_seconds;
+        assert!(dt > 0. && dt < 1e-9);
+        assert_eq!(sector_elapsed(clock, &tracked, next, clock.psi), Some(dt));
+        assert_eq!(
+            sector_elapsed(clock, &tracked, clock.time_seconds, clock.psi),
+            Some(0.)
+        );
+        tracked.event_base = clock.time_seconds;
+        assert_eq!(
+            sector_elapsed(clock, &tracked, clock.time_seconds, clock.psi),
+            None
+        );
+    }
+
+    #[test]
+    fn retained_vertex_detects_grazing_plane_even_when_the_sphere_misses() {
+        use super::super::proximity::Feature;
+        // Two tower ledges, translated so the active vertex is at zero.
+        // The original queue fires inside this PSI despite both passes
+        // staying a little over 2.01 units from the vertex.
+        let tri = Triangle {
+            vertices: [[-5., 4., -1.], [0.; 3], [0., 0., -2.]],
+            feature: 0,
+        };
+        for (offset, velocity, expected) in [
+            (
+                [1.552419461801037, 1.1904385845273282, 1.4499607180785006],
+                [-3.1717482_f32, 9.326124, -90.34574],
+                0.01482784828749,
+            ),
+            (
+                [1.865147943915872, 1.2542428171682332, -0.8613449177405528],
+                [-85.330666_f32, 32.76845, 3.4507258],
+                0.01455901565253,
+            ),
+        ] {
+            let sweep = |velocity| {
+                let mut world = sphere_on_mesh(&tri, offset, velocity);
+                world.bodies.get_mut(&2).unwrap().sleeping = false;
+                world.next_psi_nominal = world.psi;
+                let mesh = world.bodies.get(&1).unwrap();
+                let sphere = world.bodies.get(&2).unwrap();
+                let surface = StaticSurface::new(mesh, sphere, [0.; 3]);
+                let clock = SweepClock::from_world(&world);
+                let radius = sphere.radius() + super::super::COLLISION_DISTANCE;
+                let toi = super::super::collision::sphere_toi(
+                    offset,
+                    velocity.map(f64::from),
+                    radius,
+                    clock.psi,
+                );
+                assert!(toi.is_none());
+                let tracked = Some((Feature::Vertex(4), 0.));
+                feature_roots(clock, &surface, &tri, tracked, GeometrySlot::Read(None))
+            };
+            let roots = sweep(velocity);
+            assert_eq!(roots.len, 1);
+            assert!(
+                (roots.times[0] - expected).abs() < 1e-7,
+                "{}",
+                roots.times[0]
+            );
+            assert!(sweep(velocity.map(|v| -v)).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_deferred_sector_discards_the_later_vertex_hit() {
+        use super::super::proximity::Feature;
+        // A stone sphere just after the sector callback. Native schedules
+        // another sector event here. A neighboring query keeps the hit.
+        let tri = Triangle {
+            vertices: [
+                [6226.693359375, -5491.93310546875, -1973.625244140625],
+                [6226.76513671875, -5492.18017578125, -1973.5416259765625],
+                [6226.693359375, -5492.13525390625, -1973.7088623046875],
+            ],
+            feature: 0,
+        };
+        let position = [6228.6274281361575, -5491.917611784855, -1974.2703878763737];
+        let mut world = sphere_on_mesh(&tri, position, [-22.125496, -2.0713453, -8.552176]);
+        world.bodies.get_mut(&2).unwrap().sleeping = false;
+        world.next_psi_nominal = world.psi;
+        let mesh = world.bodies.get(&1).unwrap();
+        let sphere = world.bodies.get(&2).unwrap();
+        let surface = StaticSurface::new(mesh, sphere, [0.; 3]);
+        let clock = SweepClock::from_world(&world);
+        let mut tracked = Tracked {
+            feature: Feature::Vertex(4),
+            serial: 1,
+            event_base: 0.,
+            sector_serial: 2,
+            last_collision: None,
+            collision_roots: None,
+            static_root: None,
+            face_sector: None,
+            geometry: None,
+        };
+        let hit = feature_roots(
+            clock,
+            &surface,
+            &tri,
+            Some((tracked.feature, 0.)),
+            GeometrySlot::Read(None),
+        );
+        assert_eq!(hit.len, 1);
+        assert!((hit.times[0] - 0.00039633624).abs() < 1e-8);
+        for cache in [false, true, true] {
+            let mut query = TrackedAccess::Mut(&mut tracked);
+            let sector = vertex_transition(clock, &surface, &tri, &mut query, clock.psi, cache);
+            assert!(sector.unwrap() > hit.times[0]);
+            let collision =
+                feature_event(clock, &surface, &tri, Some(&mut query), clock.psi, cache);
+            assert!(collision.is_none());
+        }
+    }
+
+    #[test]
+    fn retained_face_does_not_schedule_a_nearby_edge() {
+        use super::super::proximity::Feature;
+        let tri = Triangle {
+            vertices: [[-2., 0., 0.], [2., 0., 0.], [0., 0., 3.]],
+            feature: 0,
+        };
+        let mut world = sphere_on_mesh(&tri, [0., 2.05, 0.001], [0., -12., 0.]);
+        world.bodies.get_mut(&2).unwrap().sleeping = false;
+        world.next_psi_nominal = world.psi;
+        let mesh = world.bodies.get(&1).unwrap();
+        let sphere = world.bodies.get(&2).unwrap();
+        let surface = StaticSurface::new(mesh, sphere, [0.; 3]);
+        let clock = SweepClock::from_world(&world);
+        let roots = |f| {
+            feature_roots(
+                clock,
+                &surface,
+                &tri,
+                Some((f, 0.)),
+                GeometrySlot::Read(None),
+            )
+        };
+        assert_eq!(roots(Feature::Face(0)).len, 0);
+        assert_eq!(roots(Feature::Edge(0)).len, 1);
     }
 
     #[test]

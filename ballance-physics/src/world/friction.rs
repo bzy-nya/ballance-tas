@@ -476,31 +476,28 @@ impl Friction {
         );
         let vertices = triangle.vertices;
         let feature = triangle.closest_feature(center).1;
-        let (kind, edge_index) = match feature {
-            super::proximity::Feature::Vertex(i) => (SurfaceKind::Vertex, i % 3),
-            super::proximity::Feature::Edge(i) => (SurfaceKind::Edge, i),
-            super::proximity::Feature::Face(_) => (
-                SurfaceKind::Face,
-                entry
-                    .map(|f| f.advance(triangle, center).edge() % 3)
-                    .unwrap_or_else(|| {
-                        super::proximity::Feature::Vertex(0)
-                            .advance(triangle, center)
-                            .edge()
-                            % 3
-                    }),
-            ),
+        use super::proximity::Feature;
+        let (kind, (start, finish)) = match feature {
+            Feature::Vertex(i) => (SurfaceKind::Vertex, (i % 3, (i + 1) % 3)),
+            Feature::Edge(i) => {
+                let endpoints = entry
+                    .map(|f| f.advance(triangle, center))
+                    .filter(|f| matches!(f, Feature::Edge(_)))
+                    .map(|f| f.edge_vertices())
+                    .filter(|&(a, b)| (a == i && b == (i + 1) % 3) || (b == i && a == (i + 1) % 3))
+                    .unwrap_or((i, (i + 1) % 3));
+                (SurfaceKind::Edge, endpoints)
+            }
+            Feature::Face(_) => {
+                // A two-sided triangle retains a directed edge. Taking
+                // just its first vertex switches the friction basis to
+                // the other edge when the sphere is on the reverse face.
+                let face = entry
+                    .unwrap_or(Feature::Vertex(0))
+                    .advance(triangle, center);
+                (SurfaceKind::Face, face.edge_vertices())
+            }
         };
-        let (start, finish) = entry
-            .map(|f| f.advance(triangle, center))
-            .filter(|f| matches!(f, super::proximity::Feature::Edge(_)))
-            .filter(|_| matches!(kind, SurfaceKind::Edge))
-            .map(|f| f.edge_vertices())
-            .filter(|&(a, b)| {
-                (a == edge_index && b == (edge_index + 1) % 3)
-                    || (b == edge_index && a == (edge_index + 1) % 3)
-            })
-            .unwrap_or((edge_index, (edge_index + 1) % 3));
         let [a, b, c] = [
             vertices[start],
             vertices[finish],
@@ -6590,6 +6587,52 @@ mod tests {
             0.25_f32.to_bits() + 1
         );
         assert_eq!(tangent.map(f32::to_bits), [0, (-1.0_f32).to_bits(), 0]);
+    }
+
+    #[test]
+    fn face_friction_keeps_both_endpoints_of_a_directed_edge() {
+        use super::super::collision::CollisionMesh;
+        use std::sync::Arc;
+
+        let vertices = [[0., 0., 0.], [1., 0., 0.], [0., 0., 1.]];
+        let triangle = Triangle {
+            vertices,
+            feature: 0,
+        };
+        let mesh = Arc::new(CollisionMesh::new(&vertices, &[[0, 1, 2]]).unwrap());
+        let center = [0.25, 0.25, 0.25];
+        let origin = [0.; 3];
+        let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+        for (id, position, shape, fixed) in [
+            (1, center, Shape::Sphere(0.25), false),
+            (2, origin, Shape::TriangleMesh(mesh), true),
+        ] {
+            world
+                .insert(BodyDefinition {
+                    id,
+                    body: BodyParameters {
+                        position,
+                        ..Default::default()
+                    },
+                    shape,
+                    material: Material {
+                        friction: 0.8,
+                        elasticity: 0.2,
+                    },
+                    fixed,
+                    frozen: false,
+                    collision_enabled: true,
+                    group: String::new(),
+                })
+                .unwrap();
+        }
+        let (sphere, mesh) = (world.body(1).unwrap(), world.body(2).unwrap());
+        for (code, axis) in [(0, [1., 0., 0.]), (3, [0., 0., 1.])] {
+            let entry = super::super::proximity::Feature::Face(code);
+            let state = Friction::triangle(&triangle, mesh, sphere, [0., 1., 0.], 0., Some(entry));
+            assert!(matches!(state.kind, SurfaceKind::Face));
+            assert_eq!(state.tangent.raw, axis);
+        }
     }
 
     #[test]
