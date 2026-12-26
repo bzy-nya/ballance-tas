@@ -12,8 +12,8 @@ use ballance_core::{Error, Result};
 
 pub const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
 
-/// Logical keys in the legacy TAS bitfield. Enter is stored in files but the
-/// audited legacy and modern record players inject only the first eight keys.
+/// Logical keys in the legacy TAS bitfield. The playback profile decides
+/// whether bit 8 (Enter) is injected along with the first eight keys.
 #[derive(Debug, Clone, Copy)]
 #[repr(u32)]
 pub enum Button {
@@ -74,6 +74,8 @@ pub enum KeyboardSemantics {
     LegacyHeldOnly,
     /// Audited doyaGu/BallanceTAS: held + released on the last held frame.
     LookAheadRelease,
+    /// TASSupport R3 reading legacy files injects all nine held bits.
+    TasSupportR3HeldOnly,
 }
 
 impl Recording {
@@ -209,6 +211,11 @@ impl Recording {
                 && held
                 && next.0 & (1 << bit) == 0;
             state.keyboard.set(scan_code, held, released);
+        }
+        if semantics == KeyboardSemantics::TasSupportR3HeldOnly {
+            state
+                .keyboard
+                .set(0x1c, frame.keys.contains(Button::Enter), false);
         }
         InputFrame {
             delta: frame.delta,

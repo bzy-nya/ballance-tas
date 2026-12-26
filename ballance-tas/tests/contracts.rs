@@ -101,6 +101,14 @@ fn input_lookahead_and_legacy_enter_are_versioned() {
         .inputs(bindings, KeyboardSemantics::LegacyHeldOnly)
         .collect();
     assert!(!legacy[1].state.keyboard.is_released(0x11));
+    assert!(!legacy[1].state.keyboard.is_held(0x1c));
+    let r3: Vec<_> = movie
+        .inputs(bindings, KeyboardSemantics::TasSupportR3HeldOnly)
+        .collect();
+    assert!(r3[1].state.keyboard.is_held(0x11));
+    assert!(r3[1].state.keyboard.is_held(0x1c));
+    assert!(!r3[1].state.keyboard.is_released(0x1c));
+    assert!(!r3[1].state.keyboard.is_held(0x39));
 }
 
 #[test]

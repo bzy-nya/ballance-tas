@@ -190,6 +190,24 @@ impl RuntimeState {
         }
     }
 
+    /// Read a native fixture pickup flag by placement index.
+    pub fn is_collected(&self, index: u32) -> bool {
+        match &self.0 {
+            #[cfg(feature = "virtools")]
+            Backend::Virtools(_) => false,
+            Backend::Native(scene) => scene.fixture_collected(ballance_runtime::FixtureId(index)),
+        }
+    }
+
+    /// Return stable map placement indices for a native fixture pool.
+    pub fn placement_indices(&self, pool: &str) -> Option<Vec<u32>> {
+        match &self.0 {
+            #[cfg(feature = "virtools")]
+            Backend::Virtools(_) => None,
+            Backend::Native(scene) => scene.placement_indices(pool),
+        }
+    }
+
     pub fn fixture_count(&self) -> usize {
         match &self.0 {
             #[cfg(feature = "virtools")]
