@@ -87,6 +87,10 @@ impl MediaPack {
                 .try_into()
                 .unwrap(),
         ) as usize;
+        // Each entry header takes at least 19 bytes (u16 len + u8 codec + u64 offset + u64 size).
+        if count > (bytes.len() - 12) / 19 {
+            return Err(Error("truncated resource.pack entry table".into()));
+        }
         let mut cursor = 12usize;
         let mut raw_entries = Vec::with_capacity(count);
         for _ in 0..count {
@@ -266,7 +270,11 @@ impl MediaPack {
     /// Atomically write a `resource.pack` file from `(relative_path, codec, payload)` items.
     pub fn write(destination: &Path, items: &[(String, MediaCodec, Vec<u8>)]) -> Result<()> {
         let mut sorted: Vec<_> = items.iter().collect();
-        sorted.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+        sorted.sort_by(|a, b| {
+            a.0.bytes()
+                .map(|c| c.to_ascii_lowercase())
+                .cmp(b.0.bytes().map(|c| c.to_ascii_lowercase()))
+        });
 
         let mut encoded = Vec::new();
         encoded.extend_from_slice(MAGIC);
@@ -297,10 +305,32 @@ impl MediaPack {
             fs::create_dir_all(parent)
                 .map_err(|e| Error(format!("{}: {e}", parent.display())))?;
         }
-        let temp = destination.with_extension(format!("pack.{}.tmp", std::process::id()));
-        fs::write(&temp, &encoded).map_err(|e| Error(format!("{}: {e}", temp.display())))?;
-        fs::rename(&temp, destination)
-            .map_err(|e| Error(format!("{}: {e}", destination.display())))?;
+        use std::io::ErrorKind;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_TMP: AtomicUsize = AtomicUsize::new(0);
+        let (temp, mut file) = loop {
+            let temp = destination.with_extension(format!(
+                "pack.{}.{}.tmp",
+                std::process::id(),
+                NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&temp)
+            {
+                Ok(file) => break (temp, file),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(Error(format!("{}: {e}", temp.display()))),
+            }
+        };
+        let written = file.write_all(&encoded);
+        drop(file);
+        let result = written.and_then(|()| fs::rename(&temp, destination));
+        if let Err(e) = result {
+            let _ = fs::remove_file(&temp);
+            return Err(Error(format!("{}: {e}", destination.display())));
+        }
         Ok(())
     }
 }
@@ -487,6 +517,14 @@ mod tests {
             Some(fake_ogg.as_slice())
         );
         assert!(system.file(b"..\\Textures\\sky\\Sky_A_Back.bmp").is_some());
+    }
+
+    #[test]
+    fn media_pack_rejects_corrupt_huge_entry_count_without_oom() {
+        let mut corrupt = Vec::new();
+        corrupt.extend_from_slice(MAGIC);
+        corrupt.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(MediaPack::from_bytes(Arc::from(corrupt)).is_err());
     }
 
     #[test]

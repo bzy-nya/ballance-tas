@@ -59,6 +59,14 @@ pub(super) struct Routes {
 }
 
 impl Routes {
+    pub(super) fn restore_from(&mut self, source: &Self) {
+        self.game = source.game;
+        self.gameplay = source.gameplay;
+        self.sound = source.sound;
+        self.balls = source.balls;
+        super::restore_shared(&mut self.controllers, &source.controllers);
+    }
+
     pub(super) fn bind(&mut self, scene: &NativeScene, mapping: &[u32]) {
         use Controller::*;
         let resolve = |local: u32| {

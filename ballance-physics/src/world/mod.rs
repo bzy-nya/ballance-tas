@@ -538,6 +538,10 @@ impl PhysicsWorld {
                 .invalid_convex
                 .retain(|pair, _| !pair.contains(id));
             self.caches.poly_features.retain_body_not(id);
+            self.caches.convex_walks.remove_body(id);
+            self.failed_convex_events.retain(|pair| !pair.contains(id));
+            self.exhausted_impacts
+                .retain(|key| key.a != id && key.b != id);
             self.event_queue.clear();
         }
         b.center_offset = offset;
@@ -555,14 +559,14 @@ impl PhysicsWorld {
         Ok(())
     }
     pub fn remove(&mut self, id: u32) -> Result<()> {
-        self.prepared_horizon = None;
-        self.broadphase.remove(id);
-        self.record(WorldCommand::Remove(id));
-        self.pending_revivals.retain(|&pending| pending != id);
         let removed = self
             .bodies
             .remove(&id)
             .ok_or_else(|| Error("missing physics body".into()))?;
+        self.prepared_horizon = None;
+        self.broadphase.remove(id);
+        self.record(WorldCommand::Remove(id));
+        self.pending_revivals.retain(|&pending| pending != id);
         if !removed.fixed {
             let movable = Arc::make_mut(&mut self.movable_ids);
             let pos = movable.binary_search(&id).unwrap();
@@ -627,6 +631,9 @@ impl PhysicsWorld {
             .invalid_convex
             .retain(|pair, _| !pair.contains(id));
         self.caches.poly_features.retain_body_not(id);
+        self.failed_convex_events.retain(|pair| !pair.contains(id));
+        self.exhausted_impacts
+            .retain(|key| key.a != id && key.b != id);
         self.event_queue.clear();
         self.joints
             .retain(|_, j| j.anchors.a != id && j.anchors.b != id);
@@ -977,6 +984,7 @@ impl PhysicsWorld {
                 body.movement.rebase_clock(old_time);
                 body.query_stamp = None;
             }
+            self.fixed_query_stamps_dirty = true;
             self.broadphase.rebase_clock(old_time);
             for contact in self.contacts.values_mut() {
                 contact.first_seen = (contact.first_seen - old_time).min(0.0);

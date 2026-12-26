@@ -515,18 +515,52 @@ impl LevelHost {
         Ok(())
     }
     pub(crate) fn remove_body(&mut self, id: u32) -> Result<()> {
-        if self.world.body(id).is_ok() {
-            self.world.remove(id).map_err(physics_error)?;
-        }
-        self.listeners.retain(|_, listener| listener.target != id);
-        self.continuous.retain(|_, listener| listener.target != id);
-        self.contact_attrs.1.remove(&id);
-        // Constraints referring to the deleted body were removed by the world.
-        let ids: Vec<_> = self.handles.keys().copied().collect();
-        for id in ids {
-            self.has_handle(id);
+        if self.remove_body_entries(id)? {
+            self.prune_stale_handles();
         }
         Ok(())
+    }
+
+    fn remove_body_entries(&mut self, id: u32) -> Result<bool> {
+        let mut changed = false;
+        if self.world.body(id).is_ok() {
+            self.world.remove(id).map_err(physics_error)?;
+            changed = true;
+        }
+        if self.listeners.values().any(|listener| listener.target == id) {
+            self.listeners.retain(|_, listener| listener.target != id);
+            changed = true;
+        }
+        if self
+            .continuous
+            .values()
+            .any(|listener| listener.target == id)
+        {
+            self.continuous.retain(|_, listener| listener.target != id);
+            changed = true;
+        }
+        self.contact_attrs.1.remove(&id);
+        Ok(changed)
+    }
+
+    fn prune_stale_handles(&mut self) {
+        // Constraints referring to the deleted body were removed by the world.
+        let stale: Vec<_> = self
+            .handles
+            .iter()
+            .filter_map(|(&id, handle)| {
+                let valid = match handle {
+                    Handle::Force(body) => self.world.has_force(*body, id),
+                    Handle::Constraint(handle) => self.world.has_constraint(*handle),
+                    Handle::Collision => self.listeners.contains_key(&id),
+                    Handle::Contact => self.continuous.contains_key(&id),
+                };
+                (!valid).then_some(id)
+            })
+            .collect();
+        for id in stale {
+            self.handles.remove(&id);
+        }
     }
 }
 impl ballance_host::host::Services for LevelHost {
@@ -800,9 +834,13 @@ impl ballance_host::host::Services for LevelHost {
         _: &RefCell<SceneContext>,
         _: &ParameterGraph,
     ) -> Result<()> {
+        let mut needs_prune = false;
         for &id in objects {
             self.clear(id)?;
-            self.remove_body(id)?;
+            needs_prune |= self.remove_body_entries(id)?;
+        }
+        if needs_prune {
+            self.prune_stale_handles();
         }
         Ok(())
     }

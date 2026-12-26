@@ -208,7 +208,7 @@ impl BackgroundState {
                 crate::Signal::ExitZone => Some(false),
                 _ => None,
             })
-            .last();
+            .next_back();
         let mut s = game.scene.borrow_mut();
         let camera = s.resolve(key, def.camera)?;
         let starting = std::mem::take(&mut self.initialize);

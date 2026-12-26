@@ -444,6 +444,49 @@ fn moving_a_fixed_mass_center_refreshes_its_query_stamp() {
 }
 
 #[test]
+fn reset_simulation_clock_refreshes_fixed_query_stamps_and_remove_cleans_stale_entries() {
+    let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+    let mut fixed = cube(1, 1.);
+    fixed.fixed = true;
+    world.insert(fixed).unwrap();
+    let mut movable = cube(2, 1.);
+    movable.body.position[0] = 3.;
+    world.insert(movable).unwrap();
+    world
+        .advance(DeltaTime::from_millis(50.).unwrap())
+        .unwrap();
+    let rev_before = world.body(1).unwrap().query_revision;
+    assert!(world.body(1).unwrap().query_stamp.is_some());
+
+    // Rebasing the clock clears query_stamp on all bodies; fixed bodies must
+    // be marked dirty so their stamps are rebuilt on the next proximity refresh.
+    world.reset_simulation_clock(DeltaTime::from_millis(16.).unwrap());
+    assert!(world.body(1).unwrap().query_stamp.is_none());
+    world.refresh_proximities(world.psi);
+    assert!(world.body(1).unwrap().query_stamp.is_some());
+    assert_eq!(world.body(1).unwrap().query_revision, rev_before + 1);
+
+    // Removing a missing body must return Err without clearing prepared_horizon.
+    world.prepared_horizon = Some((1, 2));
+    assert!(world.remove(999).is_err());
+    assert_eq!(world.prepared_horizon, Some((1, 2)));
+
+    // Removing an existing body must also drop stale failed_convex_events and exhausted_impacts.
+    let pair = polyhedron::LedgePair::new(world.body(1).unwrap(), world.body(2).unwrap());
+    let key = ContactKey {
+        a: 1,
+        b: 2,
+        feature: 0,
+        region: ContactRegion::Face,
+    };
+    world.failed_convex_events.push(pair);
+    world.exhausted_impacts.push(key);
+    world.remove(2).unwrap();
+    assert!(world.failed_convex_events.is_empty());
+    assert!(world.exhausted_impacts.is_empty());
+}
+
+#[test]
 fn removing_an_overlap_retires_only_its_ledge_queries() {
     let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
     for (id, x) in [(1, 0.), (2, 2.04), (3, -2.04)] {

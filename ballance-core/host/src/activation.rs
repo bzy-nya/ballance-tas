@@ -16,6 +16,25 @@ pub struct PendingActivations {
 
 impl PendingActivations {
     #[inline]
+    pub fn restore_from(&mut self, source: &Self) {
+        if self.slots.is_empty() && source.slots.is_empty() {
+            self.live = 0;
+            self.occupied = 0;
+            return;
+        }
+        // `occupied == 0` guarantees `live == 0` and every slot is `Slot::Vacant`
+        // (no `Slot::Deleted` tombstones left behind by `remove_deleted`).
+        if self.occupied == 0 && source.occupied == 0 && self.slots.len() == source.slots.len() {
+            debug_assert_eq!(self.live, 0);
+            debug_assert_eq!(source.live, 0);
+            return;
+        }
+        self.slots.clone_from(&source.slots);
+        self.live = source.live;
+        self.occupied = source.occupied;
+    }
+
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.live == 0
     }
@@ -133,5 +152,54 @@ mod tests {
         table.remove_deleted(&[17].into());
         table.change(7, 19, 1);
         assert_eq!(table.drain().collect::<Vec<_>>(), [(18, -1), (19, 1)]);
+    }
+
+    #[test]
+    fn restore_from_preserves_tombstone_layout_and_rehash_boundary() {
+        // Build a clean 8-slot table (occupied == 0, all Vacant).
+        let mut clean = PendingActivations::default();
+        clean.change(1, 10, 1);
+        assert_eq!(clean.drain().collect::<Vec<_>>(), [(10, 1)]);
+        assert_eq!(clean.live, 0);
+        assert_eq!(clean.occupied, 0);
+
+        // Build a tombstoned 8-slot table (live == 0, occupied == 1, Slot::Deleted at slot 1).
+        let mut tombstoned = clean.clone();
+        tombstoned.change(1, 11, 1);
+        tombstoned.remove_deleted(&[11].into());
+        assert_eq!(tombstoned.live, 0);
+        assert_eq!(tombstoned.occupied, 1);
+
+        // Direction 1: restore clean over tombstoned — must clear Slot::Deleted so
+        // inserting at slot 1 increments occupied and triggers rehash at the 6th entry.
+        let mut restored_clean = tombstoned.clone();
+        restored_clean.restore_from(&clean);
+        let mut expected_clean = clean.clone();
+        for (i, ck) in [1u32, 2, 3, 4, 5, 6].into_iter().enumerate() {
+            restored_clean.change(ck, 100 + i as u32, 1);
+            expected_clean.change(ck, 100 + i as u32, 1);
+        }
+        assert_eq!(restored_clean.slots.len(), expected_clean.slots.len());
+        assert_eq!(restored_clean.occupied, expected_clean.occupied);
+        assert_eq!(
+            restored_clean.drain().collect::<Vec<_>>(),
+            expected_clean.drain().collect::<Vec<_>>()
+        );
+
+        // Direction 2: restore tombstoned over clean — must restore Slot::Deleted so
+        // inserting at slot 1 reuses the tombstone without double-counting occupied.
+        let mut restored_tomb = clean.clone();
+        restored_tomb.restore_from(&tombstoned);
+        let mut expected_tomb = tombstoned.clone();
+        for (i, ck) in [1u32, 2, 3, 4, 5, 6].into_iter().enumerate() {
+            restored_tomb.change(ck, 200 + i as u32, 1);
+            expected_tomb.change(ck, 200 + i as u32, 1);
+        }
+        assert_eq!(restored_tomb.slots.len(), expected_tomb.slots.len());
+        assert_eq!(restored_tomb.occupied, expected_tomb.occupied);
+        assert_eq!(
+            restored_tomb.drain().collect::<Vec<_>>(),
+            expected_tomb.drain().collect::<Vec<_>>()
+        );
     }
 }

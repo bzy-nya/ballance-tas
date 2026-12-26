@@ -266,8 +266,12 @@ impl Broadphase {
         self.proxies
             .restore_from_with(&source.proxies, Proxy::restore_from);
         self.next_clock_id = source.next_clock_id;
-        self.terminal_slots.clone_from(&source.terminal_slots);
-        self.fixed_watch_order.clone_from(&source.fixed_watch_order);
+        if !self.terminal_slots.is_empty() || !source.terminal_slots.is_empty() {
+            self.terminal_slots.clone_from(&source.terminal_slots);
+        }
+        if !Arc::ptr_eq(&self.fixed_watch_order, &source.fixed_watch_order) {
+            self.fixed_watch_order = Arc::clone(&source.fixed_watch_order);
+        }
         if !Arc::ptr_eq(&self.pairs, &source.pairs) {
             if source.pairs.len() <= 64
                 && let Some(dst) = Arc::get_mut(&mut self.pairs)

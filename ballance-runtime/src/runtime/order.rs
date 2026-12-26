@@ -87,6 +87,20 @@ pub(super) enum OwnerChange {
 }
 
 impl CompatibilityOrder {
+    pub(super) fn restore_from(&mut self, source: &Self) {
+        restore_fields!(self, source;
+            backdrop => super::restore_opt_shared,
+            level_files => super::restore_opt_shared,
+            life_slots => super::restore_shared,
+            life_cells => super::restore_vec,
+            cells_per_life,
+            pending => PendingActivations::restore_from,
+            owners => super::restore_shared,
+            reserved => super::restore_vec,
+            reserved_cells => super::restore_vec,
+        );
+    }
+
     pub(super) fn owner_set(&self) -> &Arc<Vec<u32>> {
         &self.owners
     }

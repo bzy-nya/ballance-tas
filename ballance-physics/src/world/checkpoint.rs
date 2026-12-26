@@ -34,11 +34,7 @@ impl BodySnapshot {
     }
 
     fn clone_body(&self, pose_time_code: &Arc<AtomicU64>) -> Body {
-        let mut cloned = self.body.clone();
-        cloned
-            .motion
-            .restore_from(&self.body.motion, pose_time_code, Some(self.cache));
-        cloned
+        self.body.clone_with_pose_clock(pose_time_code, self.cache)
     }
 }
 
@@ -177,6 +173,7 @@ fn same_unchanged_fixed_body(dst: &Body, src: &Body) -> bool {
         && dst.sleeping == src.sleeping
         && dst.collision_enabled == src.collision_enabled
         && dst.query_revision == src.query_revision
+        && dst.clock_revision == src.clock_revision
         && dst.query_quiet == src.query_quiet
         && dst.query_stamp == src.query_stamp
         && dst.material.friction.to_bits() == src.material.friction.to_bits()

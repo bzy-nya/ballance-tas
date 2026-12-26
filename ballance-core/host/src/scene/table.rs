@@ -359,7 +359,7 @@ impl TableMap {
     pub fn insert(&mut self, id: u32, table: Table) -> Option<Table> {
         std::sync::Arc::make_mut(&mut self.0)
             .insert(id, std::sync::Arc::new(table))
-            .map(|t| (*t).clone())
+            .map(std::sync::Arc::unwrap_or_clone)
     }
 
     pub fn remove(&mut self, id: &u32) -> Option<Table> {
@@ -368,7 +368,7 @@ impl TableMap {
         }
         std::sync::Arc::make_mut(&mut self.0)
             .remove(id)
-            .map(|t| (*t).clone())
+            .map(std::sync::Arc::unwrap_or_clone)
     }
 
     pub fn contains_key(&self, id: &u32) -> bool {
@@ -402,8 +402,19 @@ impl TableMap {
     }
 
     pub fn retain(&mut self, mut f: impl FnMut(&u32, &Table) -> bool) {
-        if !self.0.is_empty() {
-            std::sync::Arc::make_mut(&mut self.0).retain(|id, t| f(id, t));
+        if self.0.is_empty() {
+            return;
+        }
+        let remove: Vec<u32> = self
+            .0
+            .iter()
+            .filter_map(|(&id, t)| (!f(&id, t)).then_some(id))
+            .collect();
+        if !remove.is_empty() {
+            let map = std::sync::Arc::make_mut(&mut self.0);
+            for id in remove {
+                map.remove(&id);
+            }
         }
     }
 

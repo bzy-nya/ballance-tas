@@ -40,8 +40,10 @@ impl GameState {
 
     pub fn restore(&mut self, snapshot: &GameSnapshot) {
         self.progress.set(snapshot.progress);
-        self.mechanisms.clone_from(&snapshot.mechanisms);
-        self.run.clone_from(&snapshot.run);
+        if !self.mechanisms.is_empty() || !snapshot.mechanisms.is_empty() {
+            self.mechanisms.clone_from(&snapshot.mechanisms);
+        }
+        self.run.restore_from(&snapshot.run);
     }
 }
 

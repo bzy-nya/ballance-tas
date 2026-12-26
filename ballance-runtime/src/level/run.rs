@@ -34,6 +34,25 @@ pub(crate) struct LevelRun {
 }
 
 impl LevelRun {
+    pub fn restore_from(&mut self, source: &Self) {
+        match (self.fixtures.as_ref(), source.fixtures.as_ref()) {
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => {}
+            (None, None) => {}
+            _ => self.fixtures = source.fixtures.clone(),
+        }
+        if !Arc::ptr_eq(&self.checkpoints, &source.checkpoints) {
+            self.checkpoints = Arc::clone(&source.checkpoints);
+        }
+        if !Arc::ptr_eq(&self.respawns, &source.respawns) {
+            self.respawns = Arc::clone(&source.respawns);
+        }
+        if !Arc::ptr_eq(&self.collected, &source.collected) {
+            self.collected = Arc::clone(&source.collected);
+        }
+        self.clock.clone_from(&source.clock);
+        self.settlement = source.settlement;
+    }
+
     pub fn fixture_count(&self) -> usize {
         self.fixtures
             .as_ref()

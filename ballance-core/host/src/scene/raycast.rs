@@ -132,33 +132,53 @@ impl SceneContext {
             let start = point(inv, origin);
             let dir = vector(inv, direction);
             let (mesh, mapping) = self.mesh(mesh_id)?;
+            // 0 = unknown, 1 = one-sided, 2 = two-sided. Avoids repeated
+            // BTreeMap lookups on every back-facing triangle of a mesh.
+            let mut two_sided_cache = [0u8; 32];
             for (face, indices) in mesh.triangles.iter().enumerate() {
                 let [a, b, c] = indices.map(|i| mesh.positions[i as usize]);
                 let edge1 = sub(b, a);
                 let edge2 = sub(c, a);
                 let p = cross(dir, edge2);
                 let determinant = dot(edge1, p);
-                let material = mesh
-                    .material_indices
-                    .get(face)
-                    .and_then(|&i| mesh.materials.get(i as usize))
-                    .and_then(|id| *id)
-                    .and_then(|id| mapping.get(id as usize))
-                    .and_then(|id| self.object(*id).ok());
-                let two_sided = if let Some(material) = material {
-                    if let Some(value) = material.properties.get("two_sided") {
-                        value.boolean()?
-                    } else {
-                        self.resources[&material.resource]
-                            .source
-                            .material(material.local)
-                            .is_some_and(|m| m.flags & 1 != 0)
-                    }
-                } else {
-                    false
-                };
-                if determinant == 0.0 || (!two_sided && determinant < 0.0) {
+                if determinant == 0.0 {
                     continue;
+                }
+                if determinant < 0.0 {
+                    let two_sided = if let Some(&mat_slot) = mesh.material_indices.get(face) {
+                        let slot = mat_slot as usize;
+                        if slot < two_sided_cache.len() && two_sided_cache[slot] != 0 {
+                            two_sided_cache[slot] == 2
+                        } else {
+                            let material = mesh
+                                .materials
+                                .get(slot)
+                                .and_then(|id| *id)
+                                .and_then(|id| mapping.get(id as usize))
+                                .and_then(|id| self.object(*id).ok());
+                            let flag = if let Some(material) = material {
+                                if let Some(value) = material.properties.get("two_sided") {
+                                    value.boolean()?
+                                } else {
+                                    self.resources[&material.resource]
+                                        .source
+                                        .material(material.local)
+                                        .is_some_and(|m| m.flags & 1 != 0)
+                                }
+                            } else {
+                                false
+                            };
+                            if slot < two_sided_cache.len() {
+                                two_sided_cache[slot] = if flag { 2 } else { 1 };
+                            }
+                            flag
+                        }
+                    } else {
+                        false
+                    };
+                    if !two_sided {
+                        continue;
+                    }
                 }
                 let t = sub(start, a);
                 let u = dot(t, p) / determinant;

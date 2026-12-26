@@ -1796,7 +1796,6 @@ impl SceneContext {
                         .render_deletion_dependencies(object.local, animations)
                         .iter()
                         .copied()
-                        .into_iter()
                         .filter_map(|local| resource.mapping.get(local as usize).copied())
                         .filter(|id| self.objects.contains_key(id)),
                 );
@@ -2328,7 +2327,6 @@ impl SceneContext {
     /// Move a point reward in the renderer-free particle mode. The world
     /// position is still live for pickup and observation. Local transforms
     /// are recovered lazily if a caller later uses an authored scene write.
-
     pub fn move_reward_satellite(
         &mut self,
         id: u32,

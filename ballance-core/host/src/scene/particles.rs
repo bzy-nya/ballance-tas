@@ -184,6 +184,7 @@ impl Emitter {
                 self.particle_births = ParticleBirths::new(life_ms, dt).map(Box::new);
             }
             if let Some(births) = &mut self.particle_births
+                && births.dt == dt
                 && births.remaining[0] == life_ms
             {
                 births.push();
@@ -198,6 +199,7 @@ impl Emitter {
     }
 
     pub fn advance_headless_particles(&mut self, dt: f32) -> bool {
+        self.prepare_headless_particles(dt);
         if let Some(births) = &mut self.particle_births {
             births.advance();
             return false;
@@ -274,5 +276,18 @@ mod tests {
             emitter.clear_particles();
             assert_eq!(emitter.particle_count(), 0);
         }
+    }
+
+    #[test]
+    fn changing_timestep_without_prepare_still_expands_batched_particles() {
+        let mut emitter = Emitter::default();
+        emitter.push_headless_particle(10.0, false, 3.0);
+        emitter.advance_headless_particles(3.0);
+        assert!(emitter.particle_births.is_some());
+
+        // Advance directly with a new dt without calling prepare_headless_particles.
+        assert!(!emitter.advance_headless_particles(2.5));
+        assert!(emitter.particle_births.is_none());
+        assert_eq!(emitter.particle_lifetimes().collect::<Vec<_>>(), [4.5]);
     }
 }

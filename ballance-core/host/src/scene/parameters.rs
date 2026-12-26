@@ -1,4 +1,5 @@
 //! Context-wide parameter identity, lazy operations and output propagation.
+use super::cow::CowMap;
 use super::progress::{LevelField, LevelProgress, ProgressStore};
 use crate::assets::parameter::{Guid, Parameter, Parameters, StoredValue, Value};
 use crate::{Error, Result, scene::slots::Slots};
@@ -57,7 +58,7 @@ pub struct ParameterGraph {
     level: ProgressStore,
     // Parameter-valued table cells keep their public identity. Aliases and
     // table access both resolve to the field, with no second stored value.
-    level_fields: RefCell<BTreeMap<u32, LevelField>>,
+    level_fields: RefCell<CowMap<u32, LevelField>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -81,7 +82,7 @@ pub struct ParameterDataSnapshot {
     operations: Slots<crate::scene::operation::Expression>,
     message_revision: u64,
     key_revision: u64,
-    level_fields: BTreeMap<u32, LevelField>,
+    level_fields: CowMap<u32, LevelField>,
 }
 
 /// Thread-safe snapshot of an executor's parameter store bound to a shared context.
@@ -382,7 +383,7 @@ impl ParameterGraph {
         self.key_revision.set(snapshot.key_revision);
         self.level_fields
             .borrow_mut()
-            .clone_from(&snapshot.level_fields);
+            .restore_from(&snapshot.level_fields);
     }
 
     pub fn key_revision(&self) -> u64 {
@@ -834,9 +835,11 @@ impl ParameterGraph {
         let mut values = self.values.borrow_mut();
         let mut operations = self.operations.borrow_mut();
         let mut definitions = self.definitions.borrow_mut();
-        self.level_fields
-            .borrow_mut()
-            .retain(|id, _| !ids.contains(id));
+        if self.level_fields.borrow().keys().any(|id| ids.contains(id)) {
+            self.level_fields
+                .borrow_mut()
+                .retain(|id, _| !ids.contains(id));
+        }
         self.update_level(|state| {
             for id in [
                 &mut state.active_ball,
@@ -1151,7 +1154,7 @@ impl ParameterStore {
             target.values.borrow_mut().insert(map(id)?, value.clone());
         }
         for operation in self.graph.operations.get_mut().values_mut() {
-            let mut operation = operation.clone();
+            let mut operation = *operation;
             operation.output = map(operation.output)?;
             operation.inputs = operation
                 .inputs
@@ -1236,7 +1239,6 @@ impl ParameterStore {
 
     /// Cache real key parameters through live aliases. Key reassignment or
     /// removal invalidates the chord, and lazy producers keep ordinary reads.
-
     pub fn bound_keys(&mut self, node: u32, inputs: &[u32]) -> Option<&[u8]> {
         let revision = self.graph().key_revision.get();
         if !self

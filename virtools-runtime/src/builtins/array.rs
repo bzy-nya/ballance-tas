@@ -107,28 +107,6 @@ fn insert_row(r: &RuntimeContext<'_>, id: u32) -> Result<usize> {
         .insert_table_row(id, None, r.parameters)
 }
 
-fn destroy_owned_cells(
-    scene: &crate::context::SceneContext,
-    owner: u32,
-    cells: impl IntoIterator<Item = Cell>,
-    destroy: &mut Vec<u32>,
-) {
-    // CKDataArray destroys its own parameters with CK_DESTROY_FREEID |
-    // CK_DESTROY_NONOTIFY (CK2.dll 0x24026d18, 0x24027fa3, 0x240280f0).
-    destroy.extend(cells.into_iter().filter_map(|cell| {
-        match cell {
-            Cell::Parameter(Some(id))
-                if scene
-                    .object(id)
-                    .is_ok_and(|parameter| parameter.parameter_owner == Some(owner)) =>
-            {
-                Some(id)
-            }
-            _ => None,
-        }
-    }));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,8 +183,7 @@ mod tests {
         assert!(!parameter.dynamic);
         let shared = scene.create(3, vec![], "script", true).unwrap();
         let mut destroy = Vec::new();
-        destroy_owned_cells(
-            &scene,
+        scene.collect_owned_cells(
             owner,
             removed.into_iter().chain([Cell::Parameter(Some(shared))]),
             &mut destroy,
@@ -346,7 +323,7 @@ pub(super) fn execute(
                     .iter_mut()
                     .map(|row| row.remove(col as usize))
                     .collect::<Vec<_>>();
-                destroy_owned_cells(&scene, id, removed, destroy);
+                scene.collect_owned_cells(id, removed, destroy);
             }
         }
         ([0x1fa57136, 0x14310857] | [0x0f8334ea, 0x279a40cd], 0x10000) => {
@@ -365,7 +342,7 @@ pub(super) fn execute(
             let t = scene.tables.get_mut(&id).unwrap();
             if let Some(row) = row.filter(|&row| row >= 0 && (row as usize) < t.rows.len()) {
                 let removed = t.rows.remove(row as usize);
-                destroy_owned_cells(&scene, id, removed, destroy);
+                scene.collect_owned_cells(id, removed, destroy);
             } else {
                 out = 1;
             }
@@ -400,7 +377,7 @@ pub(super) fn execute(
                 }
                 row += 1;
             }
-            destroy_owned_cells(&scene, id, removed, destroy);
+            scene.collect_owned_cells(id, removed, destroy);
             c.set_output(0, Value::integer(count))?;
             if guid[0] != 0x534377de && count == 0 {
                 out = 1;
@@ -452,7 +429,7 @@ pub(super) fn execute(
             let t = scene.tables.get_mut(&id).unwrap();
             let removed = std::mem::take(&mut t.rows);
             t.order = 0;
-            destroy_owned_cells(&scene, id, removed.into_iter().flatten(), destroy);
+            scene.collect_owned_cells(id, removed.into_iter().flatten(), destroy);
         }
         ([0x1c7e5dc6, 0x3f6423c2] | [0x62e87901, 0x2df007dd], 0x10000) => {
             let add = guid[0] == 0x1c7e5dc6;

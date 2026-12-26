@@ -434,13 +434,6 @@ impl BodyMap {
         self.entries.get(slot)
     }
 
-    #[allow(dead_code)]
-    #[inline]
-    pub(super) fn get_key_value(&self, &id: &u32) -> Option<(&u32, &Body)> {
-        let body = self.get(&id)?;
-        Some((&body.id, body))
-    }
-
     #[inline]
     pub(super) fn get_mut(&mut self, &id: &u32) -> Option<&mut Body> {
         let slot = self.slot(id)?;
@@ -679,6 +672,83 @@ pub struct Body {
     pub(super) motion: motion::Motion,
 }
 impl Body {
+    pub(super) fn clone_with_pose_clock(
+        &self,
+        pose_time_code: &Arc<std::sync::atomic::AtomicU64>,
+        cached: motion::MotionCacheSnapshot,
+    ) -> Self {
+        let Self {
+            id,
+            creation_epoch,
+            entity_address,
+            query_stamp,
+            query_quiet,
+            query_revision,
+            clock_revision,
+            position,
+            orientation,
+            velocity,
+            angular_velocity,
+            sleeping,
+            shape,
+            material,
+            fixed,
+            collision_enabled,
+            group,
+            center_offset,
+            fixed_contact_bounds,
+            mass,
+            inverse_mass,
+            inverse_inertia,
+            surface_deviation,
+            collision_radius,
+            convex_ledge_order,
+            damping,
+            linear_damping_f64,
+            forces,
+            rebuilt_force_count,
+            rebuild_force_order,
+            movement,
+            driver_pose,
+            motion,
+        } = self;
+        Self {
+            id: *id,
+            creation_epoch: *creation_epoch,
+            entity_address: *entity_address,
+            query_stamp: query_stamp.clone(),
+            query_quiet: *query_quiet,
+            query_revision: *query_revision,
+            clock_revision: *clock_revision,
+            position: *position,
+            orientation: *orientation,
+            velocity: *velocity,
+            angular_velocity: *angular_velocity,
+            sleeping: *sleeping,
+            shape: shape.clone(),
+            material: *material,
+            fixed: *fixed,
+            collision_enabled: *collision_enabled,
+            group: group.clone(),
+            center_offset: *center_offset,
+            fixed_contact_bounds: *fixed_contact_bounds,
+            mass: *mass,
+            inverse_mass: *inverse_mass,
+            inverse_inertia: *inverse_inertia,
+            surface_deviation: *surface_deviation,
+            collision_radius: *collision_radius,
+            convex_ledge_order: Arc::clone(convex_ledge_order),
+            damping: *damping,
+            linear_damping_f64: *linear_damping_f64,
+            forces: forces.clone(),
+            rebuilt_force_count: *rebuilt_force_count,
+            rebuild_force_order: *rebuild_force_order,
+            movement: movement.clone(),
+            driver_pose: driver_pose.clone(),
+            motion: motion.clone_with_pose_clock(pose_time_code, cached),
+        }
+    }
+
     pub fn origin(&self) -> V {
         self.origin_with_matrix(|| self.orientation_basis())
     }
@@ -811,25 +881,6 @@ pub struct ContactKey {
     pub feature: u64,
     /// Separate constraints can coexist on the same triangle's edge and face.
     pub region: ContactRegion,
-}
-#[allow(dead_code)]
-impl ContactKey {
-    pub(super) fn pair_range((a, b): (u32, u32)) -> std::ops::RangeInclusive<Self> {
-        Self {
-            a,
-            b,
-            feature: 0,
-            region: ContactRegion::Face,
-        }..=Self {
-            a,
-            b,
-            feature: u64::MAX,
-            region: ContactRegion::Polyhedron {
-                a: u64::MAX,
-                b: u64::MAX,
-            },
-        }
-    }
 }
 
 /// A resolved impact from the current input frame, sampled before impulses.

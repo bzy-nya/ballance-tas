@@ -205,6 +205,54 @@ impl Motion {
         self.sampled_pose.0.set(cached.sampled_pose);
     }
 
+    pub(super) fn clone_with_pose_clock(
+        &self,
+        clock: &Arc<AtomicU64>,
+        cached: MotionCacheSnapshot,
+    ) -> Self {
+        let Self {
+            position,
+            velocity,
+            time,
+            started,
+            inverse_duration,
+            rotation,
+            published_angular,
+            angular_publish_pending,
+            publication_basis,
+            core_position,
+            impact_velocity_change,
+            impact_angular_change,
+            object_cache: _,
+            collision_speeds,
+            sampled_pose: _,
+            published_sample_time,
+            orientation_sample_pending,
+        } = self;
+        Self {
+            position: *position,
+            velocity: *velocity,
+            time: *time,
+            started: *started,
+            inverse_duration: *inverse_duration,
+            rotation: *rotation,
+            published_angular: *published_angular,
+            angular_publish_pending: *angular_publish_pending,
+            publication_basis: *publication_basis,
+            core_position: *core_position,
+            impact_velocity_change: *impact_velocity_change,
+            impact_angular_change: *impact_angular_change,
+            object_cache: ObjectPoseCache {
+                clock: Arc::clone(clock),
+                value: Cell::new(cached.object_cache),
+            },
+            collision_speeds: CollisionSpeedCache(Cell::new(collision_speeds.0.get())),
+            sampled_pose: SampledPose(Cell::new(cached.sampled_pose)),
+            published_sample_time: *published_sample_time,
+            orientation_sample_pending: *orientation_sample_pending,
+        }
+    }
+
     pub(super) fn restore_from(
         &mut self,
         source: &Self,
@@ -216,7 +264,7 @@ impl Motion {
         self.time = source.time;
         self.started = source.started;
         self.inverse_duration = source.inverse_duration;
-        self.rotation = source.rotation.clone();
+        self.rotation = source.rotation;
         self.published_angular = source.published_angular;
         self.angular_publish_pending = source.angular_publish_pending;
         self.publication_basis = source.publication_basis;

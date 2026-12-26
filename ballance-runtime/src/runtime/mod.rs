@@ -16,6 +16,36 @@ fn restore_shared<T: ?Sized>(dst: &mut Arc<T>, src: &Arc<T>) {
     }
 }
 
+fn restore_opt_shared<T: ?Sized>(dst: &mut Option<Arc<T>>, src: &Option<Arc<T>>) {
+    match (dst.as_ref(), src.as_ref()) {
+        (Some(a), Some(b)) if Arc::ptr_eq(a, b) => {}
+        (None, None) => {}
+        _ => *dst = src.clone(),
+    }
+}
+
+fn restore_vec<T: Clone>(dst: &mut Vec<T>, src: &Vec<T>) {
+    if dst.is_empty() && src.is_empty() {
+        return;
+    }
+    if src.is_empty() {
+        dst.clear();
+        return;
+    }
+    dst.clone_from(src);
+}
+
+fn restore_btree_map<K: Ord + Clone, V: Clone>(dst: &mut BTreeMap<K, V>, src: &BTreeMap<K, V>) {
+    if dst.is_empty() && src.is_empty() {
+        return;
+    }
+    if src.is_empty() {
+        dst.clear();
+        return;
+    }
+    dst.clone_from(src);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct InstanceId(usize);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -114,8 +144,19 @@ struct Schedule {
 impl Schedule {
     fn restore_from(&mut self, source: &Self) {
         restore_fields!(self,source;
-            scripts, active => restore_shared, suppressed => restore_shared, skipped_bodies => restore_shared,
-            order, sleeping, routes, contacts, outgoing, received, destroy, destroy_reusable, destroy_dynamic,
+            scripts => restore_btree_map,
+            active => restore_shared,
+            suppressed => restore_shared,
+            skipped_bodies => restore_shared,
+            order => CompatibilityOrder::restore_from,
+            sleeping => restore_btree_map,
+            routes => events::Routes::restore_from,
+            contacts => restore_vec,
+            outgoing => restore_vec,
+            received => restore_btree_map,
+            destroy => restore_vec,
+            destroy_reusable => restore_vec,
+            destroy_dynamic => restore_vec,
         );
     }
 
@@ -274,9 +315,11 @@ pub(crate) struct Resources {
 impl Resources {
     fn restore_from(&mut self, source: &Self) {
         restore_fields!(self,source;
-            map_rules => restore_shared, mechanisms => restore_shared, replay_fixes, skip_view_motion, map,
+            map_rules => restore_shared, mechanisms => restore_shared, replay_fixes, skip_view_motion,
+            map => restore_opt_shared,
             definitions => restore_shared, extra_reward_mode, executors => Executors::restore_from,
-            catalog => restore_shared, script_exclusions => restore_shared, initialize,serial,
+            catalog => restore_shared, script_exclusions => restore_shared,
+            initialize => restore_vec, serial,
         );
     }
 
