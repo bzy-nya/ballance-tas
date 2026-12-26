@@ -111,6 +111,27 @@ pub fn decode(document: &Document) -> Result<SavedScene> {
             c.word()?;
             let count = c.count(4)?;
             let ids = c.list(true)?;
+            // Custom NMO can embed the scene's saved object IDs instead of file indices.
+            let raw_ids = ids
+                .iter()
+                .any(|&id| id != u32::MAX && id as usize >= document.objects.len());
+            let ids = if raw_ids {
+                let map: BTreeMap<_, _> = document
+                    .objects
+                    .iter()
+                    .enumerate()
+                    .map(|(k, o)| (o.saved_id, k as u32))
+                    .collect();
+                ids.into_iter()
+                    .map(|k| {
+                        map.get(&k)
+                            .copied()
+                            .ok_or_else(|| Error(format!("unknown saved scene object ID {k}")))
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                ids
+            };
             if ids.len() != count || c.word()? as usize != 2 * count {
                 return Err(Error("scene descriptor sequence count mismatch".into()));
             }

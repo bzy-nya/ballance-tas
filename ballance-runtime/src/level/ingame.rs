@@ -97,8 +97,47 @@ impl BallControls {
     }
 }
 
+/// Physics effects of the Cloudfall Flight script. Keep all mutable state
+/// in the play state so a branch restored on either side of the tower gate
+/// also restores its one-shot material override.
+#[derive(Default, Clone)]
+struct CloudfallFlight {
+    tower_sector: i32,
+    boosted: bool,
+    refresh_stone: bool,
+}
+
+impl CloudfallFlight {
+    fn detect(scene: &SceneContext) -> Self {
+        if scene.find_global(b"HT_Observatory", 41).is_none()
+            || scene.find_global(b"HT_IV_NeedleLaunch", 41).is_none()
+        {
+            return Self::default();
+        }
+        // The tower practice file has one extra checkpoint at its entrance.
+        let full = scene.find_global(b"HT_Launch", 41).is_some();
+        Self {
+            tower_sector: if full { 4 } else { 2 },
+            ..Default::default()
+        }
+    }
+
+    fn enter(&mut self, sector: i32) {
+        let enabled = self.tower_sector != 0 && sector == self.tower_sector;
+        if enabled != self.boosted {
+            self.boosted = enabled;
+            self.refresh_stone = enabled;
+        }
+    }
+
+    fn stone_force(&self) -> f32 {
+        if self.boosted { 1.84 } else { 0.92 }
+    }
+}
+
 #[derive(Default, Clone)]
 pub(super) struct PlayState {
+    flight: CloudfallFlight,
     pub active: bool,
     phase: Phase,
     movement: Option<PlayerController>,
@@ -213,6 +252,15 @@ impl PlayState {
         game.update_level(|level| level.begin(ball, transform, bonus));
         let loss = game.scene.borrow().find_global(b"DepthTestCubes", 23);
         self.loss_check.reset(loss);
+        self.flight = CloudfallFlight::detect(&game.scene.borrow());
+        if self.flight.tower_sector != 0 {
+            // The stock controls and physicalization independently read
+            // this table. Keep the two consumers on the same parameters.
+            let table = game.required_object(b"Physicalize_GameBall", 52)?;
+            game.set_table_cell(table, 1, 5, &Value::real(FLOAT, 0.1))?;
+            game.set_table_cell(table, 1, 6, &Value::real(FLOAT, 1.0 / 30.0))?;
+            game.set_table_cell(table, 1, 7, &Value::real(FLOAT, 0.92))?;
+        }
         object(p, d.ingame.ball_frame, Some(frame))?;
         {
             let mut s = game.scene.borrow_mut();
@@ -517,12 +565,20 @@ impl PlayState {
                         .map(|v| game.parameters.read(v))
                         .transpose()
                 };
-                let change = material(pad)? != material(ball)?;
+                // In the tower, the script marks Ball_Stone as wood
+                // until the first Trafo sound, including a stone-to-stone gate.
+                let change =
+                    if self.flight.refresh_stone && scene.object(ball)?.name == b"Ball_Stone" {
+                        material(pad)? != Some(Value::text(b"wood"))
+                    } else {
+                        material(pad)? != material(ball)?
+                    };
                 drop(scene);
                 if change {
                     p.write(d.events.disable_pause, Value::truth(true))?;
                     game.notify(Role::Gameplay, Signal::BallNavDeactivate);
                     game.notify(Role::Sound, Signal::BallNavDeactivate);
+                    self.flight.refresh_stone = false;
                     game.notify(Role::Sound, Signal::Trafo);
                     Transformation::Start(2, pad)
                 } else {
@@ -655,6 +711,12 @@ impl PlayState {
         p: &mut ParameterView<'_>,
         game: &mut ActionHost<'_, impl Host>,
     ) -> Result<bool> {
+        let old_boost = self.flight.boosted;
+        self.flight.enter(game.level().sector as i32);
+        if self.flight.boosted != old_boost {
+            let table = game.required_object(b"Physicalize_GameBall", 52)?;
+            game.set_table_cell(table, 1, 7, &Value::real(FLOAT, self.flight.stone_force()))?;
+        }
         let dt = input.delta_millis();
         let tutorial_closing = matches!(self.phase, Phase::Tutorial) && self.tutorial_ready;
         let restoring = self.camera_running && matches!(self.phase, Phase::Respawn);
@@ -827,4 +889,43 @@ fn nearest_pad_uses_live_poses_group_order_and_strict_rounded_radius() {
     scene.set_matrix(edge, matrix, true).unwrap();
     assert_eq!(nearby_pad(&scene, &[edge, outside], origin), Some(edge));
     assert_eq!(nearby_pad(&scene, &[edge, b], origin), Some(b));
+}
+
+#[cfg(test)]
+#[test]
+fn stone_refresh_is_armed_once_per_cloudfall_tower_entry() {
+    let mut scene = SceneContext::default();
+    scene
+        .create(41, b"HT_Observatory".to_vec(), "test", true)
+        .unwrap();
+    let mut other = CloudfallFlight::detect(&scene);
+    for sector in [2, 4] {
+        other.enter(sector);
+        assert!(!other.refresh_stone);
+        assert_eq!(other.stone_force(), 0.92);
+    }
+
+    scene
+        .create(41, b"HT_IV_NeedleLaunch".to_vec(), "test", true)
+        .unwrap();
+    for sector in [2, 4] {
+        if sector == 4 {
+            scene
+                .create(41, b"HT_Launch".to_vec(), "test", true)
+                .unwrap();
+        }
+        let mut flight = CloudfallFlight::detect(&scene);
+        flight.enter(sector - 1);
+        assert!(!flight.boosted);
+        flight.enter(sector);
+        assert!(flight.refresh_stone);
+        assert_eq!(flight.stone_force(), 1.84);
+        flight.refresh_stone = false;
+        flight.enter(sector);
+        assert!(!flight.refresh_stone);
+        flight.enter(sector + 1);
+        assert_eq!(flight.stone_force(), 0.92);
+        flight.enter(sector);
+        assert!(flight.refresh_stone);
+    }
 }
