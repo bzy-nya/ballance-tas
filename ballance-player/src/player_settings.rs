@@ -43,8 +43,38 @@ const CLOUDS: [&[u8]; 3] = [
     b"M_Opt_Gra_CloudsNo",
 ];
 const GRAPHICS_ROWS: [&[&[u8]]; 3] = [&[RESOLUTION_FIELD], &SYNC, &CLOUDS];
-const GRAPHICS_TOTAL_ROWS: usize = 4;
+const GRAPHICS_TOTAL_ROWS: usize = 5;
 const COLUMN_GAP_RATIO: f32 = 0.14;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) enum MsaaSamples {
+    #[serde(rename = "off")]
+    Off,
+    #[serde(rename = "2x")]
+    Sample2,
+    #[default]
+    #[serde(rename = "4x")]
+    Sample4,
+}
+
+impl MsaaSamples {
+    pub(crate) fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Sample2,
+            Self::Sample2 => Self::Sample4,
+            Self::Sample4 => Self::Off,
+        }
+    }
+
+    pub(crate) fn to_bevy(self) -> ballance_client::gui::bevy::prelude::Msaa {
+        use ballance_client::gui::bevy::prelude::Msaa;
+        match self {
+            Self::Off => Msaa::Off,
+            Self::Sample2 => Msaa::Sample2,
+            Self::Sample4 => Msaa::Sample4,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -106,6 +136,7 @@ pub(crate) struct Preferences {
     pub anisotropic_filtering: bool,
     pub per_pixel_raytrace: bool,
     pub material_detail: bool,
+    pub msaa: MsaaSamples,
     pub sync_to_screen: bool,
     pub clouds: bool,
     pub volume: f32,
@@ -127,6 +158,7 @@ impl Default for Preferences {
             anisotropic_filtering: false,
             per_pixel_raytrace: false,
             material_detail: false,
+            msaa: MsaaSamples::Sample4,
             sync_to_screen: false,
             clouds: true,
             volume: 1.0,
@@ -226,6 +258,7 @@ struct Terms {
     anisotropic: &'static str,
     per_pixel_rt: &'static str,
     material_detail: &'static str,
+    msaa: &'static str,
     back: &'static str,
     yes: &'static str,
     no: &'static str,
@@ -247,6 +280,7 @@ const TERMS: [Terms; 6] = [
         anisotropic: "Anisotrop",
         per_pixel_rt: "Pixel-RT",
         material_detail: "Materialdetails",
+        msaa: "MSAA",
         back: "Zurück",
         yes: "Ja",
         no: "Nein",
@@ -266,6 +300,7 @@ const TERMS: [Terms; 6] = [
         anisotropic: "Anisotropic",
         per_pixel_rt: "Per-Pixel RT",
         material_detail: "Material detail",
+        msaa: "MSAA",
         back: "Back",
         yes: "Yes",
         no: "No",
@@ -285,6 +320,7 @@ const TERMS: [Terms; 6] = [
         anisotropic: "Anisotrópico",
         per_pixel_rt: "Luz + RT",
         material_detail: "Detalle de material",
+        msaa: "MSAA",
         back: "Atrás",
         yes: "Sí",
         no: "No",
@@ -304,6 +340,7 @@ const TERMS: [Terms; 6] = [
         anisotropic: "Anisotropico",
         per_pixel_rt: "Luce + RT",
         material_detail: "Dettagli materiali",
+        msaa: "MSAA",
         back: "Indietro",
         yes: "Sì",
         no: "No",
@@ -323,6 +360,7 @@ const TERMS: [Terms; 6] = [
         anisotropic: "Anisotrope",
         per_pixel_rt: "Éclairage RT",
         material_detail: "Détail des matières",
+        msaa: "MSAA",
         back: "Retour",
         yes: "Oui",
         no: "Non",
@@ -342,6 +380,7 @@ const TERMS: [Terms; 6] = [
         anisotropic: "各向异性过滤",
         per_pixel_rt: "逐像素光照光追",
         material_detail: "材质细节",
+        msaa: "MSAA",
         back: "返回",
         yes: "是",
         no: "否",
@@ -363,6 +402,7 @@ pub(super) enum Control {
     Anisotropic,
     PerPixelRaytrace,
     MaterialDetail,
+    Msaa,
 }
 
 impl Control {
@@ -379,6 +419,7 @@ impl Control {
             Self::Anisotropic => Action::ToggleAnisotropic,
             Self::PerPixelRaytrace => Action::TogglePerPixelRaytrace,
             Self::MaterialDetail => Action::ToggleMaterialDetail,
+            Self::Msaa => Action::NextMsaa,
         }
     }
 }
@@ -546,6 +587,242 @@ impl OptionsNavigation {
         *hover == Some(Control::General)
             && (input.keys.just_pressed(KeyCode::Enter)
                 || input.keys.just_pressed(KeyCode::NumpadEnter))
+    }
+}
+
+fn activate_pressed(keys: &ballance_client::gui::ButtonInput<KeyCode>) -> bool {
+    keys.just_pressed(KeyCode::Enter)
+        || keys.just_pressed(KeyCode::NumpadEnter)
+        || keys.just_pressed(KeyCode::Space)
+}
+
+#[derive(Default)]
+pub(super) struct GeneralNavigation {
+    pointer: Option<[f32; 2]>,
+    focus: Option<(usize, usize)>,
+}
+
+fn general_control(row: usize, col: usize) -> Control {
+    match row {
+        0 => Control::Language,
+        1 => Control::Fps(col == 0),
+        2 => Control::Timer(col == 0),
+        _ => Control::Back,
+    }
+}
+
+fn general_position(control: Control) -> Option<(usize, usize)> {
+    Some(match control {
+        Control::Language => (0, 0),
+        Control::Fps(true) => (1, 0),
+        Control::Fps(false) => (1, 1),
+        Control::Timer(true) => (2, 0),
+        Control::Timer(false) => (2, 1),
+        Control::Back => (3, 0),
+        _ => return None,
+    })
+}
+
+impl GeneralNavigation {
+    pub(super) fn navigate(
+        &mut self,
+        preferences: &Preferences,
+        input: &DeviceInput<'_>,
+        hover: &mut Option<Control>,
+    ) -> Option<Action> {
+        const ROWS: usize = 4;
+        let pointer = input.state.mouse.absolute_position;
+        if self.pointer != pointer || input.left_pressed {
+            self.focus = None;
+        }
+        self.pointer = pointer;
+
+        let up = input.keys.just_pressed(KeyCode::ArrowUp);
+        let down = input.keys.just_pressed(KeyCode::ArrowDown);
+        let left = input.keys.just_pressed(KeyCode::ArrowLeft);
+        let right = input.keys.just_pressed(KeyCode::ArrowRight);
+        if !input.left_held {
+            if up != down {
+                let next = match self.focus.or_else(|| (*hover).and_then(general_position)) {
+                    Some((row, col)) => ((row + if up { ROWS - 1 } else { 1 }) % ROWS, col),
+                    None => (if up { ROWS - 1 } else { 0 }, 0),
+                };
+                self.focus = Some(next);
+            }
+            if left != right {
+                let (row, col) = self
+                    .focus
+                    .or_else(|| (*hover).and_then(general_position))
+                    .unwrap_or((0, 0));
+                if row == 0 {
+                    self.focus = Some((0, 0));
+                    *hover = Some(Control::Language);
+                    return Some(Action::Language(
+                        preferences.language.adjacent(if right { 1 } else { -1 }),
+                    ));
+                }
+                if matches!(row, 1 | 2) {
+                    self.focus = Some((row, 1 - col));
+                } else {
+                    self.focus = Some((row, col));
+                }
+            }
+        }
+        if let Some((row, col)) = self.focus {
+            *hover = Some(general_control(row, col));
+        }
+        if activate_pressed(input.keys) {
+            return hover.map(|control| control.action(preferences));
+        }
+        None
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GraphicsSlotTarget {
+    Player(Control),
+    NativeChoice([&'static [u8]; 3]),
+    NativeBack,
+}
+
+fn graphics_target(row: usize, col: usize) -> GraphicsSlotTarget {
+    match (row, col) {
+        (0, 0) => GraphicsSlotTarget::Player(Control::AspectRatio),
+        (0, _) => GraphicsSlotTarget::Player(Control::Fullscreen),
+        (1, 0) => GraphicsSlotTarget::NativeChoice(SYNC),
+        (1, _) => GraphicsSlotTarget::NativeChoice(CLOUDS),
+        (2, 0) => GraphicsSlotTarget::Player(Control::Anisotropic),
+        (2, _) => GraphicsSlotTarget::Player(Control::PerPixelRaytrace),
+        (3, 0) => GraphicsSlotTarget::Player(Control::FrameLimit),
+        (3, _) => GraphicsSlotTarget::Player(Control::MaterialDetail),
+        (4, _) => GraphicsSlotTarget::Player(Control::Msaa),
+        _ => GraphicsSlotTarget::NativeBack,
+    }
+}
+
+fn graphics_position(control: Control) -> Option<(usize, usize)> {
+    Some(match control {
+        Control::AspectRatio => (0, 0),
+        Control::Fullscreen => (0, 1),
+        Control::Anisotropic => (2, 0),
+        Control::PerPixelRaytrace => (2, 1),
+        Control::FrameLimit => (3, 0),
+        Control::MaterialDetail => (3, 1),
+        Control::Msaa => (4, 0),
+        _ => return None,
+    })
+}
+
+fn choice_yes_selected(scene: &SceneContext, yes_name: &[u8]) -> bool {
+    let Some(id) = scene.find_global(yes_name, 27) else {
+        return false;
+    };
+    let Some(material) = scene
+        .object(id)
+        .ok()
+        .and_then(|o| o.properties.get("material"))
+        .and_then(|v| v.object_id().ok().flatten())
+    else {
+        return false;
+    };
+    scene
+        .object(material)
+        .ok()
+        .is_some_and(|m| m.name != b"M_Button_Inactive")
+}
+
+#[derive(Default)]
+pub(super) struct GraphicsNavigation {
+    pointer: Option<[f32; 2]>,
+    focus: Option<(usize, usize)>,
+}
+
+impl GraphicsNavigation {
+    pub(super) fn navigate(
+        &mut self,
+        scene: &SceneContext,
+        preferences: &Preferences,
+        input: &mut DeviceInput<'_>,
+        hover: &mut Option<Control>,
+    ) -> Option<Action> {
+        const ROWS: usize = 6;
+        let pointer = input.state.mouse.absolute_position;
+        if self.pointer != pointer || input.left_pressed {
+            self.focus = None;
+        }
+        self.pointer = pointer;
+
+        let up = input.keys.just_pressed(KeyCode::ArrowUp);
+        let down = input.keys.just_pressed(KeyCode::ArrowDown);
+        let left = input.keys.just_pressed(KeyCode::ArrowLeft);
+        let right = input.keys.just_pressed(KeyCode::ArrowRight);
+        if !input.left_held {
+            if up != down {
+                let next = match self.focus.or_else(|| (*hover).and_then(graphics_position)) {
+                    Some((row, col)) => ((row + if up { ROWS - 1 } else { 1 }) % ROWS, col),
+                    None => (if up { ROWS - 1 } else { 0 }, 0),
+                };
+                self.focus = Some(next);
+            }
+            if left != right {
+                let next = match self.focus.or_else(|| (*hover).and_then(graphics_position)) {
+                    Some((row, col)) if row < 4 => (row, 1 - col),
+                    Some(pos) => pos,
+                    None => (0, usize::from(right)),
+                };
+                self.focus = Some(next);
+            }
+        }
+
+        // Prevent the guest's legacy 1-column handler from advancing or mutating
+        // hidden Resolution while navigating the 2-column Graphics grid.
+        // Leave Escape (0x01) intact so Escape natively returns to Options.
+        for scan in [0xc8, 0xd0, 0xcb, 0xcd, 0x1c, 0x9c, 0x39] {
+            input.state.keyboard.set(scan, false, false);
+        }
+
+        let Some((row, col)) = self.focus else {
+            return None;
+        };
+        let activate = activate_pressed(input.keys);
+        match graphics_target(row, col) {
+            GraphicsSlotTarget::Player(control) => {
+                *hover = Some(control);
+                // Point the guest hover at the hidden Resolution field (focus 0)
+                // so Synch, Clouds, and Back clear their native focus highlight.
+                input.state.mouse.absolute_position = scene
+                    .find_global(RESOLUTION_FIELD, 27)
+                    .and_then(|id| rect(scene, id))
+                    .map(|r| [r.center().x, r.center().y]);
+                activate.then(|| control.action(preferences))
+            }
+            GraphicsSlotTarget::NativeChoice(group) => {
+                *hover = None;
+                input.state.mouse.absolute_position = scene
+                    .find_global(group[0], 27)
+                    .and_then(|id| rect(scene, id))
+                    .map(|r| [r.center().x, r.center().y]);
+                if activate {
+                    let yes = choice_yes_selected(scene, group[1]);
+                    input
+                        .state
+                        .keyboard
+                        .set(if yes { 0xcd } else { 0xcb }, true, false);
+                }
+                None
+            }
+            GraphicsSlotTarget::NativeBack => {
+                *hover = None;
+                input.state.mouse.absolute_position = scene
+                    .find_global(GRAPHICS_BACK, 27)
+                    .and_then(|id| rect(scene, id))
+                    .map(|r| [r.center().x, r.center().y]);
+                if activate {
+                    input.state.keyboard.set(0x1c, true, false);
+                }
+                None
+            }
+        }
     }
 }
 
@@ -882,11 +1159,12 @@ impl Menu {
                     }
                 }
             }
-            // Two columns of full-width native buttons.
+            // Two columns of full-width native buttons + centered MSAA row.
             //   Row 0: Aspect Ratio       | Fullscreen
             //   Row 1: Synch (native)     | Clouds (native)
             //   Row 2: Anisotropic        | Per-Pixel RT
             //   Row 3: Frame rate limit   | Material detail
+            //   Row 4:               MSAA
             let aspect_rect = graphics_slot(first, back, 0, -1);
             let fullscreen_rect = graphics_slot(first, back, 0, 1);
             let aspect_value = match preferences.aspect_ratio {
@@ -971,6 +1249,18 @@ impl Menu {
                     .into(),
                 ),
             });
+            let msaa_value = match preferences.msaa {
+                MsaaSamples::Off => terms.off,
+                MsaaSamples::Sample2 => "2x",
+                MsaaSamples::Sample4 => "4x",
+            };
+            menu.entries.push(Entry {
+                control: Some(Control::Msaa),
+                entity: field,
+                bounds: graphics_slot(first, back, 4, 0),
+                label: terms.msaa,
+                appearance: Appearance::Value(msaa_value.into()),
+            });
         }
         menu
     }
@@ -1024,6 +1314,12 @@ impl Menu {
             .any(|entry| entry.control == Some(Control::General))
     }
 
+    pub(super) fn is_graphics(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.control == Some(Control::AspectRatio))
+    }
+
     pub(super) fn controls(&self) -> impl Iterator<Item = (Control, egui::Rect)> + '_ {
         self.entries
             .iter()
@@ -1054,8 +1350,8 @@ impl Menu {
         for entry in &self.entries {
             let highlight = entry.control.is_some() && entry.control == hovered;
             let material = match entry.appearance {
-                Appearance::Choice { selected: true } => up,
                 _ if highlight => over,
+                Appearance::Choice { selected: true } => up,
                 Appearance::Choice { selected: false } => outline,
                 _ => up,
             };
@@ -1380,6 +1676,7 @@ mod tests {
                 Control::PerPixelRaytrace,
                 Control::FrameLimit,
                 Control::MaterialDetail,
+                Control::Msaa,
             ],
         );
         for entry in &graphics.entries {
@@ -1392,6 +1689,7 @@ mod tests {
         let (_, rt_rect) = controls[3];
         let (_, limit) = controls[4];
         let (_, detail) = controls[5];
+        let (_, msaa) = controls[6];
         for name in RESOLUTION_ENTITIES {
             assert!(!graphics.show_entity(scene.find_global(name, 27).unwrap()));
         }
@@ -1410,6 +1708,7 @@ mod tests {
             rt_rect,
             limit,
             detail,
+            msaa,
         ] {
             assert!((bounds.size() - resolution.size()).length() < 0.01);
         }
@@ -1420,17 +1719,19 @@ mod tests {
         assert_eq!(detail.center().y, limit.center().y);
         assert_eq!(detail.center().x, rt_rect.center().x);
         assert_eq!(graphics.hit(detail.center()), Some(Control::MaterialDetail));
+        assert!((msaa.center().x - resolution.center().x).abs() < 0.01);
+        assert_eq!(graphics.hit(msaa.center()), Some(Control::Msaa));
         // The translucent backdrop widens to enclose both Graphics columns with margin.
         let backdrop = rect(&scene, scene.find_global(MENU_BACKDROP, 27).unwrap()).unwrap();
         assert!(backdrop.left() + 10. < aspect_rect.left());
         assert!(backdrop.right() > fullscreen_rect.right() + 10.);
-        // Vertical rows are evenly spaced with generous gaps (4 rows between Row 0 and Back).
+        // Vertical rows are evenly spaced without overlap (5 rows between Row 0 and Back).
         let spacing = synch.center().y - aspect_rect.center().y;
         assert!((clouds.center().y - synch.center().y).abs() < 0.01);
-        let left_col = [aspect_rect, synch, aniso_rect, limit, back];
+        let left_col = [aspect_rect, synch, aniso_rect, limit, msaa, back];
         assert!(left_col.windows(2).all(|pair| {
             (pair[1].center().y - pair[0].center().y - spacing).abs() < 0.01
-                && pair[0].bottom() + 10. < pair[1].top()
+                && pair[0].bottom() < pair[1].top()
         }));
         for (actual, original) in choice_offsets(&scene)
             .into_iter()
@@ -1465,6 +1766,7 @@ mod tests {
         assert!(!legacy.anisotropic_filtering);
         assert!(!legacy.per_pixel_raytrace);
         assert!(!legacy.material_detail);
+        assert_eq!(legacy.msaa, MsaaSamples::Sample4);
         assert!(!legacy.sync_to_screen);
         assert!(legacy.clouds);
         assert_eq!(legacy.volume, 1.0);
@@ -1479,6 +1781,7 @@ mod tests {
             anisotropic_filtering: true,
             per_pixel_raytrace: true,
             material_detail: true,
+            msaa: MsaaSamples::Sample2,
             sync_to_screen: true,
             clouds: false,
             volume: 0.7,
@@ -1506,5 +1809,130 @@ mod tests {
         }
         assert_eq!(unavailable_level(&scene, &pack, [10., 10.]), None);
         assert_eq!(unavailable_level(&scene, &pack, [42., 10.]), Some(13));
+    }
+
+    #[test]
+    fn general_navigation_cycles_rows_toggles_and_language() {
+        use ballance_client::gui::ButtonInput;
+        let prefs = Preferences::default();
+        let mut nav = GeneralNavigation::default();
+        let run = |nav: &mut GeneralNavigation,
+                   key: Option<KeyCode>,
+                   pointer: Option<[f32; 2]>,
+                   hover: &mut Option<Control>| {
+            let mut keys = ButtonInput::<KeyCode>::default();
+            if let Some(k) = key {
+                keys.press(k);
+            }
+            let mut state = ballance_core::input::InputState::default();
+            state.mouse.absolute_position = pointer;
+            let input = DeviceInput {
+                delta: std::time::Duration::ZERO,
+                keys: &keys,
+                state,
+                focused: true,
+                window_focused: true,
+                over_viewport: true,
+                left_pressed: false,
+                left_held: false,
+            };
+            nav.navigate(&prefs, &input, hover)
+        };
+
+        let mut hover = None;
+        assert!(run(&mut nav, Some(KeyCode::ArrowDown), None, &mut hover).is_none());
+        assert_eq!(hover, Some(Control::Language));
+        assert!(matches!(
+            run(&mut nav, Some(KeyCode::ArrowRight), None, &mut hover),
+            Some(Action::Language(Language::Spanish))
+        ));
+        assert!(matches!(
+            run(&mut nav, Some(KeyCode::ArrowLeft), None, &mut hover),
+            Some(Action::Language(Language::German))
+        ));
+        assert!(run(&mut nav, Some(KeyCode::ArrowDown), None, &mut hover).is_none());
+        assert_eq!(hover, Some(Control::Fps(true)));
+        assert!(run(&mut nav, Some(KeyCode::ArrowRight), None, &mut hover).is_none());
+        assert_eq!(hover, Some(Control::Fps(false)));
+        assert!(matches!(
+            run(&mut nav, Some(KeyCode::Space), None, &mut hover),
+            Some(Action::ShowFps(false))
+        ));
+        assert!(run(&mut nav, Some(KeyCode::ArrowDown), None, &mut hover).is_none());
+        assert_eq!(hover, Some(Control::Timer(false)));
+        assert!(run(&mut nav, Some(KeyCode::ArrowLeft), None, &mut hover).is_none());
+        assert_eq!(hover, Some(Control::Timer(true)));
+        assert!(matches!(
+            run(&mut nav, Some(KeyCode::Enter), None, &mut hover),
+            Some(Action::ShowTimer(true))
+        ));
+        assert!(run(&mut nav, Some(KeyCode::ArrowDown), None, &mut hover).is_none());
+        assert_eq!(hover, Some(Control::Back));
+        assert!(matches!(
+            run(&mut nav, Some(KeyCode::Enter), None, &mut hover),
+            Some(Action::General(false))
+        ));
+        // Wrapping back to top.
+        assert!(run(&mut nav, Some(KeyCode::ArrowDown), None, &mut hover).is_none());
+        assert_eq!(hover, Some(Control::Language));
+        // Pointer movement clears keyboard focus.
+        hover = None;
+        assert!(run(&mut nav, None, Some([10., 20.]), &mut hover).is_none());
+        assert_eq!(hover, None);
+    }
+
+    #[test]
+    fn graphics_navigation_traverses_two_columns_centered_msaa_and_back() {
+        use ballance_client::gui::ButtonInput;
+        let scene = SceneContext::default();
+        let prefs = Preferences::default();
+        let mut nav = GraphicsNavigation::default();
+        let run = |nav: &mut GraphicsNavigation,
+                   key: Option<KeyCode>,
+                   hover: &mut Option<Control>| {
+            let mut keys = ButtonInput::<KeyCode>::default();
+            if let Some(k) = key {
+                keys.press(k);
+            }
+            let mut input = DeviceInput {
+                delta: std::time::Duration::ZERO,
+                keys: &keys,
+                state: ballance_core::input::InputState::default(),
+                focused: true,
+                window_focused: true,
+                over_viewport: true,
+                left_pressed: false,
+                left_held: false,
+            };
+            let action = nav.navigate(&scene, &prefs, &mut input, hover);
+            (action, input.state.keyboard)
+        };
+
+        let mut hover = None;
+        assert!(run(&mut nav, Some(KeyCode::ArrowDown), &mut hover).0.is_none());
+        assert_eq!(hover, Some(Control::AspectRatio));
+        assert!(run(&mut nav, Some(KeyCode::ArrowRight), &mut hover).0.is_none());
+        assert_eq!(hover, Some(Control::Fullscreen));
+        // Down through right column: Clouds (native) -> PerPixelRaytrace -> MaterialDetail -> Msaa -> Back -> Fullscreen
+        assert!(run(&mut nav, Some(KeyCode::ArrowDown), &mut hover).0.is_none());
+        assert_eq!(hover, None); // Clouds (native)
+        assert!(run(&mut nav, Some(KeyCode::ArrowDown), &mut hover).0.is_none());
+        assert_eq!(hover, Some(Control::PerPixelRaytrace));
+        assert!(run(&mut nav, Some(KeyCode::ArrowDown), &mut hover).0.is_none());
+        assert_eq!(hover, Some(Control::MaterialDetail));
+        assert!(run(&mut nav, Some(KeyCode::ArrowDown), &mut hover).0.is_none());
+        assert_eq!(hover, Some(Control::Msaa));
+        assert!(matches!(
+            run(&mut nav, Some(KeyCode::Enter), &mut hover).0,
+            Some(Action::NextMsaa)
+        ));
+        assert!(run(&mut nav, Some(KeyCode::ArrowDown), &mut hover).0.is_none());
+        assert_eq!(hover, None); // Back (native)
+        let (action, kb) = run(&mut nav, Some(KeyCode::Space), &mut hover);
+        assert!(action.is_none());
+        assert!(kb.is_held(0x1c), "Space on Back should submit Enter to guest");
+        // Wrap back to row 0 preserving column 1 (Fullscreen).
+        assert!(run(&mut nav, Some(KeyCode::ArrowDown), &mut hover).0.is_none());
+        assert_eq!(hover, Some(Control::Fullscreen));
     }
 }

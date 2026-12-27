@@ -257,8 +257,7 @@ fn create_app<R: ReplaySource>(
         if let Err(error) = trace::install::<R>(&mut app, &path) {
             eprintln!("Cannot write frame profile {}: {error}", path.display());
         }
-    } else {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../local/reports/gui-hitches.jsonl");
+    } else if let Some(path) = trace::hitch_log_path() {
         if let Err(error) = trace::install_hitches::<R>(&mut app, &path) {
             eprintln!("Cannot write hitch log {}: {error}", path.display());
         }

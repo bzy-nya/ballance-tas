@@ -1,6 +1,6 @@
 //! GPU measurements for full profiles. The 3D pass, presentation blit
 //! and CPU completion notification can all be far apart on an overloaded queue.
-use super::{RenderClock, Trace};
+use super::{EventData, RenderClock, Trace};
 use crate::render::game_pass::PassTimestamps;
 use bevy::{
     prelude::*,
@@ -46,7 +46,10 @@ impl Trace {
                         "metal_timestamp_unavailable",
                         frame,
                         Duration::ZERO,
-                        Some(serde_json::json!({"command": name, "status": buffer.status().0})),
+                        EventData::MetalCommandUnavailable {
+                            command: name,
+                            status: buffer.status().0,
+                        },
                     );
                     return;
                 }
@@ -54,13 +57,13 @@ impl Trace {
                     name,
                     frame,
                     Duration::from_secs_f64(end - start),
-                    Some(serde_json::json!({
-                        "submitted_seconds": submitted,
-                        "gpu_start_seconds": start,
-                        "gpu_end_seconds": end,
-                        "submit_to_gpu_ms": (start - submitted) * 1000.,
-                        "callback_delay_ms": (notified - end) * 1000.,
-                    })),
+                    EventData::MetalCommand {
+                        submitted_seconds: submitted,
+                        gpu_start_seconds: start,
+                        gpu_end_seconds: end,
+                        submit_to_gpu_ms: (start - submitted) * 1000.,
+                        callback_delay_ms: (notified - end) * 1000.,
+                    },
                 );
             });
         // SAFETY: Metal copies the block. It owns the trace and has no borrowed inputs.
@@ -224,22 +227,24 @@ impl Slot {
                     "metal_gpu_world",
                     frame,
                     duration,
-                    Some(serde_json::json!({
-                        "before_submit_seconds": submitted,
-                        "start_tick": ticks[0],
-                        "end_tick": ticks[1],
-                        "ns_per_tick": ns_per_tick,
-                    })),
+                    EventData::MetalGpuWorld {
+                        before_submit_seconds: submitted,
+                        start_tick: ticks[0],
+                        end_tick: ticks[1],
+                        ns_per_tick,
+                    },
                 );
             } else {
                 trace.record(
                     "metal_timestamp_unavailable",
                     frame,
                     Duration::ZERO,
-                    Some(serde_json::json!({
-                        "command":"metal_gpu_world", "ticks":ticks,
-                        "ns_per_tick":ns_per_tick, "window_seconds":window_seconds,
-                    })),
+                    EventData::MetalWorldTimestampUnavailable {
+                        command: "metal_gpu_world",
+                        ticks,
+                        ns_per_tick,
+                        window_seconds,
+                    },
                 );
             }
         });

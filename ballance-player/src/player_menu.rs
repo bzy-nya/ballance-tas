@@ -527,6 +527,173 @@ mod tests {
     }
 
     #[test]
+    fn msaa_cycles_applies_to_gui_and_persists_across_restarts() {
+        use crate::player_settings::{Control, MsaaSamples, Preferences};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("language");
+        let mut gui = Gui::empty(Options::default());
+        for (expected_pref, expected_bevy) in [
+            (MsaaSamples::Off, Msaa::Off),
+            (MsaaSamples::Sample2, Msaa::Sample2),
+            (MsaaSamples::Sample4, Msaa::Sample4),
+        ] {
+            let mut player =
+                PlayerApp::with_preference_path(GameplayRuntime::Rules, None, Some(path.clone()));
+            let action = Control::Msaa.action(&player.preferences);
+            player.apply(&mut gui, action).unwrap();
+            assert_eq!(player.preferences.msaa, expected_pref);
+            assert_eq!(gui.msaa, expected_bevy);
+            assert_eq!(Preferences::load(&path).msaa, expected_pref);
+        }
+    }
+
+    #[test]
+    fn general_and_graphics_pages_support_full_keyboard_navigation() {
+        use crate::player_settings::{Control, MsaaSamples};
+
+        fn press(app: &mut App, key: KeyCode) {
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(key);
+            for _ in 0..4 {
+                update(app);
+                app.world_mut()
+                    .resource_mut::<ButtonInput<KeyCode>>()
+                    .clear();
+            }
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .release(key);
+            update(app);
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .clear();
+            update(app);
+        }
+
+        for runtime in [
+            GameplayRuntime::Rules,
+            #[cfg(feature = "virtools")]
+            GameplayRuntime::Virtools,
+        ] {
+            let options = Options::default();
+            let menu = (runtime == GameplayRuntime::Rules)
+                .then(|| Box::new(crate::menu::Menu::new(&options.assets)) as Box<dyn PlayerMenu>);
+            let (mut app, frontend) = desktop_app(options, runtime, menu);
+            until(&mut app, "main menu options", |g| {
+                pickable(g, b"M_Main_But_3").is_some()
+            });
+            click_window(&mut app, b"M_Main_But_3");
+            for _ in 0..75 {
+                update(&mut app);
+            }
+            // Clear pointer so keyboard navigation owns focus.
+            let world = app.world_mut();
+            world
+                .query_filtered::<&mut Window, With<PrimaryWindow>>()
+                .single_mut(world)
+                .unwrap()
+                .set_cursor_position(None);
+
+            // Navigate to General and open it.
+            press(&mut app, KeyCode::ArrowUp);
+            assert_eq!(frontend.borrow().settings_hover, Some(Control::General));
+            press(&mut app, KeyCode::Enter);
+            assert!(frontend.borrow().general_open, "{runtime:?}");
+
+            // General page: ArrowDown -> Language -> Fps(Yes) -> Space toggles show_fps -> ArrowDown -> Back -> Enter closes.
+            press(&mut app, KeyCode::ArrowDown);
+            assert_eq!(frontend.borrow().settings_hover, Some(Control::Language));
+            press(&mut app, KeyCode::ArrowDown);
+            assert_eq!(frontend.borrow().settings_hover, Some(Control::Fps(true)));
+            press(&mut app, KeyCode::Space);
+            assert!(frontend.borrow().preferences.show_fps, "{runtime:?}");
+            press(&mut app, KeyCode::ArrowRight);
+            assert_eq!(frontend.borrow().settings_hover, Some(Control::Fps(false)));
+            press(&mut app, KeyCode::Enter);
+            assert!(!frontend.borrow().preferences.show_fps, "{runtime:?}");
+            press(&mut app, KeyCode::ArrowDown);
+            assert_eq!(
+                frontend.borrow().settings_hover,
+                Some(Control::Timer(false))
+            );
+            press(&mut app, KeyCode::ArrowLeft);
+            assert_eq!(frontend.borrow().settings_hover, Some(Control::Timer(true)));
+            press(&mut app, KeyCode::Enter);
+            assert!(frontend.borrow().preferences.show_timer, "{runtime:?}");
+            press(&mut app, KeyCode::ArrowDown);
+            assert_eq!(frontend.borrow().settings_hover, Some(Control::Back));
+            press(&mut app, KeyCode::Enter);
+            assert!(!frontend.borrow().general_open, "{runtime:?}");
+
+            // Open Graphics via keyboard.
+            press(&mut app, KeyCode::ArrowDown);
+            press(&mut app, KeyCode::Enter);
+            until(&mut app, "graphics settings", |g| {
+                pickable(g, b"M_Opt_Gra_Back").is_some()
+            });
+            for _ in 0..75 {
+                update(&mut app);
+            }
+
+            // Graphics 2-column grid: AspectRatio -> Fullscreen -> Clouds -> PerPixelRT -> MaterialDetail -> MSAA -> cycle MSAA -> Escape back.
+            press(&mut app, KeyCode::ArrowDown);
+            assert_eq!(
+                frontend.borrow().settings_hover,
+                Some(Control::AspectRatio),
+                "{runtime:?}"
+            );
+            press(&mut app, KeyCode::ArrowRight);
+            assert_eq!(
+                frontend.borrow().settings_hover,
+                Some(Control::Fullscreen),
+                "{runtime:?}"
+            );
+            press(&mut app, KeyCode::ArrowDown); // Clouds (native)
+            assert_eq!(frontend.borrow().settings_hover, None, "{runtime:?}");
+            press(&mut app, KeyCode::ArrowDown);
+            assert_eq!(
+                frontend.borrow().settings_hover,
+                Some(Control::PerPixelRaytrace),
+                "{runtime:?}"
+            );
+            press(&mut app, KeyCode::ArrowDown);
+            assert_eq!(
+                frontend.borrow().settings_hover,
+                Some(Control::MaterialDetail),
+                "{runtime:?}"
+            );
+            press(&mut app, KeyCode::ArrowDown);
+            assert_eq!(
+                frontend.borrow().settings_hover,
+                Some(Control::Msaa),
+                "{runtime:?}"
+            );
+            assert_eq!(frontend.borrow().preferences.msaa, MsaaSamples::Sample4);
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(
+                frontend.borrow().preferences.msaa,
+                MsaaSamples::Off,
+                "{runtime:?}"
+            );
+            assert_eq!(app.world().non_send::<Gui>().msaa, Msaa::Off);
+            press(&mut app, KeyCode::Space);
+            assert_eq!(
+                frontend.borrow().preferences.msaa,
+                MsaaSamples::Sample2,
+                "{runtime:?}"
+            );
+            assert_eq!(app.world().non_send::<Gui>().msaa, Msaa::Sample2);
+
+            // Escape returns from Graphics to Options.
+            press(&mut app, KeyCode::Escape);
+            until(&mut app, "options menu after graphics escape", |g| {
+                pickable(g, b"M_Options_But_1").is_some()
+            });
+        }
+    }
+
+    #[test]
     fn graphics_sync_persists_across_player_restarts() {
         let dir = tempfile::tempdir().unwrap();
         let pref_path = dir.path().join("language");

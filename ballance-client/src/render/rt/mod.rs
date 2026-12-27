@@ -25,8 +25,11 @@ use std::{
     sync::atomic::{AtomicU8, Ordering},
 };
 use wgpu::{
-    Blas, BlasBuildEntry, BlasGeometries, BlasTriangleGeometrySizeDescriptor, Buffer,
-    BufferDescriptor, BufferUsages, CommandEncoder, Tlas, TlasInstance,
+    AccelerationStructureFlags, AccelerationStructureGeometryFlags,
+    AccelerationStructureUpdateMode, Blas, BlasBuildEntry, BlasGeometries,
+    BlasGeometrySizeDescriptors, BlasTriangleGeometrySizeDescriptor, Buffer, BufferDescriptor,
+    BufferUsages, CommandEncoder, CreateBlasDescriptor, CreateTlasDescriptor, Features,
+    IndexFormat, Tlas, TlasInstance, VertexFormat,
 };
 
 pub(crate) const MAX_RT_INSTANCES: usize = 1024;
@@ -86,6 +89,71 @@ enum RtBackend {
     Vulkan(vulkan::VulkanRtBackend),
 }
 
+pub(super) fn probe_backend(
+    device: &RenderDevice,
+    adapter: &RenderAdapterInfo,
+    expected: wgpu::Backend,
+) -> Option<String> {
+    if adapter.backend != expected
+        || !device.features().contains(Features::EXPERIMENTAL_RAY_QUERY)
+    {
+        return None;
+    }
+    Some(adapter.name.clone())
+}
+
+pub(super) fn create_tlas(device: &RenderDevice, label: &'static str, max_instances: u32) -> Tlas {
+    device.wgpu_device().create_tlas(&CreateTlasDescriptor {
+        label: Some(label),
+        max_instances,
+        flags: AccelerationStructureFlags::PREFER_FAST_BUILD,
+        update_mode: AccelerationStructureUpdateMode::Build,
+    })
+}
+
+pub(super) fn create_blas(
+    device: &RenderDevice,
+    label: &'static str,
+    vertex_count: u32,
+    index_count: u32,
+) -> (Blas, BlasTriangleGeometrySizeDescriptor) {
+    let size_desc = BlasTriangleGeometrySizeDescriptor {
+        vertex_format: VertexFormat::Float32x3,
+        vertex_count,
+        index_format: Some(IndexFormat::Uint32),
+        index_count: Some(index_count),
+        flags: AccelerationStructureGeometryFlags::OPAQUE,
+    };
+    let blas = device.wgpu_device().create_blas(
+        &CreateBlasDescriptor {
+            label: Some(label),
+            flags: AccelerationStructureFlags::PREFER_FAST_TRACE,
+            update_mode: AccelerationStructureUpdateMode::Build,
+        },
+        BlasGeometrySizeDescriptors::Triangles {
+            descriptors: vec![size_desc.clone()],
+        },
+    );
+    (blas, size_desc)
+}
+
+pub(super) fn blas_triangle_geometry<'a>(
+    size: &'a BlasTriangleGeometrySizeDescriptor,
+    vertex_buffer: &'a Buffer,
+    index_buffer: &'a Buffer,
+) -> BlasGeometries<'a> {
+    BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry {
+        size,
+        vertex_buffer,
+        first_vertex: 0,
+        vertex_stride: 12,
+        index_buffer: Some(index_buffer),
+        first_index: Some(0),
+        transform_buffer: None,
+        transform_buffer_offset: None,
+    }])
+}
+
 impl RtBackend {
     fn probe(device: &RenderDevice, adapter: &RenderAdapterInfo) -> Option<Self> {
         if let Some(m) = metal::MetalRtBackend::probe(device, adapter) {
@@ -112,10 +180,11 @@ impl RtBackend {
     }
 
     fn create_tlas(&self, device: &RenderDevice) -> Tlas {
-        match self {
-            Self::Metal(m) => m.create_tlas(device),
-            Self::Vulkan(v) => v.create_tlas(device),
-        }
+        let label = match self {
+            Self::Metal(_) => metal::TLAS_LABEL,
+            Self::Vulkan(_) => vulkan::TLAS_LABEL,
+        };
+        create_tlas(device, label, MAX_RT_INSTANCES as u32)
     }
 
     fn create_blas_buffers(
@@ -136,10 +205,11 @@ impl RtBackend {
         vertex_count: u32,
         index_count: u32,
     ) -> (Blas, BlasTriangleGeometrySizeDescriptor) {
-        match self {
-            Self::Metal(m) => m.create_blas(device, vertex_count, index_count),
-            Self::Vulkan(v) => v.create_blas(device, vertex_count, index_count),
-        }
+        let label = match self {
+            Self::Metal(_) => metal::BLAS_LABEL,
+            Self::Vulkan(_) => vulkan::BLAS_LABEL,
+        };
+        create_blas(device, label, vertex_count, index_count)
     }
 
     fn triangle_geometry<'a>(
@@ -148,10 +218,7 @@ impl RtBackend {
         vertex_buffer: &'a Buffer,
         index_buffer: &'a Buffer,
     ) -> BlasGeometries<'a> {
-        match self {
-            Self::Metal(_) => metal::blas_triangle_geometry(size, vertex_buffer, index_buffer),
-            Self::Vulkan(_) => vulkan::blas_triangle_geometry(size, vertex_buffer, index_buffer),
-        }
+        blas_triangle_geometry(size, vertex_buffer, index_buffer)
     }
 
     fn build_acceleration_structures<'a>(
@@ -160,10 +227,9 @@ impl RtBackend {
         blas_entries: &'a [BlasBuildEntry<'a>],
         tlas: &'a Tlas,
     ) {
-        match self {
-            Self::Metal(m) => m.build_acceleration_structures(encoder, blas_entries, tlas),
-            Self::Vulkan(v) => v.build_acceleration_structures(encoder, blas_entries, tlas),
-        }
+        // wgpu-hal records backend-appropriate acceleration-structure builds
+        // and synchronization barriers before the following render pass.
+        encoder.build_acceleration_structures(blas_entries.iter(), std::iter::once(tlas));
     }
 }
 

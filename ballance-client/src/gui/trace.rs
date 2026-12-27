@@ -26,8 +26,184 @@ struct Event {
     frame: u64,
     name: &'static str,
     duration_ms: f64,
+    #[serde(skip_serializing_if = "EventData::is_none")]
+    data: EventData,
+}
+
+#[derive(Serialize)]
+struct ProfileData {
+    scope: &'static str,
+    capture_seconds: Option<u64>,
+    capture_mode: &'static str,
+    context_ms: f64,
+    process: u32,
+    mode: &'static str,
+}
+
+#[derive(Serialize)]
+struct PlayerSample {
+    mode: &'static str,
+    cursor: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
-    data: Option<serde_json::Value>,
+    visual_tick: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    interpolated_ball: Option<[f32; 3]>,
+    level: u8,
+    speed: f64,
+    simulation: crate::player::UpdateTimings,
+    playing: bool,
+    startup: bool,
+    ball: bool,
+    error: Option<Arc<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    physics_bodies: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    awake_dynamic_bodies: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    physics_contacts: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    particles: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sound_instances: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct FrameSample {
+    mesh_assets: usize,
+    material_assets: usize,
+    image_assets: usize,
+    visible_objects: usize,
+    audio_sinks: usize,
+    dropped_records: u64,
+    target_size: Option<[u32; 2]>,
+    direct_swapchain: bool,
+    metal_mailbox: bool,
+    metal_occluded: bool,
+    msaa: u32,
+    material_detail: bool,
+    rt: bool,
+    hardware_rt: bool,
+    hitch: bool,
+    hitch_threshold_ms: f64,
+    interval_ms: Option<f64>,
+    render_hitch: bool,
+    playback_lag_ms: f64,
+    focused: Option<bool>,
+    frame_limit: u32,
+    sync_to_screen: bool,
+    movie: Option<Arc<Path>>,
+    #[serde(flatten)]
+    player: Option<PlayerSample>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum EventData {
+    None,
+    Profile(ProfileData),
+    Frame(FrameSample),
+    PipelineCompile {
+        pipelines: usize,
+        waiting: usize,
+    },
+    #[cfg(target_os = "macos")]
+    MetalPresent {
+        drawable_wait_ms: f64,
+    },
+    #[cfg(target_os = "macos")]
+    MetalDisplayed {
+        presented_seconds: f64,
+    },
+    #[cfg(target_os = "macos")]
+    MetalCommand {
+        submitted_seconds: f64,
+        gpu_start_seconds: f64,
+        gpu_end_seconds: f64,
+        submit_to_gpu_ms: f64,
+        callback_delay_ms: f64,
+    },
+    #[cfg(target_os = "macos")]
+    MetalCommandUnavailable {
+        command: &'static str,
+        status: usize,
+    },
+    #[cfg(target_os = "macos")]
+    MetalGpuWorld {
+        before_submit_seconds: f64,
+        start_tick: u64,
+        end_tick: u64,
+        ns_per_tick: f64,
+    },
+    #[cfg(target_os = "macos")]
+    MetalWorldTimestampUnavailable {
+        command: &'static str,
+        ticks: Option<[u64; 2]>,
+        ns_per_tick: f64,
+        window_seconds: f64,
+    },
+}
+
+impl EventData {
+    fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+}
+
+pub(super) fn hitch_log_path() -> Option<PathBuf> {
+    let raw = std::env::var_os("BALLANCE_GUI_HITCH_LOG")?;
+    resolve_hitch_log_path(Some(raw.as_os_str()), &default_hitch_log_dir())
+}
+
+fn default_hitch_log_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::home_dir() {
+        return home.join("Library/Caches/ballance");
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(dir).join("ballance");
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(dir) = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+        {
+            return dir.join("ballance");
+        }
+        if let Some(home) = std::env::home_dir() {
+            return home.join(".cache/ballance");
+        }
+    }
+    std::env::temp_dir().join("ballance")
+}
+
+fn resolve_hitch_log_path(
+    value: Option<&std::ffi::OsStr>,
+    default_dir: &Path,
+) -> Option<PathBuf> {
+    let value = value?;
+    if value.is_empty() {
+        return None;
+    }
+    if let Some(text) = value.to_str() {
+        let trimmed = text.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("0")
+            || trimmed.eq_ignore_ascii_case("false")
+            || trimmed.eq_ignore_ascii_case("off")
+        {
+            return None;
+        }
+        if trimmed == "1"
+            || trimmed.eq_ignore_ascii_case("true")
+            || trimmed.eq_ignore_ascii_case("on")
+        {
+            return Some(default_dir.join("gui-hitches.jsonl"));
+        }
+        return Some(PathBuf::from(trimmed));
+    }
+    Some(PathBuf::from(value))
 }
 struct Client {
     start: Instant,
@@ -55,7 +231,7 @@ pub(super) struct Span {
 impl Drop for Span {
     fn drop(&mut self) {
         self.trace
-            .record(self.name, self.frame, self.start.elapsed(), None);
+            .record(self.name, self.frame, self.start.elapsed(), EventData::None);
     }
 }
 impl Trace {
@@ -68,14 +244,14 @@ impl Trace {
     #[cfg(target_os = "macos")]
     pub(super) fn metal_backpressure(&self, frame: u64) {
         if self.active() {
-            self.record("metal_backpressure", frame, Duration::ZERO, None);
+            self.record("metal_backpressure", frame, Duration::ZERO, EventData::None);
         }
     }
 
     #[cfg(target_os = "macos")]
     pub(super) fn metal_acquired(&self, frame: u64, acquire: Duration) {
         if self.active() {
-            self.record("surface_acquire", frame, acquire, None);
+            self.record("surface_acquire", frame, acquire, EventData::None);
         }
     }
 
@@ -86,7 +262,9 @@ impl Trace {
                 "metal_present",
                 frame,
                 queued.elapsed(),
-                Some(serde_json::json!({ "drawable_wait_ms": acquire.as_secs_f64() * 1000. })),
+                EventData::MetalPresent {
+                    drawable_wait_ms: acquire.as_secs_f64() * 1000.,
+                },
             );
         }
     }
@@ -104,9 +282,9 @@ impl Trace {
             "metal_displayed",
             frame,
             Duration::ZERO,
-            Some(serde_json::json!({
-                "presented_seconds":time
-            })),
+            EventData::MetalDisplayed {
+                presented_seconds: time,
+            },
         );
     }
 
@@ -128,7 +306,7 @@ impl Trace {
         name: &'static str,
         frame: u64,
         duration: Duration,
-        data: Option<serde_json::Value>,
+        data: EventData,
     ) {
         let event = Event {
             at_ms: self.0.start.elapsed().as_secs_f64() * 1000.,
@@ -150,6 +328,8 @@ struct MainClock {
     interval_ms: Option<f64>,
     detector: HitchDetector,
     post_start: Option<Instant>,
+    cached_movie: Option<Arc<Path>>,
+    cached_error: Option<Arc<str>>,
 }
 #[derive(Resource)]
 pub(super) struct RenderClock {
@@ -206,8 +386,7 @@ impl HitchHistory {
         if event.name == "profile" {
             return emit(&event);
         }
-        let hitch = event.name == "frame"
-            && event.data.as_ref().and_then(|d| d["hitch"].as_bool()) == Some(true);
+        let hitch = matches!(&event.data, EventData::Frame(frame) if frame.hitch);
         if hitch {
             if !self.capturing {
                 for previous in self.events.drain(..) {
@@ -318,14 +497,27 @@ fn install_mode<R: ReplaySource>(
         writer,
         mode,
     }));
-    trace.record("profile", 0, Duration::ZERO, Some(serde_json::json!({
-        "scope": "CPU wall-clock spans and, in full Metal profiles, asynchronous GPU timestamps",
-        "capture_seconds": if mode == CaptureMode::Full { Some(90) } else { None },
-        "capture_mode": if mode == CaptureMode::Full { "full" } else { "hitches" },
-        "context_ms": CONTEXT_MS,
-        "process": std::process::id(),
-        "mode": if app.world().non_send::<Gui<R>>().fit_guest_viewport { "game" } else { "replay" },
-    })));
+    trace.record(
+        "profile",
+        0,
+        Duration::ZERO,
+        EventData::Profile(ProfileData {
+            scope: "CPU wall-clock spans and, in full Metal profiles, asynchronous GPU timestamps",
+            capture_seconds: (mode == CaptureMode::Full).then_some(90),
+            capture_mode: if mode == CaptureMode::Full {
+                "full"
+            } else {
+                "hitches"
+            },
+            context_ms: CONTEXT_MS,
+            process: std::process::id(),
+            mode: if app.world().non_send::<Gui<R>>().fit_guest_viewport {
+                "game"
+            } else {
+                "replay"
+            },
+        }),
+    );
     app.insert_resource(trace.clone())
         .insert_resource(MainClock {
             start: Instant::now(),
@@ -334,6 +526,8 @@ fn install_mode<R: ReplaySource>(
             interval_ms: None,
             detector: HitchDetector::default(),
             post_start: None,
+            cached_movie: None,
+            cached_error: None,
         })
         .add_systems(First, begin::<R>.after(frame_rates::pace::<R>))
         .add_systems(
@@ -398,7 +592,7 @@ fn begin<R: ReplaySource>(g: NonSend<Gui<R>>, trace: Res<Trace>, mut clock: ResM
             .previous
             .map(|previous| (now - previous).as_secs_f64() * 1000.);
         if let Some(previous) = clock.previous {
-            trace.record("frame_interval", clock.frame, now - previous, None);
+            trace.record("frame_interval", clock.frame, now - previous, EventData::None);
         }
         clock.previous = Some(now);
     }
@@ -417,7 +611,7 @@ fn finish<R: ReplaySource>(
         return;
     }
     if let Some(start) = clock.post_start.take() {
-        trace.record("post_update", clock.frame, start.elapsed(), None);
+        trace.record("post_update", clock.frame, start.elapsed(), EventData::None);
     }
     let active = g
         .player
@@ -446,24 +640,19 @@ fn finish<R: ReplaySource>(
                 ]
             })
         });
-    let mut data = serde_json::json!({
-        "mesh_assets": meshes.len(), "material_assets": materials.len(), "image_assets": images.len(),
-        "visible_objects": g.view.visible, "audio_sinks": audio.iter().count(),
-        "dropped_records": trace.0.dropped.load(Ordering::Relaxed),
-        "target_size": target_size,
-        "direct_swapchain": g.target.is_none() && !trace.0.mailbox.load(Ordering::Relaxed),
-        "metal_mailbox": trace.0.mailbox.load(Ordering::Relaxed),
-        "metal_occluded": trace.0.occluded.load(Ordering::Relaxed),
-        "msaa": g.msaa.samples(),
-        "material_detail": g.material_detail,
-        "rt":g.per_pixel_raytrace, "hardware_rt":g.per_pixel_raytrace && crate::render::rt::is_active(),
-        "hitch": hitch, "hitch_threshold_ms": threshold, "interval_ms": interval_ms,
-        "render_hitch": render_hitch, "playback_lag_ms": lag_ms,
-        "focused": windows.single().ok().map(|w| w.focused),
-        "frame_limit": g.frame_limit, "sync_to_screen": g.sync_to_screen,
-        "movie": g.movie_path,
-    });
-    if let Some(p) = &g.player {
+    let movie = match g.movie_path.as_deref() {
+        Some(path) => {
+            if clock.cached_movie.as_deref() != Some(path) {
+                clock.cached_movie = Some(Arc::from(path));
+            }
+            clock.cached_movie.clone()
+        }
+        None => {
+            clock.cached_movie = None;
+            None
+        }
+    };
+    let player = g.player.as_ref().map(|p| {
         let mode = if g.fit_guest_viewport {
             "game"
         } else {
@@ -475,36 +664,85 @@ fn finish<R: ReplaySource>(
         } else {
             mode
         };
-        data["mode"] = mode.into();
-        data["cursor"] = p.cursor.into();
-        if let Some(fraction) = p.live_fraction {
-            data["visual_tick"] = (p.cursor as f64 - 1. + f64::from(fraction)).max(0.).into();
-            if let Some(id) = p
-                .observation()
-                .and_then(|o| o.world.as_ref())
-                .and_then(|w| w.level.as_ref())
-                .and_then(|level| level.ball_entity)
-                && let Some(center) = g.view.moving_position(id)
-            {
-                data["interpolated_ball"] = center.to_array().into();
+        let (visual_tick, interpolated_ball) = match p.live_fraction {
+            Some(fraction) => {
+                let tick = (p.cursor as f64 - 1. + f64::from(fraction)).max(0.);
+                let ball = p
+                    .observation()
+                    .and_then(|o| o.world.as_ref())
+                    .and_then(|w| w.level.as_ref())
+                    .and_then(|level| level.ball_entity)
+                    .and_then(|id| g.view.moving_position(id))
+                    .map(|center| center.to_array());
+                (Some(tick), ball)
             }
+            None => (None, None),
+        };
+        let error = match p.error.as_deref() {
+            Some(err) => {
+                if clock.cached_error.as_deref() != Some(err) {
+                    clock.cached_error = Some(Arc::from(err));
+                }
+                clock.cached_error.clone()
+            }
+            None => {
+                clock.cached_error = None;
+                None
+            }
+        };
+        let counts = p.presentation.as_ref().map(|p| &p.counts);
+        PlayerSample {
+            mode,
+            cursor: p.cursor,
+            visual_tick,
+            interpolated_ball,
+            level: p.level,
+            speed: p.speed,
+            simulation: p.timings.clone(),
+            playing: p.playing,
+            startup: p.starting,
+            ball: p.observation().is_some_and(|o| o.ball.is_some()),
+            error,
+            physics_bodies: counts.map(|c| c.bodies),
+            awake_dynamic_bodies: counts.map(|c| c.awake),
+            physics_contacts: counts.map(|c| c.contacts),
+            particles: counts.map(|c| c.particles),
+            sound_instances: counts.map(|c| c.sounds),
         }
-        data["level"] = p.level.into();
-        data["speed"] = p.speed.into();
-        data["simulation"] = serde_json::to_value(&p.timings).unwrap();
-        data["playing"] = p.playing.into();
-        data["startup"] = p.starting.into();
-        data["ball"] = p.observation().is_some_and(|o| o.ball.is_some()).into();
-        data["error"] = serde_json::to_value(&p.error).unwrap();
-        if let Some(counts) = p.presentation.as_ref().map(|p| &p.counts) {
-            data["physics_bodies"] = counts.bodies.into();
-            data["awake_dynamic_bodies"] = counts.awake.into();
-            data["physics_contacts"] = counts.contacts.into();
-            data["particles"] = counts.particles.into();
-            data["sound_instances"] = counts.sounds.into();
-        }
-    }
-    trace.record("frame", clock.frame, clock.start.elapsed(), Some(data));
+    });
+    let mailbox = trace.0.mailbox.load(Ordering::Relaxed);
+    let sample = FrameSample {
+        mesh_assets: meshes.len(),
+        material_assets: materials.len(),
+        image_assets: images.len(),
+        visible_objects: g.view.visible,
+        audio_sinks: audio.iter().count(),
+        dropped_records: trace.0.dropped.load(Ordering::Relaxed),
+        target_size,
+        direct_swapchain: g.target.is_none() && !mailbox,
+        metal_mailbox: mailbox,
+        metal_occluded: trace.0.occluded.load(Ordering::Relaxed),
+        msaa: g.msaa.samples(),
+        material_detail: g.material_detail,
+        rt: g.per_pixel_raytrace,
+        hardware_rt: g.per_pixel_raytrace && crate::render::rt::is_active(),
+        hitch,
+        hitch_threshold_ms: threshold,
+        interval_ms,
+        render_hitch,
+        playback_lag_ms: lag_ms,
+        focused: windows.single().ok().map(|w| w.focused),
+        frame_limit: g.frame_limit,
+        sync_to_screen: g.sync_to_screen,
+        movie,
+        player,
+    };
+    trace.record(
+        "frame",
+        clock.frame,
+        clock.start.elapsed(),
+        EventData::Frame(sample),
+    );
 }
 fn begin_post(mut clock: ResMut<MainClock>) {
     clock.post_start = Some(Instant::now());
@@ -529,12 +767,14 @@ fn render_checkpoint(
                 name,
                 clock.frame,
                 now - clock.start,
-                (name == "pipeline_compile").then(|| {
-                    serde_json::json!({
-                        "pipelines": pipelines.pipelines().count(),
-                        "waiting": pipelines.waiting_pipelines().count(),
-                    })
-                }),
+                if name == "pipeline_compile" {
+                    EventData::PipelineCompile {
+                        pipelines: pipelines.pipelines().count(),
+                        waiting: pipelines.waiting_pipelines().count(),
+                    }
+                } else {
+                    EventData::None
+                },
             );
         }
         clock.start = now;
@@ -548,14 +788,66 @@ mod tests {
     type Gui = super::Gui<Recording>;
     type Player = crate::player::Player<Recording>;
 
+    fn sample_frame(hitch: bool) -> FrameSample {
+        FrameSample {
+            mesh_assets: 0,
+            material_assets: 0,
+            image_assets: 0,
+            visible_objects: 0,
+            audio_sinks: 0,
+            dropped_records: 0,
+            target_size: None,
+            direct_swapchain: true,
+            metal_mailbox: false,
+            metal_occluded: false,
+            msaa: 4,
+            material_detail: false,
+            rt: false,
+            hardware_rt: false,
+            hitch,
+            hitch_threshold_ms: 20.,
+            interval_ms: Some(if hitch { 40. } else { 8.3 }),
+            render_hitch: hitch,
+            playback_lag_ms: 0.,
+            focused: Some(true),
+            frame_limit: 0,
+            sync_to_screen: true,
+            movie: None,
+            player: None,
+        }
+    }
+
     fn event(at_ms: f64, name: &'static str, hitch: bool) -> Event {
         Event {
             at_ms,
             frame: at_ms as u64,
             name,
             duration_ms: 1.,
-            data: Some(serde_json::json!({"hitch":hitch})),
+            data: if name == "frame" {
+                EventData::Frame(sample_frame(hitch))
+            } else {
+                EventData::None
+            },
         }
+    }
+
+    #[test]
+    fn hitch_log_path_is_opt_in_and_accepts_boolean_or_custom_paths() {
+        use std::ffi::OsStr;
+        let fallback = Path::new("/tmp/ballance-cache");
+        for off in [None, Some(""), Some("0"), Some("false"), Some("OFF"), Some("  ")] {
+            assert_eq!(resolve_hitch_log_path(off.map(OsStr::new), fallback), None);
+        }
+        for on in ["1", "true", "ON", " True "] {
+            assert_eq!(
+                resolve_hitch_log_path(Some(OsStr::new(on)), fallback),
+                Some(fallback.join("gui-hitches.jsonl"))
+            );
+        }
+        assert_eq!(
+            resolve_hitch_log_path(Some(OsStr::new("/var/log/custom.jsonl")), fallback),
+            Some(PathBuf::from("/var/log/custom.jsonl"))
+        );
     }
 
     #[test]
@@ -598,6 +890,8 @@ mod tests {
                     healthy_ms: Some(1000. / 120.),
                 },
                 post_start: None,
+                cached_movie: None,
+                cached_error: None,
             })
             .init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<fixed::FixedMaterial>>()
@@ -614,7 +908,8 @@ mod tests {
         );
         assert!(events.iter().any(|e| e.name == "post_update"));
         let frame = events.iter().find(|e| e.name == "frame").unwrap();
-        let data = frame.data.as_ref().unwrap();
+        let json = serde_json::to_value(frame).unwrap();
+        let data = &json["data"];
         assert_eq!(data["hitch"], true);
         assert_eq!(data["cursor"], 42);
         assert_eq!(data["mode"], "game");
@@ -634,7 +929,8 @@ mod tests {
         app.update();
         let events: Vec<_> = reader.try_iter().collect();
         let frame = events.iter().find(|e| e.name == "frame").unwrap();
-        let data = frame.data.as_ref().unwrap();
+        let json = serde_json::to_value(frame).unwrap();
+        let data = &json["data"];
         assert_eq!(data["render_hitch"], false);
         assert_eq!(data["hitch"], true);
         assert_eq!(data["playback_lag_ms"], 125.);
@@ -647,7 +943,8 @@ mod tests {
         app.update();
         let events: Vec<_> = reader.try_iter().collect();
         let frame = events.iter().find(|e| e.name == "frame").unwrap();
-        assert_eq!(frame.data.as_ref().unwrap()["hitch"], false);
+        let json = serde_json::to_value(frame).unwrap();
+        assert_eq!(json["data"]["hitch"], false);
     }
 
     #[test]
@@ -718,6 +1015,33 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(history.events.len(), HISTORY_LIMIT);
+    }
+
+    #[test]
+    fn hitch_history_flushes_typed_frame_samples_as_valid_json() {
+        let mut history = HitchHistory::default();
+        let mut lines = Vec::new();
+        history
+            .accept(event(1000., "frame", false), |e| {
+                lines.push(serde_json::to_string(e).unwrap());
+                Ok(())
+            })
+            .unwrap();
+        assert!(lines.is_empty(), "non-hitch frames stay buffered without JSON flush");
+        history
+            .accept(event(1040., "frame", true), |e| {
+                lines.push(serde_json::to_string(e).unwrap());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(lines.len(), 2);
+        let before: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        let after: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
+        assert_eq!(before["name"], "frame");
+        assert_eq!(before["data"]["hitch"], false);
+        assert_eq!(before["data"]["msaa"], 4);
+        assert_eq!(after["data"]["hitch"], true);
+        assert_eq!(after["data"]["interval_ms"], 40.0);
     }
 
     #[test]

@@ -40,6 +40,8 @@ pub(crate) struct PlayerApp {
     seen_database_tables: Option<Arc<BTreeMap<Vec<u8>, Table>>>,
     pub(super) general_open: bool,
     options_navigation: player_settings::OptionsNavigation,
+    general_navigation: player_settings::GeneralNavigation,
+    graphics_navigation: player_settings::GraphicsNavigation,
     settings_pointer: bool,
     pub(super) settings_hover: Option<Control>,
     pub(super) fonts_installed: bool,
@@ -64,6 +66,7 @@ pub(crate) enum Action {
     ToggleAnisotropic,
     TogglePerPixelRaytrace,
     ToggleMaterialDetail,
+    NextMsaa,
     Restart,
 }
 
@@ -94,6 +97,8 @@ impl PlayerApp {
             seen_database_tables: None,
             general_open: false,
             options_navigation: Default::default(),
+            general_navigation: Default::default(),
+            graphics_navigation: Default::default(),
             settings_pointer: false,
             settings_hover: None,
             fonts_installed: false,
@@ -123,6 +128,8 @@ impl PlayerApp {
         self.entry = entry;
         self.general_open = false;
         self.options_navigation = Default::default();
+        self.general_navigation = Default::default();
+        self.graphics_navigation = Default::default();
         self.unavailable_level = None;
         self.settings_hover = None;
         self.settings_pointer = false;
@@ -275,7 +282,10 @@ impl PlayerApp {
                     self.save_preferences()?;
                 }
             }
-            Action::General(open) => self.general_open = open,
+            Action::General(open) => {
+                self.general_open = open;
+                self.general_navigation = Default::default();
+            }
             Action::ShowFps(show) => {
                 self.preferences.show_fps = show;
                 self.save_preferences()?;
@@ -314,6 +324,11 @@ impl PlayerApp {
                 g.material_detail = self.preferences.material_detail;
                 self.save_preferences()?;
             }
+            Action::NextMsaa => {
+                self.preferences.msaa = self.preferences.msaa.next();
+                g.msaa = self.preferences.msaa.to_bevy();
+                self.save_preferences()?;
+            }
             Action::Restart => {
                 if let Some(game) = &mut self.game {
                     if game.entry == Entry::Menu
@@ -326,6 +341,8 @@ impl PlayerApp {
                     self.hovered = None;
                     self.general_open = false;
                     self.options_navigation = Default::default();
+                    self.general_navigation = Default::default();
+                    self.graphics_navigation = Default::default();
                     self.settings_hover = None;
                     self.settings_pointer = false;
                     self.unavailable_level = None;
@@ -363,6 +380,9 @@ impl Frontend<NoReplay> for PlayerApp {
         g.anisotropic_filtering = self.preferences.anisotropic_filtering;
         g.per_pixel_raytrace = self.preferences.per_pixel_raytrace;
         g.material_detail = self.preferences.material_detail;
+        if std::env::var_os("BALLANCE_MSAA").is_none() {
+            g.msaa = self.preferences.msaa.to_bevy();
+        }
         g.sync_to_screen = self.preferences.sync_to_screen;
         if let Some(menu) = &mut self.menu {
             menu.reopen();
@@ -417,10 +437,26 @@ impl Frontend<NoReplay> for PlayerApp {
                     }
                 }
             }
-            if !general_open {
+            if general_open {
+                self.graphics_navigation = Default::default();
+                if self.general_open
+                    && let Some(action) = self.general_navigation.navigate(
+                        &self.preferences,
+                        &input,
+                        &mut self.settings_hover,
+                    )
+                {
+                    if matches!(action, Action::General(false)) {
+                        self.general_escape = true;
+                    }
+                    self.apply(g, action)?;
+                }
+            } else {
+                self.general_navigation = Default::default();
                 if settings.is_options()
                     && let Some(game) = &self.game
                 {
+                    self.graphics_navigation = Default::default();
                     let shared = game.simulation.runtime_state().scene();
                     if self.options_navigation.navigate(
                         &shared.borrow(),
@@ -429,8 +465,25 @@ impl Frontend<NoReplay> for PlayerApp {
                     ) {
                         self.apply(g, Action::General(true))?;
                     }
+                } else if settings.is_graphics()
+                    && let Some(game) = &self.game
+                {
+                    self.options_navigation = Default::default();
+                    let action = {
+                        let shared = game.simulation.runtime_state().scene();
+                        self.graphics_navigation.navigate(
+                            &shared.borrow(),
+                            &self.preferences,
+                            &mut input,
+                            &mut self.settings_hover,
+                        )
+                    };
+                    if let Some(action) = action {
+                        self.apply(g, action)?;
+                    }
                 } else {
                     self.options_navigation = Default::default();
+                    self.graphics_navigation = Default::default();
                 }
             }
         }
@@ -450,7 +503,10 @@ impl Frontend<NoReplay> for PlayerApp {
             input.state.mouse.released_buttons &= !1;
             self.settings_pointer = input.left_held;
         }
-        self.general_escape &= input.keys.pressed(bevy::prelude::KeyCode::Escape);
+        self.general_escape &= input.keys.pressed(bevy::prelude::KeyCode::Escape)
+            || input.keys.pressed(bevy::prelude::KeyCode::Enter)
+            || input.keys.pressed(bevy::prelude::KeyCode::NumpadEnter)
+            || input.keys.pressed(bevy::prelude::KeyCode::Space);
 
         // Rounding a partial step up borrows from the next refresh. That
         // signed remainder would clamp to zero and stall interpolated poses.
