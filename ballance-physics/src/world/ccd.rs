@@ -1272,6 +1272,26 @@ fn add_world(a: V, b: V) -> V {
     super::math::add(a, b)
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct MovingFaceQuery<'a> {
+    pub(super) mesh_ptr: usize,
+    pub(super) triangle: &'a Triangle,
+    pub(super) face_base: Option<f64>,
+    pub(super) exact_hull: bool,
+    pub(super) extra: u64,
+    pub(super) limit: f64,
+}
+
+#[derive(Clone, Copy)]
+struct MovingFaceWindow<'a> {
+    anchor: &'a LinearAnchor,
+    triangle: &'a Triangle,
+    start: f64,
+    end: f64,
+    tracked_face: bool,
+    exact_hull: bool,
+}
+
 /// A moving face's distance function samples both interpolation trajectories.
 /// Freezing the mesh at query time and solving a linear plane crossing loses
 /// its rotation, even when that rotation is small.
@@ -1279,14 +1299,17 @@ pub(super) fn moving_face_event_cached(
     world: &PhysicsWorld,
     sphere: &Body,
     mesh: &Body,
-    mesh_ptr: usize,
-    triangle: &Triangle,
-    face_base: Option<f64>,
-    exact_hull: bool,
-    extra: u64,
-    limit: f64,
+    query: MovingFaceQuery<'_>,
     cache: &mut super::events::MovingSweepCache,
 ) -> Option<f64> {
+    let MovingFaceQuery {
+        mesh_ptr,
+        triangle,
+        face_base,
+        exact_hull,
+        extra,
+        limit,
+    } = query;
     let anchor = sphere.linear_anchor();
     let start = world
         .tracked_proximity(sphere.id, mesh.id, triangle.feature)
@@ -1298,18 +1321,16 @@ pub(super) fn moving_face_event_cached(
     if start >= end {
         return None;
     }
+    let window = MovingFaceWindow {
+        anchor: &anchor,
+        triangle,
+        start,
+        end,
+        tracked_face,
+        exact_hull,
+    };
     let selected = if exact_hull && tracked_face {
-        moving_face_root(
-            world,
-            sphere,
-            mesh,
-            &anchor,
-            triangle,
-            start,
-            end,
-            tracked_face,
-            exact_hull,
-        )
+        moving_face_root(world, sphere, mesh, window)
     } else {
         let key = super::events::MovingRootKey {
             sphere: sphere.id,
@@ -1327,17 +1348,7 @@ pub(super) fn moving_face_event_cached(
         if let Some(cached) = cache.get_face(&key, revs, start.to_bits(), extra) {
             cached
         } else {
-            let computed = moving_face_root(
-                world,
-                sphere,
-                mesh,
-                &anchor,
-                triangle,
-                start,
-                end,
-                tracked_face,
-                exact_hull,
-            );
+            let computed = moving_face_root(world, sphere, mesh, window);
             cache.insert_face(key, revs, start.to_bits(), extra, computed);
             computed
         }
@@ -1349,18 +1360,20 @@ pub(super) fn moving_face_event_cached(
     Some(elapsed)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn moving_face_root(
     world: &PhysicsWorld,
     sphere: &Body,
     mesh: &Body,
-    anchor: &LinearAnchor,
-    triangle: &Triangle,
-    start: f64,
-    end: f64,
-    tracked_face: bool,
-    exact_hull: bool,
+    window: MovingFaceWindow<'_>,
 ) -> Option<f64> {
+    let MovingFaceWindow {
+        anchor,
+        triangle,
+        start,
+        end,
+        tracked_face,
+        exact_hull,
+    } = window;
     let solve = || {
         let [plane, sample_plane] = physics_planes(triangle);
         let sample = |time: f64| {

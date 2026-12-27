@@ -15,6 +15,47 @@ use std::{
     sync::Arc,
 };
 
+#[derive(Clone, Copy)]
+pub(super) struct SurfacePair<'a> {
+    pub a: &'a Body,
+    pub hull: &'a CollisionMesh,
+    pub b: &'a Body,
+    pub surface: &'a CollisionMesh,
+}
+
+pub(super) struct SurfaceSweepState<'a> {
+    pub poly_features: &'a mut polyhedron::PolyFeatureMap,
+    pub poly_serial: &'a mut u64,
+    pub surface_serial: &'a mut u64,
+    pub rescues: &'a mut Vec<(u32, [f32; 3])>,
+    pub keep_events: &'a mut Vec<u64>,
+    pub dispatch: Option<&'a mut HullDispatch>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct UpdateQuery<'a> {
+    pub now: f64,
+    pub psi: f64,
+    pub horizon: f64,
+    pub bulk_psi: bool,
+    pub a: &'a Body,
+    pub b: &'a Body,
+    pub surface: &'a CollisionMesh,
+    pub only: Option<u64>,
+    pub reciprocal_hull: Option<&'a CollisionMesh>,
+    pub broadphase: Option<&'a Broadphase>,
+}
+
+#[derive(Clone, Copy)]
+struct AdmitRequest {
+    feature: u32,
+    distance: f64,
+    normal: Option<V>,
+    limit: f64,
+    clear_held: bool,
+    replace_top_side: Option<usize>,
+}
+
 thread_local! {
     static FEATURE_SCRATCH: Cell<FastSet<u32>> = Cell::new(FastSet::default());
     static EXACT_REFRESH_SCRATCH: Cell<Vec<ExactRefresh>> = const { Cell::new(Vec::new()) };
@@ -1498,16 +1539,18 @@ impl<T: Clone> Lifecycle<T> {
     }
     fn remember_and_admit(
         &mut self,
-        feature: u32,
-        distance: f64,
-        normal: Option<V>,
-        limit: f64,
-        a: &Body,
-        b: &Body,
+        req: AdmitRequest,
+        [a, b]: [&Body; 2],
         origin: &HalfspaceOrigin<'_>,
-        clear_held: bool,
-        replace_top_side: Option<usize>,
     ) -> Option<u64> {
+        let AdmitRequest {
+            feature,
+            distance,
+            normal,
+            limit,
+            clear_held,
+            replace_top_side,
+        } = req;
         let hull = self.compute_hull(distance, limit, a, b, origin);
         self.serial += 1;
         let order = self.serial;
@@ -2097,18 +2140,26 @@ impl Lifecycle<Triangle> {
     pub fn update(
         &mut self,
         ctx: QueryContext<'_>,
-        poly_features: &mut polyhedron::PolyFeatureMap,
-        poly_serial: &mut u64,
-        surface_serial: &mut u64,
-        a: &Body,
-        hull: &CollisionMesh,
-        b: &Body,
-        surface: &CollisionMesh,
+        pair: SurfacePair<'_>,
         only: Option<u64>,
-        rescues: &mut Vec<(u32, [f32; 3])>,
-        keep_events: &mut Vec<u64>,
-        dispatch: Option<&mut HullDispatch>,
+        state: &mut SurfaceSweepState<'_>,
     ) -> Vec<(Triangle, Closest, u64)> {
+        let SurfacePair {
+            a,
+            hull,
+            b,
+            surface,
+        } = pair;
+        let SurfaceSweepState {
+            poly_features,
+            poly_serial,
+            surface_serial,
+            rescues,
+            keep_events,
+            dispatch,
+        } = state;
+        let surface_serial = &mut **surface_serial;
+        let dispatch = dispatch.as_deref_mut();
         if let Some(clocks) = ctx.broadphase.clock_refs(a.id, b.id) {
             self.synchronize(clocks);
         }
@@ -2117,16 +2168,18 @@ impl Lifecycle<Triangle> {
         // Counts local to each mesh cannot identify the older exact synapse.
         self.serial = *surface_serial;
         let events = self.update_with(
-            ctx.time_seconds,
-            ctx.psi,
-            (ctx.next_psi_nominal - ctx.time_seconds).max(0.),
-            ctx.time_seconds == ctx.last_psi_seconds,
-            a,
-            b,
-            surface,
-            only,
-            reciprocal_hull,
-            Some(ctx.broadphase),
+            UpdateQuery {
+                now: ctx.time_seconds,
+                psi: ctx.psi,
+                horizon: (ctx.next_psi_nominal - ctx.time_seconds).max(0.),
+                bulk_psi: ctx.time_seconds == ctx.last_psi_seconds,
+                a,
+                b,
+                surface,
+                only,
+                reciprocal_hull,
+                broadphase: Some(ctx.broadphase),
+            },
             dispatch,
             |triangle, origin| {
                 if origin.is_new() {
@@ -2136,10 +2189,7 @@ impl Lifecycle<Triangle> {
                     ctx,
                     poly_features,
                     poly_serial,
-                    a,
-                    hull,
-                    b,
-                    surface,
+                    pair,
                     triangle,
                     None,
                     origin == QueryOrigin::Invalid,
@@ -2466,20 +2516,23 @@ impl Lifecycle<Triangle> {
     #[inline(never)]
     pub fn update_unit_into(
         &mut self,
-        now: f64,
-        psi: f64,
-        horizon: f64,
-        bulk_psi: bool,
-        a: &Body,
-        b: &Body,
-        surface: &CollisionMesh,
-        only: Option<u64>,
-        reciprocal_hull: Option<&CollisionMesh>,
-        broadphase: Option<&Broadphase>,
+        q: UpdateQuery<'_>,
         dispatch: &mut HullDispatch,
         out: &mut Vec<(Triangle, u64)>,
         mut query: impl FnMut(&Triangle, QueryOrigin, f64) -> QueryUpdate<()>,
     ) {
+        let UpdateQuery {
+            now,
+            psi,
+            horizon,
+            bulk_psi,
+            a,
+            b,
+            surface,
+            only,
+            reciprocal_hull,
+            broadphase,
+        } = q;
         out.clear();
         // No exact children and neither hull manager can dispatch a listener.
         if only.is_none()
@@ -2570,15 +2623,16 @@ impl Lifecycle<Triangle> {
                         let outside_hull = f64::from(distance as f32) > threshold;
                         if invalid_at.is_some() || (bulk_psi && only.is_none() && outside_hull) {
                             if let Some(new_order) = self.remember_and_admit(
-                                feature,
-                                distance,
-                                normal,
-                                threshold,
-                                a,
-                                b,
+                                AdmitRequest {
+                                    feature,
+                                    distance,
+                                    normal,
+                                    limit: threshold,
+                                    clear_held: bulk_psi && only.is_none(),
+                                    replace_top_side: None,
+                                },
+                                [a, b],
                                 &halfspace_origin,
-                                bulk_psi && only.is_none(),
-                                None,
                             ) {
                                 out.push((triangle, new_order));
                             }
@@ -2679,15 +2733,16 @@ impl Lifecycle<Triangle> {
                         }
                         QueryUpdate::Closest(distance, normal, ()) => {
                             if let Some(new_order) = self.remember_and_admit(
-                                feature,
-                                distance,
-                                normal,
-                                threshold,
-                                a,
-                                b,
+                                AdmitRequest {
+                                    feature,
+                                    distance,
+                                    normal,
+                                    limit: threshold,
+                                    clear_held: false,
+                                    replace_top_side: Some(side),
+                                },
+                                [a, b],
                                 &halfspace_origin,
-                                false,
-                                Some(side),
                             ) {
                                 out.push((triangle, new_order));
                             } else {
@@ -2726,19 +2781,22 @@ impl Lifecycle<Triangle> {
 
     pub fn update_with<T>(
         &mut self,
-        now: f64,
-        psi: f64,
-        horizon: f64,
-        bulk_psi: bool,
-        a: &Body,
-        b: &Body,
-        surface: &CollisionMesh,
-        only: Option<u64>,
-        reciprocal_hull: Option<&CollisionMesh>,
-        broadphase: Option<&Broadphase>,
+        q: UpdateQuery<'_>,
         mut dispatch: Option<&mut HullDispatch>,
         mut query: impl FnMut(&Triangle, QueryOrigin) -> QueryUpdate<T>,
     ) -> Vec<(Triangle, T, u64)> {
+        let UpdateQuery {
+            now,
+            psi,
+            horizon,
+            bulk_psi,
+            a,
+            b,
+            surface,
+            only,
+            reciprocal_hull,
+            broadphase,
+        } = q;
         // No exact children and neither hull manager can dispatch a listener.
         if only.is_none()
             && self
@@ -3517,16 +3575,18 @@ mod tests {
         mesh.external = true;
         mesh.parent = Some([1., 1.]);
         let refreshed = mesh.update_with(
-            0.,
-            world.psi,
-            world.psi,
-            true,
-            world.body(1).unwrap(),
-            world.body(2).unwrap(),
-            &surface,
-            None,
-            None,
-            None,
+            UpdateQuery {
+                now: 0.,
+                psi: world.psi,
+                horizon: world.psi,
+                bulk_psi: true,
+                a: world.body(1).unwrap(),
+                b: world.body(2).unwrap(),
+                surface: &surface,
+                only: None,
+                reciprocal_hull: None,
+                broadphase: None,
+            },
             None,
             |_, _| -> QueryUpdate<()> { panic!("the mesh query also stays in the hull") },
         );
@@ -3706,19 +3766,26 @@ mod tests {
         let mut surface_serial = 0;
         let orders = [3, 2].map(|id| {
             let mut query = Lifecycle::default();
+            let mut rescues = Vec::new();
+            let mut keep_events = Vec::new();
+            let mut state = SurfaceSweepState {
+                poly_features: &mut features,
+                poly_serial: &mut poly_serial,
+                surface_serial: &mut surface_serial,
+                rescues: &mut rescues,
+                keep_events: &mut keep_events,
+                dispatch: None,
+            };
             query.update(
                 world.query_context(),
-                &mut features,
-                &mut poly_serial,
-                &mut surface_serial,
-                world.body(1).unwrap(),
-                &hull,
-                world.body(id).unwrap(),
-                &mesh,
+                SurfacePair {
+                    a: world.body(1).unwrap(),
+                    hull: &hull,
+                    b: world.body(id).unwrap(),
+                    surface: &mesh,
+                },
                 None,
-                &mut Vec::new(),
-                &mut Vec::new(),
-                None,
+                &mut state,
             );
             query.entries[&mesh.triangles()[0].feature].order
         });
@@ -3752,16 +3819,18 @@ mod tests {
         parent.parent = Some(due);
         let visit = |life: &mut Lifecycle, id, batch: &mut HullDispatch| {
             life.update_with(
-                0.,
-                world.psi,
-                world.psi,
-                true,
-                world.body(1).unwrap(),
-                world.body(id).unwrap(),
-                &mesh,
-                None,
-                Some(&hull),
-                None,
+                UpdateQuery {
+                    now: 0.,
+                    psi: world.psi,
+                    horizon: world.psi,
+                    bulk_psi: true,
+                    a: world.body(1).unwrap(),
+                    b: world.body(id).unwrap(),
+                    surface: &mesh,
+                    only: None,
+                    reciprocal_hull: Some(&hull),
+                    broadphase: None,
+                },
                 Some(batch),
                 |_, _| QueryUpdate::Closest(0.001, Some([0., -1., 0.]), ()),
             )
@@ -3820,16 +3889,18 @@ mod tests {
         let mut lifecycle = Lifecycle::reviving();
         let mut query = |now, bulk_psi, only| {
             lifecycle.update_with(
-                now,
-                0.02,
-                0.01,
-                bulk_psi,
-                a,
-                b,
-                &mesh,
-                only,
-                None,
-                None,
+                UpdateQuery {
+                    now,
+                    psi: 0.02,
+                    horizon: 0.01,
+                    bulk_psi,
+                    a,
+                    b,
+                    surface: &mesh,
+                    only,
+                    reciprocal_hull: None,
+                    broadphase: None,
+                },
                 None,
                 |_, _| QueryUpdate::Closest(0.2, Some([0., -1., 0.]), ()),
             )
@@ -3842,16 +3913,18 @@ mod tests {
 
         let mut queued = Lifecycle::reviving();
         let rows = queued.update_with(
-            0.020,
-            0.02,
-            0.02,
-            true,
-            a,
-            b,
-            &mesh,
-            None,
-            None,
-            None,
+            UpdateQuery {
+                now: 0.020,
+                psi: 0.02,
+                horizon: 0.02,
+                bulk_psi: true,
+                a,
+                b,
+                surface: &mesh,
+                only: None,
+                reciprocal_hull: None,
+                broadphase: None,
+            },
             None,
             |_, _| QueryUpdate::Closest(0.2, Some([0., -1., 0.]), ()),
         );
@@ -3861,16 +3934,18 @@ mod tests {
         let mut retained = Lifecycle::default();
         let mut query = |now, distance, bulk_psi, only| {
             let rows = retained.update_with(
-                now,
-                0.02,
-                0.01,
-                bulk_psi,
-                a,
-                b,
-                &mesh,
-                only,
-                None,
-                None,
+                UpdateQuery {
+                    now,
+                    psi: 0.02,
+                    horizon: 0.01,
+                    bulk_psi,
+                    a,
+                    b,
+                    surface: &mesh,
+                    only,
+                    reciprocal_hull: None,
+                    broadphase: None,
+                },
                 None,
                 |_, _| QueryUpdate::Closest(distance, Some([0., -1., 0.]), ()),
             );

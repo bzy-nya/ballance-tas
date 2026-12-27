@@ -47,6 +47,25 @@ impl ScheduledEvent {
 }
 
 #[derive(Clone, Copy)]
+struct BucketAWindow {
+    max_time: f64,
+    reuse_queue: bool,
+    incremental: bool,
+    bp_gen: u64,
+    now: f64,
+    last_psi: f64,
+    last_psi_bits: u64,
+    next_psi_bits: u64,
+}
+
+struct BucketAScratch<'a, 's> {
+    aa: &'a mut Vec<&'s Shape>,
+    bb: &'a mut Vec<&'s Shape>,
+    rescues: &'a mut Vec<(u32, [f32; 3])>,
+    dispatch: Option<&'a mut SurfaceDispatch>,
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct QueryContext<'a> {
     pub(super) time_seconds: f64,
     pub(super) last_psi_seconds: f64,
@@ -522,14 +541,17 @@ impl PhysicsWorld {
     fn evaluate_bucket_a_pair<'s>(
         ctx: QueryContext<'_>,
         caches: &mut QueryCaches,
-        a: &'s Body,
-        b: &'s Body,
+        [a, b]: [&'s Body; 2],
         is_compound: bool,
-        aa: &mut Vec<&'s Shape>,
-        bb: &mut Vec<&'s Shape>,
-        rescues: &mut Vec<(u32, [f32; 3])>,
-        dispatch: Option<&mut SurfaceDispatch>,
+        scratch: &mut BucketAScratch<'_, 's>,
     ) -> Option<ScheduledEvent> {
+        let BucketAScratch {
+            aa,
+            bb,
+            rescues,
+            dispatch,
+        } = scratch;
+        let dispatch = dispatch.as_deref_mut();
         if !is_compound {
             return match (&a.shape, &b.shape) {
                 (Shape::Sphere(ra), Shape::Sphere(rb)) => polyhedron::sweep_spheres(
@@ -547,10 +569,12 @@ impl PhysicsWorld {
                     polyhedron::sweep(
                         ctx,
                         caches,
-                        a,
-                        hull,
-                        b,
-                        surface,
+                        mindist::SurfacePair {
+                            a,
+                            hull,
+                            b,
+                            surface,
+                        },
                         f64::INFINITY,
                         rescues,
                         queue,
@@ -563,10 +587,12 @@ impl PhysicsWorld {
                     polyhedron::sweep(
                         ctx,
                         caches,
-                        b,
-                        hull,
-                        a,
-                        surface,
+                        mindist::SurfacePair {
+                            a: b,
+                            hull,
+                            b: a,
+                            surface,
+                        },
                         f64::INFINITY,
                         rescues,
                         queue,
@@ -685,10 +711,12 @@ impl PhysicsWorld {
                     (Shape::Convex(hull), Shape::TriangleMesh(surface)) => polyhedron::sweep(
                         ctx,
                         caches,
-                        a,
-                        hull,
-                        b,
-                        surface,
+                        mindist::SurfacePair {
+                            a,
+                            hull,
+                            b,
+                            surface,
+                        },
                         f64::INFINITY,
                         rescues,
                         None,
@@ -696,10 +724,12 @@ impl PhysicsWorld {
                     (Shape::TriangleMesh(surface), Shape::Convex(hull)) => polyhedron::sweep(
                         ctx,
                         caches,
-                        b,
-                        hull,
-                        a,
-                        surface,
+                        mindist::SurfacePair {
+                            a: b,
+                            hull,
+                            b: a,
+                            surface,
+                        },
                         f64::INFINITY,
                         rescues,
                         None,
@@ -725,17 +755,20 @@ impl PhysicsWorld {
     #[inline(never)]
     fn first_event_bucket_a(
         &mut self,
-        max_time: f64,
-        reuse_queue: bool,
-        incremental: bool,
-        bp_gen: u64,
-        now: f64,
-        last_psi: f64,
-        last_psi_bits: u64,
-        next_psi_bits: u64,
+        window: BucketAWindow,
         best: &mut Option<ScheduledEvent>,
         rescues: &mut Vec<(u32, [f32; 3])>,
     ) {
+        let BucketAWindow {
+            max_time,
+            reuse_queue,
+            incremental,
+            bp_gen,
+            now,
+            last_psi,
+            last_psi_bits,
+            next_psi_bits,
+        } = window;
         let mut aa = Vec::new();
         let mut bb = Vec::new();
 
@@ -826,17 +859,14 @@ impl PhysicsWorld {
                 if is_clean {
                     continue;
                 }
-                let event = Self::evaluate_bucket_a_pair(
-                    ctx,
-                    caches,
-                    a,
-                    b,
-                    is_compound,
-                    &mut aa,
-                    &mut bb,
+                let mut scratch = BucketAScratch {
+                    aa: &mut aa,
+                    bb: &mut bb,
                     rescues,
-                    Some(&mut dispatch),
-                );
+                    dispatch: Some(&mut dispatch),
+                };
+                let event =
+                    Self::evaluate_bucket_a_pair(ctx, caches, [a, b], is_compound, &mut scratch);
                 let revival = ctx.broadphase.pair_revived_at(aid, bid).map(f64::to_bits);
                 eq.next_generation = eq.next_generation.wrapping_add(1).max(1);
                 let generation = eq.next_generation;
@@ -901,16 +931,18 @@ impl PhysicsWorld {
                 };
                 let a = &self.bodies[&aid];
                 let b = &self.bodies[&bid];
+                let mut scratch = BucketAScratch {
+                    aa: &mut aa,
+                    bb: &mut bb,
+                    rescues,
+                    dispatch: None,
+                };
                 let event = Self::evaluate_bucket_a_pair(
                     ctx,
                     &mut self.caches,
-                    a,
-                    b,
+                    [a, b],
                     is_compound,
-                    &mut aa,
-                    &mut bb,
-                    rescues,
-                    None,
+                    &mut scratch,
                 );
                 let generation = self.event_queue.alloc_generation();
                 let entry_event = event.map(|e| (last_psi + f64::from(e.queued), e));
@@ -1096,14 +1128,16 @@ impl PhysicsWorld {
         if self.event_queue.active_pairs_gen != bp_gen || !self.event_queue.cached_pairs.is_empty()
         {
             self.first_event_bucket_a(
-                max_time,
-                reuse_queue,
-                incremental,
-                bp_gen,
-                now,
-                last_psi,
-                last_psi_bits,
-                next_psi_bits,
+                BucketAWindow {
+                    max_time,
+                    reuse_queue,
+                    incremental,
+                    bp_gen,
+                    now,
+                    last_psi,
+                    last_psi_bits,
+                    next_psi_bits,
+                },
                 &mut best,
                 &mut rescues,
             );
@@ -1289,10 +1323,34 @@ impl PhysicsWorld {
                 moving_sweep,
             ),
             (Shape::Convex(hull), Shape::TriangleMesh(surface)) => {
-                best = polyhedron::sweep(ctx, caches, a, hull, b, surface, time, rescues, None)
+                best = polyhedron::sweep(
+                    ctx,
+                    caches,
+                    mindist::SurfacePair {
+                        a,
+                        hull,
+                        b,
+                        surface,
+                    },
+                    time,
+                    rescues,
+                    None,
+                )
             }
             (Shape::TriangleMesh(surface), Shape::Convex(hull)) => {
-                best = polyhedron::sweep(ctx, caches, b, hull, a, surface, time, rescues, None)
+                best = polyhedron::sweep(
+                    ctx,
+                    caches,
+                    mindist::SurfacePair {
+                        a: b,
+                        hull,
+                        b: a,
+                        surface,
+                    },
+                    time,
+                    rescues,
+                    None,
+                )
             }
             (Shape::Convex(hull_a), Shape::Convex(hull_b)) => {
                 best = polyhedron::sweep_convex(ctx, caches, a, hull_a, b, hull_b, time)
@@ -1303,15 +1361,10 @@ impl PhysicsWorld {
     }
     pub(super) fn append_leaf_contacts(
         &self,
-        caches: &mut QueryCaches,
-        a: &Body,
-        a_shape: &Shape,
-        b: &Body,
-        b_shape: &Shape,
-        scheduled: Option<ContactKey>,
+        scan: &mut contacts::ContactScanCtx<'_>,
+        (a, a_shape): (&Body, &Shape),
+        (b, b_shape): (&Body, &Shape),
         feature_offset: u64,
-        prepared: &[(ContactKey, friction::ContactGeometry)],
-        out: &mut Vec<Contact>,
     ) {
         match (a_shape, b_shape) {
             (Shape::Sphere(ra), Shape::Sphere(rb)) => {
@@ -1331,73 +1384,25 @@ impl PhysicsWorld {
                         contact.friction =
                             Some(friction::Friction::spheres(a, b, self.clock.time_seconds));
                     }
-                    out.push(contact);
+                    scan.out.push(contact);
                 }
             }
-            (Shape::Sphere(r), Shape::TriangleMesh(m) | Shape::Convex(m)) => self.mesh_contacts(
-                caches,
-                a,
-                *r,
-                b,
-                b_shape,
-                m,
-                false,
-                feature_offset,
-                scheduled,
-                out,
-            ),
-            (Shape::TriangleMesh(m) | Shape::Convex(m), Shape::Sphere(r)) => self.mesh_contacts(
-                caches,
-                b,
-                *r,
-                a,
-                a_shape,
-                m,
-                true,
-                feature_offset,
-                scheduled,
-                out,
-            ),
+            (Shape::Sphere(r), Shape::TriangleMesh(m) | Shape::Convex(m)) => {
+                self.mesh_contacts(scan, (a, *r), (b, b_shape, m), false, feature_offset)
+            }
+            (Shape::TriangleMesh(m) | Shape::Convex(m), Shape::Sphere(r)) => {
+                self.mesh_contacts(scan, (b, *r), (a, a_shape, m), true, feature_offset)
+            }
             (Shape::Convex(hull), Shape::TriangleMesh(mesh)) => {
-                self.convex_mesh_contacts(
-                    caches,
-                    a,
-                    hull,
-                    b,
-                    mesh,
-                    scheduled,
-                    feature_offset,
-                    prepared,
-                    out,
-                );
+                self.convex_mesh_contacts(scan, (a, hull), (b, mesh), feature_offset);
             }
             (Shape::TriangleMesh(mesh), Shape::Convex(hull)) => {
-                self.convex_mesh_contacts(
-                    caches,
-                    b,
-                    hull,
-                    a,
-                    mesh,
-                    scheduled,
-                    feature_offset,
-                    prepared,
-                    out,
-                );
+                self.convex_mesh_contacts(scan, (b, hull), (a, mesh), feature_offset);
             }
             (Shape::Convex(ma), Shape::Convex(mb)) => {
                 let pair = polyhedron::LedgePair::from_leaves([a.id, b.id], [a_shape, b_shape]);
-                self.convex_pair_contacts(
-                    caches,
-                    a,
-                    ma,
-                    b,
-                    mb,
-                    pair,
-                    feature_offset,
-                    scheduled.map(|key| (key.a, key.b)),
-                    prepared,
-                    out,
-                );
+                let admitted = scan.scheduled.map(|key| (key.a, key.b));
+                self.convex_pair_contacts(scan, (a, ma), (b, mb), pair, feature_offset, admitted);
             }
             _ => (),
         }
@@ -2005,12 +2010,14 @@ fn mesh_sweep(
                     world,
                     sphere,
                     body,
-                    mesh as *const CollisionMesh as usize,
-                    &triangle,
-                    face_base,
-                    exact_hull,
-                    extra,
-                    time,
+                    ccd::MovingFaceQuery {
+                        mesh_ptr: mesh as *const CollisionMesh as usize,
+                        triangle: &triangle,
+                        face_base,
+                        exact_hull,
+                        extra,
+                        limit: time,
+                    },
                     moving_sweep,
                 )
             };

@@ -1484,10 +1484,7 @@ type FeatureWalk = (Closest, [super::poly_query::Handle; 2]);
 pub(super) fn closest(
     ctx: QueryContext<'_>,
     caches: &mut QueryCaches,
-    a: &Body,
-    hull: &CollisionMesh,
-    b: &Body,
-    surface: &CollisionMesh,
+    pair: super::mindist::SurfacePair<'_>,
     triangle: &Triangle,
     poses: &PosePair,
 ) -> Option<FeatureWalk> {
@@ -1495,10 +1492,7 @@ pub(super) fn closest(
         ctx,
         &mut caches.poly_features,
         &mut caches.poly_serial,
-        a,
-        hull,
-        b,
-        surface,
+        pair,
         triangle,
         Some(poses),
         false,
@@ -1509,14 +1503,17 @@ pub(super) fn query_surface(
     ctx: QueryContext<'_>,
     poly_features: &mut PolyFeatureMap,
     poly_serial: &mut u64,
-    a: &Body,
-    hull: &CollisionMesh,
-    b: &Body,
-    surface: &CollisionMesh,
+    pair: super::mindist::SurfacePair<'_>,
     triangle: &Triangle,
     probe_poses: Option<&PosePair>,
     invalid: bool,
 ) -> Result<FeatureWalk, QueryFailure> {
+    let super::mindist::SurfacePair {
+        a,
+        hull,
+        b,
+        surface,
+    } = pair;
     let key = (
         LedgePair::from_meshes([a.id, b.id], [Some(hull), Some(surface)]),
         triangle.feature,
@@ -1598,20 +1595,12 @@ pub(super) fn closest_convex(
     b: &Body,
     hull_b: &CollisionMesh,
 ) -> Option<FeatureWalk> {
-    query_convex(
-        ctx,
-        &mut caches.poly_features,
-        &mut caches.convex_walks,
-        &mut caches.poly_serial,
-        pair,
-        a,
-        hull_a,
-        b,
-        hull_b,
-        false,
-        false,
-    )
-    .ok()
+    let mut qcaches = ConvexQueryCaches {
+        poly_features: &mut caches.poly_features,
+        convex_walks: &mut caches.convex_walks,
+        poly_serial: &mut caches.poly_serial,
+    };
+    query_convex(ctx, &mut qcaches, pair, [(a, hull_a), (b, hull_b)], false, false).ok()
 }
 
 type ConvexWalkResult = Result<FeatureWalk, QueryFailure>;
@@ -1738,19 +1727,26 @@ impl ConvexWalks {
     }
 }
 
+struct ConvexQueryCaches<'a> {
+    poly_features: &'a mut PolyFeatureMap,
+    convex_walks: &'a mut ConvexWalks,
+    poly_serial: &'a mut u64,
+}
+
 fn query_convex(
     ctx: QueryContext<'_>,
-    poly_features: &mut PolyFeatureMap,
-    convex_walks: &mut ConvexWalks,
-    poly_serial: &mut u64,
+    caches: &mut ConvexQueryCaches<'_>,
     pair: LedgePair,
-    a: &Body,
-    hull_a: &CollisionMesh,
-    b: &Body,
-    hull_b: &CollisionMesh,
+    [(a, hull_a), (b, hull_b)]: [(&Body, &CollisionMesh); 2],
     cache_result: bool,
     invalid: bool,
 ) -> ConvexWalkResult {
+    let ConvexQueryCaches {
+        poly_features,
+        convex_walks,
+        poly_serial,
+    } = caches;
+    let poly_serial = &mut **poly_serial;
     let key = (pair, 0);
     let tracked = poly_features.get(&key).copied();
     let previous = tracked.map(|entry| entry.handles);
@@ -1981,19 +1977,19 @@ fn failed_movable_convex_query(world: &mut PhysicsWorld, pair: LedgePair) -> boo
         return false;
     };
     let caches = &mut world.caches;
+    let mut qcaches = ConvexQueryCaches {
+        poly_features: &mut caches.poly_features,
+        convex_walks: &mut caches.convex_walks,
+        poly_serial: &mut caches.poly_serial,
+    };
     if !matches!(
         query_convex(
             ctx,
-            &mut caches.poly_features,
-            &mut caches.convex_walks,
-            &mut caches.poly_serial,
+            &mut qcaches,
             pair,
-            a,
-            hull_a,
-            b,
-            hull_b,
+            [(a, hull_a), (b, hull_b)],
             false,
-            false
+            false,
         ),
         Err(QueryFailure::Intrusion(_))
     ) {
@@ -2002,14 +1998,9 @@ fn failed_movable_convex_query(world: &mut PhysicsWorld, pair: LedgePair) -> boo
     // Preserve the directed synapses and current object poses on failure.
     let _ = query_convex(
         ctx,
-        &mut caches.poly_features,
-        &mut caches.convex_walks,
-        &mut caches.poly_serial,
+        &mut qcaches,
         pair,
-        a,
-        hull_a,
-        b,
-        hull_b,
+        [(a, hull_a), (b, hull_b)],
         true,
         false,
     );
@@ -2163,16 +2154,16 @@ pub(super) fn recheck_invalid_convex(
     let hull_b =
         find_convex_ledge(&b.shape, pair.ledges[1]).expect("invalid query lost its second ledge");
     let caches = &mut world.caches;
+    let mut qcaches = ConvexQueryCaches {
+        poly_features: &mut caches.poly_features,
+        convex_walks: &mut caches.convex_walks,
+        poly_serial: &mut caches.poly_serial,
+    };
     let result = query_convex(
         ctx,
-        &mut caches.poly_features,
-        &mut caches.convex_walks,
-        &mut caches.poly_serial,
+        &mut qcaches,
         pair,
-        a,
-        hull_a,
-        b,
-        hull_b,
+        [(a, hull_a), (b, hull_b)],
         true,
         true,
     );
@@ -2216,27 +2207,29 @@ pub(super) fn sweep_convex(
         poly_serial,
         ..
     } = caches;
-    terminal_sweep(
-        ctx,
+    let mut sweep_caches = TerminalSweepCaches {
         poly_queue,
         poly_features,
         invalid_convex,
         poly_serial,
-        a,
-        b,
+    };
+    terminal_sweep(
+        ctx,
+        &mut sweep_caches,
+        [a, b],
         pair,
         limit,
         |poly_features, serial| {
-            query_convex(
-                ctx,
+            let mut qcaches = ConvexQueryCaches {
                 poly_features,
                 convex_walks,
-                serial,
+                poly_serial: serial,
+            };
+            query_convex(
+                ctx,
+                &mut qcaches,
                 pair,
-                a,
-                hull_a,
-                b,
-                hull_b,
+                [(a, hull_a), (b, hull_b)],
                 true,
                 false,
             )
@@ -2247,13 +2240,15 @@ pub(super) fn sweep_convex(
             let hulls = [hull_a, hull_b];
             predict_one(
                 ctx,
-                pair,
                 [a, b],
                 hulls.map(CollisionMesh::triangles),
                 features,
-                0,
-                tracked.serial,
-                small,
+                PredictionMeta {
+                    pair,
+                    feature: 0,
+                    priority: tracked.serial,
+                    small_delay: small,
+                },
                 || std::array::from_fn(|side| (hulls[side].topology(), tracked.handles[side].edge)),
             )
         },
@@ -2289,14 +2284,16 @@ pub(super) fn sweep_spheres(
         poly_serial,
         ..
     } = caches;
-    terminal_sweep(
-        ctx,
+    let mut sweep_caches = TerminalSweepCaches {
         poly_queue,
         poly_features,
         invalid_convex,
         poly_serial,
-        first,
-        second,
+    };
+    terminal_sweep(
+        ctx,
+        &mut sweep_caches,
+        [first, second],
         pair,
         limit,
         |_, _| {
@@ -2329,19 +2326,29 @@ pub(super) fn sweep_spheres(
     )
 }
 
+struct TerminalSweepCaches<'a> {
+    poly_queue: &'a mut PolyQueueMap,
+    poly_features: &'a mut PolyFeatureMap,
+    invalid_convex: &'a mut std::collections::BTreeMap<LedgePair, u64>,
+    poly_serial: &'a mut u64,
+}
+
 fn terminal_sweep(
     ctx: QueryContext<'_>,
-    poly_queue: &mut PolyQueueMap,
-    poly_features: &mut PolyFeatureMap,
-    invalid_convex: &mut std::collections::BTreeMap<LedgePair, u64>,
-    poly_serial: &mut u64,
-    a: &Body,
-    b: &Body,
+    caches: &mut TerminalSweepCaches<'_>,
+    [a, b]: [&Body; 2],
     pair: LedgePair,
     limit: f64,
     mut query: impl FnMut(&mut PolyFeatureMap, &mut u64) -> Result<Closest, QueryFailure>,
     predict: impl FnOnce(&PolyFeatureMap, Closest, bool) -> Option<ScheduledEvent>,
 ) -> Option<ScheduledEvent> {
+    let TerminalSweepCaches {
+        poly_queue,
+        poly_features,
+        invalid_convex,
+        poly_serial,
+    } = caches;
+    let poly_serial = &mut **poly_serial;
     let current = stamp(ctx, a, b);
     if let Some(queue) = poly_queue.get(&pair) {
         if queue.invalid_terminal || queue.failed_timed_recheck {
@@ -2435,14 +2442,17 @@ fn terminal_event_in_window(queue: &Queue, now: f64, limit: f64) -> Option<Sched
 pub(super) fn sweep(
     ctx: QueryContext<'_>,
     caches: &mut QueryCaches,
-    a: &Body,
-    hull: &CollisionMesh,
-    b: &Body,
-    surface: &CollisionMesh,
+    surface_pair: super::mindist::SurfacePair<'_>,
     limit: f64,
     rescues: &mut Vec<(u32, [f32; 3])>,
     dispatch: Option<&mut super::mindist::HullDispatch>,
 ) -> Option<ScheduledEvent> {
+    let super::mindist::SurfacePair {
+        a,
+        hull,
+        b,
+        surface,
+    } = surface_pair;
     let resuming = dispatch.as_ref().is_some_and(|d| d.resuming);
     let stamp = stamp(ctx, a, b);
     let pair = LedgePair::from_meshes([a.id, b.id], [Some(hull), Some(surface)]);
@@ -2479,25 +2489,18 @@ pub(super) fn sweep(
         queue.stamp = Some(stamp);
         queue.rechecks.clear();
         let mut keep_events = Vec::new();
-        let mut next: Vec<_> = predictions(
-            ctx,
+        let mut state = super::mindist::SurfaceSweepState {
             poly_features,
             poly_serial,
             surface_serial,
-            a,
-            hull,
-            b,
-            surface,
-            lifecycle,
-            false,
-            None,
             rescues,
-            &mut keep_events,
+            keep_events: &mut keep_events,
             dispatch,
-        )
-        .into_iter()
-        .map(|event| (ctx.last_psi_seconds + f64::from(event.queued), event))
-        .collect();
+        };
+        let mut next: Vec<_> = predictions(ctx, surface_pair, lifecycle, false, None, &mut state)
+            .into_iter()
+            .map(|event| (ctx.last_psi_seconds + f64::from(event.queued), event))
+            .collect();
         if !keep_events.is_empty() {
             next.extend(queue.events.iter().copied().filter(|(at, event)| {
                 *at >= ctx.time_seconds && keep_events.contains(&event.key.feature)
@@ -2517,22 +2520,23 @@ pub(super) fn sweep(
             queue
                 .events
                 .retain(|(_, event)| event.key.feature != feature);
+            let mut keep_events = Vec::new();
+            let mut state = super::mindist::SurfaceSweepState {
+                poly_features,
+                poly_serial,
+                surface_serial,
+                rescues,
+                keep_events: &mut keep_events,
+                dispatch: None,
+            };
             queue.events.extend(
                 predictions(
                     ctx,
-                    poly_features,
-                    poly_serial,
-                    surface_serial,
-                    a,
-                    hull,
-                    b,
-                    surface,
+                    surface_pair,
                     lifecycle,
                     short_delay,
                     Some(feature),
-                    rescues,
-                    &mut Vec::new(),
-                    None,
+                    &mut state,
                 )
                 .into_iter()
                 .map(|event| (ctx.last_psi_seconds + f64::from(event.queued), event)),
@@ -2576,22 +2580,28 @@ fn surface_event_in_window(queue: &Queue, now: f64, limit: f64) -> Option<Schedu
     }
     best
 }
+#[derive(Clone, Copy)]
+struct PredictionMeta {
+    pair: LedgePair,
+    feature: u32,
+    priority: u64,
+    small_delay: bool,
+}
+
 fn predictions(
     ctx: QueryContext<'_>,
-    poly_features: &mut PolyFeatureMap,
-    poly_serial: &mut u64,
-    surface_serial: &mut u64,
-    a: &Body,
-    hull: &CollisionMesh,
-    b: &Body,
-    surface: &CollisionMesh,
+    surface_pair: super::mindist::SurfacePair<'_>,
     lifecycle: &mut super::mindist::Lifecycle,
     small_delay: bool,
     only: Option<u64>,
-    rescues: &mut Vec<(u32, [f32; 3])>,
-    keep_events: &mut Vec<u64>,
-    dispatch: Option<&mut super::mindist::HullDispatch>,
+    state: &mut super::mindist::SurfaceSweepState<'_>,
 ) -> Vec<ScheduledEvent> {
+    let super::mindist::SurfacePair {
+        a,
+        hull,
+        b,
+        surface,
+    } = surface_pair;
     let start = ctx.time_seconds;
     let sa = a.collision_speeds();
     let sb = b.collision_speeds();
@@ -2602,20 +2612,7 @@ fn predictions(
     }
     let mut events = Vec::new();
     let pair = LedgePair::from_meshes([a.id, b.id], [Some(hull), Some(surface)]);
-    for (triangle, features, priority) in lifecycle.update(
-        ctx,
-        poly_features,
-        poly_serial,
-        surface_serial,
-        a,
-        hull,
-        b,
-        surface,
-        only,
-        rescues,
-        keep_events,
-        dispatch,
-    ) {
+    for (triangle, features, priority) in lifecycle.update(ctx, surface_pair, only, state) {
         let reverse = Triangle {
             vertices: [
                 triangle.vertices[1],
@@ -2626,19 +2623,21 @@ fn predictions(
         };
         let feature_topologies = || {
             let key = (pair, triangle.feature);
-            let [a, b] = poly_features[&key].handles;
+            let [a, b] = state.poly_features[&key].handles;
             let terminal = TopologyView::terminal(&triangle, surface.terminal_geometry(&triangle));
             [(hull.topology(), a.edge), (terminal, b.edge)]
         };
         if let Some(event) = predict_one(
             ctx,
-            pair,
             [a, b],
             [hull.triangles(), &[triangle, reverse]],
             features,
-            triangle.feature,
-            priority,
-            small_delay,
+            PredictionMeta {
+                pair,
+                feature: triangle.feature,
+                priority,
+                small_delay,
+            },
             feature_topologies,
         ) {
             events.push(event);
@@ -2673,15 +2672,18 @@ fn predictions(
 }
 fn predict_one<'a>(
     ctx: QueryContext<'_>,
-    pair: LedgePair,
     [a, b]: [&Body; 2],
     [faces_a, faces_b]: [&[Triangle]; 2],
     features: Closest,
-    feature: u32,
-    priority: u64,
-    small_delay: bool,
+    meta: PredictionMeta,
     feature_topologies: impl FnOnce() -> [(TopologyView<'a>, usize); 2],
 ) -> Option<ScheduledEvent> {
+    let PredictionMeta {
+        pair,
+        feature,
+        priority,
+        small_delay,
+    } = meta;
     let start = ctx.time_seconds;
     let limit = ctx.last_psi_seconds + ctx.psi - start;
     let small_delay = small_delay || start == ctx.last_psi_seconds;

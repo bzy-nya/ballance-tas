@@ -209,16 +209,17 @@ fn ball_contact_uses_unsigned_entity_addresses_with_a_stable_public_key() {
     world.set_entity_address(7, 0x7100_0000).unwrap();
     let mut rows = Vec::new();
     let mut caches = std::mem::take(&mut world.caches);
+    let mut scan = contacts::ContactScanCtx {
+        caches: &mut caches,
+        scheduled: None,
+        prepared: &[],
+        out: &mut rows,
+    };
     world.append_leaf_contacts(
-        &mut caches,
-        &world.bodies[&2],
-        &world.bodies[&2].shape,
-        &world.bodies[&7],
-        &world.bodies[&7].shape,
-        None,
+        &mut scan,
+        (&world.bodies[&2], &world.bodies[&2].shape),
+        (&world.bodies[&7], &world.bodies[&7].shape),
         0,
-        &[],
-        &mut rows,
     );
     world.caches = caches;
     assert_eq!((rows[0].key.a, rows[0].key.b), (2, 7));
@@ -873,16 +874,17 @@ fn impact_revives_an_unpushed_neighbor_at_the_same_time() {
     world.insert(neighbor).unwrap();
     let mut contacts = Vec::new();
     let mut caches = std::mem::take(&mut world.caches);
+    let mut scan = contacts::ContactScanCtx {
+        caches: &mut caches,
+        scheduled: None,
+        prepared: &[],
+        out: &mut contacts,
+    };
     world.append_leaf_contacts(
-        &mut caches,
-        &world.bodies[&2],
-        &world.bodies[&2].shape,
-        &world.bodies[&3],
-        &world.bodies[&3].shape,
-        None,
+        &mut scan,
+        (&world.bodies[&2], &world.bodies[&2].shape),
+        (&world.bodies[&3], &world.bodies[&3].shape),
         0,
-        &[],
-        &mut contacts,
     );
     world.caches = caches;
     assert_eq!(contacts.len(), 1);

@@ -331,25 +331,49 @@ pub(super) fn with_triangle_scratch<R>(f: impl FnOnce(&mut Vec<collision::Triang
 
 const DENSE_BODY_LIMIT: u32 = 65_536;
 
-/// Contiguous, ID-sorted body storage with O(1) dense lookup for runtime IDs
-/// and a precomputed list of movable entry slots to avoid random index lookups.
+/// Naturally `Send + Sync` ID-to-slot index and movable-slot list shared by
+/// `BodyMap` and `PhysicsCheckpoint` without storing `!Sync` `Body` entries.
 #[derive(Debug, Clone, Default)]
-pub(super) struct BodyMap {
-    entries: Vec<Body>,
+pub(super) struct BodyIndex {
     index: Arc<Vec<u32>>,
     overflow: FastMap<u32, usize>,
     movable_slots: Arc<Vec<u32>>,
 }
 
+impl BodyIndex {
+    #[inline]
+    pub(super) fn slot(&self, id: u32) -> Option<usize> {
+        if id < DENSE_BODY_LIMIT {
+            let slot = *self.index.get(id as usize)?;
+            (slot != u32::MAX).then_some(slot as usize)
+        } else {
+            self.overflow.get(&id).copied()
+        }
+    }
+
+    #[inline]
+    pub(super) fn contains_key(&self, id: &u32) -> bool {
+        self.slot(*id).is_some()
+    }
+}
+
+/// Contiguous, ID-sorted body storage with O(1) dense lookup for runtime IDs
+/// and a precomputed list of movable entry slots to avoid random index lookups.
+#[derive(Debug, Clone, Default)]
+pub(super) struct BodyMap {
+    entries: Vec<Body>,
+    lookup: BodyIndex,
+}
+
 impl BodyMap {
     #[inline]
     pub(super) fn movable_slots(&self) -> &[u32] {
-        &self.movable_slots
+        &self.lookup.movable_slots
     }
 
-    pub(super) fn restore_movable_slots(&mut self, snapshot: &Self) {
-        if !Arc::ptr_eq(&self.movable_slots, &snapshot.movable_slots) {
-            self.movable_slots = Arc::clone(&snapshot.movable_slots);
+    pub(super) fn restore_movable_slots(&mut self, snapshot: &BodyIndex) {
+        if !Arc::ptr_eq(&self.lookup.movable_slots, &snapshot.movable_slots) {
+            self.lookup.movable_slots = Arc::clone(&snapshot.movable_slots);
         }
     }
 
@@ -361,7 +385,7 @@ impl BodyMap {
     #[inline]
     pub(super) fn for_each_movable_mut(&mut self, mut f: impl FnMut(&mut Body)) {
         let entries = &mut self.entries;
-        for &slot in self.movable_slots.iter() {
+        for &slot in self.lookup.movable_slots.iter() {
             f(&mut entries[slot as usize]);
         }
     }
@@ -369,7 +393,7 @@ impl BodyMap {
     #[inline]
     pub(super) fn for_each_movable_mut_rev(&mut self, mut f: impl FnMut(&mut Body)) {
         let entries = &mut self.entries;
-        for &slot in self.movable_slots.iter().rev() {
+        for &slot in self.lookup.movable_slots.iter().rev() {
             f(&mut entries[slot as usize]);
         }
     }
@@ -380,14 +404,14 @@ impl BodyMap {
         mut f: impl FnMut(&mut Body) -> Result<()>,
     ) -> Result<()> {
         let entries = &mut self.entries;
-        for &slot in self.movable_slots.iter() {
+        for &slot in self.lookup.movable_slots.iter() {
             f(&mut entries[slot as usize])?;
         }
         Ok(())
     }
 
     fn rebuild_movable_slots(&mut self) {
-        let slots = Arc::make_mut(&mut self.movable_slots);
+        let slots = Arc::make_mut(&mut self.lookup.movable_slots);
         slots.clear();
         for (slot, body) in self.entries.iter().enumerate() {
             if !body.fixed {
@@ -397,34 +421,34 @@ impl BodyMap {
     }
     #[inline]
     pub(super) fn slot(&self, id: u32) -> Option<usize> {
-        if id < DENSE_BODY_LIMIT {
-            let slot = *self.index.get(id as usize)?;
-            (slot != u32::MAX).then_some(slot as usize)
-        } else {
-            self.overflow.get(&id).copied()
-        }
+        self.lookup.slot(id)
     }
 
     pub(super) fn set_slot(&mut self, id: u32, slot: usize) {
         if id < DENSE_BODY_LIMIT {
             let idx = id as usize;
-            let index = Arc::make_mut(&mut self.index);
+            let index = Arc::make_mut(&mut self.lookup.index);
             if idx >= index.len() {
                 index.resize(idx + 1, u32::MAX);
             }
             index[idx] = slot as u32;
         } else {
-            self.overflow.insert(id, slot);
+            self.lookup.overflow.insert(id, slot);
         }
     }
 
     pub(super) fn clear_slot(&mut self, id: u32) {
         if id < DENSE_BODY_LIMIT {
-            if self.index.get(id as usize).is_some_and(|&s| s != u32::MAX) {
-                Arc::make_mut(&mut self.index)[id as usize] = u32::MAX;
+            if self
+                .lookup
+                .index
+                .get(id as usize)
+                .is_some_and(|&s| s != u32::MAX)
+            {
+                Arc::make_mut(&mut self.lookup.index)[id as usize] = u32::MAX;
             }
         } else {
-            self.overflow.remove(&id);
+            self.lookup.overflow.remove(&id);
         }
     }
 
@@ -521,18 +545,13 @@ impl BodyMap {
     }
 
     #[inline]
-    pub(super) fn clone_index_only(&self) -> Self {
-        Self {
-            entries: Vec::new(),
-            index: Arc::clone(&self.index),
-            overflow: self.overflow.clone(),
-            movable_slots: Arc::clone(&self.movable_slots),
-        }
+    pub(super) fn clone_index(&self) -> BodyIndex {
+        self.lookup.clone()
     }
 
     #[inline]
-    pub(super) fn set_entries(&mut self, entries: Vec<Body>) {
-        self.entries = entries;
+    pub(super) fn from_index(lookup: BodyIndex, entries: Vec<Body>) -> Self {
+        Self { entries, lookup }
     }
 
     #[inline]
@@ -672,83 +691,6 @@ pub struct Body {
     pub(super) motion: motion::Motion,
 }
 impl Body {
-    pub(super) fn clone_with_pose_clock(
-        &self,
-        pose_time_code: &Arc<std::sync::atomic::AtomicU64>,
-        cached: motion::MotionCacheSnapshot,
-    ) -> Self {
-        let Self {
-            id,
-            creation_epoch,
-            entity_address,
-            query_stamp,
-            query_quiet,
-            query_revision,
-            clock_revision,
-            position,
-            orientation,
-            velocity,
-            angular_velocity,
-            sleeping,
-            shape,
-            material,
-            fixed,
-            collision_enabled,
-            group,
-            center_offset,
-            fixed_contact_bounds,
-            mass,
-            inverse_mass,
-            inverse_inertia,
-            surface_deviation,
-            collision_radius,
-            convex_ledge_order,
-            damping,
-            linear_damping_f64,
-            forces,
-            rebuilt_force_count,
-            rebuild_force_order,
-            movement,
-            driver_pose,
-            motion,
-        } = self;
-        Self {
-            id: *id,
-            creation_epoch: *creation_epoch,
-            entity_address: *entity_address,
-            query_stamp: query_stamp.clone(),
-            query_quiet: *query_quiet,
-            query_revision: *query_revision,
-            clock_revision: *clock_revision,
-            position: *position,
-            orientation: *orientation,
-            velocity: *velocity,
-            angular_velocity: *angular_velocity,
-            sleeping: *sleeping,
-            shape: shape.clone(),
-            material: *material,
-            fixed: *fixed,
-            collision_enabled: *collision_enabled,
-            group: group.clone(),
-            center_offset: *center_offset,
-            fixed_contact_bounds: *fixed_contact_bounds,
-            mass: *mass,
-            inverse_mass: *inverse_mass,
-            inverse_inertia: *inverse_inertia,
-            surface_deviation: *surface_deviation,
-            collision_radius: *collision_radius,
-            convex_ledge_order: Arc::clone(convex_ledge_order),
-            damping: *damping,
-            linear_damping_f64: *linear_damping_f64,
-            forces: forces.clone(),
-            rebuilt_force_count: *rebuilt_force_count,
-            rebuild_force_order: *rebuild_force_order,
-            movement: movement.clone(),
-            driver_pose: driver_pose.clone(),
-            motion: motion.clone_with_pose_clock(pose_time_code, cached),
-        }
-    }
-
     pub fn origin(&self) -> V {
         self.origin_with_matrix(|| self.orientation_basis())
     }

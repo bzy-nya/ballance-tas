@@ -2030,18 +2030,10 @@ unsafe fn certify_double_sum_neon(
 #[inline(always)]
 unsafe fn accumulate_normal_pair_neon<const SPILL_ROT: bool, const FIRST_SIDE: bool>(
     cur: std::arch::aarch64::float64x2_t,
-    t0_v: std::arch::aarch64::float64x2_t,
-    t1_v: std::arch::aarch64::float64x2_t,
-    t2_v: std::arch::aarch64::float64x2_t,
-    r0_v: std::arch::aarch64::float64x2_t,
-    r1_v: std::arch::aarch64::float64x2_t,
-    r2_v: std::arch::aarch64::float64x2_t,
-    rn0: std::arch::aarch64::float64x2_t,
-    rn1: std::arch::aarch64::float64x2_t,
-    rn2: std::arch::aarch64::float64x2_t,
-    rc0: std::arch::aarch64::float64x2_t,
-    rc1: std::arch::aarch64::float64x2_t,
-    rc2: std::arch::aarch64::float64x2_t,
+    t_v: [std::arch::aarch64::float64x2_t; 3],
+    r_v: [std::arch::aarch64::float64x2_t; 3],
+    rn: [std::arch::aarch64::float64x2_t; 3],
+    rc: [std::arch::aarch64::float64x2_t; 3],
     neg_sign: std::arch::aarch64::uint64x2_t,
 ) -> (
     std::arch::aarch64::float64x2_t,
@@ -2049,12 +2041,12 @@ unsafe fn accumulate_normal_pair_neon<const SPILL_ROT: bool, const FIRST_SIDE: b
 ) {
     use std::arch::aarch64::*;
     unsafe {
-        let t0 = vmulq_f64(t0_v, rn0);
-        let t1 = vmulq_f64(t1_v, rn1);
-        let t2 = vmulq_f64(t2_v, rn2);
-        let r0 = vmulq_f64(r0_v, rc0);
-        let r1 = vmulq_f64(r1_v, rc1);
-        let r2 = vmulq_f64(r2_v, rc2);
+        let t0 = vmulq_f64(t_v[0], rn[0]);
+        let t1 = vmulq_f64(t_v[1], rn[1]);
+        let t2 = vmulq_f64(t_v[2], rn[2]);
+        let r0 = vmulq_f64(r_v[0], rc[0]);
+        let r1 = vmulq_f64(r_v[1], rc[1]);
+        let r2 = vmulq_f64(r_v[2], rc[2]);
 
         let (t21, et1) = two_sum_neon(t2, t1);
         let (t_s, et2) = two_sum_neon(t21, t0);
@@ -2194,21 +2186,12 @@ unsafe fn certify_double_sum_avx2(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
 unsafe fn accumulate_normal_quad_avx2<const SPILL_ROT: bool, const FIRST_SIDE: bool>(
     cur: std::arch::x86_64::__m256d,
-    t0_v: std::arch::x86_64::__m256d,
-    t1_v: std::arch::x86_64::__m256d,
-    t2_v: std::arch::x86_64::__m256d,
-    r0_v: std::arch::x86_64::__m256d,
-    r1_v: std::arch::x86_64::__m256d,
-    r2_v: std::arch::x86_64::__m256d,
-    rn0: std::arch::x86_64::__m256d,
-    rn1: std::arch::x86_64::__m256d,
-    rn2: std::arch::x86_64::__m256d,
-    rc0: std::arch::x86_64::__m256d,
-    rc1: std::arch::x86_64::__m256d,
-    rc2: std::arch::x86_64::__m256d,
+    t_v: [std::arch::x86_64::__m256d; 3],
+    r_v: [std::arch::x86_64::__m256d; 3],
+    rn: [std::arch::x86_64::__m256d; 3],
+    rc: [std::arch::x86_64::__m256d; 3],
     neg_sign: std::arch::x86_64::__m256d,
 ) -> (
     std::arch::x86_64::__m256d,
@@ -2217,12 +2200,12 @@ unsafe fn accumulate_normal_quad_avx2<const SPILL_ROT: bool, const FIRST_SIDE: b
     use std::arch::x86_64::*;
     unsafe {
         let sign_bit = _mm256_set1_pd(-0.0);
-        let t0 = _mm256_mul_pd(t0_v, rn0);
-        let t1 = _mm256_mul_pd(t1_v, rn1);
-        let t2 = _mm256_mul_pd(t2_v, rn2);
-        let r0 = _mm256_mul_pd(r0_v, rc0);
-        let r1 = _mm256_mul_pd(r1_v, rc1);
-        let r2 = _mm256_mul_pd(r2_v, rc2);
+        let t0 = _mm256_mul_pd(t_v[0], rn[0]);
+        let t1 = _mm256_mul_pd(t_v[1], rn[1]);
+        let t2 = _mm256_mul_pd(t_v[2], rn[2]);
+        let r0 = _mm256_mul_pd(r_v[0], rc[0]);
+        let r1 = _mm256_mul_pd(r_v[1], rc[1]);
+        let r2 = _mm256_mul_pd(r_v[2], rc[2]);
 
         let (t21, et1) = two_sum_avx2(t2, t1);
         let (t_s, et2) = two_sum_avx2(t21, t0);
@@ -2377,21 +2360,12 @@ unsafe fn certify_double_sum_sse41(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
 unsafe fn accumulate_normal_pair_avx2<const SPILL_ROT: bool, const FIRST_SIDE: bool>(
     cur: std::arch::x86_64::__m128d,
-    t0_v: std::arch::x86_64::__m128d,
-    t1_v: std::arch::x86_64::__m128d,
-    t2_v: std::arch::x86_64::__m128d,
-    r0_v: std::arch::x86_64::__m128d,
-    r1_v: std::arch::x86_64::__m128d,
-    r2_v: std::arch::x86_64::__m128d,
-    rn0: std::arch::x86_64::__m128d,
-    rn1: std::arch::x86_64::__m128d,
-    rn2: std::arch::x86_64::__m128d,
-    rc0: std::arch::x86_64::__m128d,
-    rc1: std::arch::x86_64::__m128d,
-    rc2: std::arch::x86_64::__m128d,
+    t_v: [std::arch::x86_64::__m128d; 3],
+    r_v: [std::arch::x86_64::__m128d; 3],
+    rn: [std::arch::x86_64::__m128d; 3],
+    rc: [std::arch::x86_64::__m128d; 3],
     neg_sign: std::arch::x86_64::__m128d,
 ) -> (
     std::arch::x86_64::__m128d,
@@ -2400,12 +2374,12 @@ unsafe fn accumulate_normal_pair_avx2<const SPILL_ROT: bool, const FIRST_SIDE: b
     use std::arch::x86_64::*;
     unsafe {
         let sign_bit = _mm_set1_pd(-0.0);
-        let t0 = _mm_mul_pd(t0_v, rn0);
-        let t1 = _mm_mul_pd(t1_v, rn1);
-        let t2 = _mm_mul_pd(t2_v, rn2);
-        let r0 = _mm_mul_pd(r0_v, rc0);
-        let r1 = _mm_mul_pd(r1_v, rc1);
-        let r2 = _mm_mul_pd(r2_v, rc2);
+        let t0 = _mm_mul_pd(t_v[0], rn[0]);
+        let t1 = _mm_mul_pd(t_v[1], rn[1]);
+        let t2 = _mm_mul_pd(t_v[2], rn[2]);
+        let r0 = _mm_mul_pd(r_v[0], rc[0]);
+        let r1 = _mm_mul_pd(r_v[1], rc[1]);
+        let r2 = _mm_mul_pd(r_v[2], rc[2]);
 
         let (t21, et1) = two_sum_sse2(t2, t1);
         let (t_s, et2) = two_sum_sse2(t21, t0);
@@ -2546,10 +2520,8 @@ fn accumulate_normal_matrix_entry_tier1<const SPILL_ROT: bool, const FIRST_SIDE:
     }
 }
 
-#[cold]
-#[inline(never)]
-fn accumulate_normal_matrix_entry_tight<const SPILL_ROT: bool, const FIRST_SIDE: bool>(
-    current: f64,
+#[derive(Clone, Copy)]
+struct NormalEntryTerms {
     translation: F,
     t_f64: V,
     row_normal: F,
@@ -2558,19 +2530,31 @@ fn accumulate_normal_matrix_entry_tight<const SPILL_ROT: bool, const FIRST_SIDE:
     r_f64: V,
     row_normal_cross: F,
     rc_f64: V,
+}
+
+#[cold]
+#[inline(never)]
+fn accumulate_normal_matrix_entry_tight<const SPILL_ROT: bool, const FIRST_SIDE: bool>(
+    current: f64,
+    terms: NormalEntryTerms,
     negate: bool,
 ) -> f64 {
     if let Some(val) = accumulate_normal_matrix_entry_fast::<SPILL_ROT, FIRST_SIDE>(
-        current, t_f64, rn_f64, r_f64, rc_f64, negate,
+        current,
+        terms.t_f64,
+        terms.rn_f64,
+        terms.r_f64,
+        terms.rc_f64,
+        negate,
     ) {
         return val;
     }
     accumulate_normal_matrix_entry_slow(
         current,
-        translation,
-        row_normal,
-        rotation,
-        row_normal_cross,
+        terms.translation,
+        terms.row_normal,
+        terms.rotation,
+        terms.row_normal_cross,
         SPILL_ROT,
         negate,
     )
@@ -2615,42 +2599,30 @@ fn accumulate_normal_matrix_entry(
     let rn_f64 = row_normal.map(f64::from);
     let r_f64 = rotation.map(f64::from);
     let rc_f64 = row_normal_cross.map(f64::from);
+    let terms = NormalEntryTerms {
+        translation,
+        t_f64,
+        row_normal,
+        rn_f64,
+        rotation,
+        r_f64,
+        row_normal_cross,
+        rc_f64,
+    };
     if spill_rotation {
         if let Some(v) = accumulate_normal_matrix_entry_tier1::<true, false>(
             current, t_f64, rn_f64, r_f64, rc_f64, negate,
         ) {
             return v;
         }
-        accumulate_normal_matrix_entry_tight::<true, false>(
-            current,
-            translation,
-            t_f64,
-            row_normal,
-            rn_f64,
-            rotation,
-            r_f64,
-            row_normal_cross,
-            rc_f64,
-            negate,
-        )
+        accumulate_normal_matrix_entry_tight::<true, false>(current, terms, negate)
     } else {
         if let Some(v) = accumulate_normal_matrix_entry_tier1::<false, false>(
             current, t_f64, rn_f64, r_f64, rc_f64, negate,
         ) {
             return v;
         }
-        accumulate_normal_matrix_entry_tight::<false, false>(
-            current,
-            translation,
-            t_f64,
-            row_normal,
-            rn_f64,
-            rotation,
-            r_f64,
-            row_normal_cross,
-            rc_f64,
-            negate,
-        )
+        accumulate_normal_matrix_entry_tight::<false, false>(current, terms, negate)
     }
 }
 
@@ -4043,13 +4015,8 @@ fn solve_tangent_single_core_fast(
     true
 }
 
-#[cold]
-#[inline(never)]
-fn solve_tangent_slow(
-    sphere: &Body,
-    mesh: &Body,
-    cores: &mut [Core; 2],
-    state: &mut Friction,
+#[derive(Clone, Copy)]
+struct TangentStep {
     contact_feature: u64,
     point: V,
     positions: [V; 2],
@@ -4058,7 +4025,36 @@ fn solve_tangent_slow(
     maximum: f64,
     dt: f64,
     trace: bool,
+}
+
+#[derive(Clone, Copy)]
+struct TwoBodyTangentInput {
+    contact_feature: u64,
+    point: V,
+    axes: [F; 2],
+    inverse_psi: E,
+    limit: Option<f64>,
+    dt: f64,
+}
+
+#[cold]
+#[inline(never)]
+fn solve_tangent_slow(
+    [sphere, mesh]: [&Body; 2],
+    cores: &mut [Core; 2],
+    state: &mut Friction,
+    step: TangentStep,
 ) {
+    let TangentStep {
+        contact_feature,
+        point,
+        positions,
+        axes,
+        inverse_psi,
+        maximum,
+        dt,
+        trace,
+    } = step;
     let reaction = Reaction::new(cores, point, positions, axes);
     let m00 = load(reaction.matrix[0][0]);
     let m01 = load(reaction.matrix[0][1]);
@@ -4234,18 +4230,19 @@ pub(super) fn solve_tangent(
             let mut cores = [Core::controller(sphere, false), Core::controller(mesh, true)];
             let positions = [sphere.motion.core_position, mesh.motion.core_position];
             solve_tangent_slow(
-                sphere,
-                mesh,
+                [sphere, mesh],
                 &mut cores,
                 state,
-                contact.key.feature,
-                point,
-                positions,
-                axes,
-                inverse_psi,
-                maximum,
-                dt,
-                trace,
+                TangentStep {
+                    contact_feature: contact.key.feature,
+                    point,
+                    positions,
+                    axes,
+                    inverse_psi,
+                    maximum,
+                    dt,
+                    trace,
+                },
             );
             sphere.velocity = cores[0].velocity;
             sphere.set_core_angular(cores[0].angular);
@@ -4258,30 +4255,33 @@ pub(super) fn solve_tangent(
         return;
     }
     solve_tangent_two_body(
-        sphere,
-        mesh,
+        [sphere, mesh],
         state,
-        contact.key.feature,
-        point,
-        axes,
-        inverse_psi,
-        limit,
-        dt,
+        TwoBodyTangentInput {
+            contact_feature: contact.key.feature,
+            point,
+            axes,
+            inverse_psi,
+            limit,
+            dt,
+        },
     );
 }
 
 #[inline(never)]
 fn solve_tangent_two_body(
-    sphere: &mut Body,
-    mesh: &mut Body,
+    [sphere, mesh]: [&mut Body; 2],
     state: &mut Friction,
-    contact_feature: u64,
-    point: V,
-    axes: [F; 2],
-    inverse_psi: E,
-    limit: Option<f64>,
-    dt: f64,
+    input: TwoBodyTangentInput,
 ) {
+    let TwoBodyTangentInput {
+        contact_feature,
+        point,
+        axes,
+        inverse_psi,
+        limit,
+        dt,
+    } = input;
     let mut cores = [
         Core::controller(sphere, false),
         Core::controller(mesh, true),
@@ -4321,18 +4321,19 @@ fn solve_tangent_two_body(
         };
         if !fast_done {
             solve_tangent_slow(
-                sphere,
-                mesh,
+                [sphere, mesh],
                 &mut cores,
                 state,
-                contact_feature,
-                point,
-                positions,
-                axes,
-                inverse_psi,
-                maximum,
-                dt,
-                trace,
+                TangentStep {
+                    contact_feature,
+                    point,
+                    positions,
+                    axes,
+                    inverse_psi,
+                    maximum,
+                    dt,
+                    trace,
+                },
             );
         }
     }
@@ -5716,6 +5717,16 @@ pub(super) struct PressureScratch {
     incremental: super::lcp::IncrementalPressureScratch,
 }
 
+#[derive(Clone, Copy)]
+struct NormalColumnInput {
+    column: usize,
+    column_side: u32,
+    translation: F,
+    t_f64: V,
+    rotation: F,
+    r_f64: V,
+}
+
 #[inline(never)]
 fn assemble_normal_matrix(
     infos: &[PressureRow],
@@ -5729,69 +5740,67 @@ fn assemble_normal_matrix(
             let rotation =
                 std::array::from_fn(|axis| core0.normal_cross[axis] * core0.inverse_inertia[axis]);
             let translation = normal.map(|v| v * core0.inverse_mass);
-            let t_f64 = translation.map(f64::from);
-            let r_f64 = rotation.map(f64::from);
-            let entries = &core_row_vecs[core_row_ranges[column][0].clone()];
-            assemble_normal_column::<true, true>(
-                entries,
+            let col = NormalColumnInput {
                 column,
-                0,
+                column_side: 0,
                 translation,
-                t_f64,
+                t_f64: translation.map(f64::from),
                 rotation,
-                r_f64,
-                infos,
-                matrix,
-            );
+                r_f64: rotation.map(f64::from),
+            };
+            let entries = &core_row_vecs[core_row_ranges[column][0].clone()];
+            assemble_normal_column::<true, true>(entries, col, infos, matrix);
         }
         let core1 = &cores[1];
         if !core1.fixed {
             let rotation =
                 std::array::from_fn(|axis| core1.normal_cross[axis] * core1.inverse_inertia[axis]);
             let translation = normal.map(|v| v * core1.inverse_mass);
-            let t_f64 = translation.map(f64::from);
-            let r_f64 = rotation.map(f64::from);
-            let entries = &core_row_vecs[core_row_ranges[column][1].clone()];
-            assemble_normal_column::<false, false>(
-                entries,
+            let col = NormalColumnInput {
                 column,
-                1,
+                column_side: 1,
                 translation,
-                t_f64,
+                t_f64: translation.map(f64::from),
                 rotation,
-                r_f64,
-                infos,
-                matrix,
-            );
+                r_f64: rotation.map(f64::from),
+            };
+            let entries = &core_row_vecs[core_row_ranges[column][1].clone()];
+            assemble_normal_column::<false, false>(entries, col, infos, matrix);
         }
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
 unsafe fn assemble_normal_column_avx2<const SPILL_ROT: bool, const FIRST_SIDE: bool>(
     entries: &[CoreRowVec],
-    column: usize,
-    column_side: u32,
-    translation: F,
-    t_f64: V,
-    rotation: F,
-    r_f64: V,
+    col: NormalColumnInput,
     infos: &[PressureRow],
     matrix: &mut super::lcp::FlatMatrix,
 ) -> usize {
     use std::arch::x86_64::*;
+    let NormalColumnInput {
+        column,
+        column_side,
+        translation,
+        t_f64,
+        rotation,
+        r_f64,
+    } = col;
     let len = entries.len();
     let mut i = 0;
     unsafe {
         if i + 4 <= len {
-            let t0_v = _mm256_set1_pd(t_f64[0]);
-            let t1_v = _mm256_set1_pd(t_f64[1]);
-            let t2_v = _mm256_set1_pd(t_f64[2]);
-            let r0_v = _mm256_set1_pd(r_f64[0]);
-            let r1_v = _mm256_set1_pd(r_f64[1]);
-            let r2_v = _mm256_set1_pd(r_f64[2]);
+            let t_v = [
+                _mm256_set1_pd(t_f64[0]),
+                _mm256_set1_pd(t_f64[1]),
+                _mm256_set1_pd(t_f64[2]),
+            ];
+            let r_v = [
+                _mm256_set1_pd(r_f64[0]),
+                _mm256_set1_pd(r_f64[1]),
+                _mm256_set1_pd(r_f64[2]),
+            ];
             while i + 4 <= len {
                 let e0 = &entries[i];
                 let e1 = &entries[i + 1];
@@ -5824,36 +5833,39 @@ unsafe fn assemble_normal_column_avx2<const SPILL_ROT: bool, const FIRST_SIDE: b
                 } else {
                     _mm256_set_pd(cur_arr[3], cur_arr[2], cur_arr[1], cur_arr[0])
                 };
-                let rn0 = _mm256_set_pd(e3.normal_f64[0], e2.normal_f64[0], e1.normal_f64[0], e0.normal_f64[0]);
-                let rn1 = _mm256_set_pd(e3.normal_f64[1], e2.normal_f64[1], e1.normal_f64[1], e0.normal_f64[1]);
-                let rn2 = _mm256_set_pd(e3.normal_f64[2], e2.normal_f64[2], e1.normal_f64[2], e0.normal_f64[2]);
-                let rc0 = _mm256_set_pd(
-                    e3.normal_cross_f64[0],
-                    e2.normal_cross_f64[0],
-                    e1.normal_cross_f64[0],
-                    e0.normal_cross_f64[0],
-                );
-                let rc1 = _mm256_set_pd(
-                    e3.normal_cross_f64[1],
-                    e2.normal_cross_f64[1],
-                    e1.normal_cross_f64[1],
-                    e0.normal_cross_f64[1],
-                );
-                let rc2 = _mm256_set_pd(
-                    e3.normal_cross_f64[2],
-                    e2.normal_cross_f64[2],
-                    e1.normal_cross_f64[2],
-                    e0.normal_cross_f64[2],
-                );
+                let rn = [
+                    _mm256_set_pd(e3.normal_f64[0], e2.normal_f64[0], e1.normal_f64[0], e0.normal_f64[0]),
+                    _mm256_set_pd(e3.normal_f64[1], e2.normal_f64[1], e1.normal_f64[1], e0.normal_f64[1]),
+                    _mm256_set_pd(e3.normal_f64[2], e2.normal_f64[2], e1.normal_f64[2], e0.normal_f64[2]),
+                ];
+                let rc = [
+                    _mm256_set_pd(
+                        e3.normal_cross_f64[0],
+                        e2.normal_cross_f64[0],
+                        e1.normal_cross_f64[0],
+                        e0.normal_cross_f64[0],
+                    ),
+                    _mm256_set_pd(
+                        e3.normal_cross_f64[1],
+                        e2.normal_cross_f64[1],
+                        e1.normal_cross_f64[1],
+                        e0.normal_cross_f64[1],
+                    ),
+                    _mm256_set_pd(
+                        e3.normal_cross_f64[2],
+                        e2.normal_cross_f64[2],
+                        e1.normal_cross_f64[2],
+                        e0.normal_cross_f64[2],
+                    ),
+                ];
                 let neg_sign = _mm256_set_pd(
                     if negs[3] { -0.0_f64 } else { 0.0_f64 },
                     if negs[2] { -0.0_f64 } else { 0.0_f64 },
                     if negs[1] { -0.0_f64 } else { 0.0_f64 },
                     if negs[0] { -0.0_f64 } else { 0.0_f64 },
                 );
-                let (out, ok) = accumulate_normal_quad_avx2::<SPILL_ROT, FIRST_SIDE>(
-                    cur, t0_v, t1_v, t2_v, r0_v, r1_v, r2_v, rn0, rn1, rn2, rc0, rc1, rc2, neg_sign,
-                );
+                let (out, ok) =
+                    accumulate_normal_quad_avx2::<SPILL_ROT, FIRST_SIDE>(cur, t_v, r_v, rn, rc, neg_sign);
                 let mut out_arr = [0.0_f64; 4];
                 _mm256_storeu_pd(out_arr.as_mut_ptr(), out);
                 let mask = _mm256_movemask_pd(_mm256_castsi256_pd(ok));
@@ -5873,14 +5885,17 @@ unsafe fn assemble_normal_column_avx2<const SPILL_ROT: bool, const FIRST_SIDE: b
                             matrix[row][column] =
                                 accumulate_normal_matrix_entry_tight::<SPILL_ROT, FIRST_SIDE>(
                                     cur_arr[lane],
-                                    translation,
-                                    t_f64,
-                                    *row_normal,
-                                    e[lane].normal_f64,
-                                    rotation,
-                                    r_f64,
-                                    row_cores[e[lane].side as usize].normal_cross,
-                                    e[lane].normal_cross_f64,
+                                    NormalEntryTerms {
+                                        translation,
+                                        t_f64,
+                                        row_normal: *row_normal,
+                                        rn_f64: e[lane].normal_f64,
+                                        rotation,
+                                        r_f64,
+                                        row_normal_cross: row_cores[e[lane].side as usize]
+                                            .normal_cross,
+                                        rc_f64: e[lane].normal_cross_f64,
+                                    },
                                     negs[lane],
                                 );
                         }
@@ -5890,12 +5905,16 @@ unsafe fn assemble_normal_column_avx2<const SPILL_ROT: bool, const FIRST_SIDE: b
             }
         }
         if i + 2 <= len {
-            let t0_v = _mm_set1_pd(t_f64[0]);
-            let t1_v = _mm_set1_pd(t_f64[1]);
-            let t2_v = _mm_set1_pd(t_f64[2]);
-            let r0_v = _mm_set1_pd(r_f64[0]);
-            let r1_v = _mm_set1_pd(r_f64[1]);
-            let r2_v = _mm_set1_pd(r_f64[2]);
+            let t_v = [
+                _mm_set1_pd(t_f64[0]),
+                _mm_set1_pd(t_f64[1]),
+                _mm_set1_pd(t_f64[2]),
+            ];
+            let r_v = [
+                _mm_set1_pd(r_f64[0]),
+                _mm_set1_pd(r_f64[1]),
+                _mm_set1_pd(r_f64[2]),
+            ];
             let e0 = &entries[i];
             let e1 = &entries[i + 1];
             let row0 = e0.row as usize;
@@ -5909,19 +5928,22 @@ unsafe fn assemble_normal_column_avx2<const SPILL_ROT: bool, const FIRST_SIDE: b
             } else {
                 _mm_set_pd(cur1, cur0)
             };
-            let rn0 = _mm_set_pd(e1.normal_f64[0], e0.normal_f64[0]);
-            let rn1 = _mm_set_pd(e1.normal_f64[1], e0.normal_f64[1]);
-            let rn2 = _mm_set_pd(e1.normal_f64[2], e0.normal_f64[2]);
-            let rc0 = _mm_set_pd(e1.normal_cross_f64[0], e0.normal_cross_f64[0]);
-            let rc1 = _mm_set_pd(e1.normal_cross_f64[1], e0.normal_cross_f64[1]);
-            let rc2 = _mm_set_pd(e1.normal_cross_f64[2], e0.normal_cross_f64[2]);
+            let rn = [
+                _mm_set_pd(e1.normal_f64[0], e0.normal_f64[0]),
+                _mm_set_pd(e1.normal_f64[1], e0.normal_f64[1]),
+                _mm_set_pd(e1.normal_f64[2], e0.normal_f64[2]),
+            ];
+            let rc = [
+                _mm_set_pd(e1.normal_cross_f64[0], e0.normal_cross_f64[0]),
+                _mm_set_pd(e1.normal_cross_f64[1], e0.normal_cross_f64[1]),
+                _mm_set_pd(e1.normal_cross_f64[2], e0.normal_cross_f64[2]),
+            ];
             let neg_sign = _mm_set_pd(
                 if neg1 { -0.0_f64 } else { 0.0_f64 },
                 if neg0 { -0.0_f64 } else { 0.0_f64 },
             );
-            let (out, ok) = accumulate_normal_pair_avx2::<SPILL_ROT, FIRST_SIDE>(
-                cur, t0_v, t1_v, t2_v, r0_v, r1_v, r2_v, rn0, rn1, rn2, rc0, rc1, rc2, neg_sign,
-            );
+            let (out, ok) =
+                accumulate_normal_pair_avx2::<SPILL_ROT, FIRST_SIDE>(cur, t_v, r_v, rn, rc, neg_sign);
             let out0 = _mm_cvtsd_f64(out);
             let out1 = _mm_cvtsd_f64(_mm_unpackhi_pd(out, out));
             let mask = _mm_movemask_pd(_mm_castsi128_pd(ok));
@@ -5936,14 +5958,16 @@ unsafe fn assemble_normal_column_avx2<const SPILL_ROT: bool, const FIRST_SIDE: b
                     matrix[row0][column] =
                         accumulate_normal_matrix_entry_tight::<SPILL_ROT, FIRST_SIDE>(
                             cur0,
-                            translation,
-                            t_f64,
-                            *row_normal,
-                            e0.normal_f64,
-                            rotation,
-                            r_f64,
-                            row_cores[e0.side as usize].normal_cross,
-                            e0.normal_cross_f64,
+                            NormalEntryTerms {
+                                translation,
+                                t_f64,
+                                row_normal: *row_normal,
+                                rn_f64: e0.normal_f64,
+                                rotation,
+                                r_f64,
+                                row_normal_cross: row_cores[e0.side as usize].normal_cross,
+                                rc_f64: e0.normal_cross_f64,
+                            },
                             neg0,
                         );
                 }
@@ -5954,14 +5978,16 @@ unsafe fn assemble_normal_column_avx2<const SPILL_ROT: bool, const FIRST_SIDE: b
                     matrix[row1][column] =
                         accumulate_normal_matrix_entry_tight::<SPILL_ROT, FIRST_SIDE>(
                             cur1,
-                            translation,
-                            t_f64,
-                            *row_normal,
-                            e1.normal_f64,
-                            rotation,
-                            r_f64,
-                            row_cores[e1.side as usize].normal_cross,
-                            e1.normal_cross_f64,
+                            NormalEntryTerms {
+                                translation,
+                                t_f64,
+                                row_normal: *row_normal,
+                                rn_f64: e1.normal_f64,
+                                rotation,
+                                r_f64,
+                                row_normal_cross: row_cores[e1.side as usize].normal_cross,
+                                rc_f64: e1.normal_cross_f64,
+                            },
                             neg1,
                         );
                 }
@@ -5975,27 +6001,34 @@ unsafe fn assemble_normal_column_avx2<const SPILL_ROT: bool, const FIRST_SIDE: b
 #[inline(always)]
 fn assemble_normal_column<const SPILL_ROT: bool, const FIRST_SIDE: bool>(
     entries: &[CoreRowVec],
-    column: usize,
-    column_side: u32,
-    translation: F,
-    t_f64: V,
-    rotation: F,
-    r_f64: V,
+    col: NormalColumnInput,
     infos: &[PressureRow],
     matrix: &mut super::lcp::FlatMatrix,
 ) {
+    let NormalColumnInput {
+        column,
+        column_side,
+        translation,
+        t_f64,
+        rotation,
+        r_f64,
+    } = col;
     #[cfg(target_arch = "aarch64")]
     let start = {
         use std::arch::aarch64::*;
         let len = entries.len();
         let mut i = 0;
         unsafe {
-            let t0_v = vdupq_n_f64(t_f64[0]);
-            let t1_v = vdupq_n_f64(t_f64[1]);
-            let t2_v = vdupq_n_f64(t_f64[2]);
-            let r0_v = vdupq_n_f64(r_f64[0]);
-            let r1_v = vdupq_n_f64(r_f64[1]);
-            let r2_v = vdupq_n_f64(r_f64[2]);
+            let t_v = [
+                vdupq_n_f64(t_f64[0]),
+                vdupq_n_f64(t_f64[1]),
+                vdupq_n_f64(t_f64[2]),
+            ];
+            let r_v = [
+                vdupq_n_f64(r_f64[0]),
+                vdupq_n_f64(r_f64[1]),
+                vdupq_n_f64(r_f64[2]),
+            ];
             while i + 2 <= len {
                 let e0 = &entries[i];
                 let e1 = &entries[i + 1];
@@ -6009,20 +6042,23 @@ fn assemble_normal_column<const SPILL_ROT: bool, const FIRST_SIDE: bool>(
                     [matrix[row0][column], matrix[row1][column]]
                 };
                 let cur = vld1q_f64(cur_arr.as_ptr());
-                let rn0 = vld1q_f64([e0.normal_f64[0], e1.normal_f64[0]].as_ptr());
-                let rn1 = vld1q_f64([e0.normal_f64[1], e1.normal_f64[1]].as_ptr());
-                let rn2 = vld1q_f64([e0.normal_f64[2], e1.normal_f64[2]].as_ptr());
-                let rc0 = vld1q_f64([e0.normal_cross_f64[0], e1.normal_cross_f64[0]].as_ptr());
-                let rc1 = vld1q_f64([e0.normal_cross_f64[1], e1.normal_cross_f64[1]].as_ptr());
-                let rc2 = vld1q_f64([e0.normal_cross_f64[2], e1.normal_cross_f64[2]].as_ptr());
+                let rn = [
+                    vld1q_f64([e0.normal_f64[0], e1.normal_f64[0]].as_ptr()),
+                    vld1q_f64([e0.normal_f64[1], e1.normal_f64[1]].as_ptr()),
+                    vld1q_f64([e0.normal_f64[2], e1.normal_f64[2]].as_ptr()),
+                ];
+                let rc = [
+                    vld1q_f64([e0.normal_cross_f64[0], e1.normal_cross_f64[0]].as_ptr()),
+                    vld1q_f64([e0.normal_cross_f64[1], e1.normal_cross_f64[1]].as_ptr()),
+                    vld1q_f64([e0.normal_cross_f64[2], e1.normal_cross_f64[2]].as_ptr()),
+                ];
                 let neg_arr = [
                     if neg0 { 1u64 << 63 } else { 0 },
                     if neg1 { 1u64 << 63 } else { 0 },
                 ];
                 let neg_sign = vld1q_u64(neg_arr.as_ptr());
-                let (out, ok) = accumulate_normal_pair_neon::<SPILL_ROT, FIRST_SIDE>(
-                    cur, t0_v, t1_v, t2_v, r0_v, r1_v, r2_v, rn0, rn1, rn2, rc0, rc1, rc2, neg_sign,
-                );
+                let (out, ok) =
+                    accumulate_normal_pair_neon::<SPILL_ROT, FIRST_SIDE>(cur, t_v, r_v, rn, rc, neg_sign);
                 if vminvq_u32(vreinterpretq_u32_u64(ok)) == u32::MAX {
                     matrix[row0][column] = vgetq_lane_f64::<0>(out);
                     matrix[row1][column] = vgetq_lane_f64::<1>(out);
@@ -6034,14 +6070,16 @@ fn assemble_normal_column<const SPILL_ROT: bool, const FIRST_SIDE: bool>(
                         matrix[row0][column] =
                             accumulate_normal_matrix_entry_tight::<SPILL_ROT, FIRST_SIDE>(
                                 cur_arr[0],
-                                translation,
-                                t_f64,
-                                *row_normal,
-                                e0.normal_f64,
-                                rotation,
-                                r_f64,
-                                row_cores[e0.side as usize].normal_cross,
-                                e0.normal_cross_f64,
+                                NormalEntryTerms {
+                                    translation,
+                                    t_f64,
+                                    row_normal: *row_normal,
+                                    rn_f64: e0.normal_f64,
+                                    rotation,
+                                    r_f64,
+                                    row_normal_cross: row_cores[e0.side as usize].normal_cross,
+                                    rc_f64: e0.normal_cross_f64,
+                                },
                                 neg0,
                             );
                     }
@@ -6052,14 +6090,16 @@ fn assemble_normal_column<const SPILL_ROT: bool, const FIRST_SIDE: bool>(
                         matrix[row1][column] =
                             accumulate_normal_matrix_entry_tight::<SPILL_ROT, FIRST_SIDE>(
                                 cur_arr[1],
-                                translation,
-                                t_f64,
-                                *row_normal,
-                                e1.normal_f64,
-                                rotation,
-                                r_f64,
-                                row_cores[e1.side as usize].normal_cross,
-                                e1.normal_cross_f64,
+                                NormalEntryTerms {
+                                    translation,
+                                    t_f64,
+                                    row_normal: *row_normal,
+                                    rn_f64: e1.normal_f64,
+                                    rotation,
+                                    r_f64,
+                                    row_normal_cross: row_cores[e1.side as usize].normal_cross,
+                                    rc_f64: e1.normal_cross_f64,
+                                },
                                 neg1,
                             );
                     }
@@ -6073,17 +6113,7 @@ fn assemble_normal_column<const SPILL_ROT: bool, const FIRST_SIDE: bool>(
     let start = if entries.len() >= 2 && crate::numerics::has_x86_avx2_fma() {
         // SAFETY: Confirmed AVX2 + FMA availability (compile-time or runtime).
         unsafe {
-            assemble_normal_column_avx2::<SPILL_ROT, FIRST_SIDE>(
-                entries,
-                column,
-                column_side,
-                translation,
-                t_f64,
-                rotation,
-                r_f64,
-                infos,
-                matrix,
-            )
+            assemble_normal_column_avx2::<SPILL_ROT, FIRST_SIDE>(entries, col, infos, matrix)
         }
     } else {
         0
@@ -6108,14 +6138,16 @@ fn assemble_normal_column<const SPILL_ROT: bool, const FIRST_SIDE: bool>(
             let (row_normal, row_cores, _, _) = &infos[row];
             accumulate_normal_matrix_entry_tight::<SPILL_ROT, FIRST_SIDE>(
                 current,
-                translation,
-                t_f64,
-                *row_normal,
-                entry.normal_f64,
-                rotation,
-                r_f64,
-                row_cores[entry.side as usize].normal_cross,
-                entry.normal_cross_f64,
+                NormalEntryTerms {
+                    translation,
+                    t_f64,
+                    row_normal: *row_normal,
+                    rn_f64: entry.normal_f64,
+                    rotation,
+                    r_f64,
+                    row_normal_cross: row_cores[entry.side as usize].normal_cross,
+                    rc_f64: entry.normal_cross_f64,
+                },
                 negate,
             )
         };
@@ -7521,18 +7553,26 @@ mod tests {
                 let r_f64 = r.map(f64::from);
                 unsafe {
                     let cur_v = vld1q_f64(cur.as_ptr());
-                    let t0_v = vdupq_n_f64(t_f64[0]);
-                    let t1_v = vdupq_n_f64(t_f64[1]);
-                    let t2_v = vdupq_n_f64(t_f64[2]);
-                    let r0_v = vdupq_n_f64(r_f64[0]);
-                    let r1_v = vdupq_n_f64(r_f64[1]);
-                    let r2_v = vdupq_n_f64(r_f64[2]);
-                    let rn0 = vld1q_f64([f64::from(rn[0][0]), f64::from(rn[1][0])].as_ptr());
-                    let rn1 = vld1q_f64([f64::from(rn[0][1]), f64::from(rn[1][1])].as_ptr());
-                    let rn2 = vld1q_f64([f64::from(rn[0][2]), f64::from(rn[1][2])].as_ptr());
-                    let rc0 = vld1q_f64([f64::from(rc[0][0]), f64::from(rc[1][0])].as_ptr());
-                    let rc1 = vld1q_f64([f64::from(rc[0][1]), f64::from(rc[1][1])].as_ptr());
-                    let rc2 = vld1q_f64([f64::from(rc[0][2]), f64::from(rc[1][2])].as_ptr());
+                    let t_v = [
+                        vdupq_n_f64(t_f64[0]),
+                        vdupq_n_f64(t_f64[1]),
+                        vdupq_n_f64(t_f64[2]),
+                    ];
+                    let r_v = [
+                        vdupq_n_f64(r_f64[0]),
+                        vdupq_n_f64(r_f64[1]),
+                        vdupq_n_f64(r_f64[2]),
+                    ];
+                    let rn_v = [
+                        vld1q_f64([f64::from(rn[0][0]), f64::from(rn[1][0])].as_ptr()),
+                        vld1q_f64([f64::from(rn[0][1]), f64::from(rn[1][1])].as_ptr()),
+                        vld1q_f64([f64::from(rn[0][2]), f64::from(rn[1][2])].as_ptr()),
+                    ];
+                    let rc_v = [
+                        vld1q_f64([f64::from(rc[0][0]), f64::from(rc[1][0])].as_ptr()),
+                        vld1q_f64([f64::from(rc[0][1]), f64::from(rc[1][1])].as_ptr()),
+                        vld1q_f64([f64::from(rc[0][2]), f64::from(rc[1][2])].as_ptr()),
+                    ];
                     let neg_arr = [
                         if neg[0] { 1u64 << 63 } else { 0 },
                         if neg[1] { 1u64 << 63 } else { 0 },
@@ -7541,18 +7581,10 @@ mod tests {
 
                     let (out0, ok0) = accumulate_normal_pair_neon::<true, true>(
                         vdupq_n_f64(0.0),
-                        t0_v,
-                        t1_v,
-                        t2_v,
-                        r0_v,
-                        r1_v,
-                        r2_v,
-                        rn0,
-                        rn1,
-                        rn2,
-                        rc0,
-                        rc1,
-                        rc2,
+                        t_v,
+                        r_v,
+                        rn_v,
+                        rc_v,
                         neg_v,
                     );
                     let o0 = [vgetq_lane_f64::<0>(out0), vgetq_lane_f64::<1>(out0)];
@@ -7567,8 +7599,7 @@ mod tests {
                     }
 
                     let (out1, ok1) = accumulate_normal_pair_neon::<false, false>(
-                        cur_v, t0_v, t1_v, t2_v, r0_v, r1_v, r2_v, rn0, rn1, rn2, rc0, rc1, rc2,
-                        neg_v,
+                        cur_v, t_v, r_v, rn_v, rc_v, neg_v,
                     );
                     let o1 = [vgetq_lane_f64::<0>(out1), vgetq_lane_f64::<1>(out1)];
                     let m1 = [vgetq_lane_u64::<0>(ok1), vgetq_lane_u64::<1>(ok1)];

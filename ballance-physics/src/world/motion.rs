@@ -22,54 +22,6 @@ struct CachedObjectPose {
     pose: (V, M),
 }
 
-/// Lock-free snapshot of a body's interior-mutable pose caches, stored alongside
-/// an immutable `PhysicsCheckpoint` so concurrent restores never contend on
-/// `Mutex::lock()` across threads.
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct MotionCacheSnapshot {
-    object_cache: Option<CachedObjectPose>,
-    sampled_pose: Option<(u64, (V, M))>,
-}
-
-impl MotionCacheSnapshot {
-    pub(super) fn same_bits(&self, other: &Self) -> bool {
-        let same_pose = |(pa, ma): (V, M), (pb, mb): (V, M)| {
-            pa.map(f64::to_bits) == pb.map(f64::to_bits)
-                && ma.map(|r| r.map(f64::to_bits)) == mb.map(|r| r.map(f64::to_bits))
-        };
-        let obj_eq = match (self.object_cache, other.object_cache) {
-            (None, None) => true,
-            (Some(a), Some(b)) => {
-                a.time_code == b.time_code
-                    && a.time.to_bits() == b.time.to_bits()
-                    && same_pose(a.pose, b.pose)
-            }
-            _ => false,
-        };
-        let sample_eq = match (self.sampled_pose, other.sampled_pose) {
-            (None, None) => true,
-            (Some((ta, pa)), Some((tb, pb))) => ta == tb && same_pose(pa, pb),
-            _ => false,
-        };
-        obj_eq && sample_eq
-    }
-}
-
-#[derive(Debug)]
-struct ObjectPoseCache {
-    clock: Arc<AtomicU64>,
-    value: Cell<Option<CachedObjectPose>>,
-}
-
-impl Clone for ObjectPoseCache {
-    fn clone(&self) -> Self {
-        Self {
-            clock: Arc::clone(&self.clock),
-            value: Cell::new(self.value.get()),
-        }
-    }
-}
-
 pub(super) type CollisionSpeeds = (f32, f32, f32, [f32; 3]);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,26 +33,6 @@ struct CollisionSpeedInput {
     surface_deviation: u32,
 }
 
-#[derive(Debug, Default)]
-struct CollisionSpeedCache(Cell<Option<(CollisionSpeedInput, CollisionSpeeds)>>);
-
-impl Clone for CollisionSpeedCache {
-    fn clone(&self) -> Self {
-        Self(Cell::new(self.0.get()))
-    }
-}
-
-// A geometry probe may reuse a pure interpolation without publishing it as
-// an IVP object pose (which has a separate event-time lifetime).
-#[derive(Debug, Default)]
-struct SampledPose(Cell<Option<(u64, (V, M))>>);
-
-impl Clone for SampledPose {
-    fn clone(&self) -> Self {
-        Self(Cell::new(self.0.get()))
-    }
-}
-
 pub(super) struct PreImpactPose {
     next_orientation: [f64; 4],
     core_angular: [f32; 3],
@@ -110,8 +42,9 @@ pub(super) struct PreImpactPose {
     pub sleeping: bool,
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct Motion {
+/// Naturally `Send + Sync` value state of a body's PSI motion anchors.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct MotionState {
     position: V,
     velocity: [f32; 3],
     time: f64,
@@ -126,26 +59,67 @@ pub(super) struct Motion {
     pub(super) core_position: V,
     pub(super) impact_velocity_change: [f32; 3],
     pub(super) impact_angular_change: [f32; 3],
-    object_cache: ObjectPoseCache,
-    collision_speeds: CollisionSpeedCache,
-    sampled_pose: SampledPose,
     published_sample_time: Option<u64>,
     orientation_sample_pending: Option<f64>,
 }
-impl Motion {
-    pub(super) fn rebase_clock(&mut self, old_time: f64) {
-        self.time = (self.time - old_time).min(0.);
-        self.object_cache.value.set(None);
-        self.sampled_pose.0.set(None);
-        self.published_sample_time = None;
-        self.orientation_sample_pending = None;
-    }
 
-    pub(super) fn rebind_pose_clock(&mut self, clock: &Arc<AtomicU64>) {
-        self.object_cache.clock = Arc::clone(clock);
-    }
+/// Interior-mutable per-body pose and collision-speed caches tied to a world's
+/// pose clock. Separated from `MotionState` so checkpoints never hold `Cell`s.
+#[derive(Debug)]
+pub(super) struct MotionCaches {
+    clock: Arc<AtomicU64>,
+    object_cache: Cell<Option<CachedObjectPose>>,
+    collision_speeds: Cell<Option<(CollisionSpeedInput, CollisionSpeeds)>>,
+    // A geometry probe may reuse a pure interpolation without publishing it as
+    // an IVP object pose (which has a separate event-time lifetime).
+    sampled_pose: Cell<Option<(u64, (V, M))>>,
+}
 
-    pub(super) fn same_bits(&self, other: &Self) -> bool {
+impl Clone for MotionCaches {
+    fn clone(&self) -> Self {
+        Self {
+            clock: Arc::clone(&self.clock),
+            object_cache: Cell::new(self.object_cache.get()),
+            collision_speeds: Cell::new(self.collision_speeds.get()),
+            sampled_pose: Cell::new(self.sampled_pose.get()),
+        }
+    }
+}
+
+/// Naturally `Send + Sync` (and `Copy`) snapshot of `Motion`: its value state
+/// plus plain-value copies of the interior-mutable pose and speed caches.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct MotionSnapshot {
+    state: MotionState,
+    object_cache: Option<CachedObjectPose>,
+    collision_speeds: Option<(CollisionSpeedInput, CollisionSpeeds)>,
+    sampled_pose: Option<(u64, (V, M))>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct Motion {
+    pub(super) state: MotionState,
+    caches: MotionCaches,
+}
+
+impl std::ops::Deref for Motion {
+    type Target = MotionState;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for Motion {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.state
+    }
+}
+
+impl MotionState {
+    fn same_bits(&self, other: &Self) -> bool {
         self.position.map(f64::to_bits) == other.position.map(f64::to_bits)
             && self.velocity.map(f32::to_bits) == other.velocity.map(f32::to_bits)
             && self.time.to_bits() == other.time.to_bits()
@@ -163,14 +137,9 @@ impl Motion {
             && self.orientation_sample_pending.map(f64::to_bits)
                 == other.orientation_sample_pending.map(f64::to_bits)
             && self.publication_basis.map(|(q, _)| q) == other.publication_basis.map(|(q, _)| q)
-            && match (self.collision_speeds.0.get(), other.collision_speeds.0.get()) {
-                (None, None) => true,
-                (Some((ia, _)), Some((ib, _))) => ia == ib,
-                _ => false,
-            }
     }
 
-    pub(super) fn same_fixed_anchors(&self, other: &Self) -> bool {
+    fn same_fixed_anchors(&self, other: &Self) -> bool {
         self.position.map(f64::to_bits) == other.position.map(f64::to_bits)
             && self.velocity.map(f32::to_bits) == other.velocity.map(f32::to_bits)
             && self.time.to_bits() == other.time.to_bits()
@@ -183,103 +152,91 @@ impl Motion {
                 == other.orientation_sample_pending.map(f64::to_bits)
             && self.publication_basis.map(|(q, _)| q) == other.publication_basis.map(|(q, _)| q)
     }
+}
 
-    pub(super) fn snapshot_caches(&self) -> MotionCacheSnapshot {
-        debug_assert!(self.orientation_sample_pending.is_none());
-        MotionCacheSnapshot {
-            object_cache: self.object_cache.value.get(),
-            sampled_pose: self.sampled_pose.0.get(),
+impl Motion {
+    pub(super) fn rebase_clock(&mut self, old_time: f64) {
+        self.state.time = (self.state.time - old_time).min(0.);
+        self.caches.object_cache.set(None);
+        self.caches.sampled_pose.set(None);
+        self.state.published_sample_time = None;
+        self.state.orientation_sample_pending = None;
+    }
+
+    pub(super) fn snapshot(&self) -> MotionSnapshot {
+        debug_assert!(self.state.orientation_sample_pending.is_none());
+        MotionSnapshot {
+            state: self.state,
+            object_cache: self.caches.object_cache.get(),
+            collision_speeds: self.caches.collision_speeds.get(),
+            sampled_pose: self.caches.sampled_pose.get(),
         }
+    }
+
+    pub(super) fn from_snapshot(snap: &MotionSnapshot, clock: &Arc<AtomicU64>) -> Self {
+        Self {
+            state: snap.state,
+            caches: MotionCaches {
+                clock: Arc::clone(clock),
+                object_cache: Cell::new(snap.object_cache),
+                collision_speeds: Cell::new(snap.collision_speeds),
+                sampled_pose: Cell::new(snap.sampled_pose),
+            },
+        }
+    }
+
+    pub(super) fn same_state_and_speeds(&self, other: &MotionSnapshot) -> bool {
+        self.state.same_bits(&other.state)
+            && match (self.caches.collision_speeds.get(), other.collision_speeds) {
+                (None, None) => true,
+                (Some((ia, _)), Some((ib, _))) => ia == ib,
+                _ => false,
+            }
+    }
+
+    pub(super) fn same_pose_caches(&self, other: &MotionSnapshot) -> bool {
+        let same_pose = |(pa, ma): (V, M), (pb, mb): (V, M)| {
+            pa.map(f64::to_bits) == pb.map(f64::to_bits)
+                && ma.map(|r| r.map(f64::to_bits)) == mb.map(|r| r.map(f64::to_bits))
+        };
+        let obj_eq = match (self.caches.object_cache.get(), other.object_cache) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.time_code == b.time_code
+                    && a.time.to_bits() == b.time.to_bits()
+                    && same_pose(a.pose, b.pose)
+            }
+            _ => false,
+        };
+        let sample_eq = match (self.caches.sampled_pose.get(), other.sampled_pose) {
+            (None, None) => true,
+            (Some((ta, pa)), Some((tb, pb))) => ta == tb && same_pose(pa, pb),
+            _ => false,
+        };
+        obj_eq && sample_eq
+    }
+
+    pub(super) fn same_fixed_anchors(&self, other: &MotionSnapshot) -> bool {
+        self.state.same_fixed_anchors(&other.state)
     }
 
     #[inline]
-    pub(super) fn restore_caches_from(
-        &mut self,
-        clock: &Arc<AtomicU64>,
-        cached: MotionCacheSnapshot,
-    ) {
-        if !Arc::ptr_eq(&self.object_cache.clock, clock) {
-            self.object_cache.clock = Arc::clone(clock);
+    pub(super) fn restore_caches_from(&mut self, clock: &Arc<AtomicU64>, src: &MotionSnapshot) {
+        if !Arc::ptr_eq(&self.caches.clock, clock) {
+            self.caches.clock = Arc::clone(clock);
         }
-        self.object_cache.value.set(cached.object_cache);
-        self.sampled_pose.0.set(cached.sampled_pose);
+        self.caches.object_cache.set(src.object_cache);
+        self.caches.sampled_pose.set(src.sampled_pose);
     }
 
-    pub(super) fn clone_with_pose_clock(
-        &self,
-        clock: &Arc<AtomicU64>,
-        cached: MotionCacheSnapshot,
-    ) -> Self {
-        let Self {
-            position,
-            velocity,
-            time,
-            started,
-            inverse_duration,
-            rotation,
-            published_angular,
-            angular_publish_pending,
-            publication_basis,
-            core_position,
-            impact_velocity_change,
-            impact_angular_change,
-            object_cache: _,
-            collision_speeds,
-            sampled_pose: _,
-            published_sample_time,
-            orientation_sample_pending,
-        } = self;
-        Self {
-            position: *position,
-            velocity: *velocity,
-            time: *time,
-            started: *started,
-            inverse_duration: *inverse_duration,
-            rotation: *rotation,
-            published_angular: *published_angular,
-            angular_publish_pending: *angular_publish_pending,
-            publication_basis: *publication_basis,
-            core_position: *core_position,
-            impact_velocity_change: *impact_velocity_change,
-            impact_angular_change: *impact_angular_change,
-            object_cache: ObjectPoseCache {
-                clock: Arc::clone(clock),
-                value: Cell::new(cached.object_cache),
-            },
-            collision_speeds: CollisionSpeedCache(Cell::new(collision_speeds.0.get())),
-            sampled_pose: SampledPose(Cell::new(cached.sampled_pose)),
-            published_sample_time: *published_sample_time,
-            orientation_sample_pending: *orientation_sample_pending,
+    pub(super) fn restore_from(&mut self, source: &MotionSnapshot, clock: &Arc<AtomicU64>) {
+        self.state = source.state;
+        if !Arc::ptr_eq(&self.caches.clock, clock) {
+            self.caches.clock = Arc::clone(clock);
         }
-    }
-
-    pub(super) fn restore_from(
-        &mut self,
-        source: &Self,
-        clock: &Arc<AtomicU64>,
-        cached: Option<MotionCacheSnapshot>,
-    ) {
-        self.position = source.position;
-        self.velocity = source.velocity;
-        self.time = source.time;
-        self.started = source.started;
-        self.inverse_duration = source.inverse_duration;
-        self.rotation = source.rotation;
-        self.published_angular = source.published_angular;
-        self.angular_publish_pending = source.angular_publish_pending;
-        self.publication_basis = source.publication_basis;
-        self.core_position = source.core_position;
-        self.impact_velocity_change = source.impact_velocity_change;
-        self.impact_angular_change = source.impact_angular_change;
-        if !Arc::ptr_eq(&self.object_cache.clock, clock) {
-            self.object_cache.clock = Arc::clone(clock);
-        }
-        let caches = cached.unwrap_or_else(|| source.snapshot_caches());
-        self.object_cache.value.set(caches.object_cache);
-        self.collision_speeds.0.set(source.collision_speeds.0.get());
-        self.sampled_pose.0.set(caches.sampled_pose);
-        self.published_sample_time = source.published_sample_time;
-        self.orientation_sample_pending = source.orientation_sample_pending;
+        self.caches.object_cache.set(source.object_cache);
+        self.caches.collision_speeds.set(source.collision_speeds);
+        self.caches.sampled_pose.set(source.sampled_pose);
     }
 
     pub fn new(
@@ -302,26 +259,28 @@ impl Motion {
             ));
         }
         Self {
-            position: body.position,
-            velocity: body.velocity,
-            time: 0.,
-            started: false,
-            inverse_duration: reciprocal_single(duration),
-            rotation,
-            published_angular: body.angular_velocity,
-            angular_publish_pending: false,
-            publication_basis: None,
-            core_position: body.position,
-            impact_velocity_change: [0.; 3],
-            impact_angular_change: [0.; 3],
-            object_cache: ObjectPoseCache {
-                clock: pose_clock,
-                value: Cell::new(None),
+            state: MotionState {
+                position: body.position,
+                velocity: body.velocity,
+                time: 0.,
+                started: false,
+                inverse_duration: reciprocal_single(duration),
+                rotation,
+                published_angular: body.angular_velocity,
+                angular_publish_pending: false,
+                publication_basis: None,
+                core_position: body.position,
+                impact_velocity_change: [0.; 3],
+                impact_angular_change: [0.; 3],
+                published_sample_time: None,
+                orientation_sample_pending: None,
             },
-            collision_speeds: Default::default(),
-            sampled_pose: Default::default(),
-            published_sample_time: None,
-            orientation_sample_pending: None,
+            caches: MotionCaches {
+                clock: pose_clock,
+                object_cache: Cell::new(None),
+                collision_speeds: Cell::new(None),
+                sampled_pose: Cell::new(None),
+            },
         }
     }
     pub fn core_angular(&self) -> [f32; 3] {
@@ -472,12 +431,12 @@ impl Body {
         if self.fixed && self.driver_pose.is_none() {
             return self.pose_at(time);
         }
-        let samples = &self.motion.object_cache;
-        let time_code = samples.clock.load(Ordering::Relaxed);
+        let caches = &self.motion.caches;
+        let time_code = caches.clock.load(Ordering::Relaxed);
         // get_cache_object reads the environment time code (0x1001a1cd).
         // An anchor commit keeps its sampled pose within the current event.
         // The numeric time also distinguishes Rust's off-time probes.
-        if let Some(cached) = samples.value.get()
+        if let Some(cached) = caches.object_cache.get()
             && cached.time_code == time_code
             && cached.time == time
         {
@@ -490,7 +449,7 @@ impl Body {
                 self.pose_at(time)
             };
         if cache_result {
-            samples.value.set(Some(CachedObjectPose {
+            caches.object_cache.set(Some(CachedObjectPose {
                 time_code,
                 time,
                 pose,
@@ -555,15 +514,18 @@ impl Body {
         let input = self.collision_speed_input();
         if self
             .motion
+            .caches
             .collision_speeds
-            .0
             .get()
             .is_some_and(|(saved, _)| saved == input)
         {
             return;
         }
         let speeds = self.compute_collision_speeds();
-        self.motion.collision_speeds.0.set(Some((input, speeds)));
+        self.motion
+            .caches
+            .collision_speeds
+            .set(Some((input, speeds)));
     }
     #[inline]
     pub(super) fn collision_speeds(&self) -> CollisionSpeeds {
@@ -571,13 +533,16 @@ impl Body {
             return (0., 0., 0., [1., 0., 0.]);
         }
         let input = self.collision_speed_input();
-        let speeds = if let Some((saved, speeds)) = self.motion.collision_speeds.0.get()
+        let speeds = if let Some((saved, speeds)) = self.motion.caches.collision_speeds.get()
             && saved == input
         {
             speeds
         } else {
             let speeds = self.compute_collision_speeds();
-            self.motion.collision_speeds.0.set(Some((input, speeds)));
+            self.motion
+                .caches
+                .collision_speeds
+                .set(Some((input, speeds)));
             speeds
         };
         if super::trace::settings().ccd_samples == Some(self.id)
@@ -637,7 +602,7 @@ impl Body {
             return (self.origin_with_matrix(|| basis), basis);
         }
         let time_bits = time.to_bits();
-        if let Some((stamp, pose)) = self.motion.sampled_pose.0.get()
+        if let Some((stamp, pose)) = self.motion.caches.sampled_pose.get()
             && stamp == time_bits
         {
             return pose;
@@ -660,7 +625,7 @@ impl Body {
             (position, matrix)
         };
         let pose = (self.origin_from_core(position, || matrix), matrix);
-        self.motion.sampled_pose.0.set(Some((time_bits, pose)));
+        self.motion.caches.sampled_pose.set(Some((time_bits, pose)));
         pose
     }
     pub(super) fn core_pose_for_constraint(&self, time: f64) -> (V, M) {
@@ -716,13 +681,12 @@ impl Body {
         if self.angular_velocity.map(f32::to_bits)
             != self.motion.published_angular.map(f32::to_bits)
         {
-            self.motion
-                .rotation
-                .replace_velocity(super::impact::project(
-                    self.motion.core_matrix(),
-                    self.angular_velocity,
-                    true,
-                ));
+            let matrix = self.motion.core_matrix();
+            self.motion.state.rotation.replace_velocity(super::impact::project(
+                matrix,
+                self.angular_velocity,
+                true,
+            ));
         }
     }
     fn publish_angular(&mut self, matrix: M) {
@@ -893,7 +857,7 @@ impl Body {
     }
     pub(super) fn begin_psi(&mut self, time: f64) {
         debug_assert!(self.motion.orientation_sample_pending.is_none());
-        self.motion.sampled_pose.0.set(None);
+        self.motion.caches.sampled_pose.set(None);
         if !self.motion.started {
             self.motion.time = time;
             self.motion.started = true;
@@ -952,7 +916,7 @@ impl Body {
     }
     pub(super) fn freeze_motion(&mut self, time: f64, duration: f64) {
         self.query_quiet = false;
-        self.motion.sampled_pose.0.set(None);
+        self.motion.caches.sampled_pose.set(None);
         self.motion.published_sample_time = None;
         self.motion.orientation_sample_pending = None;
         self.velocity = [0.; 3];
@@ -976,10 +940,10 @@ impl Body {
             .rotation
             .sample(load(0.), self.motion.inverse_duration, false)
             .expect("finite frozen pose");
-        self.motion.object_cache.value.set(None);
+        self.motion.caches.object_cache.set(None);
     }
     pub(super) fn revive_at_impact(&mut self, time: f64, duration: f64) {
-        self.motion.sampled_pose.0.set(None);
+        self.motion.caches.sampled_pose.set(None);
         self.motion.published_sample_time = None;
         self.motion.orientation_sample_pending = None;
         use crate::numerics::{load, store_double};
@@ -1032,7 +996,7 @@ impl Body {
         impact: bool,
         defer_sample: bool,
     ) -> Result<()> {
-        self.motion.sampled_pose.0.set(None);
+        self.motion.caches.sampled_pose.set(None);
         self.motion.published_sample_time = None;
         self.motion.orientation_sample_pending = None;
         self.angular_to_core();
@@ -1070,9 +1034,9 @@ impl Body {
         // revive_simulation_core anchors the core at the event time
         // (ivp_physic_private.cxx, 0x1000aea0).
         let pose = self.object_anchor_pose();
-        let cache = &mut self.motion.object_cache;
-        cache.value.set(Some(CachedObjectPose {
-            time_code: cache.clock.load(Ordering::Relaxed),
+        let caches = &self.motion.caches;
+        caches.object_cache.set(Some(CachedObjectPose {
+            time_code: caches.clock.load(Ordering::Relaxed),
             time,
             pose,
         }));
@@ -1097,13 +1061,15 @@ impl Body {
         self.object_pose(time);
         self.angular_to_core();
         let elapsed = self.linear_anchor().elapsed_at(time);
-        self.motion.sampled_pose.0.set(None);
+        self.motion.caches.sampled_pose.set(None);
         self.motion.published_sample_time = None;
         self.motion.orientation_sample_pending = None;
+        let inverse_duration = self.motion.inverse_duration;
         self.orientation = self
             .motion
+            .state
             .rotation
-            .synchronize(elapsed, self.motion.inverse_duration)?;
+            .synchronize(elapsed, inverse_duration)?;
         self.motion.core_position = self.position;
         self.publish_angular(self.motion.core_matrix());
         Ok(())
@@ -1120,7 +1086,7 @@ impl Body {
         }
     }
     pub(super) fn undo_impact_sync(&mut self, original: &PreImpactPose) {
-        self.motion.sampled_pose.0.set(None);
+        self.motion.caches.sampled_pose.set(None);
         self.motion.published_sample_time = None;
         self.motion.orientation_sample_pending = None;
         // A delayed push restores the trajectory but keeps the core-space
@@ -1138,12 +1104,12 @@ impl Body {
         self.publish_angular(self.motion.core_matrix());
     }
     pub(super) fn reset_mass_center_motion(&mut self) {
-        self.motion.sampled_pose.0.set(None);
+        self.motion.caches.sampled_pose.set(None);
         self.motion.published_sample_time = None;
         self.motion.orientation_sample_pending = None;
         self.motion.position = self.position;
         self.motion.core_position = self.position;
-        self.motion.object_cache.value.set(None);
+        self.motion.caches.object_cache.set(None);
     }
     pub(super) fn adjust_impulse_angular(&mut self) {
         self.angular_to_core();

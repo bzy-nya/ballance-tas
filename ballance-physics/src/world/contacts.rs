@@ -8,6 +8,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const CONTACT_RANGE: f64 = 0.045;
 
+pub(super) struct ContactScanCtx<'a> {
+    pub(super) caches: &'a mut QueryCaches,
+    pub(super) scheduled: Option<ContactKey>,
+    pub(super) prepared: &'a [(ContactKey, friction::ContactGeometry)],
+    pub(super) out: &'a mut Vec<Contact>,
+}
+
 // Sphere contact refreshes only need registered triangle meshes that
 // already have a contact. Keep all other fixed shapes in the prefix.
 pub(super) struct FixedColliders {
@@ -257,9 +264,13 @@ impl PhysicsWorld {
                         _ => continue,
                     };
                     rows.clear();
-                    world.append_leaf_contacts(
-                        caches, a, &a.shape, b, &b.shape, None, 0, &[], &mut rows,
-                    );
+                    let mut scan = ContactScanCtx {
+                        caches,
+                        scheduled: None,
+                        prepared: &[],
+                        out: &mut rows,
+                    };
+                    world.append_leaf_contacts(&mut scan, (a, &a.shape), (b, &b.shape), 0);
                     let Some(mut row) = rows.drain(..).find(|row| {
                         row.key.feature == face && row.friction.is_some() && row.penetration >= 0.
                     }) else {
@@ -583,21 +594,41 @@ impl PhysicsWorld {
                                     }
                                     let pair =
                                         polyhedron::LedgePair::from_leaves([a.id, b.id], [sa, sb]);
-                                    world.convex_pair_contacts(
-                                        caches, a, ma, b, mb, pair, offset, scheduled.map(|key| (key.a, key.b)), prepared,
+                                    let mut scan = ContactScanCtx {
+                                        caches,
+                                        scheduled,
+                                        prepared,
                                         out,
+                                    };
+                                    world.convex_pair_contacts(
+                                        &mut scan,
+                                        (a, ma),
+                                        (b, mb),
+                                        pair,
+                                        offset,
+                                        scheduled.map(|key| (key.a, key.b)),
                                     );
                                     continue;
                                 }
-                                world.append_leaf_contacts(
-                                    caches, a, sa, b, sb, scheduled, offset, prepared, out,
-                                );
+                                let mut scan = ContactScanCtx {
+                                    caches,
+                                    scheduled,
+                                    prepared,
+                                    out,
+                                };
+                                world.append_leaf_contacts(&mut scan, (a, sa), (b, sb), offset);
                             }
                         }
                     }
-                    _ => world.append_leaf_contacts(
-                        caches, a, &a.shape, b, &b.shape, scheduled, 0, prepared, out,
-                    ),
+                    _ => {
+                        let mut scan = ContactScanCtx {
+                            caches,
+                            scheduled,
+                            prepared,
+                            out,
+                        };
+                        world.append_leaf_contacts(&mut scan, (a, &a.shape), (b, &b.shape), 0);
+                    }
                 }
             };
             let mut early = false;
@@ -671,14 +702,20 @@ impl PhysicsWorld {
         normal: V,
         penetration: f64,
     ) -> Contact {
-        self.contact_with_key_existing(a, b, key, point, normal, penetration, self.contacts.get(&key))
+        self.contact_with_key_existing(
+            [a, b],
+            key,
+            point,
+            normal,
+            penetration,
+            self.contacts.get(&key),
+        )
     }
 
     #[inline]
     fn contact_with_key_existing(
         &self,
-        a: &Body,
-        b: &Body,
+        [a, b]: [&Body; 2],
         key: ContactKey,
         point: V,
         normal: V,
@@ -720,16 +757,19 @@ impl PhysicsWorld {
 
     pub(super) fn convex_mesh_contacts(
         &self,
-        caches: &mut QueryCaches,
-        a: &Body,
-        hull: &CollisionMesh,
-        b: &Body,
-        mb: &CollisionMesh,
-        scheduled: Option<ContactKey>,
+        scan: &mut ContactScanCtx<'_>,
+        (a, hull): (&Body, &CollisionMesh),
+        (b, mb): (&Body, &CollisionMesh),
         feature_offset: u64,
-        prepared: &[(ContactKey, friction::ContactGeometry)],
-        out: &mut Vec<Contact>,
     ) {
+        let ContactScanCtx {
+            caches,
+            scheduled,
+            prepared,
+            out,
+        } = scan;
+        let scheduled = *scheduled;
+        let prepared = *prepared;
         let bounds = if !matches!(a.shape, Shape::Compound(_))
             && let Some((_, cached)) = self.bounds_cache.get(&a.id)
         {
@@ -768,7 +808,20 @@ impl PhysicsWorld {
                     HullTriangleFilter::new(hull.bounds, poses[0], poses[1], CONTACT_RANGE);
                 (filter, poses)
             });
-            let mut closest = || polyhedron::closest(ctx, caches, a, hull, b, mb, triangle, poses);
+            let mut closest = || {
+                polyhedron::closest(
+                    ctx,
+                    caches,
+                    mindist::SurfacePair {
+                        a,
+                        hull,
+                        b,
+                        surface: mb,
+                    },
+                    triangle,
+                    poses,
+                )
+            };
             if filter.separates(triangle) {
                 debug_assert!(closest().is_none_or(|(q, _)| q.distance > CONTACT_RANGE));
                 return;
@@ -822,9 +875,16 @@ impl PhysicsWorld {
         let (normal, point) = state.surface_contact(primary);
         let n = normal.map(|v| f64::from(if primary.id == a.id { -v } else { v }));
         let mut contact = if a.id > b.id {
-            self.contact_with_key_existing(b, a, key, point, scale(n, -1.), -query.distance, existing)
+            self.contact_with_key_existing(
+                [b, a],
+                key,
+                point,
+                scale(n, -1.),
+                -query.distance,
+                existing,
+            )
         } else {
-            self.contact_with_key_existing(a, b, key, point, n, -query.distance, existing)
+            self.contact_with_key_existing([a, b], key, point, n, -query.distance, existing)
         };
         if contact.friction.is_none() {
             contact.friction = fresh;
@@ -833,17 +893,20 @@ impl PhysicsWorld {
     }
     pub(super) fn convex_pair_contacts(
         &self,
-        caches: &mut QueryCaches,
-        a: &Body,
-        ma: &CollisionMesh,
-        b: &Body,
-        mb: &CollisionMesh,
+        scan: &mut ContactScanCtx<'_>,
+        (a, ma): (&Body, &CollisionMesh),
+        (b, mb): (&Body, &CollisionMesh),
         pair: polyhedron::LedgePair,
         feature_offset: u64,
         admitted_pair: Option<(u32, u32)>,
-        prepared: &[(ContactKey, friction::ContactGeometry)],
-        out: &mut Vec<Contact>,
     ) {
+        let ContactScanCtx {
+            caches,
+            prepared,
+            out,
+            ..
+        } = scan;
+        let prepared = *prepared;
         // During an impact a new row needs either the trigger or an exact
         // pair admitted while growing the waking unit's friction system.
         let admitted = admitted_pair == Some((a.id, b.id));
@@ -881,17 +944,19 @@ impl PhysicsWorld {
     }
     pub(super) fn mesh_contacts(
         &self,
-        caches: &mut QueryCaches,
-        sphere: &Body,
-        radius: f64,
-        mesh_body: &Body,
-        mesh_shape: &Shape,
-        mesh: &CollisionMesh,
+        scan: &mut ContactScanCtx<'_>,
+        (sphere, radius): (&Body, f64),
+        (mesh_body, mesh_shape, mesh): (&Body, &Shape, &CollisionMesh),
         reverse: bool,
         feature_offset: u64,
-        scheduled: Option<ContactKey>,
-        out: &mut Vec<Contact>,
     ) {
+        let ContactScanCtx {
+            caches,
+            scheduled,
+            out,
+            ..
+        } = scan;
+        let scheduled = *scheduled;
         let pair_ab = (sphere.id.min(mesh_body.id), sphere.id.max(mesh_body.id));
         let (pair_keys, pair_vals) = self.contacts.pair_slice(pair_ab);
         let is_fixed_mesh = mesh_body.fixed && matches!(mesh_body.shape, Shape::TriangleMesh(_));
@@ -956,8 +1021,7 @@ impl PhysicsWorld {
                 );
                 let mut contact = if reverse {
                     self.contact_with_key_existing(
-                        mesh_body,
-                        sphere,
+                        [mesh_body, sphere],
                         key,
                         point,
                         scale(normal, -1.0),
@@ -966,8 +1030,7 @@ impl PhysicsWorld {
                     )
                 } else {
                     self.contact_with_key_existing(
-                        sphere,
-                        mesh_body,
+                        [sphere, mesh_body],
                         key,
                         point,
                         normal,
@@ -1110,8 +1173,7 @@ impl PhysicsWorld {
                 );
                 let mut contact = if reverse {
                     self.contact_with_key_existing(
-                        mesh_body,
-                        sphere,
+                        [mesh_body, sphere],
                         key,
                         point,
                         scale(normal, -1.0),
@@ -1120,8 +1182,7 @@ impl PhysicsWorld {
                     )
                 } else {
                     self.contact_with_key_existing(
-                        sphere,
-                        mesh_body,
+                        [sphere, mesh_body],
                         key,
                         point,
                         normal,
@@ -1268,9 +1329,13 @@ impl PhysicsWorld {
                     let (Shape::Convex(ma), Shape::Convex(mb)) = (&left.shape, &right.shape) else {
                         unreachable!()
                     };
-                    world.convex_pair_contacts(
-                        caches, left, ma, right, mb, pair, 0, Some((lo, hi)), &[], &mut candidates,
-                    );
+                    let mut scan = ContactScanCtx {
+                        caches,
+                        scheduled: None,
+                        prepared: &[],
+                        out: &mut candidates,
+                    };
+                    world.convex_pair_contacts(&mut scan, (left, ma), (right, mb), pair, 0, Some((lo, hi)));
                 });
                 if let Some(mut row) = candidates.pop()
                     && (-row.penetration as f32) < CONTACT_RANGE as f32
@@ -1287,17 +1352,19 @@ impl PhysicsWorld {
                 continue;
             };
             candidates.clear();
+            let mut tmp_caches = QueryCaches::default();
+            let mut scan = ContactScanCtx {
+                caches: &mut tmp_caches,
+                scheduled: Some(trigger),
+                prepared: &[],
+                out: &mut candidates,
+            };
             self.mesh_contacts(
-                &mut QueryCaches::default(),
-                moving,
-                *radius,
-                hull,
-                &hull.shape,
-                mesh,
+                &mut scan,
+                (moving, *radius),
+                (hull, &hull.shape, mesh),
                 moving.id > id,
                 0,
-                Some(trigger),
-                &mut candidates,
             );
             if let Some(mut row) = candidates.drain(..).find(|row| {
                 row.key.feature == (handle.edge / 3) as u64

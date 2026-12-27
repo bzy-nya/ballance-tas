@@ -1064,16 +1064,18 @@ impl PhysicsWorld {
                         Some(u64::from(dirty[visit_idx - usize::from(changed)]))
                     };
                     queries.lifecycle.update_unit_into(
-                        now,
-                        psi,
-                        horizon,
-                        bulk_psi,
-                        sphere,
-                        mesh,
-                        surface,
-                        only,
-                        None,
-                        Some(&self.broadphase),
+                        super::mindist::UpdateQuery {
+                            now,
+                            psi,
+                            horizon,
+                            bulk_psi,
+                            a: sphere,
+                            b: mesh,
+                            surface,
+                            only,
+                            reciprocal_hull: None,
+                            broadphase: Some(&self.broadphase),
+                        },
                         &mut dispatch,
                         &mut exact,
                         |triangle, origin, limit| {
