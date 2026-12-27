@@ -6,6 +6,7 @@ use ballance_host::{
     scene::system::VirtualSystem,
 };
 use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
@@ -223,7 +224,9 @@ impl MediaPack {
     }
 
     /// Mount guest-accessible files (`.wav` as Ogg Vorbis, `.avi`, `.txt`, and
-    /// texture presence markers) into a `VirtualSystem`.
+    /// texture presence markers) into a `VirtualSystem` lazily and zero-copy
+    /// from the pack's shared buffer without eagerly copying or decompressing
+    /// untouched entries.
     pub fn mount_guest_files(
         &self,
         guest_directory: &[u8],
@@ -232,7 +235,6 @@ impl MediaPack {
         if !system.search_paths.iter().any(|p| p == guest_directory) {
             system.search_paths.push(guest_directory.to_vec());
         }
-        let empty_marker: Arc<[u8]> = Arc::from([]);
         for entry in &self.entries {
             let ext = Path::new(&entry.path)
                 .extension()
@@ -257,11 +259,40 @@ impl MediaPack {
             }
             // Textures are decoded on demand by `SceneView` directly from `MediaPack`;
             // runtime scripts only probe `system.file(&path).is_some()` for BMP/TGA.
-            if matches!(entry.codec, MediaCodec::Png | MediaCodec::Jpeg) {
-                system.files.insert(&name, empty_marker.clone());
-            } else {
-                let bytes = self.read_bytes(entry)?;
-                system.files.insert(&name, bytes);
+            match entry.codec {
+                MediaCodec::Png | MediaCodec::Jpeg => {
+                    system.files.insert_empty(&name);
+                }
+                MediaCodec::Raw | MediaCodec::OggVorbis => {
+                    system.files.insert_slice(
+                        &name,
+                        Arc::clone(&self.bytes),
+                        entry.offset..entry.offset + entry.size,
+                    );
+                }
+                MediaCodec::Deflate => {
+                    let range = entry.offset..entry.offset + entry.size;
+                    let load_bytes = Arc::clone(&self.bytes);
+                    let load_range = range.clone();
+                    let loader = Arc::new(move || -> Option<Arc<[u8]>> {
+                        let payload = &load_bytes[load_range.clone()];
+                        let mut decoder = DeflateDecoder::new(payload).take(MAX_ENTRY_BYTES + 1);
+                        let mut out = Vec::new();
+                        decoder.read_to_end(&mut out).ok()?;
+                        if out.len() as u64 > MAX_ENTRY_BYTES {
+                            return None;
+                        }
+                        Some(Arc::from(out))
+                    });
+                    let hash_bytes = Arc::clone(&self.bytes);
+                    let hash_range = range;
+                    let fingerprint = Arc::new(move || {
+                        format!("deflate:{:x}", Sha256::digest(&hash_bytes[hash_range.clone()]))
+                    });
+                    system
+                        .files
+                        .insert_lazy(&name, entry.size, loader, fingerprint);
+                }
             }
         }
         Ok(())
@@ -525,6 +556,104 @@ mod tests {
         corrupt.extend_from_slice(MAGIC);
         corrupt.extend_from_slice(&u32::MAX.to_le_bytes());
         assert!(MediaPack::from_bytes(Arc::from(corrupt)).is_err());
+    }
+
+    #[test]
+    fn lazy_media_pack_mount_supports_case_insensitive_reads_overrides_and_checkpoint_isolation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let pack_path = dir.path().join("resource.pack");
+        let text = b"Lazy tutorial text payload\nLine 2\n";
+        let deflated = deflate_bytes(text).unwrap();
+        let ogg = b"OggS_lazy_audio_bytes".to_vec();
+        let png = b"\x89PNG\r\n\x1a\nlazy".to_vec();
+
+        MediaPack::write(
+            &pack_path,
+            &[
+                ("Text/Tutorial1.txt".into(), MediaCodec::Deflate, deflated),
+                ("Sounds/Roll.wav".into(), MediaCodec::OggVorbis, ogg.clone()),
+                ("Textures/Sky.bmp".into(), MediaCodec::Png, png),
+            ],
+        )
+        .unwrap();
+
+        let pack = MediaPack::open_file(&pack_path).unwrap();
+        let mut system = VirtualSystem::default();
+        pack.mount_guest_files(b"..", &mut system).unwrap();
+
+        // Debug formatting and fingerprints are deterministic before and after reads.
+        let debug_before = format!("{:?}", system.files);
+        let fp_before: Vec<(Vec<u8>, String)> = system
+            .files
+            .fingerprints()
+            .map(|(k, v)| (k.to_vec(), v.to_owned()))
+            .collect();
+
+        // Case-insensitive lookup and backslash normalization match eager mounts.
+        assert!(system.files.contains(b"..\\TEXT\\TUTORIAL1.TXT"));
+        assert_eq!(
+            system.file(b"..\\TEXT\\TUTORIAL1.TXT").as_deref(),
+            Some(text.as_slice())
+        );
+        assert_eq!(system.file(b"ROLL.WAV").as_deref(), Some(ogg.as_slice()));
+        assert_eq!(
+            system.file(b"../textures/sky.bmp").as_deref(),
+            Some(&[][..])
+        );
+        assert_eq!(format!("{:?}", system.files), debug_before);
+        let fp_after: Vec<(Vec<u8>, String)> = system
+            .files
+            .fingerprints()
+            .map(|(k, v)| (k.to_vec(), v.to_owned()))
+            .collect();
+        assert_eq!(fp_after, fp_before);
+
+        // Overrides and restores stay isolated per VirtualSystem clone.
+        let checkpoint = system.clone();
+        system
+            .files
+            .insert(b"../Text/Tutorial1.txt", b"overridden".as_slice());
+        assert_eq!(
+            system.file(b"../text/tutorial1.txt").as_deref(),
+            Some(b"overridden".as_slice())
+        );
+        assert_eq!(
+            checkpoint.file(b"../text/tutorial1.txt").as_deref(),
+            Some(text.as_slice())
+        );
+        system.restore_from(&checkpoint);
+        assert_eq!(
+            system.file(b"../text/tutorial1.txt").as_deref(),
+            Some(text.as_slice())
+        );
+
+        // Verify insert_lazy defers decoding until first get() and memoizes once.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        system.files.insert_lazy(
+            b"../Text/OnDemand.txt",
+            5,
+            Arc::new(move || {
+                calls_ref.fetch_add(1, Ordering::Relaxed);
+                Some(Arc::from(&b"hello"[..]))
+            }),
+            Arc::new(|| "custom-fp".to_owned()),
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        let _ = format!("{:?}", system.files);
+        let _ = system.files.fingerprints().count();
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            system.file(b"..\\text\\ondemand.txt").as_deref(),
+            Some(b"hello".as_slice())
+        );
+        assert_eq!(
+            system.file(b"ondemand.txt").as_deref(),
+            Some(b"hello".as_slice())
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]

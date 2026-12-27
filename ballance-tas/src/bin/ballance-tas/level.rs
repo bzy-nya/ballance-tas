@@ -144,7 +144,7 @@ pub(super) fn replay(
         "rewritten_play_minion_nodes": simulation.hooks().rewritten_play_minion_nodes(),
         "suppress_sound_instances": play_minion == PlayMinionMode::Intercept,
         "suppressed_sound_calls": simulation.hooks().suppressed_sound_calls(),
-        "implementation": "functional contact world; original trajectory parity not validated"
+        "implementation": simulation.identity().floating_point_environment,
     });
     #[cfg(feature = "runtime-profile")]
     let report = {

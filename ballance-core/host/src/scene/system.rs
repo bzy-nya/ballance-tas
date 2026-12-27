@@ -2,21 +2,148 @@
 use crate::assets::table::Table;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::ops::Range;
+use std::sync::{Arc, OnceLock};
+
+const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+enum VirtualFileData {
+    Owned(Arc<[u8]>),
+    /// Zero-copy view into an immutable backing archive (e.g. `MediaPack`).
+    /// `as_slice()` reads directly without copying; `to_arc()` materializes
+    /// once on demand in `cached`.
+    Slice {
+        backing: Arc<[u8]>,
+        range: Range<usize>,
+        cached: OnceLock<Arc<[u8]>>,
+    },
+    /// On-demand decoded payload (e.g. deflate-compressed archive entry).
+    /// `size_hint` keeps `Debug` output deterministic without forcing decoding.
+    Lazy {
+        size_hint: usize,
+        loader: Arc<dyn Fn() -> Option<Arc<[u8]>> + Send + Sync>,
+        fingerprint: Arc<dyn Fn() -> String + Send + Sync>,
+        cached: OnceLock<Option<Arc<[u8]>>>,
+    },
+}
 
 struct VirtualFile {
-    bytes: Arc<[u8]>,
-    sha256: String,
+    data: VirtualFileData,
+    sha256: OnceLock<String>,
+}
+
+impl VirtualFile {
+    fn owned(bytes: Arc<[u8]>) -> Self {
+        Self {
+            data: VirtualFileData::Owned(bytes),
+            sha256: OnceLock::new(),
+        }
+    }
+
+    fn empty() -> Arc<Self> {
+        static EMPTY: OnceLock<Arc<VirtualFile>> = OnceLock::new();
+        Arc::clone(EMPTY.get_or_init(|| {
+            let sha256 = OnceLock::new();
+            let _ = sha256.set(EMPTY_SHA256.to_owned());
+            Arc::new(Self {
+                data: VirtualFileData::Owned(Arc::from([])),
+                sha256,
+            })
+        }))
+    }
+
+    fn slice(backing: Arc<[u8]>, range: Range<usize>) -> Self {
+        assert!(
+            range.start <= range.end && range.end <= backing.len(),
+            "virtual file slice {:?} out of bounds for backing length {}",
+            range,
+            backing.len()
+        );
+        Self {
+            data: VirtualFileData::Slice {
+                backing,
+                range,
+                cached: OnceLock::new(),
+            },
+            sha256: OnceLock::new(),
+        }
+    }
+
+    fn lazy(
+        size_hint: usize,
+        loader: Arc<dyn Fn() -> Option<Arc<[u8]>> + Send + Sync>,
+        fingerprint: Arc<dyn Fn() -> String + Send + Sync>,
+    ) -> Self {
+        Self {
+            data: VirtualFileData::Lazy {
+                size_hint,
+                loader,
+                fingerprint,
+                cached: OnceLock::new(),
+            },
+            sha256: OnceLock::new(),
+        }
+    }
+
+    fn debug_len(&self) -> usize {
+        match &self.data {
+            VirtualFileData::Owned(bytes) => bytes.len(),
+            VirtualFileData::Slice { range, .. } => range.len(),
+            VirtualFileData::Lazy { size_hint, .. } => *size_hint,
+        }
+    }
+
+    fn to_arc(&self) -> Option<Arc<[u8]>> {
+        match &self.data {
+            VirtualFileData::Owned(bytes) => Some(Arc::clone(bytes)),
+            VirtualFileData::Slice {
+                backing,
+                range,
+                cached,
+            } => Some(Arc::clone(
+                cached.get_or_init(|| Arc::from(&backing[range.clone()])),
+            )),
+            VirtualFileData::Lazy { loader, cached, .. } => cached.get_or_init(|| loader()).clone(),
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match &self.data {
+            VirtualFileData::Owned(bytes) => bytes.as_ref(),
+            VirtualFileData::Slice { backing, range, .. } => &backing[range.clone()],
+            VirtualFileData::Lazy { loader, cached, .. } => cached
+                .get_or_init(|| loader())
+                .as_deref()
+                .unwrap_or_default(),
+        }
+    }
+
+    fn fingerprint(&self) -> &str {
+        self.sha256.get_or_init(|| match &self.data {
+            VirtualFileData::Owned(bytes) => format!("{:x}", Sha256::digest(bytes)),
+            VirtualFileData::Slice { backing, range, .. } => {
+                format!("{:x}", Sha256::digest(&backing[range.clone()]))
+            }
+            VirtualFileData::Lazy { fingerprint, .. } => fingerprint(),
+        })
+    }
 }
 
 /// Explicit guest files. Clones share immutable initial bytes and the map via `Arc`;
 /// writes CoW only the current instance's map and never access the host filesystem.
 #[derive(Clone, Default)]
 pub struct VirtualFiles(Arc<BTreeMap<Vec<u8>, Arc<VirtualFile>>>);
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<VirtualFiles>();
+    assert_send_sync::<VirtualSystem>();
+};
+
 impl std::fmt::Debug for VirtualFiles {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_map()
-            .entries(self.0.iter().map(|(name, file)| (name, file.bytes.len())))
+            .entries(self.0.iter().map(|(name, file)| (name, file.debug_len())))
             .finish()
     }
 }
@@ -34,23 +161,60 @@ impl VirtualFiles {
     }
     pub fn insert(&mut self, name: &[u8], bytes: impl Into<Arc<[u8]>>) {
         let bytes = bytes.into();
-        let sha256 = format!("{:x}", Sha256::digest(&bytes));
-        Arc::make_mut(&mut self.0).insert(Self::key(name), Arc::new(VirtualFile { bytes, sha256 }));
+        let entry = if bytes.is_empty() {
+            VirtualFile::empty()
+        } else {
+            Arc::new(VirtualFile::owned(bytes))
+        };
+        Arc::make_mut(&mut self.0).insert(Self::key(name), entry);
+    }
+    /// Mount a zero-byte presence marker without allocating or hashing per entry.
+    pub fn insert_empty(&mut self, name: &[u8]) {
+        Arc::make_mut(&mut self.0).insert(Self::key(name), VirtualFile::empty());
+    }
+    /// Mount a zero-copy subslice of an immutable archive buffer.
+    pub fn insert_slice(&mut self, name: &[u8], backing: Arc<[u8]>, range: Range<usize>) {
+        if range.is_empty() {
+            self.insert_empty(name);
+            return;
+        }
+        Arc::make_mut(&mut self.0).insert(Self::key(name), Arc::new(VirtualFile::slice(backing, range)));
+    }
+    /// Mount a lazily decoded guest file backed by an immutable archive.
+    /// `loader` runs at most once on first read; `fingerprint` identifies the
+    /// entry in `RuntimeIdentity` without forcing eager decompression.
+    pub fn insert_lazy(
+        &mut self,
+        name: &[u8],
+        size_hint: usize,
+        loader: Arc<dyn Fn() -> Option<Arc<[u8]>> + Send + Sync>,
+        fingerprint: Arc<dyn Fn() -> String + Send + Sync>,
+    ) {
+        Arc::make_mut(&mut self.0).insert(
+            Self::key(name),
+            Arc::new(VirtualFile::lazy(size_hint, loader, fingerprint)),
+        );
+    }
+    pub fn contains(&self, name: &[u8]) -> bool {
+        self.0.contains_key(&Self::key(name))
     }
     pub fn get(&self, name: &[u8]) -> Option<Arc<[u8]>> {
-        self.0.get(&Self::key(name)).map(|file| file.bytes.clone())
+        self.0.get(&Self::key(name)).and_then(|file| file.to_arc())
+    }
+    pub fn keys(&self) -> impl Iterator<Item = &[u8]> {
+        self.0.keys().map(Vec::as_slice)
     }
     pub fn entries(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
         self.0
             .iter()
-            .map(|(name, file)| (name.as_slice(), file.bytes.as_ref()))
+            .map(|(name, file)| (name.as_slice(), file.as_slice()))
     }
     /// Fingerprints follow immutable file entries across clones. File writes
     /// replace only that instance's entry and compute its new fingerprint.
     pub fn fingerprints(&self) -> impl Iterator<Item = (&[u8], &str)> {
         self.0
             .iter()
-            .map(|(name, file)| (name.as_slice(), file.sha256.as_str()))
+            .map(|(name, file)| (name.as_slice(), file.fingerprint()))
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]

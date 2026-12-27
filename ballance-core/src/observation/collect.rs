@@ -313,8 +313,9 @@ impl ObservationCache {
             world.ball_impacts.clear();
             return Ok(());
         }
-        world.ball_contacts.clear();
-        world.ball_impacts.clear();
+        let include_names = mode == ObservationMode::Full;
+        let mut contact_count = 0usize;
+        let mut impact_count = 0usize;
         if let Some(ball_id) = ball_entity {
             let ball_pos = observation
                 .ball
@@ -339,11 +340,16 @@ impl ObservationCache {
                 }
                 n
             };
-            let partner_name = |id: u32| -> String {
-                scene
-                    .object(id)
-                    .map(|o| String::from_utf8_lossy(&o.name).into_owned())
-                    .unwrap_or_else(|_| format!("#{id}"))
+            let write_partner_name = |dst: &mut String, id: u32| {
+                dst.clear();
+                if !include_names {
+                    return;
+                }
+                if let Ok(object) = scene.object(id) {
+                    dst.push_str(&String::from_utf8_lossy(&object.name));
+                } else {
+                    let _ = write!(dst, "#{id}");
+                }
             };
             for contact in physics.contacts() {
                 let partner = if contact.key.a == ball_id {
@@ -369,22 +375,41 @@ impl ObservationCache {
                     .body(partner)
                     .map(|b| (b.material.friction, b.material.elasticity))
                     .unwrap_or((0., 0.));
-                world.ball_contacts.push(BallContact {
-                    partner,
-                    partner_name: partner_name(partner),
-                    feature,
-                    point,
-                    normal,
-                    penetration: contact.penetration as f32,
-                    normal_impulse: contact.normal_impulse as f32,
-                    friction_impulse: [
-                        contact.friction_impulse[0] as f32,
-                        contact.friction_impulse[1] as f32,
-                        contact.friction_impulse[2] as f32,
-                    ],
-                    friction,
-                    elasticity,
-                });
+                let penetration = contact.penetration as f32;
+                let normal_impulse = contact.normal_impulse as f32;
+                let friction_impulse = [
+                    contact.friction_impulse[0] as f32,
+                    contact.friction_impulse[1] as f32,
+                    contact.friction_impulse[2] as f32,
+                ];
+                if let Some(slot) = world.ball_contacts.get_mut(contact_count) {
+                    slot.partner = partner;
+                    write_partner_name(&mut slot.partner_name, partner);
+                    slot.feature = feature;
+                    slot.point = point;
+                    slot.normal = normal;
+                    slot.penetration = penetration;
+                    slot.normal_impulse = normal_impulse;
+                    slot.friction_impulse = friction_impulse;
+                    slot.friction = friction;
+                    slot.elasticity = elasticity;
+                } else {
+                    let mut partner_name = String::new();
+                    write_partner_name(&mut partner_name, partner);
+                    world.ball_contacts.push(BallContact {
+                        partner,
+                        partner_name,
+                        feature,
+                        point,
+                        normal,
+                        penetration,
+                        normal_impulse,
+                        friction_impulse,
+                        friction,
+                        elasticity,
+                    });
+                }
+                contact_count += 1;
             }
             for impact in physics.collisions() {
                 let partner = if impact.a == ball_id {
@@ -407,15 +432,33 @@ impl ObservationCache {
                 ];
                 let normal_speed =
                     (rel[0] * normal[0] + rel[1] * normal[1] + rel[2] * normal[2]).abs();
-                world.ball_impacts.push(BallImpact {
-                    partner,
-                    partner_name: partner_name(partner),
-                    point,
-                    normal,
-                    relative_velocity: rel,
-                    normal_speed,
-                });
+                if let Some(slot) = world.ball_impacts.get_mut(impact_count) {
+                    slot.partner = partner;
+                    write_partner_name(&mut slot.partner_name, partner);
+                    slot.point = point;
+                    slot.normal = normal;
+                    slot.relative_velocity = rel;
+                    slot.normal_speed = normal_speed;
+                } else {
+                    let mut partner_name = String::new();
+                    write_partner_name(&mut partner_name, partner);
+                    world.ball_impacts.push(BallImpact {
+                        partner,
+                        partner_name,
+                        point,
+                        normal,
+                        relative_velocity: rel,
+                        normal_speed,
+                    });
+                }
+                impact_count += 1;
             }
+        }
+        world.ball_contacts.truncate(contact_count);
+        world.ball_impacts.truncate(impact_count);
+        if mode == ObservationMode::Telemetry {
+            world.bodies.clear();
+            return Ok(());
         }
         // Reuse body slots in stable ID order. Sleeping alone is not a dirty
         // flag: scripts and parent transforms can still move those bodies.
@@ -881,6 +924,205 @@ mod lifecycle_tests {
                 .unwrap()
                 .bodies
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn telemetry_mode_matches_full_contacts_and_impacts_without_allocating_names_or_bodies() {
+        use crate::physics::world::collision::CollisionMesh;
+        use crate::physics::{
+            BodyParameters, DeltaTime,
+            world::{BodyDefinition, Material, PhysicsWorld, Shape, WorldConfig},
+        };
+        use std::sync::Arc;
+
+        let session = TestScene::default();
+        let shared = session.scene();
+        let mut scene = shared.borrow_mut();
+        let ball = scene.create(33, b"Ball_Wood".to_vec(), "test", true).unwrap();
+        let floor = scene
+            .create(33, b"Floor_Stone".to_vec(), "test", false)
+            .unwrap();
+        let extra = scene
+            .create(33, b"Loose_Crate".to_vec(), "test", true)
+            .unwrap();
+        drop(scene);
+
+        let floor_mesh = Arc::new(
+            CollisionMesh::new(
+                &[
+                    [-10., 0., -10.],
+                    [10., 0., -10.],
+                    [10., 0., 10.],
+                    [-10., 0., 10.],
+                ],
+                &[[0, 2, 1], [0, 3, 2]],
+            )
+            .unwrap(),
+        );
+        let mut physics = PhysicsWorld::new(WorldConfig::default()).unwrap();
+        physics
+            .insert(BodyDefinition {
+                id: floor,
+                body: BodyParameters::default(),
+                shape: Shape::TriangleMesh(floor_mesh),
+                material: Material {
+                    friction: 0.5,
+                    elasticity: 0.2,
+                },
+                fixed: true,
+                frozen: false,
+                collision_enabled: true,
+                group: String::new(),
+            })
+            .unwrap();
+        physics
+            .insert(BodyDefinition {
+                id: ball,
+                body: BodyParameters {
+                    position: [0., 1.05, 0.],
+                    velocity: [0., -3.0, 0.],
+                    mass: 1.0,
+                    ..Default::default()
+                },
+                shape: Shape::Sphere(1.0),
+                material: Material {
+                    friction: 0.5,
+                    elasticity: 0.2,
+                },
+                fixed: false,
+                frozen: false,
+                collision_enabled: true,
+                group: String::new(),
+            })
+            .unwrap();
+        physics
+            .insert(BodyDefinition {
+                id: extra,
+                body: BodyParameters {
+                    position: [5., 5., 0.],
+                    mass: 1.0,
+                    ..Default::default()
+                },
+                shape: Shape::Sphere(0.5),
+                material: Material {
+                    friction: 0.5,
+                    elasticity: 0.0,
+                },
+                fixed: false,
+                frozen: false,
+                collision_enabled: true,
+                group: String::new(),
+            })
+            .unwrap();
+
+        let progress = ballance_runtime::LevelProgress {
+            ready: true,
+            level_id: 1,
+            active_ball: Some(ball),
+            sector: 2,
+            score: 950,
+            lives: 3,
+            ..Default::default()
+        };
+        let input = InputFrame {
+            delta: DeltaTime::from_millis(20.).unwrap(),
+            state: Default::default(),
+        };
+
+        // Step until we observe at least one ball impact and persistent contact.
+        let mut saw_impact = false;
+        let mut saw_contact = false;
+        let mut full_cache = ObservationCache::default();
+        let mut telemetry_cache = ObservationCache::default();
+        for frame in 0..20 {
+            physics.advance(input.delta).unwrap();
+            let scene = shared.borrow();
+            full_cache
+                .refresh_native(&progress, &scene, &physics, frame, &input, ObservationMode::Full)
+                .unwrap();
+            telemetry_cache
+                .refresh_native(
+                    &progress,
+                    &scene,
+                    &physics,
+                    frame,
+                    &input,
+                    ObservationMode::Telemetry,
+                )
+                .unwrap();
+
+            let full = full_cache.get().unwrap();
+            let tel = telemetry_cache.get().unwrap();
+            assert_eq!(tel.frame, full.frame);
+            assert_eq!(tel.ball, full.ball);
+            assert!(tel.input.is_none());
+            assert!(full.input.is_some());
+
+            let fw = full.world.as_ref().unwrap();
+            let tw = tel.world.as_ref().unwrap();
+            assert_eq!(tw.level, fw.level);
+            assert!(!fw.bodies.is_empty());
+            assert!(tw.bodies.is_empty());
+            assert_eq!(tw.ball_contacts.len(), fw.ball_contacts.len());
+            for (tc, fc) in tw.ball_contacts.iter().zip(&fw.ball_contacts) {
+                assert_eq!(tc.partner, fc.partner);
+                assert_eq!(fc.partner_name, "Floor_Stone");
+                assert!(tc.partner_name.is_empty());
+                assert_eq!(tc.partner_name.capacity(), 0);
+                assert_eq!(tc.feature, fc.feature);
+                assert_eq!(tc.point, fc.point);
+                assert_eq!(tc.normal, fc.normal);
+                assert_eq!(tc.penetration, fc.penetration);
+                assert_eq!(tc.normal_impulse, fc.normal_impulse);
+                assert_eq!(tc.friction_impulse, fc.friction_impulse);
+                assert_eq!(tc.friction, fc.friction);
+                assert_eq!(tc.elasticity, fc.elasticity);
+                saw_contact = true;
+            }
+            assert_eq!(tw.ball_impacts.len(), fw.ball_impacts.len());
+            for (ti, fi) in tw.ball_impacts.iter().zip(&fw.ball_impacts) {
+                assert_eq!(ti.partner, fi.partner);
+                assert_eq!(fi.partner_name, "Floor_Stone");
+                assert!(ti.partner_name.is_empty());
+                assert_eq!(ti.partner_name.capacity(), 0);
+                assert_eq!(ti.point, fi.point);
+                assert_eq!(ti.normal, fi.normal);
+                assert_eq!(ti.relative_velocity, fi.relative_velocity);
+                assert_eq!(ti.normal_speed, fi.normal_speed);
+                saw_impact = true;
+            }
+        }
+        assert!(saw_impact, "expected at least one ball impact");
+        assert!(saw_contact, "expected at least one persistent ball contact");
+
+        // Switching Full -> Telemetry -> Full on the same cache clears partner names
+        // in Telemetry and repopulates them cleanly in Full.
+        let scene = shared.borrow();
+        full_cache
+            .refresh_native(
+                &progress,
+                &scene,
+                &physics,
+                99,
+                &input,
+                ObservationMode::Telemetry,
+            )
+            .unwrap();
+        let tw = full_cache.get().unwrap().world.as_ref().unwrap();
+        assert!(tw.bodies.is_empty());
+        assert!(!tw.ball_contacts.is_empty());
+        assert!(tw.ball_contacts.iter().all(|c| c.partner_name.is_empty()));
+
+        full_cache
+            .refresh_native(&progress, &scene, &physics, 100, &input, ObservationMode::Full)
+            .unwrap();
+        let fw = full_cache.get().unwrap().world.as_ref().unwrap();
+        assert!(!fw.bodies.is_empty());
+        assert!(
+            fw.ball_contacts
+                .iter()
+                .all(|c| c.partner_name == "Floor_Stone")
         );
     }
 }

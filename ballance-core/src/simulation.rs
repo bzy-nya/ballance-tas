@@ -366,7 +366,7 @@ impl<H: SimulationHooks> Simulation<H> {
             config,
             hooks,
             world,
-            "Rust functional contact world; IVP trajectory parity pending",
+            "ballance-physics Rust IVP solver (x87 PC64)",
         )
     }
     /// Use an explicit external physics solver with the same resource/script

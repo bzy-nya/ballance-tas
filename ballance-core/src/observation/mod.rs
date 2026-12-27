@@ -23,6 +23,10 @@ pub enum ObservationMode {
     /// Collect ball and level state plus ordered events. Omit the input copy
     /// and leave the array of observed dynamic bodies empty.
     Gameplay,
+    /// Collect ball and level state, ordered events, and active ball contacts
+    /// and impacts without allocating partner name strings or scanning all
+    /// dynamic bodies.
+    Telemetry,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
