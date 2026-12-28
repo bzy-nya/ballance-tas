@@ -429,6 +429,21 @@ impl Runtime {
         Some(&self.world.game.mechanisms[index].words)
     }
 
+    /// Stable PH rows for a fixture pool, even if models are reused in another sector.
+    pub fn placement_indices(&self, pool: &str) -> Option<Vec<u32>> {
+        let fixtures = self.world.game.run.fixtures.as_ref()?;
+        let name = Value::text(pool.as_bytes());
+        Some(
+            fixtures
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.name == name)
+                .map(|(i, _)| i as u32)
+                .collect(),
+        )
+    }
+
     pub fn fixture_count(&self) -> usize {
         self.world.game.run.fixture_count()
     }

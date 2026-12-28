@@ -279,6 +279,41 @@ pub(super) enum Feature {
     Edge(usize),
     Face(usize),
 }
+// At a vertex the incoming edge wins ties and supplies the friction basis.
+// The engine stores the squared length as a float before the reciprocal
+// square root (0x10032247..0x1003227C). Rounding the final projection
+// instead can reverse nearly symmetric walks.
+#[inline]
+fn prefer_incoming(a: V, b: V, c: V, offset: V, p0: f64, p1: f64) -> bool {
+    let g0 = p0 / length(sub(b, a));
+    let g1 = p1 / length(sub(c, a));
+    if (g0 - g1).abs() > f64::from(f32::EPSILON) * g0.max(g1) {
+        return g1 > g0;
+    }
+    vertex_projection_tie(a, b, c, offset)
+}
+
+#[cold]
+fn vertex_projection_tie(a: V, b: V, c: V, offset: V) -> bool {
+    use crate::numerics::{add, load, load_single, mul, store_double, store_single, sub};
+    let terms = |p: V| std::array::from_fn::<_, 3, _>(|i| mul(load(p[i]), load(offset[i])));
+    let [x, y, z] = terms(a);
+    let origin = load(store_double(add(add(x, y), z)));
+    let project = |end: V| {
+        let [x, y, z] = terms(end);
+        let dot = load(store_double(sub(add(add(z, x), y), origin)));
+        let [x, y, z] = std::array::from_fn::<_, 3, _>(|i| {
+            let delta = sub(load(end[i]), load(a[i]));
+            mul(delta, delta)
+        });
+        let square = store_single(add(add(z, y), x));
+        mul(dot, super::ccd::inverse_sqrt(load_single(square), 3))
+    };
+    // Compare both scores at the same precision so identical projections
+    // preserve the incoming edge, even for irrational reciprocal lengths.
+    project(b) <= project(c)
+}
+
 impl Feature {
     pub fn edge(self) -> usize {
         match self {
@@ -348,12 +383,12 @@ impl Feature {
                     let p0 = dot(offset, v0);
                     let p1 = dot(offset, v1);
                     let next = if p0 > 0. && p1 > 0. {
-                        let g0 = p0 / length(v0);
-                        let g1 = p1 / length(v1);
-                        // A symmetric vertex must keep the incoming half-edge
-                        // when both projections tie. The selected face edge also
-                        // determines the tangent basis used by friction.
-                        if g1 >= g0 { c1 } else { c0 }
+                        if prefer_incoming(vertices[a], vertices[c0], vertices[c1], offset, p0, p1)
+                        {
+                            c1
+                        } else {
+                            c0
+                        }
                     } else if p0 > 0. {
                         c0
                     } else if p1 > 0. {
@@ -481,6 +516,32 @@ impl PhysicsWorld {
             .get(&(sphere, mesh))?
             .tracked
             .get(&feature)
+    }
+
+    // After the final propagated push IVP removes the triggering
+    // mindist (0x1002441c). Static triangles, like convex surface
+    // queries, must wait for a parent rescan before firing again.
+    #[cold]
+    pub(super) fn discard_saturated_triangle(&mut self, key: super::ContactKey) {
+        let Ok(feature) = u32::try_from(key.feature) else {
+            return;
+        };
+        for pair in [(key.a, key.b), (key.b, key.a)] {
+            if let Some(q) = self.sphere_queries.get_mut(&pair)
+                && self.bodies[&pair.1].fixed
+                && q.lifecycle.is_exact(feature)
+            {
+                q.lifecycle.remove_surface_query(feature);
+                q.exact.retain(|&(f, _, _)| f != feature);
+                q.tracked.make_mut().remove(&feature);
+                q.hull_features.remove_if_present(&feature);
+                q.dirty.retain(|&f| f != feature);
+                q.sweep_cache.invalidate();
+                self.exhausted_impacts.pop();
+                self.event_queue.mark_dirty(pair.0, pair.1);
+                return;
+            }
+        }
     }
 
     pub(super) fn recheck_sphere_triangle(&mut self, key: super::ContactKey, sector: bool) {
@@ -765,7 +826,20 @@ impl PhysicsWorld {
             }
             for id in phase.neighbors(body.id) {
                 let other = &bodies[&id];
-                if other.fixed && matches!(other.shape, Shape::TriangleMesh(_)) {
+                if matches!(body.shape, Shape::Sphere(_)) {
+                    if let Some(q) = spheres.get(&(body.id, id)) {
+                        if other.fixed && matches!(other.shape, Shape::TriangleMesh(_)) {
+                            left -= q.lifecycle.listeners_before(clock, key, left);
+                        } else if (other.sleeping || other.fixed)
+                            && matches!(other.shape, Shape::Convex(_))
+                            && q.convex_lifecycle
+                                .terminal_key(0, clock)
+                                .is_some_and(|k| k < key)
+                        {
+                            left -= 1;
+                        }
+                    }
+                } else if other.fixed && matches!(other.shape, Shape::TriangleMesh(_)) {
                     left -= queues.listeners_before(body, other, clock, key, left);
                 } else if (other.fixed || other.sleeping)
                     && matches!(other.shape, Shape::Sphere(_))
@@ -848,8 +922,40 @@ impl PhysicsWorld {
         // 0x10017552–0x10017579). Even if another body re-establishes an
         // overlap in the same prepare pass (potentially with a flipped owner),
         // the old watcher and mindist caches must still be retired first.
+        let mut retired_listeners = Vec::new();
         if self.broadphase.has_removed_overlaps() {
             for (a, b) in self.broadphase.take_removed_overlaps() {
+                // The broadphase runs first here. Preserve slots spent before
+                // the overlap watcher retired this pair, including the surface
+                // parent and any of its earlier children.
+                for (sphere, mesh) in [(a, b), (b, a)] {
+                    if let Some(watch) = self.broadphase.overlap_dispatch(sphere)
+                        && let Some(clock) = self.broadphase.clock_ref(sphere)
+                        && let Some(q) = self.sphere_queries.get(&(sphere, mesh))
+                    {
+                        if self.bodies[&mesh].fixed
+                            && matches!(self.bodies[&mesh].shape, Shape::TriangleMesh(_))
+                        {
+                            q.lifecycle.visit_listeners_before(
+                                clock,
+                                watch.min(clock.next()),
+                                super::mindist::HULL_DISPATCH_LIMIT,
+                                |key| retired_listeners.push((sphere, key)),
+                            );
+                        } else if let Some(key) = q.convex_lifecycle.terminal_key(0, clock)
+                            && key < watch
+                            && key < clock.next()
+                            && !self.caches.invalid_convex.contains_key(
+                                &super::polyhedron::LedgePair::sphere_convex(
+                                    &self.bodies[&sphere],
+                                    &self.bodies[&mesh],
+                                ),
+                            )
+                        {
+                            retired_listeners.push((sphere, key));
+                        }
+                    }
+                }
                 self.caches
                     .invalid_convex
                     .extract_if(super::polyhedron::LedgePair::ledges_for(a, b), |_, _| true)
@@ -891,6 +997,11 @@ impl PhysicsWorld {
             let mut neighbors = self.broadphase.neighbors(sphere.id);
             let overlap = self.broadphase.overlap_dispatch(sphere.id);
             let mut dispatch = super::mindist::HullDispatch::new(overlap);
+            for &(body, key) in &retired_listeners {
+                if body == sphere.id {
+                    dispatch.reserve_terminal(key);
+                }
+            }
             while let Some(id) = neighbors.next().or_else(|| dispatch.next_mesh()) {
                 let mesh = &self.bodies[&id];
                 if ((sphere.fixed || sphere.sleeping) && (mesh.fixed || mesh.sleeping))
@@ -911,6 +1022,7 @@ impl PhysicsWorld {
                 };
                 let mesh_clock = self.broadphase.clock_ref(mesh.id);
                 let mut pair_stamp = None;
+                let mut delivery = None;
                 if let Some(existing) = self.sphere_queries.get(&(sphere.id, mesh.id)) {
                     let revival_changed = revival.is_some() && existing.revival != revival;
                     if !dispatch.resuming
@@ -932,27 +1044,66 @@ impl PhysicsWorld {
                         }
                         pair_stamp = Some(stamp);
                     }
-                    // The sphere is side 0 even when the moving convex body
-                    // owns the callback. Delay the query until its slot is due.
-                    if is_convex && (sphere.fixed || sphere.sleeping)
-                        && let Some(clock) = mesh_clock
-                        && let Some(key) = existing.convex_lifecycle.terminal_key(1, clock)
-                        && key < clock.next()
+                    if is_convex
                         && !self.caches.invalid_convex.contains_key(
-                            &super::polyhedron::LedgePair::sphere_convex(sphere, mesh))
+                            &super::polyhedron::LedgePair::sphere_convex(sphere, mesh),
+                        )
                     {
-                        if blocked(
-                            &self.broadphase,
-                            &self.bodies,
-                            &self.caches.poly_queue,
-                            &self.sphere_queries,
-                            mesh,
-                            key,
-                            &terminal_slots,
-                        ) {
+                        // A terminal has a listener on each moving core. The earlier
+                        // manager can only take ownership if it actually reaches the
+                        // key. Otherwise the other manager can still deliver it.
+                        let due = |side,
+                                   clock: Option<&super::mindist::HullClock>,
+                                   body: &super::Body| {
+                            let clock = clock?;
+                            let key = existing.convex_lifecycle.terminal_key(side, clock)?;
+                            (!body.fixed && !body.sleeping && key < clock.next()).then_some(key)
+                        };
+                        let sk = due(0, sphere_clock, sphere);
+                        let mk = due(1, mesh_clock, mesh);
+                        // Mid-step impacts commit only the managers that advanced.
+                        // A moving partner can refresh this pair while the sphere
+                        // still has overdue listeners left by a capped PSI scan.
+                        let expired = sk.is_some() || mk.is_some();
+                        let commits = |clock: Option<&super::mindist::HullClock>| {
+                            clock.is_some_and(|c| c.commits_at(now, bulk_psi))
+                        };
+                        let sk = sk.filter(|_| commits(sphere_clock));
+                        let mk = mk.filter(|_| commits(mesh_clock));
+                        let reached = |body: &super::Body, key| {
+                            !blocked(
+                                &self.broadphase,
+                                &self.bodies,
+                                &self.caches.poly_queue,
+                                &self.sphere_queries,
+                                body,
+                                key,
+                                &terminal_slots,
+                            )
+                        };
+                        let mesh_first = bulk_psi
+                            && mesh.movement.hull_psi_order < sphere.movement.hull_psi_order;
+                        let take_mesh = !dispatch.resuming
+                            && mk.is_some_and(|k| reached(mesh, k))
+                            && (mesh_first || sk.is_none_or(|k| !reached(sphere, k)));
+                        if sk.is_some() || mk.is_some() {
+                            delivery = Some(usize::from(take_mesh));
+                        }
+                        if take_mesh {
+                            terminal_slots.push((mesh.id, mk.unwrap()));
+                        } else if sk.is_some_and(|k| !dispatch.claim_terminal(mesh.id, k))
+                            || (sk.is_none() && expired)
+                        {
+                            if !dispatch.resuming {
+                                let stamp = pair_stamp.unwrap_or_else(|| {
+                                    super::polyhedron::stamp(self.query_context(), sphere, mesh)
+                                });
+                                self.sphere_queries
+                                    .entry_or_default((sphere.id, mesh.id))
+                                    .stamp = Some(stamp);
+                            }
                             continue;
                         }
-                        terminal_slots.push((mesh.id, key));
                     }
                 }
                 let stamp = pair_stamp.unwrap_or_else(|| {
@@ -1002,6 +1153,7 @@ impl PhysicsWorld {
                         sphere,
                         mesh,
                         bulk_psi,
+                        delivery,
                         || {
                             let (mut closest, handles) = match super::poly_query::point_convex_query(
                                 sphere,
@@ -1043,6 +1195,25 @@ impl PhysicsWorld {
                 queries.convex_recheck = false;
                 if let (Some(sc), Some(mc)) = (sphere_clock, mesh_clock) {
                     queries.lifecycle.synchronize([sc, mc]);
+                }
+                // A full refresh discards pending single-feature visits. If
+                // update_unit_into would exit before visiting any listener,
+                // avoid detaching the checkpoint's shared map. Keep the
+                // stamps and clock synchronization exactly as on a miss.
+                #[cfg(feature = "search-proximity-cache")]
+                if changed
+                    && !is_convex
+                    && !dispatch.resuming
+                    && queries.exact.is_empty()
+                    && queries.lifecycle.no_unit_listener_due()
+                    && queries.tracked.0.len() <= queries.lifecycle.len() + 64
+                    && queries.hull_features.len() <= queries.lifecycle.len() + 64
+                {
+                    queries.stamp = Some(stamp);
+                    queries.dirty.clear();
+                    queries.exact_scratch.clear();
+                    queries.serial_scratch.clear();
+                    continue;
                 }
                 let mut dirty = std::mem::take(&mut queries.dirty);
                 if changed {
@@ -1366,6 +1537,27 @@ impl PhysicsWorld {
 #[cfg(test)]
 mod tests {
     use super::{Feature, Triangle};
+
+    #[test]
+    fn nearly_symmetric_walk_spills_the_squared_edge_length() {
+        let triangle = Triangle {
+            vertices: [
+                [0., 1.244444_f32 as f64, 0.],
+                [
+                    -2.0044_f32 as f64,
+                    1.458034_f32 as f64,
+                    -0.353429_f32 as f64,
+                ],
+                [-2.0044_f32 as f64, 1.458034_f32 as f64, 0.35343_f32 as f64],
+            ],
+            feature: 0,
+        };
+        let face = |z| {
+            Feature::Vertex(0).advance(&triangle, [-0.09153693498501525, 3.9839430300098684, z])
+        };
+        assert_eq!(face(8.753556810493033e-8), Feature::Face(2));
+        assert_eq!(face(0.), Feature::Face(0));
+    }
 
     #[test]
     fn symmetric_vertex_walk_selects_the_incoming_edge_on_a_tie() {

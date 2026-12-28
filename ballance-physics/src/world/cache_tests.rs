@@ -1189,6 +1189,47 @@ fn moving_mesh_predicts_contact_with_a_sleeping_sphere() {
 }
 
 #[test]
+fn saturated_static_triangle_retires_without_dropping_its_sibling() {
+    let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+    let mut floor = cube(1, 1.);
+    floor.shape = Shape::TriangleMesh(Arc::new(
+        CollisionMesh::new(
+            &[[-8., 0., -8.], [0., 0., 8.], [8., 0., -8.]],
+            &[[0, 1, 2], [0, 1, 2]],
+        )
+        .unwrap(),
+    ));
+    let mut sphere = ball();
+    sphere.body.position = [0., 0.51, 0.];
+    world.insert(floor).unwrap();
+    world.insert(sphere).unwrap();
+    world.wake(2).unwrap();
+    let body = world.bodies.get_mut(&2).unwrap();
+    body.velocity = [0., -2., 0.];
+    body.update_interpolation(0., world.psi, &world.angular_speed_limit, false)
+        .unwrap();
+    world.refresh_proximities(world.psi);
+    let trigger = ContactKey {
+        a: 1,
+        b: 2,
+        feature: 0,
+        region: ContactRegion::Face,
+    };
+    assert!(world.sphere_query_is_exact(2, 1, 0));
+    assert!(world.sphere_query_is_exact(2, 1, 1));
+    let saved = world.checkpoint().unwrap();
+    world.exhausted_impacts.push(trigger);
+    world.discard_saturated_triangle(trigger);
+    assert!(world.exhausted_impacts.is_empty());
+    assert!(world.tracked_proximity(2, 1, 0).is_none());
+    assert!(!world.sphere_query_is_exact(2, 1, 0));
+    assert!(world.sphere_query_is_exact(2, 1, 1));
+    world.restore_checkpoint(&saved).unwrap();
+    assert!(world.sphere_query_is_exact(2, 1, 0));
+    assert!(world.tracked_proximity(2, 1, 0).is_some());
+}
+
+#[test]
 fn static_mesh_refresh_only_visits_persistent_contacts() {
     let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
     let mut floor = cube(1, 1.);

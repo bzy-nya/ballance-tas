@@ -17,6 +17,8 @@ use crate::numerics::{
 use std::collections::{BTreeMap, BTreeSet};
 
 mod frame;
+#[cfg(feature = "search-joint-cache")]
+mod memo;
 
 #[derive(Debug, Clone)]
 pub struct BallJoint {
@@ -233,10 +235,17 @@ impl Joint {
     /// Solve all rows against the same velocities. A linear impulse can
     /// change a constrained angular velocity and vice versa.
     pub(super) fn solve_coupled(&self, a: &mut Body, b: &mut Body, dt: f64) {
+        #[cfg(feature = "search-joint-cache")]
+        memo::solve(self, a, b, dt);
+        #[cfg(not(feature = "search-joint-cache"))]
+        self.solve_direct(a, b, dt);
+    }
+
+    fn solve_direct(&self, a: &mut Body, b: &mut Body, dt: f64) -> bool {
         let axis = match self.kind {
             JointKind::Ball => None,
             JointKind::Hinge { axis_a, .. } | JointKind::Slider { axis_a } => Some(axis_a),
-            JointKind::Fixed => return,
+            JointKind::Fixed => return false,
         };
         let reference = self.script_frames.map_or_else(
             || axis.map_or([[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]], constraint_frame),
@@ -366,7 +375,7 @@ impl Joint {
             }
         }
         if !lcp::solve_joint_equalities(&mut matrix[..n], &mut desired[..n]) {
-            return;
+            return false;
         }
         let mut impulses = [0.; 6];
         for (&axis, impulse) in axes.iter().zip(desired) {
@@ -405,6 +414,7 @@ impl Joint {
                 })
             }));
         }
+        true
     }
 }
 

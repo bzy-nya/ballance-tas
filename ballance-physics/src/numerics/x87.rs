@@ -6,7 +6,8 @@
 //! instructions (`FLD`/`FSTP`/`FADD`/`FSUB`/`FMUL`/`FDIV`/`FSQRT`) with the
 //! FPU control word set to PC64 nearest-even (`0x037f`). Transcendentals
 //! (`sine`, `cosine`, `exp`) remain on the portable integer polynomial paths
-//! so results stay bit-identical across Intel and AMD CPUs. The MSVCRT
+//! for cross-CPU replay unless BALLANCE_NATIVE_FSIN=1 requests the local
+//! FSIN instruction for rotation. The MSVCRT
 //! inverse trig operations below match the local 32-bit x87 math runtime.
 #![cfg(all(target_arch = "x86_64", feature = "x87-native"))]
 
@@ -259,6 +260,26 @@ pub(super) fn sqrt(a: Extended) -> Extended {
         asm!(
             "fld tbyte ptr [{a}]",
             "fsqrt",
+            "fstp tbyte ptr [{out}]",
+            a = in(reg) &a_raw,
+            out = in(reg) &mut out,
+            options(nostack, preserves_flags),
+        );
+    }
+    Extended::from_bits(out)
+}
+
+#[inline]
+pub(super) fn sine(a: Extended) -> Extended {
+    ensure_pc64();
+    let a_raw = a.to_bits();
+    let mut out: u128 = 0;
+    // SAFETY: The 80-bit input and output fit their buffers. FSIN keeps
+    // the stack depth unchanged, and FSTP pops the single argument.
+    unsafe {
+        asm!(
+            "fld tbyte ptr [{a}]",
+            "fsin",
             "fstp tbyte ptr [{out}]",
             a = in(reg) &a_raw,
             out = in(reg) &mut out,

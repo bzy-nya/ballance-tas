@@ -654,6 +654,11 @@ impl HullClock {
     pub fn progress(&self) -> f32 {
         self.progress
     }
+
+    pub(super) fn commits_at(&self, now: f64, bulk_psi: bool) -> bool {
+        bulk_psi || self.time == Some(now)
+    }
+
     pub fn next(&self) -> f32 {
         self.next
     }
@@ -685,6 +690,7 @@ fn f32_total_order_key(x: f32) -> u32 {
 
 #[derive(Copy, Clone)]
 struct HullListener {
+    queued_at: u64,
     key_ord: u32,
     order: u64,
     feature: u32,
@@ -692,15 +698,16 @@ struct HullListener {
 
 impl HullListener {
     #[inline(always)]
-    fn new(feature: u32, key: f32, order: u64) -> Self {
+    fn new(feature: u32, key: f32, order: u64, queued_at: u64) -> Self {
         Self {
+            queued_at,
             key_ord: f32_total_order_key(key),
             order,
             feature,
         }
     }
 
-    // Keep heap nodes at 16 bytes. Only the head needs its original
+    // Only the head needs its original
     // distance, including the sign of a zero key.
     #[inline]
     fn key(self) -> f32 {
@@ -718,6 +725,7 @@ impl Ord for HullListener {
         other
             .key_ord
             .cmp(&self.key_ord)
+            .then_with(|| self.queued_at.cmp(&other.queued_at))
             .then_with(|| self.order.cmp(&other.order))
             .then_with(|| other.feature.cmp(&self.feature))
     }
@@ -739,6 +747,10 @@ pub(super) struct Lifecycle<T = Triangle> {
     clocks: [HullClock; 2],
     parent: Option<[f32; 2]>,
     parent_tie: WatchTie,
+    // The parent is reinserted at the end of a surface scan. A child
+    // queued later precedes it on an equal f32 key, even if a new scan
+    // would otherwise drop the child from the surface.
+    parent_order: u64,
     serial: u64,
     entries: EntryMap<T>,
     exact_features: Vec<u32>,
@@ -755,6 +767,7 @@ impl<T> Default for Lifecycle<T> {
             clocks: Default::default(),
             parent: None,
             parent_tie: WatchTie::default(),
+            parent_order: 0,
             serial: 0,
             entries: EntryMap::Empty,
             exact_features: Vec::new(),
@@ -775,6 +788,7 @@ impl<T: Clone> Lifecycle<T> {
         self.clocks[1].copy_from(&src.clocks[1]);
         self.parent = src.parent;
         self.parent_tie = src.parent_tie;
+        self.parent_order = src.parent_order;
         self.serial = src.serial;
         self.entries.restore_from(&src.entries);
         if !self.exact_features.is_empty() || !src.exact_features.is_empty() {
@@ -806,6 +820,7 @@ impl<T: Clone> Lifecycle<T> {
 #[derive(Clone)]
 struct Entry<T> {
     geometry: T,
+    queued_at: u64,
     hull: Option<[f32; 2]>,
     order: u64,
     halfspace: Option<Halfspace>,
@@ -1110,8 +1125,8 @@ impl HullDispatch {
         }
     }
 
-    // Point-vs-convex queries run in the proximity pass. Their listeners
-    // still occupy slots on the moving convex body's hull manager.
+    // Charge callbacks handled by the proximity pass, including those
+    // belonging to pairs that an overlap scan has already retired.
     pub fn reserve_terminal(&mut self, key: f32) {
         self.enqueue((key, WatchTie::default(), None));
     }
@@ -1139,7 +1154,7 @@ impl HullDispatch {
 
     fn parent_tie(&self, now: f64, initial: Option<u32>) -> WatchTie {
         WatchTie {
-            inserted: std::cmp::Reverse(now.to_bits()),
+            inserted: std::cmp::Reverse(now.to_bits() << 1),
             before_overlap: initial.is_none() && self.overlap.is_some(),
             rank: initial.map_or(self.remaining as u64, |order| {
                 HULL_DISPATCH_LIMIT as u64 + u64::from(order)
@@ -1147,17 +1162,23 @@ impl HullDispatch {
         }
     }
 
+    // A terminal assigned to the sphere shares its surface queue.
+    // Queue its id so the caller can resume the terminal query in order.
+    pub fn claim_terminal(&mut self, id: u32, key: f32) -> bool {
+        self.claim_ordered(id, key, WatchTie::default())
+    }
+
     fn claim_next(
         &mut self,
         id: u32,
         parent: Option<f32>,
         tie: WatchTie,
-        child: Option<f32>,
+        child: Option<(f32, WatchTie)>,
     ) -> bool {
         match (parent, child) {
-            (Some(p), Some(c)) if c < p => self.claim_ordered(id, c, WatchTie::default()),
+            (Some(p), Some((c, rank))) if (c, rank) < (p, tie) => self.claim_ordered(id, c, rank),
             (Some(p), _) => self.claim_ordered(id, p, tie),
-            (None, Some(c)) => self.claim_ordered(id, c, WatchTie::default()),
+            (None, Some((c, rank))) => self.claim_ordered(id, c, rank),
             (None, None) => false,
         }
     }
@@ -1297,6 +1318,16 @@ impl<T: Clone> Lifecycle<T> {
     // rescan may drop its later children. Compare old keys in the current
     // clock without mutating a shared snapshot just to inspect the queue.
     pub fn listeners_before(&self, clock: &HullClock, key: f32, limit: usize) -> usize {
+        self.visit_listeners_before(clock, key, limit, |_| {})
+    }
+
+    pub fn visit_listeners_before(
+        &self,
+        clock: &HullClock,
+        key: f32,
+        limit: usize,
+        mut visit: impl FnMut(f32),
+    ) -> usize {
         if !self.external || self.clocks[0].clock_id != clock.clock_id || limit == 0 {
             return 0;
         }
@@ -1307,15 +1338,26 @@ impl<T: Clone> Lifecycle<T> {
         let Some(parent) = self.parent.map(|p| current(p[0])) else {
             return 0;
         };
-        let before = usize::from(parent < key);
-        let until = parent.min(key);
-        if current(self.min_hull_key[0]) >= until {
-            return before;
+        let mut seen = 0;
+        if parent < key {
+            visit(parent);
+            seen += 1;
         }
-        before + self.entries.values()
-            .filter(|e| e.hull.is_some_and(|h| current(h[0]) < until))
-            .take(limit - before)
-            .count()
+        let until = parent.min(key);
+        if seen < limit && current(self.min_hull_key[0]) < until {
+            for entry in self.entries.values() {
+                if let Some(child) = entry.hull.map(|h| current(h[0]))
+                    && child < until
+                {
+                    visit(child);
+                    seen += 1;
+                    if seen == limit {
+                        break;
+                    }
+                }
+            }
+        }
+        seen
     }
 
     pub fn reviving() -> Self {
@@ -1572,7 +1614,12 @@ impl<T: Clone> Lifecycle<T> {
             if was_exact_or_invalid {
                 self.remove_exact_feature(feature);
             }
-            self.queue_listener(feature, keys, replace_top_side);
+            self.queue_listener_at(
+                feature,
+                keys,
+                replace_top_side,
+                was_exact_or_invalid && clear_held,
+            );
             None
         } else {
             entry.hull = None;
@@ -1613,6 +1660,22 @@ impl<T: Clone> Lifecycle<T> {
     }
 
     fn queue_listener(&mut self, feature: u32, keys: [f32; 2], replace_top_side: Option<usize>) {
+        self.queue_listener_at(feature, keys, replace_top_side, false);
+    }
+
+    fn queue_listener_at(
+        &mut self,
+        feature: u32,
+        keys: [f32; 2],
+        replace_top_side: Option<usize>,
+        exact: bool,
+    ) {
+        // The engine walks the old exact list after delivering hull callbacks.
+        // Keep that order on ties even though we calculate exact refreshes first.
+        // Physical time is nonnegative. Store the phase in the spare sign bit
+        // by shifting the monotone representation one bit to the left.
+        let instant = (self.clocks[0].time.unwrap_or_default().to_bits() << 1) | u64::from(exact);
+        self.entries.get_mut(&feature).unwrap().queued_at = instant;
         self.note_min_hull_keys(keys);
         for (side, key) in keys.into_iter().enumerate() {
             let Some(heap) = &mut self.listeners[side] else {
@@ -1628,12 +1691,13 @@ impl<T: Clone> Lifecycle<T> {
                     } else {
                         top.key_ord = f32_total_order_key(key);
                         top.order = self.serial;
+                        top.queued_at = instant;
                     }
                     continue;
                 }
             }
             if !key.is_nan() {
-                Arc::make_mut(heap).push(HullListener::new(feature, key, self.serial));
+                Arc::make_mut(heap).push(HullListener::new(feature, key, self.serial, instant));
             }
         }
     }
@@ -1908,6 +1972,7 @@ impl Lifecycle<()> {
         self.entries.insert(
             0,
             Entry {
+                queued_at: 0,
                 geometry: (),
                 hull: None,
                 order: 0,
@@ -1989,6 +2054,7 @@ impl Lifecycle<()> {
             a,
             b,
             allow_hull_conversion,
+            None,
             query,
         )
     }
@@ -2001,6 +2067,7 @@ impl Lifecycle<()> {
         a: &Body,
         b: &Body,
         allow_hull_conversion: bool,
+        delivery: Option<usize>,
         mut query: impl FnMut() -> Option<Closest>,
     ) -> Option<Closest> {
         if let Some(clocks) = broadphase.clock_refs(a.id, b.id) {
@@ -2019,6 +2086,9 @@ impl Lifecycle<()> {
             let bodies = [a, b];
             let sides = hull_callback_sides(a, b, allow_hull_conversion);
             let due = sides.into_iter().any(|side| {
+                if delivery.is_some_and(|owner| owner != side) {
+                    return false;
+                }
                 let body = bodies[side];
                 if self.entries[&0].hull.unwrap()[side] >= self.clocks[side].next {
                     return false;
@@ -2048,6 +2118,7 @@ impl Lifecycle<()> {
             pending.unwrap_or_else(|| (a.collision_speeds(), b.collision_speeds(), make_origin()));
         let threshold = exact_threshold(psi, sa, sb);
         self.entries.ensure_entry(0, || Entry {
+            queued_at: 0,
             geometry: (),
             hull: None,
             order: 0,
@@ -2258,6 +2329,25 @@ impl Lifecycle<Triangle> {
         })
     }
 
+    #[inline]
+    fn queued_child(&self, key: f32, feature: u32) -> (f32, WatchTie) {
+        let when = self.entries.get(&feature).unwrap().queued_at;
+        (
+            key,
+            WatchTie {
+                inserted: std::cmp::Reverse(when),
+                before_overlap: true,
+                rank: u64::MAX,
+            },
+        )
+    }
+
+    #[inline]
+    fn parent_precedes(&self, side: usize, key: f32, order: u64) -> bool {
+        self.parent
+            .is_none_or(|p| p[side] < key || (p[side] == key && order <= self.parent_order))
+    }
+
     fn next_listener(&mut self, side: usize) -> Option<(f32, u64, u32, Triangle)> {
         let limit = self.clocks[side].next;
         if !(self.min_hull_key[side] < limit) {
@@ -2283,6 +2373,7 @@ impl Lifecycle<Triangle> {
                             candidate
                                 .0
                                 .total_cmp(&cur.0)
+                                .then_with(|| self.entries[&cur.2].queued_at.cmp(&e.queued_at))
                                 .then(cur.1.cmp(&candidate.1))
                                 .then(candidate.2.cmp(&cur.2))
                                 .is_lt()
@@ -2303,7 +2394,7 @@ impl Lifecycle<Triangle> {
                 if let Some(keys) = e.hull {
                     let key = keys[side];
                     if !key.is_nan() {
-                        heap.push(HullListener::new(feature, key, e.order));
+                        heap.push(HullListener::new(feature, key, e.order, e.queued_at));
                     }
                 }
             });
@@ -2431,6 +2522,7 @@ impl Lifecycle<Triangle> {
                     self.entries.insert(
                         triangle.feature,
                         Entry {
+                            queued_at: 0,
                             geometry: triangle,
                             hull: None,
                             order,
@@ -2446,6 +2538,7 @@ impl Lifecycle<Triangle> {
                     self.entries.insert(
                         triangle.feature,
                         Entry {
+                            queued_at: 0,
                             geometry: triangle,
                             hull: None,
                             order,
@@ -2472,6 +2565,7 @@ impl Lifecycle<Triangle> {
                     self.entries.insert(
                         triangle.feature,
                         Entry {
+                            queued_at: 0,
                             geometry: triangle,
                             hull: hull_keys,
                             order,
@@ -2510,7 +2604,16 @@ impl Lifecycle<Triangle> {
                 }
             }
         }
+        self.parent_order = self.serial;
         self.parent = Some(self.watcher_keys(now, range));
+    }
+
+    // Same test as the initial empty dispatch below. Call only after
+    // synchronizing both hull clocks, including their pending resets.
+    #[inline]
+    pub(super) fn no_unit_listener_due(&self) -> bool {
+        self.earliest_hull
+            .is_some_and(|keys| (0..2).all(|side| self.clocks[side].next <= keys[side]))
     }
 
     #[inline(never)]
@@ -2535,11 +2638,7 @@ impl Lifecycle<Triangle> {
         } = q;
         out.clear();
         // No exact children and neither hull manager can dispatch a listener.
-        if only.is_none()
-            && self
-                .earliest_hull
-                .is_some_and(|keys| (0..2).all(|side| self.clocks[side].next <= keys[side]))
-        {
+        if only.is_none() && self.no_unit_listener_due() {
             return;
         }
         let max_heap = 2 * self.entries.len() + 32;
@@ -2676,14 +2775,12 @@ impl Lifecycle<Triangle> {
                             b.id,
                             self.parent.filter(|_| parent).map(|p| p[side]),
                             self.parent_tie,
-                            candidate.map(|c| c.0),
+                            candidate.map(|c| self.queued_child(c.0, c.2)),
                         )
                     {
                         break;
                     }
-                    if parent
-                        && candidate.is_none_or(|c| self.parent.is_none_or(|key| key[side] <= c.0))
-                    {
+                    if parent && candidate.is_none_or(|c| self.parent_precedes(side, c.0, c.1)) {
                         checked_hull |= self.parent.is_some();
                         if b.fixed {
                             let initial = self
@@ -2714,6 +2811,26 @@ impl Lifecycle<Triangle> {
                         break;
                     };
                     checked_hull = true;
+                    #[cfg(feature = "physics-trace")]
+                    if super::trace::settings()
+                        .query
+                        .is_some_and(|t| t <= now && now < t + 0.4)
+                    {
+                        let e = &self.entries[&feature];
+                        eprintln!(
+                            "HULL {} {} {} {} {} {} {:?} {:?}",
+                            now,
+                            b.id,
+                            feature,
+                            side,
+                            e.hull.unwrap()[side] - limit,
+                            e.order,
+                            e.halfspace
+                                .as_ref()
+                                .map(|h| (h.length, h.projection, h.normal)),
+                            triangle.vertices
+                        );
+                    }
                     if self.defer(feature, side, [sa, sb], psi, &halfspace_origin, Some(side)) {
                         continue;
                     }
@@ -2931,14 +3048,12 @@ impl Lifecycle<Triangle> {
                             b.id,
                             self.parent.filter(|_| parent).map(|p| p[side]),
                             self.parent_tie,
-                            candidate.map(|c| c.0),
+                            candidate.map(|c| self.queued_child(c.0, c.2)),
                         )
                     {
                         break;
                     }
-                    if parent
-                        && candidate.is_none_or(|c| self.parent.is_none_or(|key| key[side] <= c.0))
-                    {
+                    if parent && candidate.is_none_or(|c| self.parent_precedes(side, c.0, c.1)) {
                         checked_hull |= self.parent.is_some();
                         if b.fixed
                             && let Some(dispatch) = dispatch.as_ref()
@@ -3035,6 +3150,7 @@ impl Lifecycle<Triangle> {
                                     self.entries.insert(
                                         triangle.feature,
                                         Entry {
+                                            queued_at: 0,
                                             geometry: triangle,
                                             hull: None,
                                             order: self.serial,
@@ -3066,6 +3182,7 @@ impl Lifecycle<Triangle> {
                                     self.entries.insert(
                                         triangle.feature,
                                         Entry {
+                                            queued_at: 0,
                                             geometry: triangle,
                                             hull: hull_keys,
                                             order: self.serial,
@@ -3109,6 +3226,7 @@ impl Lifecycle<Triangle> {
                                 }
                             });
                         }
+                        self.parent_order = self.serial;
                         self.parent = Some(self.watcher_keys(now, range));
                         continue;
                     }
@@ -3172,6 +3290,7 @@ impl Lifecycle<Triangle> {
         self.entries.insert(
             triangle.feature,
             Entry {
+                queued_at: 0,
                 geometry: triangle,
                 hull: None,
                 order: self.serial,
@@ -3190,37 +3309,67 @@ pub(super) fn range(
     sa: (f32, f32, f32, [f32; 3]),
     sb: (f32, f32, f32, [f32; 3]),
 ) -> [f64; 2] {
-    let speeds = [sa, sb].map(|s| {
-        wide_add(
-            wide_add(load(f64::from(s.2)), load(f64::from(s.0))),
-            load(1e-19),
-        )
-    });
-    let sum = wide_add(speeds[0], speeds[1]);
-    let mut distance = mul(sum, load(f64::from(0.5_f32)));
-    let cap = mul(load(a.radius().min(b.radius())), load(f64::from(0.9_f32)));
-    if cap < distance {
-        distance = load(store_double(cap));
+    let radius = a.radius().min(b.radius());
+    let compute = || {
+        let speeds = [sa, sb].map(|s| {
+            wide_add(
+                wide_add(load(f64::from(s.2)), load(f64::from(s.0))),
+                load(1e-19),
+            )
+        });
+        let sum = wide_add(speeds[0], speeds[1]);
+        let mut distance = mul(sum, load(f64::from(0.5_f32)));
+        let cap = mul(load(radius), load(f64::from(0.9_f32)));
+        if cap < distance {
+            distance = load(store_double(cap));
+        }
+        if distance < load(f64::from(0.8_f32)) {
+            distance = load(f64::from(0.8_f32));
+        }
+        if distance > load(10.) {
+            distance = load(10.);
+        }
+        distance = wide_sub(distance, mul(sum, load(psi)));
+        let minimum = store_double(mul(load(store_double(sum)), load(f64::from(0.1_f32))));
+        if distance < load(minimum) {
+            distance = load(minimum);
+        }
+        let s0 = mul(load(store_double(speeds[1])), load(f64::from(0.2_f32)))
+            + load(store_double(speeds[0]));
+        let s1 = wide_add(
+            mul(s0, load(f64::from(0.18_f32))),
+            load(store_double(speeds[1])),
+        );
+        let factor = mul(distance, load(1.) / wide_add(s0, s1));
+        [s0, s1].map(|s| store_double(mul(factor, load(store_double(s)))))
+    };
+    #[cfg(not(feature = "search-proximity-cache"))]
+    {
+        compute()
     }
-    if distance < load(f64::from(0.8_f32)) {
-        distance = load(f64::from(0.8_f32));
+    #[cfg(feature = "search-proximity-cache")]
+    {
+        // A sphere rescan normally visits many static meshes in sequence.
+        // Only the smaller radius, PSI duration and two speed components per
+        // body enter the expression. Reuse a previous result on bit equality.
+        type Entry = ([u64; 2], [u32; 4], [f64; 2]);
+        thread_local! {
+            static LAST: std::cell::Cell<Option<Entry>> = const { std::cell::Cell::new(None) };
+        }
+        let geometry = [radius.to_bits(), psi.to_bits()];
+        let motion = [sa.0, sa.2, sb.0, sb.2].map(f32::to_bits);
+        LAST.with(|last| {
+            if let Some((g, m, value)) = last.get()
+                && geometry == g
+                && motion == m
+            {
+                return value;
+            }
+            let value = compute();
+            last.set(Some((geometry, motion, value)));
+            value
+        })
     }
-    if distance > load(10.) {
-        distance = load(10.);
-    }
-    distance = wide_sub(distance, mul(sum, load(psi)));
-    let minimum = store_double(mul(load(store_double(sum)), load(f64::from(0.1_f32))));
-    if distance < load(minimum) {
-        distance = load(minimum);
-    }
-    let s0 = mul(load(store_double(speeds[1])), load(f64::from(0.2_f32)))
-        + load(store_double(speeds[0]));
-    let s1 = wide_add(
-        mul(s0, load(f64::from(0.18_f32))),
-        load(store_double(speeds[1])),
-    );
-    let factor = mul(distance, load(1.) / wide_add(s0, s1));
-    [s0, s1].map(|s| store_double(mul(factor, load(store_double(s)))))
 }
 
 #[cfg(test)]
@@ -3301,6 +3450,109 @@ mod tests {
     }
 
     #[test]
+    fn later_child_survives_a_tie_with_its_surface_until_dispatch() {
+        let mut saved = Lifecycle::<Triangle>::default();
+        saved.parent = Some([39.534927, 0.]);
+        saved.parent_order = 8;
+        let mut replay = Lifecycle::<Triangle>::default();
+        replay.restore_from(&saved);
+        assert!(replay.parent_precedes(0, 39.534927, 8));
+        assert!(!replay.parent_precedes(0, 39.534927, 9));
+        assert!(replay.parent_precedes(0, 39.534931, 9));
+        assert!(!replay.parent_precedes(0, 39.534924, 7));
+    }
+
+    #[test]
+    fn exact_refresh_follows_a_hull_callback_at_equal_distance() {
+        let mut heap = BinaryHeap::new();
+        heap.push(HullListener::new(2, 4., 100, 21));
+        heap.push(HullListener::new(1, 4., 150, 20));
+        heap.push(HullListener::new(3, 4., 160, 22));
+        heap.push(HullListener::new(4, 3., 90, 19));
+        let order = std::iter::from_fn(|| heap.pop())
+            .map(|e| e.feature)
+            .collect::<Vec<_>>();
+        assert_eq!(order, [4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn later_child_on_another_mesh_gets_the_last_slot() {
+        let mut batch = HullDispatch::new(None);
+        batch.remaining = 1;
+        let early = batch.parent_tie(63., None);
+        let later = batch.parent_tie(64., None);
+        assert!(!batch.claim_next(4, Some(9.), early, None));
+        assert!(!batch.claim_next(7, None, WatchTie::default(), Some((9., later))));
+        assert_eq!(batch.next_mesh(), Some(7));
+        assert!(batch.claim_next(7, None, WatchTie::default(), Some((9., later))));
+        assert_eq!(batch.next_mesh(), None);
+    }
+
+    #[test]
+    fn impact_on_one_core_does_not_commit_the_other_queue() {
+        let mut sphere = HullClock::with_id(1);
+        let mut partner = HullClock::with_id(2);
+        sphere.advance(1., 0.25, 8., 8.);
+        partner.advance(1.125, 0.125, 1., 1.);
+        assert!(sphere.next() > 1.);
+        assert!(!sphere.commits_at(1.125, false));
+        assert!(partner.commits_at(1.125, false));
+        assert!(sphere.commits_at(1.25, true));
+    }
+
+    #[test]
+    fn retiring_a_surface_preserves_its_earlier_dispatches() {
+        let mut surface = Lifecycle::<()>::default();
+        surface.external = true;
+        surface.clocks[0] = HullClock::with_id(1);
+        surface.parent = Some([5., 0.]);
+        let mut clock = HullClock::with_id(1);
+        clock.resets = Some(Arc::new(vec![(-2., 0.)]));
+        let mut batch = HullDispatch::new(Some(4.));
+        batch.remaining = 3;
+        let count = surface.visit_listeners_before(&clock, 4., 3, |k| batch.reserve_terminal(k));
+        assert_eq!(count, 1);
+        assert_eq!(surface.listeners_before(&clock, 3., 3), 0);
+        assert!(!batch.claim(7, 2.));
+        assert!(!batch.claim(8, 5.));
+        assert_eq!(batch.next_mesh(), Some(7));
+        assert!(batch.claim(7, 2.));
+        assert_eq!(batch.next_mesh(), Some(8));
+        assert!(!batch.claim(8, 5.));
+        assert!(!batch.overlap_pending());
+        assert_eq!(batch.remaining, 0);
+    }
+
+    #[test]
+    fn terminal_retired_during_overlap_still_costs_one_dispatch() {
+        let mut batch = HullDispatch::new(Some(7.));
+        batch.remaining = 2;
+        batch.reserve_terminal(6.);
+        assert!(!batch.claim(4, 8.));
+        assert_eq!(batch.next_mesh(), Some(4));
+        assert!(!batch.claim(4, 8.));
+        assert!(!batch.overlap_pending());
+        assert_eq!(batch.remaining, 0);
+    }
+
+    #[test]
+    fn pending_box_shares_the_spheres_budget_with_road_queries() {
+        let mut batch = HullDispatch::new(None);
+        assert!(!batch.claim_terminal(3, 9.));
+        assert!(!batch.claim(2, 8.));
+        assert_eq!(batch.next_mesh(), Some(2));
+        for _ in 0..HULL_DISPATCH_LIMIT {
+            assert!(batch.claim(2, 8.));
+        }
+        assert_eq!(batch.next_mesh(), None);
+        let mut fresh = HullDispatch::new(None);
+        assert!(!fresh.claim_terminal(3, 9.));
+        assert_eq!(fresh.next_mesh(), Some(3));
+        assert!(fresh.claim_terminal(3, 9.));
+        assert_eq!(fresh.remaining, HULL_DISPATCH_LIMIT - 1);
+    }
+
+    #[test]
     fn terminal_listener_and_mesh_share_the_last_slot() {
         let mut batch = HullDispatch::new(Some(4.));
         batch.remaining = 2;
@@ -3327,14 +3579,18 @@ mod tests {
         life.clocks[0] = HullClock::with_id(3);
         life.parent = Some([8., 0.]);
         for n in 0..6 {
-            life.entries.insert(n, Entry {
-                geometry: (),
-                hull: Some([5. + n as f32, 0.]),
-                order: n as u64,
-                halfspace: None,
-                held_for_revival: false,
-                invalid_at: None,
-            });
+            life.entries.insert(
+                n,
+                Entry {
+                    queued_at: 0,
+                    geometry: (),
+                    hull: Some([5. + n as f32, 0.]),
+                    order: n as u64,
+                    halfspace: None,
+                    held_for_revival: false,
+                    invalid_at: None,
+                },
+            );
         }
         life.invalidate_listeners();
         let mut clock = HullClock::with_id(3);
@@ -3342,6 +3598,10 @@ mod tests {
         assert_eq!(life.terminal_key(0, &clock), Some(0.));
         assert_eq!(life.listeners_before(&clock, 3., 10), 3);
         assert_eq!(life.listeners_before(&clock, 9., 10), 4);
+        let mut keys = Vec::new();
+        life.visit_listeners_before(&clock, 9., 10, |k| keys.push(k));
+        keys.sort_unstable_by(f32::total_cmp);
+        assert_eq!(keys, [0., 1., 2., 3.]);
         assert_eq!(life.listeners_before(&clock, 9., 2), 2);
         assert_eq!(life.listeners_before(&clock, 9., 0), 0);
         assert_eq!(life.parent.unwrap()[0], 8.);
@@ -3537,6 +3797,7 @@ mod tests {
             lifecycle.entries.insert(
                 0,
                 Entry {
+                    queued_at: 0,
                     geometry,
                     hull: Some([0.09, 0.17]),
                     order: 0,
@@ -3657,17 +3918,26 @@ mod tests {
         let mut life = Lifecycle::default();
         let mut visited = 0;
         for (time, bulk, exact) in [(now, false, true), (psi, true, false)] {
-            let result = life.update_terminal_for_pair(&world.broadphase, time, psi, a, b, bulk, || {
-                visited += 1;
-                Some(Closest {
-                    a: polyhedron::Feature::Point([0.; 3]),
-                    b: polyhedron::Feature::Point([0.; 3]),
-                    points: [[0.; 3]; 2],
-                    distance: 0.5,
-                    first: 0,
-                    plane: None,
-                })
-            });
+            let result = life.update_terminal_for_pair(
+                &world.broadphase,
+                time,
+                psi,
+                a,
+                b,
+                bulk,
+                None,
+                || {
+                    visited += 1;
+                    Some(Closest {
+                        a: polyhedron::Feature::Point([0.; 3]),
+                        b: polyhedron::Feature::Point([0.; 3]),
+                        points: [[0.; 3]; 2],
+                        distance: 0.5,
+                        first: 0,
+                        plane: None,
+                    })
+                },
+            );
             assert!(result.is_none());
             assert_eq!(life.is_exact(0), exact);
         }
@@ -3807,6 +4077,7 @@ mod tests {
         child.entries.insert(
             triangle.feature,
             Entry {
+                queued_at: 0,
                 geometry: triangle,
                 hull: Some([0.003, 1.]),
                 order: 0,
@@ -4157,7 +4428,7 @@ mod tests {
             f32::INFINITY,
         ];
         for &x in &samples {
-            assert_eq!(HullListener::new(0, x, 0).key().to_bits(), x.to_bits());
+            assert_eq!(HullListener::new(0, x, 0, 0).key().to_bits(), x.to_bits());
             for &y in &samples {
                 assert_eq!(
                     f32_total_order_key(x).cmp(&f32_total_order_key(y)),

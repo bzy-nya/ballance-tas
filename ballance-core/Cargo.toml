@@ -7,6 +7,8 @@ description = "Resource-driven Ballance simulation shared by GUIs, TAS tools and
 publish.workspace = true
 
 [features]
+search-proximity-cache = ["ballance-physics/search-proximity-cache"]
+search-joint-cache = ["ballance-physics/search-joint-cache"]
 default = []
 virtools = ["dep:virtools-runtime"]
 runtime-profile = ["ballance-runtime/runtime-profile", "virtools-runtime?/runtime-profile"]

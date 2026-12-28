@@ -7,6 +7,8 @@ description = "Headless TAS search workers (persistent replay evaluator and Rayo
 publish.workspace = true
 
 [features]
+search-proximity-cache = ["ballance-core/search-proximity-cache"]
+search-joint-cache = ["ballance-core/search-joint-cache"]
 default = []
 virtools = ["ballance-tas/virtools", "ballance-core/virtools"]
 physics-profile = ["ballance-core/physics-profile"]

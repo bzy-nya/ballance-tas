@@ -735,7 +735,8 @@ impl Broadphase {
             // Keeping the old expiry alone is insufficient: an early
             // recheck can delete precisely the pairs still ahead of it.
             if overlap_due && !mobility_changed && !b.sleeping
-                && matches!(b.shape, super::Shape::Convex(_)) {
+                && matches!(b.shape, super::Shape::Sphere(_) | super::Shape::Convex(_))
+            {
                 let p = &this.proxies[&id];
                 if blocked(this, b, p.key) {
                     return;

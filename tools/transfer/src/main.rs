@@ -220,6 +220,24 @@ fn capture_startup(
     let mut pack = source.clone();
     player_hotfix::skip_opening(&mut pack)?;
     pack.enable_surface_capture();
+    let slot = format!("Level_{level:02}");
+    if cloudfall_level(&slot, pack.original_resource(&slot)?.as_ref()) {
+        // This temporary clone is stepped only to capture collision surfaces.
+        // It has no renderer for the script's Set FOV operation. Keep the
+        // original scene intact for layout compilation and CK allocation.
+        pack.prepare_original(&slot, "Cloudfall surface capture", |scene| {
+            let flight = scene
+                .objects
+                .iter()
+                .position(|o| o.class == 8 && o.name == b"Cloudfall Flight");
+            if let Some(index) = flight
+                && let Some(script) = scene.graph.behaviors.get_mut(&(index as u32))
+            {
+                script.links.clear();
+            }
+            Ok(())
+        })?;
+    }
     let mut simulation = Simulation::with_hooks(
         pack.clone(),
         SimulationConfig {
@@ -287,6 +305,19 @@ fn capture(name: &str, source: &SceneResource, resources: &ResourcePack) -> Resu
         messages: source.messages.clone(),
         presentation: source.presentation.clone(),
     };
+    if cloudfall_level(name, source) {
+        // Leave the allocation slots in place for CK ordering. The branch's
+        // native controller handles the gate instead of scheduling the graph.
+        for slot in &mut scene.slots {
+            if slot.class == 8 {
+                slot.class = 0;
+                slot.name.clear();
+            }
+        }
+        for owner in scene.owners.values_mut() {
+            owner.scripts.clear();
+        }
+    }
     if name.to_ascii_lowercase().starts_with("level_") {
         ballance_transfer::compiler::map_load::compile_layout(
             source,
@@ -297,7 +328,28 @@ fn capture(name: &str, source: &SceneResource, resources: &ResourcePack) -> Resu
     Ok(scene)
 }
 
+// Only the Cloudfall Flight tower layouts have a native replacement in
+// PlayState. Leave the rejection of all other unknown scripts intact.
+fn cloudfall_level(name: &str, source: &SceneResource) -> bool {
+    name.starts_with("Level_")
+        && source
+            .objects
+            .iter()
+            .any(|o| o.class == 8 && o.name == b"Cloudfall Flight")
+        && source
+            .objects
+            .iter()
+            .any(|o| o.class == 41 && o.name == b"HT_Observatory")
+        && source
+            .objects
+            .iter()
+            .any(|o| o.class == 41 && o.name == b"HT_IV_NeedleLaunch")
+}
+
 fn gameplay(name: &str, source: &SceneResource) -> Result<Gameplay> {
+    if cloudfall_level(name, source) {
+        return Ok(Gameplay::default());
+    }
     use ballance_transfer::compiler;
     if source.graph.behaviors.is_empty()
         && source.operations.is_empty()
