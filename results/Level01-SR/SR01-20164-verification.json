@@ -1,0 +1,532 @@
+{
+  "level": "Level_01",
+  "category": "SR",
+  "fps": 264,
+  "runtime": "ballance-runtime",
+  "input_index_base": 0,
+  "primary_bml_version": "0.3.4",
+  "first_different_input": 937,
+  "baseline": {
+    "movie": "results/Level01-SR/SR01.tas",
+    "movie_sha256": "6f560071e0f1d6d23703d538920ab3e6b5405cc32ce5b12a84600a6777c01f18",
+    "total_frames": 20590,
+    "frame_delta_ms_f32": 3.7878787517547607,
+    "counter_active": 935,
+    "checkpoints": [
+      7826,
+      11765,
+      14239
+    ],
+    "finish": 20575,
+    "counter_stop": 20578,
+    "pause_windows": [],
+    "timed_frames": 19643,
+    "split_frames_to_finish": [
+      6891,
+      3939,
+      2474,
+      6336
+    ],
+    "sr_ms_by_bml_version": {
+      "0.3.4": 74415.625,
+      "0.3.14": 74405.3046875
+    },
+    "energy_at_counter_stop": 852,
+    "lives_at_counter_stop": 3,
+    "energy_increase_inputs": []
+  },
+  "candidate": {
+    "movie": "results/Level01-SR/SR01-20164.tas",
+    "movie_sha256": "dec981e78b2b9c48b4624e3685655d7f545d3fc9803ee229d0ecc126e5b3d498",
+    "total_frames": 20179,
+    "frame_delta_ms_f32": 3.7878787517547607,
+    "counter_active": 935,
+    "checkpoints": [
+      7683,
+      11474,
+      13919
+    ],
+    "finish": 20164,
+    "counter_stop": 20167,
+    "pause_windows": [],
+    "timed_frames": 19232,
+    "split_frames_to_finish": [
+      6748,
+      3791,
+      2445,
+      6245
+    ],
+    "sr_ms_by_bml_version": {
+      "0.3.4": 72858.3203125,
+      "0.3.14": 72848.484375
+    },
+    "energy_at_counter_stop": 955,
+    "lives_at_counter_stop": 3,
+    "energy_increase_inputs": [
+      7161
+    ]
+  },
+  "savings": {
+    "frames_at_finish": 411,
+    "by_split": [
+      143,
+      148,
+      29,
+      91
+    ],
+    "sr_ms_by_bml_version": {
+      "0.3.4": 1557.3046875,
+      "0.3.14": 1556.8203125
+    }
+  },
+  "landmarks": [
+    {
+      "figure": 1,
+      "location": "起表",
+      "baseline_input": 935,
+      "candidate_input": 935,
+      "segment_saved_frames": 0,
+      "lead_frames": 0
+    },
+    {
+      "figure": 1,
+      "location": "上坡后 X = 0",
+      "baseline_input": 2220,
+      "candidate_input": 2208,
+      "segment_saved_frames": 12,
+      "lead_frames": 12
+    },
+    {
+      "figure": 1,
+      "location": "出坡 X = −75",
+      "baseline_input": 3007,
+      "candidate_input": 2979,
+      "segment_saved_frames": 16,
+      "lead_frames": 28
+    },
+    {
+      "figure": 1,
+      "location": "木箱前 X = −130",
+      "baseline_input": 4037,
+      "candidate_input": 4002,
+      "segment_saved_frames": 7,
+      "lead_frames": 35
+    },
+    {
+      "figure": 1,
+      "location": "03 轨末端 Z = −205",
+      "baseline_input": 4917,
+      "candidate_input": 4887,
+      "segment_saved_frames": -5,
+      "lead_frames": 30
+    },
+    {
+      "figure": 2,
+      "location": "落地后 Z = −230",
+      "baseline_input": 5163,
+      "candidate_input": 5117,
+      "segment_saved_frames": 16,
+      "lead_frames": 46
+    },
+    {
+      "figure": 2,
+      "location": "弯心 Z = −260",
+      "baseline_input": 5481,
+      "candidate_input": 5417,
+      "segment_saved_frames": 18,
+      "lead_frames": 64
+    },
+    {
+      "figure": 2,
+      "location": "出弯 Z = −290",
+      "baseline_input": 5887,
+      "candidate_input": 5817,
+      "segment_saved_frames": 6,
+      "lead_frames": 70
+    },
+    {
+      "figure": 3,
+      "location": "换轨前 Z = −325",
+      "baseline_input": 6463,
+      "candidate_input": 6393,
+      "segment_saved_frames": 0,
+      "lead_frames": 70
+    },
+    {
+      "figure": 3,
+      "location": "汇合 X = −110",
+      "baseline_input": 7088,
+      "candidate_input": 6943,
+      "segment_saved_frames": 75,
+      "lead_frames": 145
+    },
+    {
+      "figure": 3,
+      "location": "检查点 1",
+      "baseline_input": 7826,
+      "candidate_input": 7683,
+      "segment_saved_frames": -2,
+      "lead_frames": 143
+    },
+    {
+      "figure": 4,
+      "location": "波浪坡前 Z = −450",
+      "baseline_input": 8606,
+      "candidate_input": 8445,
+      "segment_saved_frames": 18,
+      "lead_frames": 161
+    },
+    {
+      "figure": 4,
+      "location": "坡后 X = 55",
+      "baseline_input": 9065,
+      "candidate_input": 8871,
+      "segment_saved_frames": 33,
+      "lead_frames": 194
+    },
+    {
+      "figure": 4,
+      "location": "平台 Z = −495",
+      "baseline_input": 9411,
+      "candidate_input": 9190,
+      "segment_saved_frames": 27,
+      "lead_frames": 221
+    },
+    {
+      "figure": 5,
+      "location": "圆顶后 Z = −527",
+      "baseline_input": 9726,
+      "candidate_input": 9488,
+      "segment_saved_frames": 17,
+      "lead_frames": 238
+    },
+    {
+      "figure": 5,
+      "location": "弯轨 X = 120",
+      "baseline_input": 10215,
+      "candidate_input": 9964,
+      "segment_saved_frames": 13,
+      "lead_frames": 251
+    },
+    {
+      "figure": 5,
+      "location": "落地前 Z = −580",
+      "baseline_input": 10413,
+      "candidate_input": 10134,
+      "segment_saved_frames": 28,
+      "lead_frames": 279
+    },
+    {
+      "figure": 5,
+      "location": "坡脚 Z = −598",
+      "baseline_input": 10627,
+      "candidate_input": 10348,
+      "segment_saved_frames": 0,
+      "lead_frames": 279
+    },
+    {
+      "figure": 5,
+      "location": "检查点 2",
+      "baseline_input": 11765,
+      "candidate_input": 11474,
+      "segment_saved_frames": 12,
+      "lead_frames": 291
+    },
+    {
+      "figure": 6,
+      "location": "球阵前 X = 160",
+      "baseline_input": 12577,
+      "candidate_input": 12271,
+      "segment_saved_frames": 15,
+      "lead_frames": 306
+    },
+    {
+      "figure": 6,
+      "location": "窄轨 X = 220",
+      "baseline_input": 13246,
+      "candidate_input": 12938,
+      "segment_saved_frames": 2,
+      "lead_frames": 308
+    },
+    {
+      "figure": 6,
+      "location": "推杆旁 X = 259",
+      "baseline_input": 13571,
+      "candidate_input": 13254,
+      "segment_saved_frames": 9,
+      "lead_frames": 317
+    },
+    {
+      "figure": 6,
+      "location": "检查点 3",
+      "baseline_input": 14239,
+      "candidate_input": 13919,
+      "segment_saved_frames": 3,
+      "lead_frames": 320
+    },
+    {
+      "figure": 7,
+      "location": "木塔入口 X = 418",
+      "baseline_input": 14950,
+      "candidate_input": 14623,
+      "segment_saved_frames": 7,
+      "lead_frames": 327
+    },
+    {
+      "figure": 7,
+      "location": "上层 Y = 44",
+      "baseline_input": 17014,
+      "candidate_input": 16677,
+      "segment_saved_frames": 10,
+      "lead_frames": 337
+    },
+    {
+      "figure": 7,
+      "location": "横移 Y = 55",
+      "baseline_input": 17507,
+      "candidate_input": 17150,
+      "segment_saved_frames": 20,
+      "lead_frames": 357
+    },
+    {
+      "figure": 7,
+      "location": "转弯 Y = 62",
+      "baseline_input": 17890,
+      "candidate_input": 17500,
+      "segment_saved_frames": 33,
+      "lead_frames": 390
+    },
+    {
+      "figure": 7,
+      "location": "塔顶 X = 477",
+      "baseline_input": 18539,
+      "candidate_input": 18143,
+      "segment_saved_frames": 6,
+      "lead_frames": 396
+    },
+    {
+      "figure": 8,
+      "location": "撞弯角石球",
+      "baseline_input": 19305,
+      "candidate_input": 18912,
+      "segment_saved_frames": -3,
+      "lead_frames": 393
+    },
+    {
+      "figure": 8,
+      "location": "出弯 X = 615",
+      "baseline_input": 19637,
+      "candidate_input": 19232,
+      "segment_saved_frames": 12,
+      "lead_frames": 405
+    },
+    {
+      "figure": 8,
+      "location": "桥头 X = 710",
+      "baseline_input": 20343,
+      "candidate_input": 19934,
+      "segment_saved_frames": 4,
+      "lead_frames": 409
+    },
+    {
+      "figure": 8,
+      "location": "接触活动板 02",
+      "baseline_input": 20422,
+      "candidate_input": 20014,
+      "segment_saved_frames": -1,
+      "lead_frames": 408
+    },
+    {
+      "figure": 8,
+      "location": "接触主甲板",
+      "baseline_input": 20436,
+      "candidate_input": 20028,
+      "segment_saved_frames": 0,
+      "lead_frames": 408
+    },
+    {
+      "figure": 8,
+      "location": "终点",
+      "baseline_input": 20575,
+      "candidate_input": 20164,
+      "segment_saved_frames": 3,
+      "lead_frames": 411
+    },
+    {
+      "figure": 8,
+      "location": "停表",
+      "baseline_input": 20578,
+      "candidate_input": 20167,
+      "segment_saved_frames": 0,
+      "lead_frames": 411
+    }
+  ],
+  "first_contact_inputs": {
+    "P_Box_MF002": {
+      "baseline": 4179,
+      "candidate": 4137
+    },
+    "P_Box_MF": {
+      "baseline": 4243,
+      "candidate": 4206
+    },
+    "A01_Floor_03": {
+      "baseline": 5045,
+      "candidate": 5016
+    },
+    "A01_Rail_07": {
+      "baseline": 6502,
+      "candidate": 6439
+    },
+    "A01_Rail_08": {
+      "baseline": null,
+      "candidate": 6633
+    },
+    "A01_Floor_04": {
+      "baseline": 6790,
+      "candidate": null
+    },
+    "A01_Rail_09": {
+      "baseline": 6867,
+      "candidate": 6775
+    },
+    "P_Ball_Wood_MF": {
+      "baseline": 7489,
+      "candidate": 7351
+    },
+    "A02_Modul42": {
+      "baseline": 8846,
+      "candidate": 8602
+    },
+    "P_Dome_MF": {
+      "baseline": null,
+      "candidate": 9336
+    },
+    "A02_Rail_02": {
+      "baseline": 9745,
+      "candidate": 9495
+    },
+    "A02_Floor_03": {
+      "baseline": 10419,
+      "candidate": 10137
+    },
+    "P_Ball_Paper_MF001": {
+      "baseline": 12823,
+      "candidate": 12517
+    },
+    "A03_Rail_01": {
+      "baseline": 13034,
+      "candidate": 12727
+    },
+    "A03_Floor_02": {
+      "baseline": 13391,
+      "candidate": 13107
+    },
+    "A04_Floor_Wood_01": {
+      "baseline": 14968,
+      "candidate": 14641
+    },
+    "A04_Floor_Wood_02": {
+      "baseline": 16316,
+      "candidate": 15977
+    },
+    "P_Ball_Stone_MF001": {
+      "baseline": 19305,
+      "candidate": 18912
+    },
+    "PE_Balloon_Platte02": {
+      "baseline": 20422,
+      "candidate": 20014
+    },
+    "PE_Balloon_Platte01": {
+      "baseline": 20425,
+      "candidate": 20017
+    },
+    "PE_Balloon_Platform": {
+      "baseline": 20436,
+      "candidate": 20028
+    }
+  },
+  "studio_screenshots": [
+    {
+      "figure": 1,
+      "candidate_input": 4141,
+      "reference_offset_frames": null
+    },
+    {
+      "figure": 2,
+      "candidate_input": 5120,
+      "reference_offset_frames": 30
+    },
+    {
+      "figure": 3,
+      "candidate_input": 6660,
+      "reference_offset_frames": 70
+    },
+    {
+      "figure": 4,
+      "candidate_input": 8602,
+      "reference_offset_frames": 154
+    },
+    {
+      "figure": 5,
+      "candidate_input": 9338,
+      "reference_offset_frames": 231
+    },
+    {
+      "figure": 6,
+      "candidate_input": 12536,
+      "reference_offset_frames": null
+    },
+    {
+      "figure": 7,
+      "candidate_input": 17150,
+      "reference_offset_frames": 357
+    },
+    {
+      "figure": 8,
+      "candidate_input": 18914,
+      "reference_offset_frames": null
+    },
+    {
+      "figure": 8,
+      "candidate_input": 20030,
+      "reference_offset_frames": null
+    }
+  ],
+  "retail_candidate": {
+    "engine": "Env A Player 0.3.3, BML+ 0.3.4, TASSupport 0.3.0 on Wine Staging 11.10",
+    "movie": "SR01-20164.tas",
+    "movie_sha256": "dec981e78b2b9c48b4624e3685655d7f545d3fc9803ee229d0ecc126e5b3d498",
+    "tracked_game_files_matched": 60,
+    "files_sha256": {
+      "Bin/Player.exe": "24a324f837e891c657205ced261058fa62df04558f8a8ae1978cae066f5156da",
+      "BuildingBlocks/physics_RT.dll": "e72e4afcfa5c33a7d3d27776137f8c997b3c52d89d8a8a4745f1ca21e45893ec",
+      "BuildingBlocks/BMLPlus.dll": "19cc107697ab4f7beba695d092837698881325a61c4deab5a10f835a552801e0",
+      "ModLoader/Mods/TASSupport.bmodp": "c46b12f512a5b7678f760f45786052553fce961257ccd6fea9e7d3e0c4d19622",
+      "3D Entities/Level/Level_01.NMO": "88372daf54efd05dcab12010f19cb111dcb5827bf9fa0a4d8ef70806637a039a"
+    },
+    "checkpoints": 3,
+    "extra_points": 1,
+    "pauses": 0,
+    "dead": false,
+    "game_over": false,
+    "level_finished": true,
+    "sr_ms": null,
+    "finish_input": null,
+    "log_note": "日志时间戳为系统时间。原版日志确认了事件顺序和通关结果，未给出 SR 停表读数或输入编号。",
+    "log_excerpt": [
+      "[01/01/2027 19:18:50.545] [BML/INFO]: Loading TAS Record: SR01-20164.tas",
+      "[01/01/2027 19:18:51.062] [BML/INFO]: Start playing TAS.",
+      "[01/01/2027 19:18:52.629] [ModLoader/INFO]: On Message StartLevel",
+      "[01/01/2027 19:18:56.247] [ModLoader/INFO]: On Message CounterActive",
+      "[01/01/2027 19:19:43.239] [ModLoader/INFO]: On Message ExtraPoint",
+      "[01/01/2027 19:19:47.593] [ModLoader/INFO]: On Message PostCheckpoint",
+      "[01/01/2027 19:20:19.239] [ModLoader/INFO]: On Message PostCheckpoint",
+      "[01/01/2027 19:20:39.651] [ModLoader/INFO]: On Message PostCheckpoint",
+      "[01/01/2027 19:21:31.687] [ModLoader/INFO]: On Message LevelFinish",
+      "[01/01/2027 19:21:31.687] [BML/INFO]: TAS playing stopped.",
+      "[01/01/2027 19:21:31.716] [ModLoader/INFO]: On Message CounterInactive"
+    ]
+  }
+}
